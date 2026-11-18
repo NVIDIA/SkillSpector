@@ -40,6 +40,7 @@ from skillspector.nodes.finalize_inspection_ledger import finalize_inspection_le
 from skillspector.nodes.meta_analyzer import meta_analyzer
 from skillspector.nodes.report import report
 from skillspector.nodes.resolve_input import resolve_input
+from skillspector.scan_graph import ScanGraph
 from skillspector.state import SkillspectorState
 
 logger = get_logger(__name__)
@@ -94,7 +95,7 @@ def create_graph():
     workflow.add_edge("meta_analyzer", "finalize_inspection_ledger")
     workflow.add_edge("finalize_inspection_ledger", "report")
     workflow.add_edge("report", END)
-    return workflow.compile()
+    return ScanGraph.from_compiled(workflow.compile())
 
 
 graph = create_graph()

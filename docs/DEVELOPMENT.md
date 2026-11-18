@@ -106,6 +106,12 @@ All targets assume the virtual environment is **already created and activated**.
 
 The graph is built in [graph.py](../src/skillspector/graph.py) via **`create_graph()`** and exposed as **`graph`** from the package ([__init__.py](../src/skillspector/__init__.py)).
 
+Each invocation owns a bounded cache of completed security text views, shared by
+its analyzer workers and released when execution or stream consumption ends.
+The cache does not contain findings or caller deadline callbacks. See
+[the reuse design, local measurements and reproduction commands](performance/security-text-reuse.md)
+for its accounting, offset isolation and validation limits.
+
 ### Flow diagram
 
 ```mermaid
