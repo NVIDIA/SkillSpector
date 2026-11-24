@@ -460,12 +460,60 @@ describe("permissioned execution", () => {
       requests.map((request) => request.permission),
       ["external_directory", "read", "external_directory", "edit", "webfetch", "bash"],
     )
+    for (const request of requests.filter((item) => item.metadata.operation === "write scan report")) {
+      assert.deepEqual(request.patterns, ["/outside/report.json"])
+      assert.deepEqual(request.always, ["/outside/report.json"])
+    }
     const llm = requests[4]
     assert.equal(llm.metadata.provider, "openai")
     assert.equal(llm.metadata.model, "gpt-test")
     assert.equal(llm.metadata.destination, "https://example.test/v1")
     assert.ok(!JSON.stringify(llm).includes("password"))
     assert.ok(!JSON.stringify(llm).includes("secret=query"))
+  })
+
+  it("keeps report paths with literal wildcard characters scoped to the requested operation", async () => {
+    const cases = [
+      {
+        output: "reports/report?.json",
+        path: "/work/project/reports/report?.json",
+        pattern: "reports/report?.json",
+        permissions: ["edit"],
+      },
+      {
+        output: "/outside/report*.json",
+        path: "/outside/report*.json",
+        pattern: "/outside/report*.json",
+        permissions: ["external_directory", "edit"],
+      },
+    ]
+    for (const example of cases) {
+      const requests: PermissionRequest[] = []
+      let launched = false
+      await executeScan(
+        { target: "./skill", output: example.output },
+        context(async (request) => {
+          requests.push(request)
+        }),
+        {
+          runFile: async (_bin, args) => {
+            launched = true
+            assert.equal(args[args.indexOf("--output") + 1], example.path)
+            return { stdout: "ok", stderr: "" }
+          },
+          env: {},
+          platform: "linux",
+        },
+      )
+      assert.equal(launched, true)
+      const writes = requests.filter((item) => item.metadata.operation === "write scan report")
+      assert.deepEqual(writes.map((item) => item.permission), example.permissions)
+      for (const request of writes) {
+        assert.equal(request.metadata.output, example.path)
+        assert.deepEqual(request.patterns, [example.pattern])
+        assert.deepEqual(request.always, [])
+      }
+    }
   })
 
   it("asks for remote-target network access and preserves SCP input", async () => {

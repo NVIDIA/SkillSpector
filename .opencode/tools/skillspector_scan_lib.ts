@@ -510,18 +510,21 @@ export function buildPermissionRequests(
 
   if (args.output) {
     const patterns = localScope(options, args.output, false)
+    // OpenCode saves these as wildcard rules. A literal * or ? in an
+    // output filename can be approved for this write without saving a rule.
+    const always = patterns.some((pattern) => /[*?]/.test(pattern)) ? [] : patterns
     if (!isInternalPath(options, args.output)) {
       requests.push({
         permission: "external_directory",
         patterns,
-        always: patterns,
+        always,
         metadata: { operation: "write scan report", output: args.output },
       })
     }
     requests.push({
       permission: "edit",
       patterns,
-      always: patterns,
+      always,
       metadata: { operation: "write scan report", output: args.output },
     })
   }
