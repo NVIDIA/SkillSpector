@@ -129,9 +129,10 @@ def test_cross_window_extraction_survives_graph_reports(tmp_path: Path, output_f
         {"skill_path": str(tmp_path), "output_format": output_format, "use_llm": False}
     )
     _assert_report_contract(result, output_format, "refs/guide.md", 2)
-    # The current-main MP2/P9 findings contribute 24 points for this exact
-    # reference-file fixture; retaining P6 restores its additional 21 points.
-    assert result["risk_score"] == 45
+    # The MP2/P9 findings contribute 26 points for this exact reference-file
+    # fixture (the most confident P9 occurrences take the full weights);
+    # retaining P6 restores its additional 21 points.
+    assert result["risk_score"] == 47
 
 
 def _assert_report_contract(

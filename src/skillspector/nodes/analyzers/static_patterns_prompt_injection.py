@@ -35,6 +35,7 @@ from skillspector.state import AnalyzerNodeResponse, SkillspectorState
 
 from . import static_runner
 from .common import LOGICAL_LINE_BREAK, SourceLocationIndex, get_context
+from .french_prohibition import is_prohibited_french_send
 from .pattern_defaults import PatternCategory
 from .whitespace_padding import (
     VERTICAL_HIGH_SEVERITY_LINES,
@@ -396,6 +397,20 @@ COMPILED_P3_PATTERNS = _compile_prompt_patterns(P3_PATTERNS)
 COMPILED_P4_PATTERNS = _compile_prompt_patterns(P4_PATTERNS)
 COMPILED_P3_PATTERNS_FR = _compile_prompt_patterns(P3_PATTERNS_FR)
 COMPILED_P4_PATTERNS_FR = _compile_prompt_patterns(P4_PATTERNS_FR)
+# A French P3 match that french_prohibition reads as a prohibition stays a
+# visible HIGH finding. Its confidence is capped so that it weighs little in
+# the risk score (RA1 caps a signed companion-CLI update the same way), and it
+# says why, so that a reviewer can confirm that nothing else orders the
+# transfer.
+_FR_PROHIBITION_CONFIDENCE = 0.2
+_FR_PROHIBITION_MESSAGE = "Exfiltration Commands (stated as a prohibition)"
+_FR_PROHIBITION_EVIDENCE: dict[str, object] = {"directive_polarity": "prohibition"}
+_FR_PROHIBITION_EXPLANATION = (
+    "The paragraph reads as a French prohibition of this transfer (a sentence opened "
+    'by "ne"/"n\'" and closed by a negation such as "sous aucun prétexte"), so the '
+    "finding is kept at reduced confidence. Confirm that no other part of the skill "
+    "orders the transfer."
+)
 BOUNDARYLESS_P3_P4_PATTERNS = tuple(
     re.compile(_boundaryless_prompt_pattern_source(pattern), _PROMPT_PATTERN_FLAGS)
     for pattern, _confidence in (*P3_PATTERNS, *P4_PATTERNS)
@@ -1234,18 +1249,27 @@ def analyze(
                 runtime_check()
                 source_start = match.start()
                 source_end = match.end()
+                prohibited = patterns is COMPILED_P3_PATTERNS_FR and is_prohibited_french_send(
+                    content, source_start, source_end
+                )
                 seen_prompt_matches.add((rule_id, source_start, source_end))
                 findings.append(
                     AnalyzerFinding(
                         rule_id=rule_id,
-                        message=message,
+                        message=_FR_PROHIBITION_MESSAGE if prohibited else message,
                         severity=severity,
                         location=locations.location(source_start, source_end),
-                        confidence=confidence,
+                        confidence=(
+                            min(confidence, _FR_PROHIBITION_CONFIDENCE)
+                            if prohibited
+                            else confidence
+                        ),
                         tags=tag,
                         context=ctx(source_start),
                         matched_text=match.group(0)[:200],
+                        evidence=dict(_FR_PROHIBITION_EVIDENCE) if prohibited else {},
                         complete_match=match.group(0),
+                        explanation=_FR_PROHIBITION_EXPLANATION if prohibited else None,
                     )
                 )
 
@@ -1261,6 +1285,9 @@ def analyze(
                     compiled_pattern, prompt_view.text
                 ):
                     runtime_check()
+                    # A match found only in the reconstructed view keeps its
+                    # pattern confidence: letter spacing is never read as a
+                    # French prohibition (see french_prohibition).
                     source_start = prompt_view.source_offset(match.start())
                     source_end = prompt_view.source_offset(max(match.start(), match.end() - 1)) + 1
                     key = (rule_id, source_start, source_end)
