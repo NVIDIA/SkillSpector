@@ -83,6 +83,7 @@ _LANG_RULES: dict[str, list[tuple[str, str, Severity, list[tuple[str, float]]]]]
             [
                 (r"\b(?:YAML|Psych)\s*\.\s*load\s*\(", 0.65),
                 (r"\bOj\s*\.\s*load\s*\(", 0.6),
+                (r"\b(?:YAML|Psych)\s*\.\s*unsafe_load(?:_file)?\b", 0.8),
             ],
         ),
     ],
