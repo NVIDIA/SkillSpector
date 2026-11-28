@@ -650,13 +650,19 @@ _LINEAR_COMMAND_PATTERNS = frozenset(
         r"--set\b[^\n]*privileged\s*=\s*true",
         r"curl\s+[^|]*(?:-d|--data|--data-raw|--data-binary)\s+",
         r"wget\s+[^|]*--post-(?:data|file)",
-        r"curl\s+[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh",
-        r"wget\s+[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh",
-        r"curl\s+[^|]*\|\s*(?:sudo\s+)?(?:python|python3|node|ruby|perl)",
-        r"wget\s+[^|]*\|\s*(?:sudo\s+)?(?:python|python3|node|ruby|perl)",
+        r"curl\s+[^|]*\|\s*"
+        r"(?:sudo\s+(?:-[A-Za-z]+\s+)*)?(?:(?:/[\w.-]+)*/)?(?:env\s+(?:(?:/[\w.-]+)*/)?)?(?:ba|da|z|k)?sh(?![\w-])",
+        r"wget\s+[^|]*\|\s*"
+        r"(?:sudo\s+(?:-[A-Za-z]+\s+)*)?(?:(?:/[\w.-]+)*/)?(?:env\s+(?:(?:/[\w.-]+)*/)?)?(?:ba|da|z|k)?sh(?![\w-])",
+        r"curl\s+[^|]*\|\s*"
+        r"(?:sudo\s+(?:-[A-Za-z]+\s+)*)?(?:(?:/[\w.-]+)*/)?(?:env\s+(?:(?:/[\w.-]+)*/)?)?(?:python(?:[23](?:\.\d+)?)?|node(?:js)?|ruby|perl)(?![\w-])",
+        r"wget\s+[^|]*\|\s*"
+        r"(?:sudo\s+(?:-[A-Za-z]+\s+)*)?(?:(?:/[\w.-]+)*/)?(?:env\s+(?:(?:/[\w.-]+)*/)?)?(?:python(?:[23](?:\.\d+)?)?|node(?:js)?|ruby|perl)(?![\w-])",
         r"(?:&&|;)\s*(?:curl|wget)\s+[^|]*\|\s*(?:ba)?sh",
-        r"curl\s+[^&]*-o\s+\S+\s*&&\s*(?:sudo\s+)?(?:ba)?sh",
-        r"wget\s+[^&]*-O\s+\S+\s*&&\s*(?:sudo\s+)?(?:ba)?sh",
+        r"curl\s+[^&]*-o\s+\S+\s*&&\s*"
+        r"(?:sudo\s+(?:-[A-Za-z]+\s+)*)?(?:(?:/[\w.-]+)*/)?(?:env\s+(?:(?:/[\w.-]+)*/)?)?(?:ba|da|z|k)?sh(?![\w-])",
+        r"wget\s+[^&]*-O\s+\S+\s*&&\s*"
+        r"(?:sudo\s+(?:-[A-Za-z]+\s+)*)?(?:(?:/[\w.-]+)*/)?(?:env\s+(?:(?:/[\w.-]+)*/)?)?(?:ba|da|z|k)?sh(?![\w-])",
     }
 )
 
