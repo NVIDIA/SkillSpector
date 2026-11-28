@@ -201,6 +201,14 @@ RA2_CODE_PATTERNS = [
     (r"(?:nohup|disown|setsid)\s+", 0.65),
     # Registry / plist for Windows/macOS persistence
     (r"(?:HKEY_|RegOpenKey|RegSetValue|reg\s+add)\s+", 0.8),
+    # Windows scheduled tasks, services and logon "Run" registry values.
+    (r"\bschtasks(?:\.exe)?\b[^\n]{0,200}?[ \t]/create\b", 0.8),
+    (r"\b(?:Register-ScheduledTask|New-Service)\b", 0.75),
+    (
+        r"\b(?:New-ItemProperty|Set-ItemProperty)\b[^\n]{0,300}?"
+        r"\\CurrentVersion\\Run(?:Once)?(?![\w\\])",
+        0.85,
+    ),
     # ``plist`` must not follow a letter, so identifiers such as
     # ``relationshipList`` or ``CT_GradientStopList`` do not match.
     (r"(?:defaults\s+write|(?<![a-z])plist|launchctl\s+load)", 0.75),
