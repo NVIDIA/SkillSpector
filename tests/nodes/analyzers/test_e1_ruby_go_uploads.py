@@ -169,3 +169,23 @@ def test_go_context_string_literal_with_parenthesis_is_reported(context: str, ve
 )
 def test_go_mismatched_or_unbounded_method_is_not_e1(content: str) -> None:
     assert _e1(content, "main.go") == []
+
+
+@pytest.mark.parametrize("verb", ["POST", "PUT", "PATCH", "GET"])
+@pytest.mark.parametrize(
+    "context",
+    [
+        "context.WithValue(ctx, key, '(')",
+        "context.WithValue(ctx, key, ')')",
+        "context.WithValue(ctx, key, '\"')",
+        "context.WithValue(ctx, key, '`')",
+        "context.WithValue(ctx, key, '\\'')",
+        "context.WithValue(ctx, key, '\\u0028')",
+        "context.WithValue(ctx, key /* ( */, value)",
+        "context.WithValue(ctx, // :(\n    key, value)",
+        "context.WithValue(context.WithTimeout(context.Background(), d), key, value)",
+    ],
+)
+def test_go_context_tokens_do_not_change_the_verb_decision(context: str, verb: str) -> None:
+    content = f'req, _ := http.NewRequestWithContext({context}, "{verb}", target, body)'
+    assert len(_e1(content, "main.go")) == (0 if verb == "GET" else 1), content
