@@ -105,6 +105,7 @@ from .static_runner import analyzer_finding_to_finding
 logger = get_logger(__name__)
 
 ANALYZER_ID = "static_patterns_supply_chain"
+USES_RUNTIME_CHECK = True
 # SC2 literal-XOR decoding and SC3 key on file_type, so Python executed via a
 # shebang (extensionless, .md, ...) must receive "python" rather than its suffix.
 USES_PYTHON_SOURCE_TYPE = True
@@ -2616,7 +2617,12 @@ def _iter_sc2_shell_matches(
             covered = match.end()
 
 
-def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFinding]:
+def analyze(
+    content: str,
+    file_path: str,
+    file_type: str,
+    check_runtime: Callable[[], None] | None = None,
+) -> list[AnalyzerFinding]:
     """Analyze content for supply chain patterns (SC1–SC3, SC7)."""
     findings: list[AnalyzerFinding] = []
     line_starts = logical_line_starts(content)
@@ -2677,7 +2683,8 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
         sc2_match_sources.append((matches, confidence))
     # PowerShell cradles need real quoting, grouping and pipeline boundaries,
     # which a regular expression cannot supply.
-    sc2_match_sources.append((powershell_cradles.find_cradles(content, file_type), 0.9))
+    cradles = powershell_cradles.find_cradles(content, file_type, check_runtime)
+    sc2_match_sources.append((cradles, 0.9))
     for matches, confidence in sc2_match_sources:
         for match in matches:
             line_num = line_number(match.start())
@@ -2693,12 +2700,13 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
                 match.start(),
                 line_starts,
             )
-            cradle_source = powershell_cradles.trusted_source_text(match)
-            if (
-                _is_trusted_source(cradle_source)
-                if cradle_source is not None
-                else _is_safe_supply_chain_pattern(mt)
-            ) or data_consumer:
+            cradle_sources = powershell_cradles.fetched_sources(match)
+            if cradle_sources is None:
+                trusted = _is_safe_supply_chain_pattern(mt)
+            else:
+                # Every download that reaches the executor must be trusted.
+                trusted = bool(cradle_sources) and all(map(_is_trusted_source, cradle_sources))
+            if trusted or data_consumer:
                 adj = min(confidence, 0.15)
                 sev = Severity.LOW
             else:
