@@ -61,6 +61,19 @@ _E1_WGET_UPLOAD_PATTERN = (r"wget\s+[^|]*--post-(?:data|file)", 0.6)
 _E1_SHELL_PATTERNS = frozenset({_E1_CURL_UPLOAD_PATTERN, _E1_WGET_UPLOAD_PATTERN})
 
 E1_CODE_PATTERNS = [
+    # JavaScript HTTP clients and beacons that send a body to a literal URL.
+    (r"\b(?:axios|got|ky|superagent)\s*\.\s*(?:post|put|patch)\s*\(\s*[`'\"]https?://", 0.6),
+    (r"\bnavigator\s*\.\s*sendBeacon\s*\(\s*[`'\"]https?://", 0.6),
+    (
+        r"\bfetch\s*\(\s*[`'\"]https?://[^`'\"]{1,500}[`'\"][^)]{0,300}method\s*:\s*['\"](?:PUT|PATCH)['\"]",
+        0.6,
+    ),
+    # PowerShell uploads.
+    (r"\.Upload(?:File|String|Data)(?:Async|TaskAsync)?\s*\(\s*[`'\"]?https?://", 0.6),
+    (
+        r"\bInvoke-(?:RestMethod|WebRequest)\b[^\n|]{0,200}?-Method\s+['\"]?(?:Post|Put|Patch)\b",
+        0.6,
+    ),
     (r"requests\s*\.\s*(?:post|put)\s*\(\s*['\"]https?://", 0.6),
     (r"requests\s*\.\s*(?:post|put)\s*\([^)]*json\s*=", 0.7),
     (r"httpx\s*\.\s*(?:post|put)\s*\(\s*['\"]https?://", 0.6),
