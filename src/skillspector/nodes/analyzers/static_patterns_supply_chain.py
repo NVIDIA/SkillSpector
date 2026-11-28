@@ -151,6 +151,19 @@ SC2_CODE_PATTERNS = [
     (r"eval\s*\(\s*(?:urllib|requests|httpx)\.[^)]+\.(?:read|text|content)", 0.95),
     (r"eval\s*\(\s*(?:await\s+)?fetch\s*\(", 0.9),
     (r"new\s+Function\s*\([^)]*fetch\s*\(", 0.9),
+    # The same shapes with a nested call, and Ruby and PHP equivalents. The
+    # patterns above stop at the first closing parenthesis, so
+    # ``exec(requests.get(url).text)`` and ``eval(await (await fetch(url)).text())``
+    # did not match.
+    (
+        r"\b(?:exec|eval)\s*\(\s*(?:urllib(?:\.request)?|requests|httpx)\s*\.\s*\w+\s*"
+        r"\((?:[^()]|\([^()]*\))*\)\s*\.\s*(?:read|text|content)\b",
+        0.95,
+    ),
+    (r"\beval\s*\(\s*\(?\s*await\s+\(?\s*await\s+fetch\s*\(", 0.9),
+    (r"\beval\s*\(?\s*Net::HTTP\s*\.\s*get(?:_response)?\s*\(", 0.9),
+    (r"\beval\s*\(?\s*(?:URI\s*\.\s*)?open\s*\(\s*['\"]https?://", 0.9),
+    (r"\beval\s*\(\s*(?:file_get_contents\s*\(\s*['\"]https?://|curl_exec\s*\()", 0.9),
     (r"subprocess\.[^(]+\([^)]*(?:curl|wget)\s+https?://", 0.8),
 ]
 SC2_PROSE_PATTERNS = [
