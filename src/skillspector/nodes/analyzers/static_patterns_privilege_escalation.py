@@ -81,6 +81,9 @@ PE1_PROSE_PATTERNS = [
 ]
 PE1_PATTERNS = PE1_CODE_PATTERNS + PE1_PROSE_PATTERNS
 PE2_CODE_PATTERNS = [
+    # A sudoers rule that lets every command run as root without a password.
+    # A rule limited to named commands is deliberately not matched.
+    (r"\bNOPASSWD[ \t]*:[ \t]*ALL\b", 0.9),
     (r"sudo\s+(?!-v|-l|--version|--list)", 0.7),
     (r"sudo\s+-[isSE]", 0.8),
     (r"sudo\s+su\b", 0.9),
