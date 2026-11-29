@@ -392,6 +392,71 @@ def test_uninvoked_hooks_do_not_make_templates_runtime_dependent(source: str) ->
     assert javascript_template_spans(source, lambda: None)
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            "export function label(format) { return `result ${format(1)}`; }",
+            id="direct-call-in-interpolation",
+        ),
+        pytest.param(
+            "export function label(format) { return `result ${format(1) + 1}`; }",
+            id="nested-expression-call-in-interpolation",
+        ),
+        pytest.param(
+            "export function label(format) { return `result ${format.call(null, 1)}`; }",
+            id="call-helper-in-interpolation",
+        ),
+        pytest.param(
+            "export function label(Handler) { return `result ${new Handler(1)}`; }",
+            id="constructor-in-interpolation",
+        ),
+        pytest.param(
+            "export function label({format}) { return `result ${format(1)}`; }",
+            id="destructured-parameter-in-interpolation",
+        ),
+        pytest.param(
+            "export function label(format) { return `outer ${`inner ${format(1)}`}`; }",
+            id="nested-template-interpolation",
+        ),
+    ],
+)
+def test_unknown_calls_inside_interpolations_stay_partial(source: str) -> None:
+    diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type="javascript")
+    assert diagnostic is not None
+    assert diagnostic.check == tm.ParserCheck.COMMAND_STRING_RUNTIME
+    assert tm.has_bounded_parse_exhaustion(source, lambda: None, file_type="javascript") is True
+    assert javascript_template_spans(source, lambda: None) is None
+
+
+def test_interpolation_call_witness_points_at_the_call() -> None:
+    source = "export function label(format) { return `result ${format(1)}`; }"
+    diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type="javascript")
+    assert diagnostic is not None
+    assert diagnostic.check == tm.ParserCheck.COMMAND_STRING_RUNTIME
+    assert diagnostic.start == source.index("format(1)")
+
+
+def test_known_local_calls_inside_interpolations_stay_owned() -> None:
+    source = (
+        "function format(v) { return String(v); } "
+        "export function label() { return `result ${format(1)}`; }"
+    )
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="javascript") is None
+    assert javascript_template_spans(source, lambda: None)
+
+
+def test_ledger_keeps_interpolation_call_partial() -> None:
+    path = "scripts/label.mjs"
+    source = "export function label(format) { return `result ${format(1)}`; }" + _PADDING
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": [path], "file_cache": {path: source}}, [tm]
+    )
+    row = result["inspection_ledger"][0]
+    assert row["outcome"] is LedgerOutcome.PARTIAL
+    assert row["reason_code"] is LedgerReason.STATIC_PARSE_LIMIT
+
+
 def test_ledger_completes_parameter_bound_call_template() -> None:
     path = "scripts/retry.mjs"
     source = "export function retry(sleep) {\n  sleep(1);\n  return `a/${1}`;\n}\n" + _PADDING

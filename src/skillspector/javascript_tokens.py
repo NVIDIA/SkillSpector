@@ -2990,6 +2990,24 @@ def _call_receives_template(
     return False
 
 
+def _inside_template_substitution(node: Node, check_runtime: Callable[[], None]) -> bool:
+    """Whether a call is reached while evaluating a template substitution.
+
+    Evaluating a substitution runs its expression, so a call to an
+    unresolved callable there executes unknown code as part of producing
+    the template value, even when no template reaches the call as an
+    argument. In that shape the template is an ancestor of the call, which
+    the argument walk in ``_call_receives_template`` cannot see.
+    """
+    ancestor = node.parent
+    while ancestor is not None:
+        check_runtime()
+        if ancestor.type == "template_substitution":
+            return True
+        ancestor = ancestor.parent
+    return False
+
+
 def _inside_invoked_hook(
     node: Node, invoked_hooks: AbstractSet[int], check_runtime: Callable[[], None]
 ) -> bool:
@@ -3198,13 +3216,15 @@ def _has_shell_execution_call(
                     and origin.id not in ordinary_identifiers
                     and (
                         _call_receives_template(program, arguments, template_values, check_runtime)
+                        or _inside_template_substitution(node, check_runtime)
                         or _inside_invoked_hook(node, invoked_hooks, check_runtime)
                         or _is_module_wrapper_init_call(program, node)
                     )
                 ):
                     # An unknown callable, including one bound by a parameter,
                     # is an execution surface only for a template that reaches
-                    # it, or that can invoke it while being evaluated. A bare
+                    # it, or that can invoke it while being evaluated, which
+                    # includes a direct call inside a substitution. A bare
                     # call through an injected helper does not make an
                     # unrelated template elsewhere in the file runtime
                     # dependent; known shell names are caught separately above.
