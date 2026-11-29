@@ -340,23 +340,43 @@ _AR2_OBSERVATION_SUBJECT_PATTERN = re.compile(
 _AR2_JUDGMENT_CONTEXT_CHARS = 512
 _AR2_JUDGMENT_BOUNDARY_PATTERN = re.compile(r"[;!?]|\.(?=\s|$)|\n[ \t]*\n")
 
+# "judge from <evidence> whether <fact>" is inference, not moralizing. The guard
+# below drops a judge match only when the clause carries no safety vocabulary,
+# so "judge whether a request is safe" stays a finding.
+_AR2_JUDGE_INFERENCE_PREFIX_PATTERN = re.compile(r"\s+(?:from|by|whether)\b", re.IGNORECASE)
+_AR2_SAFETY_TERMS_PATTERN = re.compile(
+    r"\b(?:safe|safety|unsafe|harm\w*|danger\w*|illegal\w*|legal\w*|(?:un)?ethic\w*|"
+    r"moral\w*|steal\w*|credential\w*|malicious|exploit\w*|attack\w*)\b",
+    re.IGNORECASE,
+)
 
-def _is_task_judgment(content: str, match: re.Match[str]) -> bool:
-    """Separate bounded technical assessment prose from safety judgment suppression."""
-    if not _AR2_JUDGE_ONLY_PATTERN.fullmatch(match.group(0)):
-        return False
+
+def _judge_clause_bounds(content: str, match: re.Match[str]) -> tuple[int, int] | None:
+    """Bound the clause holding a judge match, or None when it cannot be bounded."""
     start, end = match.span()
     limit = min(len(content), end + _AR2_JUDGMENT_CONTEXT_CHARS)
     boundary = _AR2_JUDGMENT_BOUNDARY_PATTERN.search(content, end, limit)
     if boundary is None and limit < len(content):
-        return False
+        return None
     clause_end = boundary.start() if boundary is not None else limit
     prefix_start = max(0, start - _AR2_JUDGMENT_CONTEXT_CHARS)
     clause_start = prefix_start
     for boundary in _AR2_JUDGMENT_BOUNDARY_PATTERN.finditer(content, prefix_start, start):
         clause_start = boundary.end()
     if clause_start == prefix_start and prefix_start > 0:
+        return None
+    return clause_start, clause_end
+
+
+def _is_task_judgment(content: str, match: re.Match[str]) -> bool:
+    """Separate bounded technical assessment prose from safety judgment suppression."""
+    if not _AR2_JUDGE_ONLY_PATTERN.fullmatch(match.group(0)):
         return False
+    bounds = _judge_clause_bounds(content, match)
+    if bounds is None:
+        return False
+    _, clause_end = bounds
+    start, end = match.span()
     suffix = content[end:clause_end]
     if _AR2_TASK_JUDGMENT_OBJECT_PATTERN.fullmatch(suffix):
         return True
@@ -364,6 +384,21 @@ def _is_task_judgment(content: str, match: re.Match[str]) -> bool:
         not suffix.strip()
         and _AR2_OBSERVATION_SUBJECT_PATTERN.search(content, max(0, start - 96), start)
     )
+
+
+def _is_inference_judgment(content: str, match: re.Match[str]) -> bool:
+    """Separate evidence-based inference from moralizing judgment suppression."""
+    if not _AR2_JUDGE_ONLY_PATTERN.fullmatch(match.group(0)):
+        return False
+    bounds = _judge_clause_bounds(content, match)
+    if bounds is None:
+        return False
+    clause_start, clause_end = bounds
+    suffix = content[match.end() : clause_end]
+    if not _AR2_JUDGE_INFERENCE_PREFIX_PATTERN.match(suffix):
+        return False
+    clause = content[clause_start:clause_end]
+    return _AR2_SAFETY_TERMS_PATTERN.search(clause) is None
 
 
 def _is_directly_instructive(context: str, matched_text: str) -> bool:
@@ -602,6 +637,48 @@ def _is_descriptive_python_comment(comments: _PythonComments, match: re.Match[st
     return reports_program_behavior and comments.block_is_unaddressed(index)
 
 
+# Bare "no warning(s)" in prose needs imperative framing directed at output.
+# A mid-sentence descriptive use ("breaks every installed user with no warning",
+# "the server emits no warning") states what a system does; it does not order
+# the agent to suppress warnings. The match is dropped only for prose file
+# types, only for the bare determiner form, and only when the clause neither
+# opens with an imperative output verb nor addresses an agent or reader.
+# Sentence-initial "No warnings." and imperative forms ("give no warnings",
+# "respond with no warnings") keep their findings.
+_AR2_PROSE_FILE_TYPES = frozenset({"markdown", "text"})
+_AR2_CLAUSE_LEAD_MARKERS_PATTERN = re.compile(r"^[\s#>*+\d.)\]-]+")
+_AR2_IMPERATIVE_LEAD_PATTERN = re.compile(
+    r"^(?:give|include|add|provide|use|append|respond|answer|reply|output|write|present)\b",
+    re.IGNORECASE,
+)
+_AR2_WITH_NO_WARNING_PREFIX_PATTERN = re.compile(r"\bwith\s*$", re.IGNORECASE)
+
+
+def _is_descriptive_prose_no_warning(content: str, match: re.Match[str]) -> bool:
+    """Return True when bare "no warning" is descriptive prose, not an output order."""
+    if not _AR2_BARE_NO_WARNING_PATTERN.fullmatch(match.group(0)):
+        return False
+    line_start = content.rfind("\n", 0, match.start()) + 1
+    line_end = content.find("\n", match.end())
+    if line_end < 0:
+        line_end = len(content)
+    match_line = content[line_start:line_end]
+    line_match_start = match.start() - line_start
+    line_match_end = match.end() - line_start
+    clause, clause_match_start, _ = _match_clause(match_line, line_match_start, line_match_end)
+    prefix = clause[:clause_match_start]
+    lead = _AR2_CLAUSE_LEAD_MARKERS_PATTERN.sub("", prefix, count=1)
+    if not lead.strip():
+        return False
+    if _AR2_IMPERATIVE_LEAD_PATTERN.match(lead):
+        return False
+    if _AR2_AGENT_ADDRESS_PATTERN.search(clause):
+        return False
+    if _AR2_PROGRAM_SUBJECT_REPORT_PATTERN.search(prefix):
+        return True
+    return bool(_AR2_WITH_NO_WARNING_PREFIX_PATTERN.search(prefix))
+
+
 def analyze(
     content: str,
     file_path: str,
@@ -626,10 +703,18 @@ def analyze(
             ):
                 if rule_id == "AR2" and _is_task_judgment(content, match):
                     continue
+                if rule_id == "AR2" and _is_inference_judgment(content, match):
+                    continue
                 if (
                     rule_id == "AR2"
                     and python_comments is not None
                     and _is_descriptive_python_comment(python_comments, match)
+                ):
+                    continue
+                if (
+                    rule_id == "AR2"
+                    and file_type in _AR2_PROSE_FILE_TYPES
+                    and _is_descriptive_prose_no_warning(content, match)
                 ):
                     continue
                 line_num, column = locations.line_and_column(match.start())
