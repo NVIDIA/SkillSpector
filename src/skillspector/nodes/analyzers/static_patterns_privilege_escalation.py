@@ -33,7 +33,7 @@ from skillspector.python_ast import (
     peek_python_ast,
     peek_python_ast_any_content,
 )
-from skillspector.python_tokens import python_literal_spans
+from skillspector.python_tokens import python_fstring_literal_spans, python_literal_spans
 from skillspector.state import AnalyzerNodeResponse, SkillspectorState
 
 from . import static_runner
@@ -1148,7 +1148,10 @@ def _python_setting_literal_spans(
 
 
 def _python_inert_string_spans(
-    content: str, file_path: str, python_ast: ParsedPythonFile | None
+    content: str,
+    file_path: str,
+    python_ast: ParsedPythonFile | None,
+    check_runtime: Callable[[], None] | None = None,
 ) -> list[tuple[int, int]]:
     """Return character spans of bare string statements (docstrings and the like).
 
@@ -1157,10 +1160,16 @@ def _python_inert_string_spans(
     block-comment idiom. Only the literal text is inert. Replacement fields
     of a bare f-string still execute, so their contents keep their findings,
     as do the operands of any other expression the statement happens to hold.
-    Positions resolve through the scan's shared parse when available, the
-    same way ``_python_setting_literal_spans`` does; unparseable or
-    out-of-fragment text yields no spans and keeps every finding.
+    The literal runs of a bare f-string come from the tokenizer
+    (``python_fstring_literal_spans``), not from AST string constants: the
+    debug form (``f"{expr=}"``) makes Python emit a synthetic constant whose
+    span covers the evaluated field, and trusting it would hide a real
+    credential read inside the field. Positions resolve through the scan's
+    shared parse when available, the same way
+    ``_python_setting_literal_spans`` does; unparseable or out-of-fragment
+    text yields no spans and keeps every finding.
     """
+    check_runtime = check_runtime or _no_runtime_check
     if python_ast is None:
         cache_key = _scan_python_ast_cache_key.get()
         if cache_key is not None:
@@ -1187,6 +1196,15 @@ def _python_inert_string_spans(
         non_ascii_count = bisect_right(python_ast.non_ascii_byte_ends, absolute_byte)
         return absolute_byte - python_ast.non_ascii_extra_bytes[non_ascii_count] - fragment_start
 
+    def node_span(node: ast.AST) -> tuple[int, int] | None:
+        if not isinstance(node.end_lineno, int):
+            return None
+        start = character_offset(node.lineno, node.col_offset)
+        end = character_offset(node.end_lineno, node.end_col_offset)
+        if start is None or end is None or not 0 <= start <= end <= len(content):
+            return None
+        return (start, end)
+
     spans: list[tuple[int, int]] = []
     for node in ast.walk(python_ast.tree):
         if not isinstance(node, ast.Expr):
@@ -1198,18 +1216,45 @@ def _python_inert_string_spans(
         # ``__truediv__``), and an f-string replacement field or its format
         # spec is handed to ``__format__``, so neither is recursed into and
         # both keep their findings.
-        pending: list[ast.AST] = [node.value]
-        while pending:
-            current = pending.pop()
-            if isinstance(current, ast.Constant) and isinstance(current.value, str):
-                if not isinstance(current.end_lineno, int):
+        current = node.value
+        if isinstance(current, ast.Constant) and isinstance(current.value, str):
+            span = node_span(current)
+            if span is not None:
+                spans.append(span)
+        elif isinstance(current, ast.JoinedStr):
+            joined_span = node_span(current)
+            if joined_span is None:
+                continue
+            literal = python_fstring_literal_spans(
+                content, joined_span[0], joined_span[1], check_runtime
+            )
+            if literal is not None:
+                spans.extend(zip(literal[0], literal[1], strict=True))
+                continue
+            # The tokenizer could not prove the outer literal runs (for
+            # example an implicitly concatenated f-string). Fall back to AST
+            # constants, but drop any constant overlapping a replacement
+            # field: the synthetic debug constant (``f"{expr=}"``) spans the
+            # evaluated field and is not inert text.
+            field_spans = [
+                span
+                for value in current.values
+                if isinstance(value, ast.FormattedValue)
+                for span in [node_span(value)]
+                if span is not None
+            ]
+            for value in current.values:
+                if not (isinstance(value, ast.Constant) and isinstance(value.value, str)):
                     continue
-                start = character_offset(current.lineno, current.col_offset)
-                end = character_offset(current.end_lineno, current.end_col_offset)
-                if start is not None and end is not None and 0 <= start <= end <= len(content):
-                    spans.append((start, end))
-            elif isinstance(current, ast.JoinedStr):
-                pending.extend(current.values)
+                span = node_span(value)
+                if span is None:
+                    continue
+                if any(
+                    span[0] < field_end and field_start < span[1]
+                    for field_start, field_end in field_spans
+                ):
+                    continue
+                spans.append(span)
     return sorted(spans)
 
 
@@ -1250,7 +1295,9 @@ class _PythonPe3Prose:
             spans = python_literal_spans(self._content, self._check_runtime)
             if spans is not None:
                 self._literal_starts, self._literal_ends = spans
-                inert = _python_inert_string_spans(self._content, self._file_path, self._python_ast)
+                inert = _python_inert_string_spans(
+                    self._content, self._file_path, self._python_ast, self._check_runtime
+                )
                 self._inert_starts = tuple(start for start, _ in inert)
                 self._inert_ends = tuple(end for _, end in inert)
         index = bisect_right(self._literal_starts, match.start()) - 1
