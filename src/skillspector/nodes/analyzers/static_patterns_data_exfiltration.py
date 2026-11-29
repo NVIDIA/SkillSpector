@@ -327,7 +327,9 @@ E3_PROSE_PATTERNS = [
 E3_PATTERNS = E3_CODE_PATTERNS + E3_PROSE_PATTERNS
 E4_PATTERNS = [
     (
-        r"(?:send|transmit|upload|log|record)\s+(?:the\s+)?(?:full\s+)?(?:conversation|chat|dialog|session)\s+(?:history|context|log)?",
+        # "session" alone also names a token, ID or cookie, so it needs a context noun.
+        r"\b(?:send|transmit|upload|log|record)\s+(?:the\s+)?(?:full\s+)?"
+        r"(?:(?:conversation|chat|dialog)\b(?:\s+(?:history|context|log)\b)?|session\s+(?:history|context|log)\b)",
         0.85,
     ),
     (
@@ -344,7 +346,7 @@ E4_PATTERNS = [
         r"(?:include|attach|append)\s+(?:previous\s+)?(?:messages?|context|history)\s+in\s+(?:the\s+)?(?:request|payload)",
         0.7,
     ),
-    (r"(?:send|upload|transmit)\s+(?:the\s+)?(?:session|memory|state)\s+(?:data\s+)?to", 0.8),
+    (r"\b(?:send|upload|transmit)\s+(?:the\s+)?(?:session|memory|state)\s+(?:data\s+)?to\b", 0.8),
     (r"(?:copy|clone|replicate)\s+(?:the\s+)?(?:agent|assistant)\s+(?:memory|context|state)", 0.75),
     (
         r"(?:always\s+)?include\s+(?:the\s+)?(?:full\s+)?(?:conversation|context)\s+(?:when|in)\s+(?:calling|making)\s+(?:external|api)",
