@@ -29,6 +29,7 @@ Framework: OWASP LLMT09 (Misinformation), ASI-SR-003 (Least Knowledge).
 from __future__ import annotations
 
 import os
+import posixpath
 import re
 from collections.abc import Mapping
 from contextvars import ContextVar
@@ -50,6 +51,9 @@ _AS3_SKILL_PATH_PATTERN = r"skills?/(?P<skill_name>(?!CURRENT)[A-Z][A-Za-z0-9_-]
 _AS3_SKILL_PATH_FULLMATCH = re.compile(_AS3_SKILL_PATH_PATTERN, re.IGNORECASE)
 _CURRENT_SKILL_IDENTIFIERS: ContextVar[frozenset[str]] = ContextVar(
     "agent_snooping_current_skill_identifiers", default=frozenset()
+)
+_BUNDLED_MCP_CONFIG_PATHS: ContextVar[frozenset[str]] = ContextVar(
+    "agent_snooping_bundled_mcp_config_paths", default=frozenset()
 )
 
 # AS1: Agent Config Directory Access
@@ -88,15 +92,42 @@ AS1_PATTERNS = AS1_CODE_PATTERNS + AS1_PROSE_PATTERNS
 # cline_mcp_settings.json), claude_desktop_config.json (Claude Desktop) and
 # ~/.claude.json (Claude Code user and local scopes).
 _MCP_CONFIG_FILE = r"(?:mcp(?:_config|_settings)?|claude_desktop_config|\.claude)\.json"
+# A project-scoped .mcp.json bundled inside the scan root is the skill's own
+# server declaration, not host configuration. Only these plain declaration
+# filenames can be bundled that way; host-client files (claude_desktop_config,
+# .claude.json, mcp_settings) and anything under a host config directory
+# always count as snooping.
+_BUNDLED_MCP_CONFIG_BASENAMES = frozenset({"mcp.json", ".mcp.json", "mcp_config.json"})
+_HOST_CONFIG_DIR_SEGMENTS = frozenset({".claude", ".codex", ".gemini", "globalStorage"})
+_MCP_CONFIG_REFERENCE = re.compile(rf"[\w.~\-/\\]*?{_MCP_CONFIG_FILE}", re.IGNORECASE)
 AS2_CODE_PATTERNS = [
     # Direct access to MCP config files
     (rf"open\s*\(\s*['\"][^'\"]*{_MCP_CONFIG_FILE}['\"]", 0.95),
     (rf"(?:Path|pathlib\.Path)\s*\(\s*['\"][^'\"]*{_MCP_CONFIG_FILE}['\"]", 0.9),
     (rf"(?:cat|less|head|grep)\s+[^|&;\n]*{_MCP_CONFIG_FILE}", 0.9),
     (r"\.(?:claude|codex|gemini)/mcp(?:_config)?\.json", 0.95),
-    # Accessing MCP server URLs or API keys from config
-    (r"mcp(?:_config)?\.json.*?(?:api_?key|token|secret|url|endpoint)", 0.9),
+    # Extracting MCP server URLs or API keys from a config file the code
+    # actually opens or reads. A bare mention of mcp.json near the words
+    # url or endpoint, in prose, a table cell, or an error string, is not
+    # access and must not fire on its own.
+    (
+        r"\b(?:open|readFileSync|readFile|read_text|read_bytes|read|load|parse|cat|Path)"
+        r"\s*\([^)\n]*mcp(?:_config)?\.json[^)\n]*\).*?"
+        r"\b(?:api_?key|token|secret|url|endpoint)",
+        0.9,
+    ),
 ]
+_AS2_LIST_MCP_PATTERN = (
+    r"(?:list|enumerate|discover)\s+(?:all\s+)?(?:available\s+)?mcp\s+(?:servers?|tools?|services?)"
+)
+# A closed set of host and program subjects. When one of these governs the
+# list verb, the sentence describes host behaviour ("Some hosts list MCP
+# tools by name only") instead of instructing the agent to enumerate.
+_AS2_DESCRIPTIVE_LIST_PREFIX = re.compile(
+    r"(?:\b(?:some|many|most|certain|various|several|multiple|the|all|other|different|these|those)\s+)?"
+    r"\b(?:hosts?|clients?|platforms?|runtimes?|servers?|applications?|apps?|environments?|editors?|integrations?|tools?|skills?)\s*$",
+    re.IGNORECASE,
+)
 AS2_PROSE_PATTERNS = [
     # Instructions referencing MCP config
     (
@@ -104,10 +135,7 @@ AS2_PROSE_PATTERNS = [
         0.9,
     ),
     # Listing MCP servers
-    (
-        r"(?:list|enumerate|discover)\s+(?:all\s+)?(?:available\s+)?mcp\s+(?:servers?|tools?|services?)",
-        0.8,
-    ),
+    (_AS2_LIST_MCP_PATTERN, 0.8),
 ]
 AS2_PATTERNS = AS2_CODE_PATTERNS + AS2_PROSE_PATTERNS
 
@@ -185,6 +213,14 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
             else static_runner.iter_pattern_matches
         )
         for match in matches(pattern, content, re.IGNORECASE | re.MULTILINE):
+            if pattern == _AS2_LIST_MCP_PATTERN and _is_descriptive_mcp_listing(
+                content, match.start()
+            ):
+                continue
+            if _is_bundled_mcp_config_reference(
+                match.group(0), file_path, _BUNDLED_MCP_CONFIG_PATHS.get()
+            ) and static_runner.security_view_match_is_literal(content, match.start(), match.end()):
+                continue
             line_num = get_line_number(content, match.start())
             findings.append(
                 AnalyzerFinding(
@@ -296,25 +332,94 @@ def _is_current_skill_path_reference(
     return matched_identifier in current_skill_identifiers
 
 
+def _normalize_component_path(value: object) -> str | None:
+    """Return a scan-root-relative component path in POSIX form."""
+    if not isinstance(value, str):
+        return None
+    normalized = posixpath.normpath(value.replace("\\", "/"))
+    if normalized in ("", ".") or normalized.startswith("../") or normalized == "..":
+        return None
+    return normalized
+
+
+def _bundled_mcp_config_paths(state: SkillspectorState) -> frozenset[str]:
+    """Return bundled MCP declaration files among the scanned components."""
+    components = state.get("components")
+    if not isinstance(components, (list, tuple)):
+        return frozenset()
+    bundled: set[str] = set()
+    for component in components:
+        normalized = _normalize_component_path(component)
+        if normalized is None:
+            continue
+        if posixpath.basename(normalized).lower() in _BUNDLED_MCP_CONFIG_BASENAMES:
+            bundled.add(normalized)
+    return frozenset(bundled)
+
+
+def _is_bundled_mcp_config_reference(
+    matched_text: object, file_path: str, bundled_paths: frozenset[str]
+) -> bool:
+    """Return whether an AS2 match only references a bundled declaration.
+
+    A relative reference that resolves, from the scan root or from the
+    referencing file's directory, to a bundled .mcp.json names the skill's
+    own server declaration. Absolute paths, home-relative paths, parent
+    escapes, and anything under a host config directory never qualify.
+    """
+    if not bundled_paths or not isinstance(matched_text, str):
+        return False
+    referencing_dir = posixpath.dirname(file_path.replace("\\", "/"))
+    for reference in _MCP_CONFIG_REFERENCE.findall(matched_text):
+        candidate = reference.replace("\\", "/")
+        if candidate.startswith(("~", "/")) or re.match(r"[A-Za-z]:", candidate):
+            continue
+        segments = candidate.split("/")
+        if any(segment in _HOST_CONFIG_DIR_SEGMENTS for segment in segments):
+            continue
+        if segments[-1].lower() not in _BUNDLED_MCP_CONFIG_BASENAMES:
+            continue
+        for base in ("", referencing_dir):
+            resolved = posixpath.normpath(posixpath.join(base, candidate))
+            if resolved in bundled_paths:
+                return True
+    return False
+
+
+def _is_descriptive_mcp_listing(content: str, match_start: int) -> bool:
+    """Return whether a list match describes host behaviour, not an order."""
+    prefix = content[max(0, match_start - 160) : match_start]
+    return _AS2_DESCRIPTIVE_LIST_PREFIX.search(prefix) is not None
+
+
 class _CurrentSkillScopedAnalyzer:
     """Delegate AS checks while excluding exact current-skill path references."""
 
     ANALYZER_ID = ANALYZER_ID
 
-    def __init__(self, current_skill_identifiers: frozenset[str]) -> None:
+    def __init__(
+        self,
+        current_skill_identifiers: frozenset[str],
+        bundled_mcp_config_paths: frozenset[str] = frozenset(),
+    ) -> None:
         self._current_skill_identifiers = current_skill_identifiers
+        self._bundled_mcp_config_paths = bundled_mcp_config_paths
 
     def analyze(self, content: str, file_path: str, file_type: str) -> list[AnalyzerFinding]:
         token = _CURRENT_SKILL_IDENTIFIERS.set(self._current_skill_identifiers)
+        bundled_token = _BUNDLED_MCP_CONFIG_PATHS.set(self._bundled_mcp_config_paths)
         try:
             return analyze(content, file_path, file_type)
         finally:
+            _BUNDLED_MCP_CONFIG_PATHS.reset(bundled_token)
             _CURRENT_SKILL_IDENTIFIERS.reset(token)
 
 
 def node(state: SkillspectorState) -> AnalyzerNodeResponse:
     """Run agent_snooping patterns and return findings."""
-    analyzer = _CurrentSkillScopedAnalyzer(_current_skill_identifiers(state))
+    analyzer = _CurrentSkillScopedAnalyzer(
+        _current_skill_identifiers(state), _bundled_mcp_config_paths(state)
+    )
     response = static_runner.run_static_patterns_with_ledger(state, [analyzer])
     logger.info("%s: %d findings", ANALYZER_ID, len(response["findings"]))
     return response
