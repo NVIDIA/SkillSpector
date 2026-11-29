@@ -97,15 +97,15 @@ TP4_MAX_DECLARATION_CHARS = 16_384
 TP4_MAX_FINDINGS = 64
 
 
-def _tp4_batch_token_ceiling() -> int:
-    """Return TP4's per-request token ceiling before the model budget is applied.
+def _tp4_batch_token_ceiling() -> int | None:
+    """Return the configured TP4 per-request token ceiling, or ``None`` when unset.
 
     ``SKILLSPECTOR_TP4_MAX_BATCH_INPUT_TOKENS`` can lower, never raise, the
     :data:`TP4_MAX_BATCH_INPUT_TOKENS` default.
     """
     configured = optional_positive_int_env("SKILLSPECTOR_TP4_MAX_BATCH_INPUT_TOKENS")
     if configured is None:
-        return TP4_MAX_BATCH_INPUT_TOKENS
+        return None
     return min(configured, TP4_MAX_BATCH_INPUT_TOKENS)
 
 
@@ -1319,11 +1319,13 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
             permissions=permissions_text,
         )
         overhead_tokens = estimate_tokens(prefix + _TP4_PROMPT_SUFFIX) + 16
-        batch_input_tokens = min(_tp4_batch_token_ceiling(), model_input_tokens)
+        tp4_ceiling = _tp4_batch_token_ceiling()
+        batch_input_tokens = min(tp4_ceiling or TP4_MAX_BATCH_INPUT_TOKENS, model_input_tokens)
         # A configured token cap is checked on the full serialized input, as the preflight does.
         configured_tokens = (
             batch_input_tokens
-            if batch_input_tokens < min(TP4_MAX_BATCH_INPUT_TOKENS, model_budget)
+            if tp4_ceiling is not None
+            or batch_input_tokens < min(TP4_MAX_BATCH_INPUT_TOKENS, model_budget)
             else None
         )
         prompt_byte_cap = max_prompt_bytes()

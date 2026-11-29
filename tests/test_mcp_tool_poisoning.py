@@ -2756,7 +2756,7 @@ def test_tp4_token_ceiling_env_is_configurable(monkeypatch):
 
     monkeypatch.delenv("SKILLSPECTOR_TP4_MAX_BATCH_INPUT_TOKENS", raising=False)
     monkeypatch.delenv("SKILLSPECTOR_MAX_BATCH_INPUT_TOKENS", raising=False)
-    assert _tp4_batch_token_ceiling() == 32_000
+    assert _tp4_batch_token_ceiling() is None
     monkeypatch.setenv("SKILLSPECTOR_TP4_MAX_BATCH_INPUT_TOKENS", "20000")
     assert _tp4_batch_token_ceiling() == 20_000
     monkeypatch.setenv("SKILLSPECTOR_TP4_MAX_BATCH_INPUT_TOKENS", "64000")
@@ -2886,6 +2886,46 @@ def test_tp4_token_ceiling_counts_the_full_submitted_input(monkeypatch: pytest.M
     result = node(state())
     assert tight.calls == 1
     assert "### ok.py" in tight.prompts[0]
+    partial = [
+        event
+        for event in result["inspection_ledger"]
+        if event["outcome"] is LedgerOutcome.PARTIAL
+        and event["reason_code"] is LedgerReason.SIZE_LIMIT
+    ]
+    assert [event["path"] for event in partial] == ["tool.py"]
+
+
+def test_tp4_token_ceiling_set_at_default_still_counts_the_full_input(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    def state() -> dict:
+        return {
+            "manifest": {"name": "limits", "description": "Runs local calculations."},
+            "file_cache": {"ok.py": "x = 1\n", "tool.py": f"value = '{'漢' * 12_000}'\n"},
+            "component_metadata": [
+                {"path": "ok.py", "type": "python"},
+                {"path": "tool.py", "type": "python"},
+            ],
+            "use_llm": True,
+            "model_config": {"default": "test-model"},
+        }
+
+    monkeypatch.delenv("SKILLSPECTOR_PROVIDER", raising=False)
+    monkeypatch.delenv("SKILLSPECTOR_MAX_BATCH_INPUT_TOKENS", raising=False)
+    monkeypatch.delenv("SKILLSPECTOR_TP4_MAX_BATCH_INPUT_TOKENS", raising=False)
+    monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _model: 100_000)
+    uncapped = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False} for _ in range(4)])
+    node(state())
+    assert uncapped.calls == 2
+    # The raw estimate fits 32,000 but the full input (UTF-8 bytes for the fake model) does not.
+    assert all(mcp_tool_poisoning.estimate_tokens(p) < 32_000 for p in uncapped.prompts)
+    assert max(len(p.encode("utf-8")) for p in uncapped.prompts) > 32_000
+
+    monkeypatch.setenv("SKILLSPECTOR_TP4_MAX_BATCH_INPUT_TOKENS", "32000")
+    capped = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False} for _ in range(4)])
+    result = node(state())
+    assert capped.calls == 1
+    assert "### ok.py" in capped.prompts[0]
     partial = [
         event
         for event in result["inspection_ledger"]
