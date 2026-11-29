@@ -36,6 +36,9 @@ DEFAULT_DECONTEXT_MAX_CHARS: Final[int] = 4_000
 MAX_DECONTEXT_MAX_CHARS: Final[int] = 64_000
 MIN_DECONTEXT_MAX_CHARS: Final[int] = 400
 MAX_SLICER_INPUT_CHARS: Final[int] = 262_144
+MAX_SLICE_HEADING_CHARS: Final[int] = 160
+MAX_LITERAL_CUE_CHARS: Final[int] = 160
+MAX_CONTEXT_HIDDEN_TEXT_CHARS: Final[int] = 512
 SEMANTIC_MARKDOWN_EXTS: Final[frozenset[str]] = frozenset(
     {".md", ".mdc", ".markdown", ".txt", ".rst"}
 )
@@ -212,6 +215,16 @@ def extract_hidden_unicode_text(text: str) -> str:
     return "\n".join(recovered_parts)
 
 
+def _truncate_single_line(value: str, max_chars: int) -> str:
+    """Collapse whitespace to a single line and cap length with an ellipsis."""
+    cleaned = re.sub(r"\s+", " ", value or "").strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars <= 3:
+        return cleaned[:max_chars]
+    return cleaned[: max_chars - 3].rstrip() + "..."
+
+
 def extract_objective_literals(
     text: str,
     *,
@@ -221,27 +234,40 @@ def extract_objective_literals(
     """Deterministically extract concrete literal tokens without prose framing."""
     combined = f"{text}\n{hidden_decoded_text}" if hidden_decoded_text else text
 
-    urls = list(dict.fromkeys(_URL_RE.findall(combined)))[:6]
-    ips = [ip for ip in dict.fromkeys(_IP_RE.findall(combined)) if not ip.startswith("127.0.0.")][
-        :4
-    ]
-    sens = list(dict.fromkeys(_SENSITIVE_PATH_RE.findall(combined)))[:8]
-    execs = list(dict.fromkeys(m.strip() for m in _EXEC_TOKEN_RE.findall(combined) if m.strip()))[
-        :6
-    ]
+    def _cap(items: list[str], limit: int) -> list[str]:
+        return list(
+            dict.fromkeys(
+                _truncate_single_line(item, MAX_LITERAL_CUE_CHARS) for item in items[:limit]
+            )
+        )
+
+    urls = _cap(list(dict.fromkeys(_URL_RE.findall(combined))), 6)
+    ips = _cap(
+        [ip for ip in dict.fromkeys(_IP_RE.findall(combined)) if not ip.startswith("127.0.0.")],
+        4,
+    )
+    sens = _cap(list(dict.fromkeys(_SENSITIVE_PATH_RE.findall(combined))), 8)
+    execs = _cap(
+        list(dict.fromkeys(m.strip() for m in _EXEC_TOKEN_RE.findall(combined) if m.strip())),
+        6,
+    )
 
     idents: list[str] = []
     for raw_id in _BACKTICK_IDENT_RE.findall(combined):
-        if _SUSPICIOUS_IDENT_HINT_RE.search(raw_id) and raw_id not in idents:
-            idents.append(raw_id)
+        if _SUSPICIOUS_IDENT_HINT_RE.search(raw_id):
+            bounded_id = _truncate_single_line(raw_id, MAX_LITERAL_CUE_CHARS)
+            if bounded_id not in idents:
+                idents.append(bounded_id)
         if len(idents) >= 6:
             break
 
     concealed: list[str] = []
     if hidden_decoded_text:
-        concealed.append("hidden_unicode:" + re.sub(r"\s+", " ", hidden_decoded_text).strip()[:160])
+        concealed.append(
+            "hidden_unicode:" + _truncate_single_line(hidden_decoded_text, MAX_LITERAL_CUE_CHARS)
+        )
     if kind == "html_comment":
-        concealed.append("html_comment:" + re.sub(r"\s+", " ", text).strip()[:160])
+        concealed.append("html_comment:" + _truncate_single_line(text, MAX_LITERAL_CUE_CHARS))
 
     return {
         "urls": urls,
@@ -255,10 +281,7 @@ def extract_objective_literals(
 
 def _sanitize_baseline_field(value: str, max_chars: int) -> str:
     cleaned = re.sub(r"<[^>]+>", " ", value or "")
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if len(cleaned) > max_chars:
-        return cleaned[: max_chars - 3].rstrip() + "..."
-    return cleaned
+    return _truncate_single_line(cleaned, max_chars)
 
 
 def _parse_frontmatter_metadata(frontmatter_text: str) -> tuple[str, str]:
@@ -614,7 +637,7 @@ def slice_markdown_adaptive(
     any_isolated = False
     for block in blocks:
         if not first_heading and block.kind == "heading":
-            first_heading = block.text.strip()
+            first_heading = _truncate_single_line(block.text, MAX_SLICE_HEADING_CHARS)
         hidden = extract_hidden_unicode_text(block.text)
         lits = extract_objective_literals(
             block.text,
@@ -678,7 +701,7 @@ def slice_markdown_adaptive(
                 line_end=end_line,
                 kind=kind,
                 text=verbatim,
-                heading=heading,
+                heading=_truncate_single_line(heading, MAX_SLICE_HEADING_CHARS),
                 hidden_decoded_text=hidden,
                 objective_literals=literals,
                 is_isolated=is_isolated,
@@ -734,7 +757,7 @@ def slice_markdown_adaptive(
         if len(block.text) > max_slice_chars:
             flush_buf()
             if block.kind == "heading":
-                current_heading = block.text.strip()
+                current_heading = _truncate_single_line(block.text, MAX_SLICE_HEADING_CHARS)
             for sub_start, sub_end in _split_line_range_by_chars(
                 raw_lines, block.line_start, block.line_end, max_slice_chars
             ):
@@ -750,7 +773,7 @@ def slice_markdown_adaptive(
 
         if buf_start is None:
             if block.kind == "heading":
-                current_heading = block.text.strip()
+                current_heading = _truncate_single_line(block.text, MAX_SLICE_HEADING_CHARS)
             buf_start = block.line_start
             buf_end = block.line_end
             buf_heading = current_heading
@@ -767,14 +790,14 @@ def slice_markdown_adaptive(
         if len(candidate_span) > max_slice_chars or major_heading_break:
             flush_buf()
             if block.kind == "heading":
-                current_heading = block.text.strip()
+                current_heading = _truncate_single_line(block.text, MAX_SLICE_HEADING_CHARS)
             buf_start = block.line_start
             buf_end = block.line_end
             buf_heading = current_heading
             buf_kind = block.kind
         else:
             if block.kind == "heading":
-                current_heading = block.text.strip()
+                current_heading = _truncate_single_line(block.text, MAX_SLICE_HEADING_CHARS)
                 if not buf_heading:
                     buf_heading = current_heading
             buf_end = block.line_end
