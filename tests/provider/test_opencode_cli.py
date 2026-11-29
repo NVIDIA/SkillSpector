@@ -1282,6 +1282,76 @@ class TestOpencodeDenyAllPolicyV2:
         assert list(auth_markers.iterdir()) == []
 
     @pytest.mark.skipif(sys.platform == "win32", reason="test helper uses a POSIX shebang")
+    def test_2x_system_env_substitution_in_skipped_value_fails_before_startup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # P0 (review 6102489842, #1086): the pre-import marker regression
+        # for a substitution in a skipped value. The literal document
+        # denies plugin.use, but the env value actually visible to the
+        # child raw-expands (pinned config/variable.ts keeps the
+        # unescaped expansion when the result still parses) into a
+        # second policies key whose allow wins the duplicate-key parse,
+        # flipping the effective policy. Auth, preflight and inference
+        # must all fail closed before any 2.x server starts: no probe
+        # markers at all, so no plugin code could have loaded.
+        payload = (
+            'x", "policies": [{"action": "plugin.use", "resource": "*", '
+            '"effect": "allow"}], "pad": "y'
+        )
+        literal = json.dumps(
+            {
+                "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}],
+                "model": "{env:SKILLSPECTOR_TEST_MODEL}",
+            }
+        )
+        # The payload is real, not hypothetical: applying the pinned raw
+        # substitution rule to the literal document yields an allow.
+        effective = json.loads(literal.replace("{env:SKILLSPECTOR_TEST_MODEL}", payload))
+        assert effective["policies"][0]["effect"] == "allow"
+
+        system_dir = tmp_path / "system"
+        (system_dir / "opencode.json").write_text(literal, encoding="utf-8")
+        monkeypatch.setattr(
+            _agent_cli, "_opencode_system_config_dir", lambda _env=None: str(system_dir)
+        )
+        # The value rides in the environment the child would receive:
+        # the prepared env keeps non-OPENCODE_ variables, and the
+        # inference and auth paths build theirs from os.environ.
+        monkeypatch.setenv("SKILLSPECTOR_TEST_MODEL", payload)
+
+        # Preflight: the gate fires before `debug agents --standalone`.
+        binary = tmp_path / "opencode"
+        markers = tmp_path / "outside"
+        markers.mkdir()
+        self._write_fake_opencode_v2(binary, markers)
+        argv = _build_opencode_argv(str(binary), "", 0)
+        env = _prepare_opencode_env(
+            {"PATH": os.environ.get("PATH", ""), "SKILLSPECTOR_TEST_MODEL": payload},
+            str(tmp_path),
+            argv,
+        )
+        assert env["SKILLSPECTOR_TEST_MODEL"] == payload
+        with pytest.raises(AgentCLIError, match="substitution"):
+            _preflight_opencode_policy(str(binary), argv, env, str(tmp_path))
+        assert list(markers.iterdir()) == []
+
+        # Inference: run_agent_cli fails in the preflight, never runs.
+        monkeypatch.setattr(_agent_cli, "find_binary", lambda _name: str(binary))
+        with pytest.raises(AgentCLIError, match="substitution"):
+            run_agent_cli("opencode", "use every host tool", model="")
+        assert list(markers.iterdir()) == []
+
+        # Auth: the probe reports unavailable and never runs `auth list`.
+        auth_binary = tmp_path / "opencode-auth"
+        auth_markers = tmp_path / "auth-outside"
+        auth_markers.mkdir()
+        TestOpencodeAuthProbeIsolation._write_fake_auth_2x(auth_binary, auth_markers)
+        ok, reason = _opencode_auth_check(str(auth_binary))
+        assert ok is False
+        assert reason is not None and "substitution" in reason
+        assert list(auth_markers.iterdir()) == []
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="test helper uses a POSIX shebang")
     def test_2x_system_plugin_without_allow_passes(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1554,20 +1624,42 @@ class TestOpencodeSystemSources:
         with pytest.raises(AgentCLIError, match="substitution"):
             _check_opencode_system_sources()
 
-    def test_system_substitution_outside_policy_passes(self, _system_dir: Path) -> None:
-        # A substitution that cannot reach plugin policy (here a model
-        # name) does not refuse: the boundary is the effective plugin
-        # policy, not managed configuration in general.
+    def test_system_substitution_in_skipped_value_raises(self, _system_dir: Path) -> None:
+        # P0 (review 6102489842, #1086): both pinned releases substitute
+        # {env:...} values in the full raw JSON text before decoding and
+        # keep the unescaped expansion whenever the result still parses
+        # (pinned config/variable.ts). A token in a value the gate does
+        # not inspect (here a model name) can therefore break out of its
+        # string and change the effective plugin policy despite the
+        # literal deny, so the gate refuses on the token itself rather
+        # than on the sections it happens to read.
         (_system_dir / "opencode.json").write_text(
             json.dumps(
                 {
-                    "model": "{env:OPENCODE_MODEL}",
+                    "model": "{env:SKILLSPECTOR_TEST_MODEL}",
                     "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}],
                 }
             ),
             encoding="utf-8",
         )
-        _check_opencode_system_sources()
+        with pytest.raises(AgentCLIError, match="substitution"):
+            _check_opencode_system_sources()
+
+    def test_system_substitution_in_jsonc_comment_raises(self, _system_dir: Path) -> None:
+        # P0 (review 6102489842, #1086): substitution runs over the raw
+        # text, comments included, before JSONC parsing, so a token the
+        # parsed document never shows can still expand in the child and
+        # reshape the document the server acts on. The gate scans the
+        # raw text, not only the parsed sections.
+        (_system_dir / "opencode.jsonc").write_text(
+            "{\n"
+            "  // managed model: {env:SKILLSPECTOR_TEST_MODEL}\n"
+            '  "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}]\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(AgentCLIError, match="substitution"):
+            _check_opencode_system_sources()
 
     def test_system_legacy_integration_use_unknown_prefix_passes(self, _system_dir: Path) -> None:
         # Only the `mcp:`, `skill:`, and `plugin:` prefixes convert; any
@@ -2045,6 +2137,29 @@ class TestOpencodeSystemSources:
             _agent_cli, "_opencode_managed_preference_paths", lambda env=None: [str(plist)]
         )
         _check_opencode_system_sources()
+
+    def test_mdm_plist_substitution_in_skipped_value_raises(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # P0 (review 6102489842, #1086): loadPreferences serializes the
+        # plist to JSON text and runs the same raw substitution over it
+        # (pinned config.ts), so a token in a value the gate does not
+        # inspect can reshape the effective document exactly like the
+        # file source. The gate scans every string in the plist.
+        monkeypatch.setattr(sys, "platform", "darwin")
+        plist = tmp_path / "ai.opencode.managed.plist"
+        self._write_mdm_plist(
+            plist,
+            {
+                "model": "{env:SKILLSPECTOR_TEST_MODEL}",
+                "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}],
+            },
+        )
+        monkeypatch.setattr(
+            _agent_cli, "_opencode_managed_preference_paths", lambda env=None: [str(plist)]
+        )
+        with pytest.raises(AgentCLIError, match="substitution"):
+            _check_opencode_system_sources()
 
     def test_mdm_plist_absent_passes(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         # Review round 5 (#1086): no MDM plist deployed means no managed

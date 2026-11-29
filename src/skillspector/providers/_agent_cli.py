@@ -1049,6 +1049,24 @@ def _load_opencode_system_config(path: str) -> dict[str, Any]:
         raise AgentCLIError(
             f"OpenCode system configuration {path!r} could not be decoded as UTF-8: {exc}"
         ) from exc
+    # Substitution runs over the raw text before JSONC parsing (pinned
+    # config/variable.ts), comments included, and an unescaped env
+    # expansion is kept whenever the result still parses. A token
+    # anywhere in the raw document, in a value this gate never inspects
+    # or inside a comment the parser would discard, can therefore
+    # reshape the document the server acts on and change the effective
+    # plugin policy despite a literal deny. The parsed document cannot
+    # establish that policy, so any token in the raw text refuses here,
+    # before comment stripping can hide it.
+    token = _opencode_raw_substitution_token(raw)
+    if token is not None:
+        raise AgentCLIError(
+            f"OpenCode system configuration {path!r} uses substitution {token!r} "
+            "in the raw document: OpenCode expands file and environment "
+            "references in the full text before parsing, so the effective "
+            "managed policy cannot be established from the literal "
+            "document; refusing to start a 2.x server"
+        )
     try:
         config = json.loads(_strip_opencode_jsonc_comments(raw))
     except json.JSONDecodeError as exc:
@@ -1124,6 +1142,29 @@ def _opencode_effective_policy_action(action: str, resource: object) -> str:
     return _OPENCODE_LEGACY_POLICY_ACTIONS.get(resource[:separator], action)
 
 
+# The token shapes pinned OpenCode 2.2.6/2.2.7 actually substitutes
+# (config/variable.ts): `\{env:([^}]+)\}` over the raw text and
+# `\{file:[^}]+\}` likewise. An unterminated reference never expands,
+# so only complete tokens can change the effective document.
+_OPENCODE_RAW_SUBSTITUTION_TOKEN = re.compile(r"\{(?:env|file):[^}]+\}")
+
+
+def _opencode_raw_substitution_token(raw: str) -> str | None:
+    """Return the first substitution token in raw managed config text.
+
+    The scan runs on the unparsed text, JSONC comments included,
+    because the pinned runtime substitutes there too: env references
+    expand inside comments (only file references skip ``//`` lines),
+    and the escaped-first fallback only applies when the raw expansion
+    breaks the parse, so a value that keeps the document valid is kept
+    unescaped and can break out of its string or comment. Any complete
+    token anywhere in the text can therefore change the structure the
+    decoder sees, including in values the policy gate never inspects.
+    """
+    match = _OPENCODE_RAW_SUBSTITUTION_TOKEN.search(raw)
+    return match.group(0) if match is not None else None
+
+
 def _opencode_managed_substitution(value: object) -> str | None:
     """Return the first ``{env:...}``/``{file:...}`` token in *value*, if any.
 
@@ -1176,37 +1217,30 @@ def _refuse_opencode_managed_config(config: dict[str, Any], path: str, descripti
     action is not a string, or an ``integration.use`` rule whose resource
     is not a string, is ambiguous managed policy and refuses too.
     A ``{env:...}`` or ``{file:...}`` substitution anywhere in the
-    ``policies`` rules or the ``plugin``/``plugins`` values refuses as
-    well: both pinned releases expand those references before
-    recognizing the action (pinned ``config/variable.ts``), so a
-    file-derived action can resolve to a managed ``plugin.use`` allow
-    after this guard passes on the literal text, and an ancestor
-    project's plugin can then load during startup. The effective policy
-    cannot be established from the literal document, so the start is
-    refused rather than guessed at.
+    document refuses as well: both pinned releases expand those
+    references in the full text before recognizing the action (pinned
+    ``config/variable.ts``; ``loadPreferences`` serializes the plist to
+    JSON text and runs the same substitution over it), so a derived
+    action can resolve to a managed ``plugin.use`` allow after this
+    guard passes on the literal text, and an unescaped env expansion
+    in a value outside the policy sections can reshape the whole
+    document when the result still parses. The effective policy cannot
+    be established from the literal document, so the start is refused
+    rather than guessed at. File sources are additionally scanned as
+    raw text in :func:`_load_opencode_system_config`, which also sees
+    tokens inside JSONC comments that parsing would discard; this
+    parsed scan is the only one available for the plist source and is
+    kept as defense in depth for files.
     """
-    for key in config:
-        token = _opencode_managed_substitution(key)
-        if token is not None:
-            raise AgentCLIError(
-                f"OpenCode {description} {path!r} uses substitution {token!r} "
-                "in a configuration key: OpenCode expands file and "
-                "environment references before parsing, so the effective "
-                "managed policy cannot be established from the literal "
-                "document; refusing to start a 2.x server"
-            )
-    for section in ("policies", "plugin", "plugins"):
-        if section not in config:
-            continue
-        token = _opencode_managed_substitution(config[section])
-        if token is not None:
-            raise AgentCLIError(
-                f"OpenCode {description} {path!r} uses substitution {token!r} "
-                f"in {section!r}: OpenCode expands file and environment "
-                "references before recognizing policy actions, so the "
-                "effective managed policy cannot be established from the "
-                "literal document; refusing to start a 2.x server"
-            )
+    token = _opencode_managed_substitution(config)
+    if token is not None:
+        raise AgentCLIError(
+            f"OpenCode {description} {path!r} uses substitution {token!r}: "
+            "OpenCode expands file and environment references before "
+            "parsing, so the effective managed policy cannot be "
+            "established from the literal document; refusing to start a "
+            "2.x server"
+        )
     policies = config.get("policies", [])
     if not isinstance(policies, list):
         raise AgentCLIError(f"OpenCode {description} {path!r} has a non-list 'policies' value")
