@@ -85,13 +85,14 @@ _LANG_RULES: dict[str, list[tuple[str, str, Severity, list[tuple[str, float]]]]]
                 (r"\bOj\s*\.\s*load\s*\(", 0.6),
                 # An invocation: an opening parenthesis or an argument follows the
                 # method name (Ruby allows `YAML.unsafe_load text`), or the method
-                # is sent by symbol.  `defined?(YAML.unsafe_load)`, a bare mention
+                # is sent by symbol or by a string name.  `defined?(YAML.unsafe_load)`, a bare mention
                 # and a comment do not call it.
                 (
                     r"\b(?:YAML|Psych)\s*(?:\.|::)\s*(?:unsafe_load(?:_file)?\b"
                     r"(?:[ \t]*\(|[ \t]+(?!(?:and|or|not|if|unless|then|do|end|rescue|while|until"
                     r"|ensure|else|elsif)\b)(?:[\w\"'\[{@$*&\-!~(]|::?\w))"
-                    r"|(?:public_)?send\s*\(?\s*:unsafe_load(?:_file)?\b)",
+                    r"|(?:__send__|public_send|send)\s*\(?\s*(?::unsafe_load(?:_file)?\b"
+                    r"|(?P<q>[\"'])unsafe_load(?:_file)?(?P=q)))",
                     0.8,
                 ),
             ],
@@ -125,100 +126,201 @@ _COMPILED: dict[str, list[tuple[str, str, Severity, re.Pattern[str], float]]] = 
 
 _DEFINED_BEFORE_RE = re.compile(r"\bdefined\?[ \t]*[(\s]*(?:::)?[ \t]*$")
 
+# A ``send`` whose method name is the string literal that follows.
+_SEND_BEFORE_RE = re.compile(
+    r"\b(?:YAML|Psych)\s*(?:\.|::)\s*(?:__send__|public_send|send)\s*\(?\s*$", re.IGNORECASE
+)
+_UNSAFE_NAME_RE = re.compile(r"unsafe_load(?:_file)?", re.IGNORECASE)
+# Words after which a ``/`` or ``%`` starts a literal rather than dividing.
+_LITERAL_KEYWORDS = frozenset(
+    "when if unless elsif while until and or not return then else do in puts print p"
+    " raise yield case".split()
+)
+_CLOSERS = {"(": ")", "[": "]", "{": "}", "<": ">"}
+_MAX_LITERAL_LINES = 200
+
+
+def _literal_context(content: str, i: int, spaced_ok: bool) -> bool:
+    """True when the ``/`` or ``%`` at ``i`` begins a literal, not an operator."""
+    j = i - 1
+    while j >= 0 and content[j] in " \t":
+        j -= 1
+    gap = j < i - 1
+    if j < 0 or content[j] in "\n\r":
+        return True
+    p = content[j]
+    if p in "(,=~!<>|&+-*^?:;{[":
+        return True
+    if p.isalnum() or p == "_":
+        k = j
+        while k >= 0 and (content[k].isalnum() or content[k] == "_"):
+            k -= 1
+        if k >= 0 and content[k] in "@$.:":
+            return False
+        word = content[k + 1 : j + 1]
+        if word in _LITERAL_KEYWORDS:
+            return True
+        # `name /re/`: a space before and none after reads as an argument.
+        return gap and spaced_ok and not word[0].isdigit()
+    return False
+
 
 def _ruby_code_only(content: str) -> str:
-    """Blank Ruby comments and the text of plain string literals, keeping offsets.
+    """Blank Ruby comments and the text of literals, keeping offsets.
 
     ``=begin``/``=end`` blocks, ``#`` comments, text after ``__END__`` and the
-    body of single-quoted, double-quoted and backtick strings become spaces, so
-    a rule that scans the result sees only code.  The code inside a ``#{...}``
-    interpolation stays.  A string is closed at the end of its line so a stray
-    quote (a heredoc, a regular expression, ``?'``) cannot hide later code.
+    body of single-quoted, double-quoted and backtick strings, ``/regex/``
+    literals and ``%``-literals (``%r{}``, ``%q()``, ``%w[]``, ...) become
+    spaces, so a rule that scans the result sees only code.  The code inside
+    a ``#{...}`` interpolation stays.  A quoted string or regex is closed at
+    the end of its line, and a ``%`` literal that never closes is left as
+    code, so a stray quote, a division sign or a modulo cannot hide later
+    code.  A ``/`` or ``%`` starts a literal only where an operand is
+    expected (after an operator, ``(``, ``,``, a keyword such as ``when``, or
+    at the start of a line), not where it would divide.  A string that is
+    exactly ``"unsafe_load"`` passed to ``YAML.send`` is kept so the rule can
+    see it.
     """
     out = list(content)
     n = len(content)
     i = 0
     at_line_start = True
-    stack: list[tuple[str, int]] = []  # (quote, brace depth) of an open interpolation
+    # Open literal: [close, open, nest depth, interpolates, multiline, start,
+    # lines used, restore on failure, interpolated]; open interpolation: [depth].
+    stack: list[list] = []
+    failed: set[str] = set()
 
     def blank(a: int, b: int) -> None:
         for k in range(a, b):
             if out[k] != "\n":
                 out[k] = " "
 
-    while i < n:
-        ch = content[i]
-        if at_line_start and not stack:
-            if content.startswith("=begin", i):
-                end = content.find("\n=end", i)
-                stop = n
-                if end != -1:
-                    eol = content.find("\n", end + 1)
-                    stop = n if eol == -1 else eol
-                blank(i, stop)
-                i = stop
-                continue
-            if content.startswith("__END__", i) and content[i + 7 : i + 8] in ("", "\n", "\r"):
-                blank(i, n)
+    def fail(idx: int) -> int:
+        start = stack[idx][5]
+        if content[start] == "%":
+            failed.add(stack[idx][1])
+        del stack[idx:]
+        for k in range(start, min(i, n)):
+            out[k] = content[k]
+        return start + 1
+
+    def open_literal(close: str, op: str, interp: bool, multi: bool, start: int, restore: bool):
+        stack.append([close, op, 0, interp, multi, start, 0, restore, False])
+
+    while True:
+        if i >= n:
+            idx = next((k for k, f in enumerate(stack) if len(f) == 9 and f[7]), None)
+            if idx is None:
                 break
-        at_line_start = ch == "\n"
-        if ch == "#" and not stack:
-            end = content.find("\n", i)
-            end = n if end == -1 else end
-            blank(i, end)
-            i = end
+            i = fail(idx)
             continue
-        if ch in "'\"`" and not stack:
-            j = i + 1
-            interpolated = False
-            while j < n and content[j] != "\n":
-                c = content[j]
-                if c == "\\":
-                    j += 2
-                    continue
-                if c == ch:
-                    break
-                if ch != "'" and c == "#" and content[j + 1 : j + 2] == "{":
-                    interpolated = True
-                    break
-                j += 1
-            if interpolated:
-                blank(i + 1, j)
-                stack.append((ch, 1))
-                i = j + 2
+        ch = content[i]
+        top = stack[-1] if stack else None
+        if top is not None and len(top) == 9:
+            close, op, depth, interp, multi, start, lines, restore, _ = top
+            if ch == "\\":
+                blank(i, min(i + 2, n))
+                i += 2
                 continue
-            blank(i + 1, min(j, n))
-            i = j + 1
-            continue
-        if stack:
-            quote, depth = stack[-1]
-            if ch == "{":
-                stack[-1] = (quote, depth + 1)
-            elif ch == "}":
-                if depth == 1:
+            if ch == "\n":
+                if not multi:
+                    if restore:
+                        i = fail(len(stack) - 1)
+                        at_line_start = False
+                        continue
                     stack.pop()
-                    # Resume the string body after the interpolation.
-                    j = i + 1
-                    interpolated = False
-                    while j < n and content[j] != "\n":
-                        c = content[j]
-                        if c == "\\":
-                            j += 2
-                            continue
-                        if c == quote:
-                            break
-                        if c == "#" and content[j + 1 : j + 2] == "{":
-                            interpolated = True
-                            break
-                        j += 1
-                    blank(i + 1, min(j, n))
-                    if interpolated:
-                        stack.append((quote, 1))
-                        i = j + 2
-                    else:
-                        i = j + 1
+                    i += 1
+                    at_line_start = True
                     continue
-                stack[-1] = (quote, depth - 1)
+                top[6] = lines + 1
+                if lines + 1 > _MAX_LITERAL_LINES:
+                    i = fail(len(stack) - 1)
+                    continue
+                i += 1
+                continue
+            if op != close and ch == op:
+                top[2] = depth + 1
+            elif ch == close:
+                if depth > 0:
+                    top[2] = depth - 1
+                else:
+                    stack.pop()
+                    if (
+                        not top[8]
+                        and close in "'\""
+                        and _UNSAFE_NAME_RE.fullmatch(content, start + 1, i)
+                        and _SEND_BEFORE_RE.search(content[max(0, start - 60) : start])
+                    ):
+                        for k in range(start + 1, i):
+                            out[k] = content[k]
+                    i += 1
+                    continue
+            elif interp and ch == "#" and content[i + 1 : i + 2] == "{":
+                top[8] = True
+                stack.append([1])
+                i += 2
+                continue
+            out[i] = " "
+            i += 1
+            continue
+        if top is None:
+            if at_line_start:
+                if content.startswith("=begin", i):
+                    end = content.find("\n=end", i)
+                    stop = n
+                    if end != -1:
+                        eol = content.find("\n", end + 1)
+                        stop = n if eol == -1 else eol
+                    blank(i, stop)
+                    i = stop
+                    continue
+                if content.startswith("__END__", i) and content[i + 7 : i + 8] in (
+                    "",
+                    "\n",
+                    "\r",
+                ):
+                    blank(i, n)
+                    break
+            at_line_start = ch == "\n"
+            if ch == "#":
+                end = content.find("\n", i)
+                end = n if end == -1 else end
+                blank(i, end)
+                i = end
+                continue
+        else:
+            at_line_start = False
+            if ch == "{":
+                top[0] += 1
+            elif ch == "}":
+                top[0] -= 1
+                if top[0] == 0:
+                    stack.pop()
+                    i += 1
+                    continue
+        if ch in "'\"`":
+            open_literal(ch, ch, ch != "'", False, i, False)
+            i += 1
+            continue
+        if ch == "/" and _literal_context(content, i, content[i + 1 : i + 2] not in " \t=\n"):
+            open_literal("/", "/", True, False, i, True)
+            i += 1
+            continue
+        if ch == "%":
+            kind = content[i + 1 : i + 2]
+            j = i + 2 if kind and kind in "rqQwWiIsx" else i + 1
+            delim = content[j : j + 1]
+            if (
+                delim
+                and not delim.isalnum()
+                and delim not in " \t\r\n=_\\"
+                and delim not in failed
+                and _literal_context(content, i, True)
+            ):
+                interp = j == i + 1 or kind in "rQWIx"
+                open_literal(_CLOSERS.get(delim, delim), delim, interp, True, i, True)
+                i = j + 1
+                continue
         i += 1
     return "".join(out)
 
