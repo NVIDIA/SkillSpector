@@ -161,8 +161,25 @@ SC2_CODE_PATTERNS = [
         0.95,
     ),
     (r"\beval\s*\(\s*\(?\s*await\s+\(?\s*await\s+fetch\s*\(", 0.9),
-    (r"\beval\s*\(?\s*Net::HTTP\s*\.\s*get(?:_response)?\s*\(", 0.9),
-    (r"\beval\s*\(?\s*(?:URI\s*\.\s*)?open\s*\(\s*['\"]https?://", 0.9),
+    # ``Net::HTTP.get`` returns the body. ``get_response`` returns a response
+    # object and ``URI.open`` an IO object, which ``eval`` rejects with a
+    # TypeError, so those need a body or read operation on the result.
+    (r"\beval\s*\(?\s*Net::HTTP\s*\.\s*get\s*\(", 0.9),
+    (
+        r"\beval\s*\(?\s*Net::HTTP\s*\.\s*get_response\s*"
+        r"\((?:[^()]|\([^()]*\))*\)\s*\.\s*(?:body|read_body)\b",
+        0.9,
+    ),
+    (
+        r"\beval\s*\(?\s*(?:URI\s*\.\s*)?open\s*\(\s*['\"]https?://"
+        r"(?:[^()]|\([^()]*\))*\)\s*\.\s*(?:read|string)\b",
+        0.9,
+    ),
+    (r"\beval\s*\(?\s*(?:URI\s*\.\s*)?open\s*\(\s*['\"]https?://[^()]*&\s*:\s*read\s*\)", 0.9),
+    (
+        r"\beval\s*\(?\s*URI\s*\.\s*parse\s*\((?:[^()]|\([^()]*\))*\)\s*\.\s*read\b",
+        0.9,
+    ),
     (r"\beval\s*\(\s*(?:file_get_contents\s*\(\s*['\"]https?://|curl_exec\s*\()", 0.9),
     (r"subprocess\.[^(]+\([^)]*(?:curl|wget)\s+https?://", 0.8),
 ]
