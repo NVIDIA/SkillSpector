@@ -83,6 +83,22 @@ _HOST_VALUE_FLAGS = frozenset(
 _COMMAND_FLAG_NAMES = ("c", "co", "com", "comm", "comma", "comman", "command")
 _FILE_FLAG_NAMES = ("f", "fi", "fil", "file")
 _ENCODED_FLAG_NAMES = ("e", "ec", "enc", "enco", "encod", "encode", "encoded", "encodedc")
+# ``Invoke-Expression`` takes one operand, ``-Command``; the other parameters it
+# accepts are the common ones. Those that take a value (an action, or the name
+# of a variable to fill) never carry the program to run.
+_COMMON_VALUE_PARAMS = (
+    "erroraction",
+    "warningaction",
+    "informationaction",
+    "progressaction",
+    "errorvariable",
+    "warningvariable",
+    "informationvariable",
+    "outvariable",
+    "outbuffer",
+    "pipelinevariable",
+)
+_COMMON_VALUE_ALIASES = frozenset({"ea", "wa", "ia", "proga", "ev", "wv", "iv", "ov", "ob", "pv"})
 _CREATE_SCRIPTBLOCK = re.compile(r"\[(?:[\w.]+\.)?scriptblock\]::create", re.IGNORECASE)
 # ``Invoke-WebRequest`` / ``Invoke-RestMethod`` parameters that take a value.
 # Any other parameter is treated as a switch, so a value this table does not
@@ -470,6 +486,43 @@ def _args_have_fetch(atoms: list[_Atom]) -> bool:
     )
 
 
+def _takes_common_value(param: str) -> bool:
+    return param in _COMMON_VALUE_ALIASES or any(
+        name.startswith(param) for name in _COMMON_VALUE_PARAMS
+    )
+
+
+def _exec_operand(args: list[_Atom]) -> list[_Atom]:
+    """The atoms of the program ``Invoke-Expression`` is given.
+
+    That is the ``-Command`` value or a positional argument. A value handed to
+    a common parameter (``-ErrorVariable (irm ...)``) is not executed.
+    """
+    arguments = _arguments(args)
+    operand: list[_Atom] = []
+    i = 0
+    while i < len(arguments):
+        argument = arguments[i]
+        i += 1
+        head = argument[0]
+        if not (head.kind == "word" and head.text.startswith("-") and len(head.text) > 1):
+            operand.extend(argument)
+            continue
+        param, colon, attached = head.text[1:].partition(":")
+        param = param.lower()
+        has_attached = bool(attached) or (bool(colon) and len(argument) > 1)
+        is_command = len(param) > 0 and "command".startswith(param)
+        if is_command:
+            if has_attached:
+                operand.extend(argument[1:] if not attached else argument)
+            elif i < len(arguments):
+                operand.extend(arguments[i])
+                i += 1
+        elif _takes_common_value(param) and not has_attached:
+            i += 1
+    return operand
+
+
 def _arguments(atoms: list[_Atom]) -> list[list[_Atom]]:
     """Group atoms with no space between them, so ``@{...}`` is one argument."""
     arguments: list[list[_Atom]] = []
@@ -620,7 +673,9 @@ def _host_program(args: list[_Atom]) -> tuple[str, _Atom | None]:
     return ("stdin", None)
 
 
-def _host_executes_stdin(elem: _Element, depth: int = 0) -> bool:
+def _host_executes_stdin(
+    elem: _Element, depth: int = 0, check_runtime: Callable[[], None] | None = None
+) -> bool:
     args = elem[_command_index(elem) + 1 :]
     kind, atom = _host_program(args)
     if kind == "stdin":
@@ -638,18 +693,24 @@ def _host_executes_stdin(elem: _Element, depth: int = 0) -> bool:
         else:
             rest = next(i for i, candidate in enumerate(args) if candidate is atom)
             program = " ".join(a.text for a in args[rest:])
-        statements = _Parser(program).parse_block(None, 0)
+        statements = _Parser(program, check_runtime).parse_block(None, 0)
     # ``-Command iex`` on its own is the executor itself.
     if len(statements) == 1 and len(statements[0]) == 1:
         only = statements[0][0]
         if _command_name(only) in _EXEC_COMMANDS and len(only) == _command_index(only) + 1:
             return True
-    return _runs_stdin(statements, {"$input"}, depth)
+    return _runs_stdin(statements, {"$input"}, depth, check_runtime)
 
 
-def _mentions(atoms: list[_Atom], names: set[str] | frozenset[str]) -> bool:
+def _mentions(
+    atoms: list[_Atom],
+    names: set[str] | frozenset[str],
+    check_runtime: Callable[[], None] | None = None,
+) -> bool:
     """True when ``atoms`` read one of ``names`` or ``[Console]::In``."""
     for atom in atoms:
+        if check_runtime is not None:
+            check_runtime()
         if atom.kind == "word":
             lowered = atom.text.lower()
             if lowered.split(".", 1)[0] in names or _STDIN_EXPRESSION.match(lowered):
@@ -658,40 +719,60 @@ def _mentions(atoms: list[_Atom], names: set[str] | frozenset[str]) -> bool:
             if atom.text.startswith('"') and "$input" in names:
                 if _STDIN_IN_STRING.search(atom.text):
                     return True
-        elif any(_mentions(inner, names) for stmt in atom.children for inner in stmt):
+        elif any(
+            _mentions(inner, names, check_runtime) for stmt in atom.children for inner in stmt
+        ):
             return True
     return False
 
 
-def _runs_item(atoms: list[_Atom]) -> bool:
+def _runs_item(atoms: list[_Atom], check_runtime: Callable[[], None] | None = None) -> bool:
     """True when a script block here runs ``iex`` on its pipeline item."""
     for atom in atoms:
+        if check_runtime is not None:
+            check_runtime()
         for stmt in atom.children:
             for position, inner in enumerate(stmt):
                 if _command_name(inner) in _EXEC_COMMANDS and (
-                    position > 0 or _mentions(inner, _PIPELINE_ITEM_VARS)
+                    position > 0
+                    or _mentions(
+                        _exec_operand(inner[_command_index(inner) + 1 :]),
+                        _PIPELINE_ITEM_VARS,
+                        check_runtime,
+                    )
                 ):
                     return True
-                if _runs_item(inner):
+                if _runs_item(inner, check_runtime):
                     return True
     return False
 
 
-def _runs_stdin(statements: list[_Statement], tainted: set[str], depth: int) -> bool:
+def _runs_stdin(
+    statements: list[_Statement],
+    tainted: set[str],
+    depth: int,
+    check_runtime: Callable[[], None] | None = None,
+) -> bool:
     """Follow standard input through ``statements`` to an executor."""
     for stmt in statements:
         flowing = False
         for elem in stmt:
+            if check_runtime is not None:
+                check_runtime()
             k = _command_index(elem)
             name = _command_name(elem)
-            if name in _EXEC_COMMANDS and (flowing or _mentions(elem[k + 1 :], tainted)):
+            if name in _EXEC_COMMANDS and (
+                flowing or _mentions(_exec_operand(elem[k + 1 :]), tainted, check_runtime)
+            ):
                 return True
             if flowing:
-                if _runs_item(elem):
+                if _runs_item(elem, check_runtime):
                     return True
-                if name in _HOST_COMMANDS and _host_executes_stdin(elem, depth + 1):
+                if name in _HOST_COMMANDS and _host_executes_stdin(elem, depth + 1, check_runtime):
                     return True
-            if _creates_scriptblock(elem, lambda group: _mentions([group], tainted)) and any(
+            if _creates_scriptblock(
+                elem, lambda group: _mentions([group], tainted, check_runtime)
+            ) and any(
                 atom.kind == "word"
                 and (atom.text in ("&", ".") or atom.text.lower().startswith(".invoke"))
                 for atom in elem
@@ -699,24 +780,28 @@ def _runs_stdin(statements: list[_Statement], tainted: set[str], depth: int) -> 
                 return True
             if name == "foreach" and len(elem) > k + 1:
                 header = elem[k + 1]
-                if header.kind == "group" and _mentions([header], tainted):
+                if header.kind == "group" and _mentions([header], tainted, check_runtime):
                     for inner_stmt in header.children:
                         tainted.update(
                             a.text.lower() for e in inner_stmt for a in e[:1] if a.kind == "word"
                         )
             for atom in elem:
-                if atom.kind == "group" and _runs_stdin(atom.children, tainted, depth):
+                if atom.kind == "group" and _runs_stdin(
+                    atom.children, tainted, depth, check_runtime
+                ):
                     return True
-            flowing = flowing or _mentions(elem, tainted)
+            flowing = flowing or _mentions(elem, tainted, check_runtime)
         first = stmt[0]
         if flowing and _command_index(first) >= 2:
             tainted.add(first[0].text.lower())
     return False
 
 
-def _is_executor(elem: _Element) -> bool:
+def _is_executor(elem: _Element, check_runtime: Callable[[], None] | None = None) -> bool:
     name = _command_name(elem)
-    return name in _EXEC_COMMANDS or (name in _HOST_COMMANDS and _host_executes_stdin(elem))
+    return name in _EXEC_COMMANDS or (
+        name in _HOST_COMMANDS and _host_executes_stdin(elem, 0, check_runtime)
+    )
 
 
 def _creates_scriptblock(atoms: list[_Atom], accepts: Callable[[_Atom], bool]) -> bool:
@@ -768,7 +853,7 @@ class _Scan:
 
     def check_pipeline(self, stmt: _Statement) -> None:
         for left, right in zip(stmt, stmt[1:], strict=False):
-            if _produces_fetch(left) and _is_executor(right):
+            if _produces_fetch(left) and _is_executor(right, self.check_runtime):
                 end = (
                     right[_command_index(right)].end
                     if _command_name(right) in _EXEC_COMMANDS
@@ -779,7 +864,7 @@ class _Scan:
     def check_element(self, elem: _Element) -> None:
         k = _command_index(elem)
         name = _command_name(elem)
-        if name in _EXEC_COMMANDS and _args_have_fetch(elem[k + 1 :]):
+        if name in _EXEC_COMMANDS and _args_have_fetch(_exec_operand(elem[k + 1 :])):
             self.add(elem[0].start, elem[-1].end, tuple(_fetch_sources(elem)))
         if name in _HOST_COMMANDS:
             self.check_host_command(elem, k)
