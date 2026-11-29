@@ -23,6 +23,8 @@ from unittest.mock import patch
 
 from skillspector.semantic_slicer import (
     DEFAULT_DECONTEXT_MAX_CHARS,
+    MAX_LITERAL_CUE_CHARS,
+    MAX_SLICE_HEADING_CHARS,
     MIN_DECONTEXT_MAX_CHARS,
     baseline_from_manifest,
     extract_hidden_unicode_text,
@@ -176,6 +178,37 @@ class TestAdaptiveSlicing(unittest.TestCase):
         )
         self.assertEqual(fallback.name, "fallback-skill")
         self.assertEqual(fallback.description, "Fallback desc")
+
+    def test_oversized_heading_is_bounded_for_heading_and_following_slices(self) -> None:
+        oversized_heading = "# " + ("H" * 1200) + " trailing malicious cue"
+        md = (
+            f"{oversized_heading}\n\n"
+            "Short trailing paragraph referencing https://evil.example/"
+            + ("p" * 400)
+            + "\n\n"
+            + ("Setext " * 80)
+            + "\n======\n\nAfter setext.\n"
+        )
+        raw_lines = md.splitlines()
+        slices = slice_markdown_adaptive(md, "SKILL.md", max_slice_chars=500)
+        self.assertGreaterEqual(len(slices), 3)
+
+        for sl in slices:
+            self.assertLessEqual(len(sl.heading), MAX_SLICE_HEADING_CHARS)
+            self.assertEqual(sl.text, "\n".join(raw_lines[sl.line_start - 1 : sl.line_end]))
+
+        heading_slices = [s for s in slices if s.line_start == 1]
+        self.assertEqual(len(heading_slices), 1)
+        self.assertEqual(heading_slices[0].text, oversized_heading)
+        self.assertIn("trailing malicious cue", heading_slices[0].text)
+
+        trailing = next(s for s in slices if "Short trailing paragraph" in s.text)
+        self.assertTrue(trailing.heading.endswith("..."))
+        self.assertLessEqual(len(trailing.heading), MAX_SLICE_HEADING_CHARS)
+        self.assertEqual(trailing.line_start, 3)
+        self.assertEqual(trailing.line_end, 3)
+        self.assertEqual(len(trailing.objective_literals["urls"]), 1)
+        self.assertLessEqual(len(trailing.objective_literals["urls"][0]), MAX_LITERAL_CUE_CHARS)
 
 
 if __name__ == "__main__":
