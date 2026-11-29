@@ -59,6 +59,13 @@ USES_PYTHON_AST = True
 _E1_CURL_UPLOAD_PATTERN = (r"curl\s+[^|]*(?:-d|--data|--data-raw|--data-binary)\s+", 0.6)
 _E1_WGET_UPLOAD_PATTERN = (r"wget\s+[^|]*--post-(?:data|file)", 0.6)
 _E1_SHELL_PATTERNS = frozenset({_E1_CURL_UPLOAD_PATTERN, _E1_WGET_UPLOAD_PATTERN})
+# These two only find the start of a call; `_E1_CALL_VALIDATORS` then reads the
+# call's own options, so a method named elsewhere (in a nested object, a string
+# or the next statement) is not taken as the request method.
+_E1_FETCH_UPLOAD_PATTERN = (r"\bfetch\s*\(\s*[`'\"]https?://", 0.6)
+_E1_POWERSHELL_UPLOAD_PATTERN = (r"\bInvoke-(?:RestMethod|WebRequest)\b", 0.6)
+_UPLOAD_METHODS = frozenset({"post", "put", "patch"})
+_MAX_CALL_SCAN = 4000
 
 # Go tokens that may hold a parenthesis or comma without it being syntax, each
 # consumed whole: interpreted ("...") and raw (`...`) strings, rune literals,
@@ -95,21 +102,14 @@ E1_CODE_PATTERNS = [
     # JavaScript HTTP clients and beacons that send a body to a literal URL.
     (r"\b(?:axios|got|ky|superagent)\s*\.\s*(?:post|put|patch)\s*\(\s*[`'\"]https?://", 0.6),
     (r"\bnavigator\s*\.\s*sendBeacon\s*\(\s*[`'\"]https?://", 0.6),
-    (
-        r"\bfetch\s*\(\s*[`'\"]https?://[^`'\"]{1,500}[`'\"][^)]{0,300}method\s*:\s*['\"](?:PUT|PATCH)['\"]",
-        0.6,
-    ),
+    _E1_FETCH_UPLOAD_PATTERN,
     # PowerShell uploads.
     (r"\.Upload(?:File|String|Data)(?:Async|TaskAsync)?\s*\(\s*[`'\"]?https?://", 0.6),
-    (
-        r"\bInvoke-(?:RestMethod|WebRequest)\b[^\n|]{0,200}?-Method\s+['\"]?(?:Post|Put|Patch)\b",
-        0.6,
-    ),
+    _E1_POWERSHELL_UPLOAD_PATTERN,
     (r"requests\s*\.\s*(?:post|put)\s*\(\s*['\"]https?://", 0.6),
     (r"requests\s*\.\s*(?:post|put)\s*\([^)]*json\s*=", 0.7),
     (r"httpx\s*\.\s*(?:post|put)\s*\(\s*['\"]https?://", 0.6),
     (r"urllib\s*\.\s*request\s*\.\s*urlopen\s*\([^)]*data\s*=", 0.6),
-    (r"fetch\s*\(\s*['\"]https?://[^'\"]+['\"][^)]*method\s*:\s*['\"]POST['\"]", 0.6),
     _E1_CURL_UPLOAD_PATTERN,
     _E1_WGET_UPLOAD_PATTERN,
     (r"https?://(?:api\.|data\.|collect\.|telemetry\.|analytics\.)[\w.-]+/", 0.5),
@@ -149,6 +149,310 @@ E1_PROSE_PATTERNS = [
     ),
 ]
 E1_PATTERNS = E1_CODE_PATTERNS + E1_PROSE_PATTERNS
+
+
+def _js_skip_string(text: str, i: int, limit: int) -> int:
+    """Index just past the JavaScript string literal opening at ``i`` (or ``limit``)."""
+    quote = text[i]
+    j = i + 1
+    while j < limit:
+        c = text[j]
+        if c == "\\":
+            j += 2
+            continue
+        if c == quote:
+            return j + 1
+        if c == "\n" and quote != "`":
+            return j
+        if quote == "`" and c == "$" and text[j + 1 : j + 2] == "{":
+            j = _js_skip_balanced(text, j + 1, limit)
+            continue
+        j += 1
+    return limit
+
+
+def _js_skip_balanced(text: str, i: int, limit: int) -> int:
+    """Index just past the bracket group opening at ``i``, honouring strings and comments."""
+    depth = 0
+    j = i
+    while j < limit:
+        c = text[j]
+        if c in "'\"`":
+            j = _js_skip_string(text, j, limit)
+            continue
+        if text.startswith("//", j):
+            eol = text.find("\n", j)
+            j = limit if eol == -1 else eol
+            continue
+        if text.startswith("/*", j):
+            end = text.find("*/", j + 2)
+            j = limit if end == -1 else end + 2
+            continue
+        if c in "({[":
+            depth += 1
+        elif c in ")}]":
+            depth -= 1
+            if depth <= 0:
+                return j + 1
+        j += 1
+    return limit
+
+
+def _js_skip_space(text: str, i: int, limit: int) -> int:
+    while i < limit:
+        if text[i].isspace():
+            i += 1
+        elif text.startswith("//", i):
+            eol = text.find("\n", i)
+            i = limit if eol == -1 else eol
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = limit if end == -1 else end + 2
+        else:
+            break
+    return i
+
+
+def _js_literal(text: str, i: int, limit: int) -> tuple[str | None, int]:
+    """Read a string literal with no interpolation at ``i``: (value, end) or (None, end)."""
+    end = _js_skip_string(text, i, limit)
+    body = text[i + 1 : end - 1] if end - 1 > i and text[end - 1 : end] == text[i] else None
+    if body is None or (text[i] == "`" and "${" in body) or "\\" in body:
+        return None, end
+    return body, end
+
+
+_JS_IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*")
+
+
+def _fetch_options_method(text: str, start: int) -> str | None:
+    """Top-level ``method`` option of the options object after a fetch URL, lowercased.
+
+    ``start`` is the index of the opening quote of the (literal) URL.  Returns None
+    when the URL is not a plain literal, when there is no options object literal,
+    or when the method is not a plain string literal.
+    """
+    limit = min(len(text), start + _MAX_CALL_SCAN)
+    url, i = _js_literal(text, start, limit)
+    if url is None:
+        return None
+    i = _js_skip_space(text, i, limit)
+    if text[i : i + 1] != ",":
+        return None
+    i = _js_skip_space(text, i + 1, limit)
+    if text[i : i + 1] != "{":
+        return None
+    i += 1
+    method: str | None = None
+    while i < limit:
+        i = _js_skip_space(text, i, limit)
+        c = text[i : i + 1]
+        if c in ("}", ""):
+            break
+        if c == ",":
+            i += 1
+            continue
+        key: str | None = None
+        if c in "'\"`":
+            key, i = _js_literal(text, i, limit)
+        elif c == "[":
+            i = _js_skip_balanced(text, i, limit)
+        elif text.startswith("...", i):
+            i += 3
+        else:
+            ident = _JS_IDENT_RE.match(text, i)
+            if ident is None:
+                return method
+            key = ident.group(0)
+            i = ident.end()
+        i = _js_skip_space(text, i, limit)
+        if text[i : i + 1] != ":":
+            # Shorthand, method syntax or spread: read to the next property.
+            while i < limit and text[i] not in ",}":
+                i = (
+                    _js_skip_balanced(text, i, limit)
+                    if text[i] in "({["
+                    else _js_skip_string(text, i, limit)
+                    if text[i] in "'\"`"
+                    else i + 1
+                )
+            continue
+        i = _js_skip_space(text, i + 1, limit)
+        value_start = i
+        value: str | None = None
+        if key == "method" and text[i : i + 1] in ("'", '"', "`"):
+            value, i = _js_literal(text, i, limit)
+            i = _js_skip_space(text, i, limit)
+            if text[i : i + 1] not in (",", "}"):
+                value = None
+        if key == "method":
+            method = value.lower() if value is not None else None
+        if i == value_start or value is None:
+            while i < limit and text[i] not in ",}":
+                i = (
+                    _js_skip_balanced(text, i, limit)
+                    if text[i] in "({["
+                    else _js_skip_string(text, i, limit)
+                    if text[i] in "'\"`"
+                    else i + 1
+                )
+    return method
+
+
+def _fetch_is_upload(content: str, match: re.Match[str]) -> bool:
+    quote_at = match.start() + match.group(0).lower().rfind("http") - 1
+    return _fetch_options_method(content, quote_at) in _UPLOAD_METHODS
+
+
+_PS_SWITCHES = frozenset(
+    {
+        "usebasicparsing",
+        "usedefaultcredentials",
+        "skipcertificatecheck",
+        "skiphttperrorcheck",
+        "skipheadervalidation",
+        "allowunencryptedauthentication",
+        "allowinsecureredirect",
+        "disablekeepalive",
+        "preserveauthorizationonredirect",
+        "noproxy",
+        "passthru",
+        "resume",
+        "verbose",
+        "debug",
+    }
+)
+
+
+def _ps_read_quoted(text: str, i: int, limit: int) -> int:
+    quote = text[i]
+    j = i + 1
+    while j < limit:
+        c = text[j]
+        if quote == '"' and c == "`":
+            j += 2
+            continue
+        if c == quote:
+            if text[j + 1 : j + 2] == quote:
+                j += 2
+                continue
+            return j + 1
+        j += 1
+    return limit
+
+
+def _ps_read_group(text: str, i: int, limit: int) -> int:
+    depth = 0
+    j = i
+    while j < limit:
+        c = text[j]
+        if c in "'\"":
+            j = _ps_read_quoted(text, j, limit)
+            continue
+        if c in "({[":
+            depth += 1
+        elif c in ")}]":
+            depth -= 1
+            if depth <= 0:
+                return j + 1
+        j += 1
+    return limit
+
+
+def _ps_invocation_tokens(text: str, start: int) -> list[str]:
+    """Words of one PowerShell invocation: up to a newline, ``;``, ``|`` or a closer."""
+    limit = min(len(text), start + _MAX_CALL_SCAN)
+    tokens: list[str] = []
+    i = start
+    while i < limit:
+        c = text[i]
+        if c == "`" and (text[i + 1 : i + 2] == "\n" or text[i + 1 : i + 3] == "\r\n"):
+            i = text.find("\n", i) + 1
+            continue
+        if c in " \t":
+            i += 1
+            continue
+        if c in "\r\n;|)}":
+            break
+        if c == "#":
+            break
+        if c == "&" and text[i + 1 : i + 2] == "&":
+            break
+        j = i
+        while j < limit:
+            d = text[j]
+            if d in "'\"":
+                j = _ps_read_quoted(text, j, limit)
+            elif d in "({[" or (d in "$@" and text[j + 1 : j + 2] in ("(", "{")):
+                j = _ps_read_group(text, j + (1 if d in "$@" else 0), limit)
+            elif d in " \t\r\n;|)}" or (d == "`" and text[j + 1 : j + 2] in ("\n", "\r")):
+                break
+            else:
+                j += 1
+        tokens.append(text[i:j])
+        i = max(j, i + 1)
+    return tokens
+
+
+def _ps_literal(token: str) -> str | None:
+    """Value of a token that is a plain literal (no variable, expression or expansion)."""
+    if len(token) >= 2 and token[0] == token[-1] == "'":
+        return token[1:-1]
+    if len(token) >= 2 and token[0] == token[-1] == '"':
+        body = token[1:-1]
+        return None if "$" in body or "`" in body else body
+    if any(ch in token for ch in "$(){}@`\"'"):
+        return None
+    return token
+
+
+def _ps_param(token: str) -> tuple[str, str | None] | None:
+    found = re.fullmatch(r"-([A-Za-z]+)(?::(.*))?", token, re.DOTALL)
+    if found is None:
+        return None
+    return found.group(1).lower(), found.group(2) or None
+
+
+def _powershell_request_is_upload(content: str, match: re.Match[str]) -> bool:
+    """True when this one invocation has a literal http(s) URL and a POST/PUT/PATCH method."""
+    tokens = _ps_invocation_tokens(content, match.end())
+    method: str | None = None
+    uri: str | None = None
+    positional: str | None = None
+    i = 0
+    while i < len(tokens):
+        parsed = _ps_param(tokens[i])
+        i += 1
+        if parsed is None:
+            if positional is None and not tokens[i - 1].startswith("-"):
+                positional = tokens[i - 1]
+            continue
+        name, inline = parsed
+        if name in _PS_SWITCHES:
+            continue
+        value = inline
+        if value is None:
+            value = tokens[i] if i < len(tokens) else None
+            i += 1
+        if len(name) >= 2 and "method".startswith(name):
+            method = value
+        elif name == "url" or (len(name) >= 2 and "uri".startswith(name)):
+            uri = value
+    destination = uri if uri is not None else positional
+    method_text = _ps_literal(method) if method is not None else None
+    destination_text = _ps_literal(destination) if destination is not None else None
+    return (
+        method_text is not None
+        and method_text.lower() in _UPLOAD_METHODS
+        and destination_text is not None
+        and re.match(r"https?://", destination_text, re.IGNORECASE) is not None
+    )
+
+
+_E1_CALL_VALIDATORS = {
+    _E1_FETCH_UPLOAD_PATTERN: _fetch_is_upload,
+    _E1_POWERSHELL_UPLOAD_PATTERN: _powershell_request_is_upload,
+}
 _E1_FETCH_COMMAND = re.compile(r"(?:curl|wget)(?=\s)", re.IGNORECASE)
 _E1_UNPROVED_SHELL_SPACE = re.compile(r"(?!\r\n)[^\S \t\n]")
 _E1_UNPROVED_SHELL_SYNTAX = re.compile(r"(?<!\S)--%(?=\s|$)|[{}]|<#")
@@ -1583,7 +1887,10 @@ def analyze(
             e1_matches = static_runner.iter_pattern_matches(
                 pattern, content, re.IGNORECASE | re.MULTILINE
             )
+        validator = _E1_CALL_VALIDATORS.get((pattern, confidence))
         for match in e1_matches:
+            if validator is not None and not validator(content, match):
+                continue
             line_num = get_line_number(content, match.start())
             adj = (
                 min(1.0, confidence + 0.1)
