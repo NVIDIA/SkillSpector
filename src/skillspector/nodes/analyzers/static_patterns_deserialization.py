@@ -83,7 +83,17 @@ _LANG_RULES: dict[str, list[tuple[str, str, Severity, list[tuple[str, float]]]]]
             [
                 (r"\b(?:YAML|Psych)\s*\.\s*load\s*\(", 0.65),
                 (r"\bOj\s*\.\s*load\s*\(", 0.6),
-                (r"\b(?:YAML|Psych)\s*\.\s*unsafe_load(?:_file)?\b", 0.8),
+                # An invocation: an opening parenthesis or an argument follows the
+                # method name (Ruby allows `YAML.unsafe_load text`), or the method
+                # is sent by symbol.  `defined?(YAML.unsafe_load)`, a bare mention
+                # and a comment do not call it.
+                (
+                    r"\b(?:YAML|Psych)\s*(?:\.|::)\s*(?:unsafe_load(?:_file)?\b"
+                    r"(?:[ \t]*\(|[ \t]+(?!(?:and|or|not|if|unless|then|do|end|rescue|while|until"
+                    r"|ensure|else|elsif)\b)(?:[\w\"'\[{@$*&\-!~(]|::?\w))"
+                    r"|(?:public_)?send\s*\(?\s*:unsafe_load(?:_file)?\b)",
+                    0.8,
+                ),
             ],
         ),
     ],
@@ -113,6 +123,111 @@ _COMPILED: dict[str, list[tuple[str, str, Severity, re.Pattern[str], float]]] = 
 }
 
 
+_DEFINED_BEFORE_RE = re.compile(r"\bdefined\?[ \t]*[(\s]*(?:::)?[ \t]*$")
+
+
+def _ruby_code_only(content: str) -> str:
+    """Blank Ruby comments and the text of plain string literals, keeping offsets.
+
+    ``=begin``/``=end`` blocks, ``#`` comments, text after ``__END__`` and the
+    body of single-quoted, double-quoted and backtick strings become spaces, so
+    a rule that scans the result sees only code.  The code inside a ``#{...}``
+    interpolation stays.  A string is closed at the end of its line so a stray
+    quote (a heredoc, a regular expression, ``?'``) cannot hide later code.
+    """
+    out = list(content)
+    n = len(content)
+    i = 0
+    at_line_start = True
+    stack: list[tuple[str, int]] = []  # (quote, brace depth) of an open interpolation
+
+    def blank(a: int, b: int) -> None:
+        for k in range(a, b):
+            if out[k] != "\n":
+                out[k] = " "
+
+    while i < n:
+        ch = content[i]
+        if at_line_start and not stack:
+            if content.startswith("=begin", i):
+                end = content.find("\n=end", i)
+                stop = n
+                if end != -1:
+                    eol = content.find("\n", end + 1)
+                    stop = n if eol == -1 else eol
+                blank(i, stop)
+                i = stop
+                continue
+            if content.startswith("__END__", i) and content[i + 7 : i + 8] in ("", "\n", "\r"):
+                blank(i, n)
+                break
+        at_line_start = ch == "\n"
+        if ch == "#" and not stack:
+            end = content.find("\n", i)
+            end = n if end == -1 else end
+            blank(i, end)
+            i = end
+            continue
+        if ch in "'\"`" and not stack:
+            j = i + 1
+            interpolated = False
+            while j < n and content[j] != "\n":
+                c = content[j]
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == ch:
+                    break
+                if ch != "'" and c == "#" and content[j + 1 : j + 2] == "{":
+                    interpolated = True
+                    break
+                j += 1
+            if interpolated:
+                blank(i + 1, j)
+                stack.append((ch, 1))
+                i = j + 2
+                continue
+            blank(i + 1, min(j, n))
+            i = j + 1
+            continue
+        if stack:
+            quote, depth = stack[-1]
+            if ch == "{":
+                stack[-1] = (quote, depth + 1)
+            elif ch == "}":
+                if depth == 1:
+                    stack.pop()
+                    # Resume the string body after the interpolation.
+                    j = i + 1
+                    interpolated = False
+                    while j < n and content[j] != "\n":
+                        c = content[j]
+                        if c == "\\":
+                            j += 2
+                            continue
+                        if c == quote:
+                            break
+                        if c == "#" and content[j + 1 : j + 2] == "{":
+                            interpolated = True
+                            break
+                        j += 1
+                    blank(i + 1, min(j, n))
+                    if interpolated:
+                        stack.append((quote, 1))
+                        i = j + 2
+                    else:
+                        i = j + 1
+                    continue
+                stack[-1] = (quote, depth - 1)
+        i += 1
+    return "".join(out)
+
+
+def _is_defined_check(content: str, start: int) -> bool:
+    line_start = content.rfind("\n", 0, start) + 1
+    return _DEFINED_BEFORE_RE.search(content[line_start:start]) is not None
+
+
 def _language_for(file_path: str) -> str | None:
     """Map a file path to a supported language by extension, or None."""
     idx = file_path.rfind(".")
@@ -128,8 +243,11 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
         return []
     tag = [PatternCategory.DESERIALIZATION.value]
     findings: list[AnalyzerFinding] = []
+    scanned = _ruby_code_only(content) if language == "ruby" else content
     for rule_id, message, severity, regex, confidence in _COMPILED[language]:
-        for match in regex.finditer(content):
+        for match in regex.finditer(scanned):
+            if language == "ruby" and _is_defined_check(scanned, match.start()):
+                continue
             line_num = get_line_number(content, match.start())
             findings.append(
                 AnalyzerFinding(

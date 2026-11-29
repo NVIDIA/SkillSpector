@@ -1,6 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
-* fix(ds3): report Ruby `YAML.unsafe_load` and `Psych.unsafe_load_file`, which build arbitrary objects from the input
+* fix(ds3): report Ruby `YAML.unsafe_load` and `Psych.unsafe_load_file` calls (including parenthesis-free calls and `send(:unsafe_load)`), which build arbitrary objects from the input; `defined?(YAML.unsafe_load)`, comments (`#`, `=begin`/`=end`, after `__END__`) and plain string text are not reported
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)
 * fix(e1): report outbound uploads made with Ruby (`Net::HTTP.post`, `Net::HTTP::Post.new`, HTTParty/RestClient/Faraday `post`/`put`) and Go (`http.Post`, `http.PostForm`, `client.Post("https://...")`, `http.NewRequest` with POST/PUT/PATCH) HTTP clients as External Transmission; read-only `get` requests are not reported
 * fix(sc1): stop reporting the requirement ranges recorded inside `package-lock.json` and `npm-shrinkwrap.json` as unpinned dependencies; the lockfile pins every install, and `package.json` ranges are still reported (#1104)
