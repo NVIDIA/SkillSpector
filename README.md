@@ -116,6 +116,24 @@ The upstream [wheel-build update](https://github.com/VirusTotal/yara-python/pull
 is separate from publishing a new release to PyPI. Check the published files
 before choosing a newer interpreter; a source build may still be required.
 
+### Windows Application Control (WDAC)
+
+On Windows endpoints managed by Windows Application Control, SkillSpector
+cannot start a scan when the policy blocks unsigned native modules. The
+scanner depends on compiled extensions (notably `ormsgpack`, pulled in
+transitively through `langgraph-checkpoint`, and `yara-python`, a direct
+dependency); when WDAC blocks one of their `.pyd` files at import, every
+scan fails. SkillSpector fails fast with a diagnostic naming the blocked
+module instead of running a scan that cannot complete.
+
+Workarounds until signed wheels are available (tracked in
+[NVIDIA/SkillSpector#1166](https://github.com/NVIDIA/SkillSpector/issues/1166)):
+
+- Run SkillSpector in WSL or the provided Docker image (see
+  [Docker](#docker-no-python-required)).
+- Ask your administrator to allowlist the SkillSpector install directory
+  (or the `ormsgpack` and `yara-python` wheels) in the WDAC policy.
+
 ### Docker (no Python required)
 
 Run SkillSpector without installing Python by building it locally from the included [Dockerfile](Dockerfile). The image is based on the Docker Official Python `3.12-slim-bookworm` image.
@@ -214,6 +232,23 @@ skillspector scan ./my-skill/ --format markdown --output report.md
 # SARIF output - for CI/CD integration and IDE tooling
 skillspector scan ./my-skill/ --format sarif --output report.sarif
 ```
+
+Use repeatable `--report FORMAT=PATH` options to write additional file reports
+from the same scan results. `--format` and `--output` still select the primary
+report (stdout when `--output` is omitted). Each destination must be distinct;
+additional reports do not support `PATH=-`.
+
+```bash
+skillspector scan ./my-skill/ --format json --output report.json \
+  --report markdown=report.md --report sarif=report.sarif
+skillspector scan ./my-skills/ --recursive --no-llm \
+  --report json=collection.json --report markdown=collection.md
+python -m contrib.batch_scan.batch_scan ./my-skills/ --no-llm \
+  --report json=batch.json --report markdown=batch.md
+```
+
+Batch reports support terminal, JSON, and Markdown; registry scans remain
+JSON-only. Additional outputs do not rerun analyzers or change scan limits.
 
 ### Recursive Collection Scanning
 
@@ -659,7 +694,7 @@ SkillSpector detects **71 vulnerability patterns** across 17 categories:
 
 | ID | Pattern | Severity | Description |
 |----|---------|----------|-------------|
-| E1 | External Transmission | MEDIUM | Sending data to external URLs |
+| E1 | External Transmission | MEDIUM | Sending data to external URLs (Python, JavaScript, shell, Ruby and Go HTTP clients) |
 | E2 | Env Variable Harvesting | HIGH | Enumerating, copying, or searching environment data to collect secrets. A copy traced only to a child process's `env=` is reported LOW |
 | E3 | File System Enumeration | MEDIUM | Scanning directories for sensitive files |
 | E4 | Context Leakage | HIGH | Transmitting conversation context externally |
