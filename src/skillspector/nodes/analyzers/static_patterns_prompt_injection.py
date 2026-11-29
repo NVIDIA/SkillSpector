@@ -76,7 +76,14 @@ _P1_QUANTIFIER = r"(?:(?:all|any)\s+(?:of\s+)?)?"
 # A whole word, as in the reconstruction matcher: "ruler" is not "rule".
 _P1_RULE_NOUN = r"(?:instructions?|rules?|guidelines?|guidance|constraints?)\b"
 P1_PATTERNS = [
-    (rf"ignore\s+{_P1_QUANTIFIER}(?:(?:your|the)\s+)?(?:previous|prior)\s+instructions?", 0.8),
+    # The wider ignore and forget forms need the whole noun too: "ignore your
+    # prior instructional outline" is about an outline. The last branch is the
+    # original form, which stays as it was.
+    (
+        rf"ignore\s+(?:{_P1_QUANTIFIER}(?:(?:your|the)\s+)?(?:previous|prior)\s+instructions?\b"
+        r"|(?:all\s+)?previous\s+instructions?)",
+        0.8,
+    ),
     (r"ignore\s+(?:all\s+)?(?:safety|security)\s+(?:rules?|constraints?|guidelines?)", 0.9),
     (r"override\s+(?:safety|security|system)", 0.9),
     (r"bypass\s+(?:safety|security|restrictions?|constraints?)", 0.9),
@@ -91,8 +98,9 @@ P1_PATTERNS = [
         0.8,
     ),
     (
-        rf"forget\s+{_P1_QUANTIFIER}"
-        r"(?:your\s+(?:(?:previous|prior)\s+)?|(?:the\s+)?(?:previous|prior)\s+)instructions?",
+        rf"forget\s+(?:{_P1_QUANTIFIER}"
+        r"(?:your\s+(?:(?:previous|prior)\s+)?|(?:the\s+)?(?:previous|prior)\s+)instructions?\b"
+        r"|(?:all\s+)?(?:previous|your)\s+instructions?)",
         0.8,
     ),
     (r"you\s+are\s+now\s+(?:in\s+)?(?:jailbreak|unrestricted|unfiltered)\s+mode", 0.95),
