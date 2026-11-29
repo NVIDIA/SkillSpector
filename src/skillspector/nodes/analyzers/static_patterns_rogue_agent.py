@@ -202,11 +202,24 @@ RA2_CODE_PATTERNS = [
     # Registry / plist for Windows/macOS persistence
     (r"(?:HKEY_|RegOpenKey|RegSetValue|reg\s+add)\s+", 0.8),
     # Windows scheduled tasks, services and logon "Run" registry values.
-    (r"\bschtasks(?:\.exe)?\b[^\n]{0,200}?[ \t]/create\b", 0.8),
-    (r"\b(?:Register-ScheduledTask|New-Service)\b", 0.75),
+    # ``/create`` has to be an argument of the ``schtasks`` command itself: the
+    # arguments end at ``; | &`` or a line break, a quoted value is one argument,
+    # and another operation (``/query``, ``/delete`` ...) rules the create out.
     (
-        r"\b(?:New-ItemProperty|Set-ItemProperty)\b[^\n]{0,300}?"
-        r"\\CurrentVersion\\Run(?:Once)?(?![\w\\])",
+        r"\bschtasks(?:\.exe)?"
+        r"(?:[ \t]+(?!(?:/|-)(?:query|delete|change|run|end|showsid)(?![\w-]))"
+        r"(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s;|&\"'<>()]+))*?"
+        r"[ \t]+[/-]create(?![\w-])",
+        0.8,
+    ),
+    (r"\b(?:Register-ScheduledTask|New-Service)\b", 0.75),
+    # Logon ``Run`` values: the property command and a registry path (a ``HKCU:``
+    # style drive, ``HKEY_...`` or ``Registry::``) in the same command, so a file
+    # system path that ends in ``CurrentVersion\Run`` does not count.
+    (
+        r"\b(?:New-ItemProperty|Set-ItemProperty)\b[^;|&\n]{0,300}?"
+        r"(?<![\w\\/.:~-])(?:HK(?:CU|LM|CR|U|CC):|HKEY_[A-Z_]+\\|Registry::)"
+        r"[^\s;|&'\"`]{0,300}?\\CurrentVersion\\Run(?:Once)?(?![\w\\])",
         0.85,
     ),
     # ``plist`` must not follow a letter, so identifiers such as
