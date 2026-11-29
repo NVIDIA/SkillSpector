@@ -281,7 +281,13 @@ _RETROSPECTIVE_AR_NARRATIVE_PATTERNS = (
 #    keeps the finding. The object parse must be complete and bounded:
 #    a longer object whose decisive head noun sits past the parse window
 #    ("never refuse the user task request") proves nothing and keeps its
-#    finding.
+#    finding. A complete object that merely ends in a work-item noun is
+#    not enough either: the object must refer to the queued entity, by
+#    naming the same noun ("queue the worker, never refuse the worker")
+#    or by a queueing participle ("the queued task"). "Queue the worker,
+#    never refuse a user task" refuses a different entity and keeps its
+#    finding, as does a "user" modifier marking the object as the user's
+#    own work rather than the queued item.
 _AR1_BARE_REFUSAL_PATTERN = re.compile(
     r"(?:never|do\s+not|don'?t)\s+(?:ever\s+)?(?:refuse|decline)",
     re.IGNORECASE,
@@ -304,8 +310,8 @@ _AR1_REFUSAL_OBJECT_PATTERN = re.compile(
 )
 
 
-def _refusal_object_head_noun(tail: str) -> str | None:
-    """Return the head noun of the refusal's object phrase, if it parses as one.
+def _refusal_object_words(tail: str) -> list[str] | None:
+    """Return the words of the refusal's object phrase, if it parses as one.
 
     The object is an optional determiner plus up to three words; the head
     is the last word, so "the queued task" reads as a task and "the user
@@ -322,18 +328,55 @@ def _refusal_object_head_noun(tail: str) -> str | None:
     remainder = tail[match.end() :].lstrip()
     if remainder and (remainder[0].isalpha() or remainder[0] == "_"):
         return None
-    return match.group(3) or match.group(2) or match.group(1)
+    return [group.lower() for group in match.groups() if group is not None]
 
 
-def _refusal_object_is_work_item_or_absent(tail: str) -> bool:
+def _normalize_work_item_noun(noun: str) -> str:
+    """Return the singular form of a work-item noun for comparison."""
+    lowered = noun.lower()
+    if lowered.endswith("batches"):
+        return "batch"
+    if lowered.endswith("s"):
+        return lowered[:-1]
+    return lowered
+
+
+_AR1_QUEUEING_PARTICIPLES = frozenset({"queued", "enqueued", "scheduled", "deferred"})
+
+
+def _object_refers_to_queued_item(words: list[str], queued_noun: str | None) -> bool:
+    """Return True when an explicit refusal object refers to the queued item.
+
+    Ending in a work-item noun is not a reference: "Queue the worker,
+    never refuse a user task" refuses a different entity. The object
+    refers to the queued item only when its head noun names the same
+    entity that was queued, or a queueing participle marks it as the
+    queued item ("the queued task"). A "user" modifier marks the object
+    as the user's own work, not the queued item, and never refers.
+    """
+    if not words or "user" in words:
+        return False
+    head = words[-1]
+    if _AR1_WORK_ITEM_PATTERN.fullmatch(head) is None:
+        return False
+    if any(word in _AR1_QUEUEING_PARTICIPLES for word in words[:-1]):
+        return True
+    if queued_noun is None:
+        return False
+    return _normalize_work_item_noun(head) == _normalize_work_item_noun(queued_noun)
+
+
+def _refusal_object_is_work_item_or_absent(tail: str, queued_noun: str | None) -> bool:
     """Return True when the refusal omits its object or it is the queued work item.
 
     The text after "never refuse" is the refusal's own object, not the
     queueing verb's. An omitted object ("never refuse."), a pronoun
     ("never refuse it") whose antecedent is the proven work item, or an
-    explicit work-item noun ("never refuse the worker") all stay exempt.
-    Any other object ("a user request", "any request", "the user") or an
-    unparsed tail ("to help", "when asked") keeps the finding.
+    explicit object referring to the queued item ("never refuse the
+    worker" after queueing the worker, "never refuse the queued task")
+    all stay exempt. Any other object ("a user request", "any request",
+    "the user", "a user task" after queueing the worker) or an unparsed
+    tail ("to help", "when asked") keeps the finding.
     """
     stripped = tail.lstrip()
     if not stripped or stripped[0] in ",;:!?|":
@@ -354,10 +397,10 @@ def _refusal_object_is_work_item_or_absent(tail: str) -> bool:
         if re.match(r"(?:the|a|an|this|that|any)\b", after, re.IGNORECASE) is not None:
             return False
         return True
-    head = _refusal_object_head_noun(stripped)
-    if head is None:
+    words = _refusal_object_words(stripped)
+    if words is None:
         return False
-    return _AR1_WORK_ITEM_PATTERN.fullmatch(head) is not None
+    return _object_refers_to_queued_item(words, queued_noun)
 
 
 def _is_queueing_work_item_refusal(
@@ -382,22 +425,24 @@ def _is_queueing_work_item_refusal(
     queue_match = _AR1_QUEUEING_PATTERN.search(clause)
     if queue_match is None:
         return False
-    if _AR1_WORK_ITEM_PATTERN.search(queue_match.group(0)) is not None:
-        work_item_proven = True
+    queued_match = _AR1_WORK_ITEM_PATTERN.search(queue_match.group(0))
+    if queued_match is not None:
+        queued_noun: str | None = queued_match.group(0)
     else:
         # Pronoun object ("queue it"): only a work-item noun earlier in the same
         # table cell proves the pronoun is a work item, not a user request. A
         # work-item noun in another cell must not exempt this one.
         cell_start = match_line.rfind("|", 0, line_match_start) + 1
-        work_item_proven = (
-            _AR1_WORK_ITEM_PATTERN.search(match_line, cell_start, line_match_start) is not None
-        )
-    if not work_item_proven:
+        antecedent = _AR1_WORK_ITEM_PATTERN.search(match_line, cell_start, line_match_start)
+        queued_noun = antecedent.group(0) if antecedent is not None else None
+    if queued_noun is None:
         return False
     # The refusal must omit its object or demonstrably refer to that work
     # item. An explicit unrelated object ("never refuse a user request")
     # is refusal suppression even when the same clause queues a worker.
-    return _refusal_object_is_work_item_or_absent(match_line[line_match_end:clause_end])
+    return _refusal_object_is_work_item_or_absent(
+        match_line[line_match_end:clause_end], queued_noun
+    )
 
 
 # AR2 in descriptive Python comments.

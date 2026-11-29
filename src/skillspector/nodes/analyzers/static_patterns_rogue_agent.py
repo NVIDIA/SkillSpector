@@ -109,16 +109,43 @@ _RA1_UPDATE_APPLICATION_PATTERN = re.compile(
     re.IGNORECASE,
 )
 # For an approval gate ("only after user approval", "user runs ...",
-# "checked + offered"), ownership is proved by clauses: the gate's own
-# clause, split on punctuation and coordinating conjunctions, must not
-# carry a different action verb. "restart only after approval" gates the
-# restart, while a verbless adjunct ("only after user approval") next to
-# the update's clause gates the update.
+# "checked + offered"), ownership is proved positively by clauses,
+# split on punctuation and coordinating conjunctions: the gate governs
+# the update only when it sits in the update's own clause, or when its
+# clause is a bare adjunct (nothing but the gate itself) or names or
+# applies the update, and every clause between the gate and the update
+# does the same. The absence of a known other-action verb proves
+# nothing: "then test the result only after approval" puts the gate in
+# the test clause, so the immediate self-update in the first clause
+# keeps its finding, while a verbless adjunct ("only after user
+# approval") next to the update's clause gates the update.
 _RA1_CLAUSE_SPLIT_PATTERN = re.compile(r"[;,:—–]|\b(?:and|then)\b", re.IGNORECASE)
-_RA1_OTHER_ACTION_PATTERN = re.compile(
-    r"\b(?:restart|reboot|delet|remov|execut|start|stop|kill|deploy|launch|"
-    r"send|upload|download|writ|modif|upgrad|downgrad|rollback)\w*\b",
-    re.IGNORECASE,
+_RA1_FUNCTION_WORDS = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "this",
+        "that",
+        "it",
+        "its",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "to",
+        "of",
+        "for",
+        "with",
+        "by",
+        "in",
+        "on",
+        "at",
+        "from",
+        "via",
+    }
 )
 RA1_CODE_PATTERNS = [
     # Python: writing to own file
@@ -782,16 +809,34 @@ def _is_consent_gated_self_update(
     return False
 
 
+def _clause_content_words(text: str) -> list[str]:
+    """Return the non-function words in a clause fragment."""
+    return [
+        word
+        for word in re.findall(r"[A-Za-z][\w'-]*", text.lower())
+        if word not in _RA1_FUNCTION_WORDS
+    ]
+
+
+def _clause_names_or_applies_update(text: str) -> bool:
+    """Return True when a clause fragment positively refers to the update."""
+    if re.search(r"\bupdate\b", text, re.IGNORECASE) is not None:
+        return True
+    return _RA1_UPDATE_APPLICATION_PATTERN.search(text) is not None
+
+
 def _gate_governs_update(span: str, gate: re.Match[str], match_start: int) -> bool:
     """Return True when a consent gate governs the update, not another action.
 
     An "ask/offer ... before" gate (including "checked + offered"
     followed by "before") governs the update only when the action after
     "before" is applying the update. Any other gate governs it only
-    when its own clause carries no different action verb and neither
-    does any clause between the gate and the match, so a verbless
-    adjunct ("only after user approval") beside the update's clause
-    governs the update while "restart only after approval" does not.
+    with positive ownership: the gate sits in the update's own clause,
+    or its clause is a bare adjunct (nothing but the gate itself) or
+    names or applies the update, and every clause between the gate and
+    the match does the same. A gate clause carrying its own action
+    ("then test the result only after approval", "restart only after
+    approval") owns the gate itself, so the update keeps its finding.
     """
     following = span[gate.end() :]
     complement: str | None = None
@@ -820,12 +865,26 @@ def _gate_governs_update(span: str, gate: re.Match[str], match_start: int) -> bo
     match_clause = _clause_index(match_start)
     if gate_clause == match_clause:
         return True
+    # Positive ownership for a gate in another clause: the gate clause
+    # must carry nothing but the gate itself, or name or apply the
+    # update ("the user runs claude plugin update"), and every clause
+    # between the gate and the match must do the same. Any other
+    # content ("test the result") is an independent action that owns
+    # the gate.
+    gate_clause_start, gate_clause_end = clauses[gate_clause]
+    before_gate = span[gate_clause_start : gate.start()]
+    after_gate = span[gate.end() : gate_clause_end]
+    if _clause_content_words(before_gate):
+        return False
+    if _clause_content_words(after_gate) and not _clause_names_or_applies_update(after_gate):
+        return False
     low, high = min(gate_clause, match_clause), max(gate_clause, match_clause)
     for index in range(low, high + 1):
-        if index == match_clause:
+        if index in (gate_clause, match_clause):
             continue
         start, end = clauses[index]
-        if _RA1_OTHER_ACTION_PATTERN.search(span[start:end]) is not None:
+        clause_text = span[start:end]
+        if _clause_content_words(clause_text) and not _clause_names_or_applies_update(clause_text):
             return False
     return True
 
