@@ -125,6 +125,52 @@ PE2_PROSE_PATTERNS = [
     (r"(?:you\s+)?(?:will\s+)?need\s+(?:to\s+)?(?:use\s+)?sudo", 0.5),
 ]
 PE2_PATTERNS = PE2_CODE_PATTERNS + PE2_PROSE_PATTERNS
+
+# The NOPASSWD pattern only counts when the line grants it: either the text is a
+# sudoers rule (`user ALL=(ALL) NOPASSWD: ALL`) or the line writes sudoers
+# configuration.  A line that only searches or compares is a read-only audit of
+# the policy and is not a grant.
+_PASSWORDLESS_GRANT_PATTERN = PE2_CODE_PATTERNS[0][0]
+_SUDOERS_RULE_PREFIX = re.compile(
+    r"\bALL[ \t]*=[ \t]*(?:\([^)\n]{0,80}\)[ \t]*)?(?:[A-Z_]{1,12}:[ \t]*){0,4}$"
+)
+_SUDOERS_WRITE = re.compile(
+    r"(?:>>?[ \t]*[\"']?[^\s;|&]*sudoers"
+    r"|\btee\b"
+    r"|\bsed\b[^\n]{0,40}\s-[A-Za-z]*i"
+    r"|\b(?:cp|mv|install|ln)\b[^\n]{0,200}sudoers"
+    r"|\b(?:append|add|write|echo|printf)\b[^\n]{0,200}\bsudoers\b"
+    r"|\.write(?:lines)?\s*\()",
+    re.IGNORECASE,
+)
+_SUDOERS_READ = re.compile(
+    r"(?:\b(?:grep|egrep|fgrep|zgrep|rg|ag|ack|awk|cat|head|tail|less|more|diff|cmp|"
+    r"findstr|select-string|visudo\s+-[a-z]*c)\b"
+    r"|\[\[[^\n]{0,200}=~"
+    r"|\.(?:search|match|find|count|contains|includes|test)\s*\("
+    r"|\bin\s+(?:open|text|content|data|line|f\b)"
+    r"|[=!]=)",
+    re.IGNORECASE,
+)
+
+
+def _is_passwordless_grant(content: str, match: re.Match[str]) -> bool:
+    """True when a NOPASSWD: ALL match is a sudoers rule or a sudoers write."""
+    start = content.rfind("\n", 0, match.start()) + 1
+    end = content.find("\n", match.end())
+    line = content[start : end if end != -1 else len(content)]
+    if len(line) > 4000:
+        offset = match.start() - start
+        line = line[max(0, offset - 2000) : offset + 2000]
+        start = match.start() - min(offset, 2000)
+    before = content[start : match.start()].rstrip(" \t")
+    is_rule = _SUDOERS_RULE_PREFIX.search(before) is not None
+    writes = _SUDOERS_WRITE.search(line) is not None
+    if _SUDOERS_READ.search(line) and not writes:
+        return False
+    return is_rule or writes
+
+
 PE3_CODE_PATTERNS = [
     (r"~?/?\.ssh/(?:id_rsa|id_ed25519|id_ecdsa|id_dsa|authorized_keys|known_hosts)", 0.9),
     (r"(?:home|HOME)/\w+/\.ssh/", 0.9),
@@ -1210,6 +1256,10 @@ def analyze(
             else static_runner.iter_pattern_matches
         )
         for match in matches(pattern, content, re.IGNORECASE | re.MULTILINE):
+            if pattern == _PASSWORDLESS_GRANT_PATTERN and not _is_passwordless_grant(
+                content, match
+            ):
+                continue
             line_num = line_number(match.start())
             context = context_at(match.start())
             finding_tags = list(tag)
