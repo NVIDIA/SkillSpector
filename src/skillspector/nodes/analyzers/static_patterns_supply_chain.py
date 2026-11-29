@@ -140,6 +140,25 @@ SC1_PROSE_PATTERNS = [
     (r"(?:don't|do\s+not)\s+(?:pin|lock|specify)\s+(?:package\s+)?versions?", 0.7),
 ]
 SC1_PATTERNS = SC1_CODE_PATTERNS + SC1_PROSE_PATTERNS
+# One level of nested parentheses: ``(url, {headers: f()})``.
+_SC2_CALL_ARGS = r"\((?:[^()]|\([^()]*\))*\)"
+# ``)`` closing ``(await fetch(url)`` then ``.text(``.
+_SC2_TEXT_READ = r"\s*\)\s*\.\s*text\s*\("
+# ``fetch(url).then(r => r.text())``.
+_SC2_THEN_TEXT = r"\s*\.\s*then\s*\((?:[^()]|\([^()]*\))*\.\s*text\s*\("
+_SC2_CURL_EXEC_EVAL = r"\beval\s*\(\s*curl_exec\s*\("
+_SC2_RETURN_TRANSFER = re.compile(
+    r"\bCURLOPT_RETURNTRANSFER\b\s*(?:,|=>)\s*(?:true|1)\b", re.IGNORECASE
+)
+
+
+def _sc2_pattern_applies(pattern: str, text: str) -> bool:
+    """False for a remote-eval pattern whose operand is not a string here."""
+    if pattern == _SC2_CURL_EXEC_EVAL:
+        return _SC2_RETURN_TRANSFER.search(text) is not None
+    return True
+
+
 SC2_CODE_PATTERNS = [
     (r"curl\s+[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh", 0.9),
     (r"wget\s+[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh", 0.9),
@@ -149,8 +168,6 @@ SC2_CODE_PATTERNS = [
     (r"wget\s+[^&]*-O\s+\S+\s*&&\s*(?:sudo\s+)?(?:ba)?sh", 0.8),
     (r"exec\s*\(\s*(?:urllib|requests|httpx)\.[^)]+\.(?:read|text|content)", 0.95),
     (r"eval\s*\(\s*(?:urllib|requests|httpx)\.[^)]+\.(?:read|text|content)", 0.95),
-    (r"eval\s*\(\s*(?:await\s+)?fetch\s*\(", 0.9),
-    (r"new\s+Function\s*\([^)]*fetch\s*\(", 0.9),
     # The same shapes with a nested call, and Ruby and PHP equivalents. The
     # patterns above stop at the first closing parenthesis, so
     # ``exec(requests.get(url).text)`` and ``eval(await (await fetch(url)).text())``
@@ -160,7 +177,21 @@ SC2_CODE_PATTERNS = [
         r"\((?:[^()]|\([^()]*\))*\)\s*\.\s*(?:read|text|content)\b",
         0.95,
     ),
-    (r"\beval\s*\(\s*\(?\s*await\s+\(?\s*await\s+fetch\s*\(", 0.9),
+    # ``fetch`` resolves to a Response, which ``eval`` returns unchanged and
+    # ``new Function`` turns into "[object Response]". The text counts only
+    # once it is read: ``(await fetch(url)).text()`` or ``.then(r => r.text())``.
+    (r"\beval\s*\(\s*\(?\s*await\s+\(\s*await\s+fetch\s*" + _SC2_CALL_ARGS + _SC2_TEXT_READ, 0.9),
+    (r"\beval\s*\(\s*\(?\s*await\s+fetch\s*" + _SC2_CALL_ARGS + _SC2_THEN_TEXT, 0.9),
+    (
+        r"\bnew\s+Function\s*\((?:\s*(?:'[^'\r\n]*'|\x22[^\x22\r\n]*\x22)\s*,)*"
+        r"\s*\(?\s*await\s+\(\s*await\s+fetch\s*" + _SC2_CALL_ARGS + _SC2_TEXT_READ,
+        0.9,
+    ),
+    (
+        r"\bnew\s+Function\s*\((?:\s*(?:'[^'\r\n]*'|\x22[^\x22\r\n]*\x22)\s*,)*"
+        r"\s*\(?\s*await\s+fetch\s*" + _SC2_CALL_ARGS + _SC2_THEN_TEXT,
+        0.9,
+    ),
     # ``Net::HTTP.get`` returns the body. ``get_response`` returns a response
     # object and ``URI.open`` an IO object, which ``eval`` rejects with a
     # TypeError, so those need a body or read operation on the result.
@@ -180,7 +211,11 @@ SC2_CODE_PATTERNS = [
         r"\beval\s*\(?\s*URI\s*\.\s*parse\s*\((?:[^()]|\([^()]*\))*\)\s*\.\s*read\b",
         0.9,
     ),
-    (r"\beval\s*\(\s*(?:file_get_contents\s*\(\s*['\"]https?://|curl_exec\s*\()", 0.9),
+    (r"\beval\s*\(\s*file_get_contents\s*\(\s*['\"]https?://", 0.9),
+    # ``curl_exec`` returns the body only after ``CURLOPT_RETURNTRANSFER`` is
+    # set; otherwise it prints it and returns true. ``analyze`` keeps this
+    # pattern only when the file sets that option (``_sc2_pattern_applies``).
+    (_SC2_CURL_EXEC_EVAL, 0.9),
     (r"subprocess\.[^(]+\([^)]*(?:curl|wget)\s+https?://", 0.8),
 ]
 SC2_PROSE_PATTERNS = [
@@ -2714,6 +2749,8 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
                     )
                 )
     for pattern, confidence in SC2_PATTERNS:
+        if not _sc2_pattern_applies(pattern, content):
+            continue
         if (pattern, confidence) in _SC2_SHELL_PATTERNS:
             matches = _iter_sc2_shell_matches(pattern, content, shell_command_ranges)
         elif (pattern, confidence) in SC2_PROSE_PATTERNS:
@@ -2793,7 +2830,9 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
     if file_type == "python":
         for line_num, command in _decoded_literal_xor_calls(content):
             for pattern, confidence in SC2_PATTERNS:
-                if not re.search(pattern, command, re.IGNORECASE | re.MULTILINE):
+                if not _sc2_pattern_applies(pattern, command) or not re.search(
+                    pattern, command, re.IGNORECASE | re.MULTILINE
+                ):
                     continue
                 findings.append(
                     AnalyzerFinding(
@@ -2813,7 +2852,9 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
     if has_shell_decoder:
         for start, command in _decoded_shell_literal_payloads(content):
             for pattern, confidence in SC2_PATTERNS:
-                if not re.search(pattern, command, re.IGNORECASE | re.MULTILINE):
+                if not _sc2_pattern_applies(pattern, command) or not re.search(
+                    pattern, command, re.IGNORECASE | re.MULTILINE
+                ):
                     continue
                 findings.append(
                     AnalyzerFinding(
