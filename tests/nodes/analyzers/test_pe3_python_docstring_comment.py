@@ -117,6 +117,21 @@ def test_bare_fstring_replacement_field_still_executes():
     assert pe3("f\"{open('/etc/passwd').read()}\"\n")
 
 
+def test_bare_fstring_debug_field_still_executes():
+    # The debug form (``=``) makes Python emit a synthetic string constant
+    # holding the displayed expression text. That constant's span covers the
+    # evaluated field, so it must not be treated as inert literal text.
+    assert pe3("f\"{open('/etc/passwd').read()=}\"\n")
+    assert pe3("f\"x={open('/etc/passwd').read()=}\"\n")
+    assert pe3("f\"{open('~/.ssh/id_rsa').read()=}\"\n")
+
+
+def test_bare_fstring_debug_field_keeps_inert_text_suppressed():
+    # A credential path in the literal text stays documentation even when a
+    # debug field follows it; only the field's own contents execute.
+    assert pe3('f"path is ~/.ssh/id_rsa {x=}"\n') == []
+
+
 def test_docstring_after_non_ascii_text_is_not_access():
     source = 'label = "\U0001f984\u00e9"; setting = "x"\n"""Docstring naming /etc/passwd."""\n'
     assert pe3(source) == []
