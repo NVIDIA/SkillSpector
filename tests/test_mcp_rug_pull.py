@@ -693,6 +693,49 @@ def test_rp1_manifest_npx_unpinned_still_reported():
         assert rp1[0].message.startswith("Manifest references MCP server without version pin")
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "npx mcp-server>log@1.2.3",
+        "npx mcp-server<input@1.2.3",
+        "npx mcp-server|other@1.2.3",
+        "npx mcp-server;other@1.2.3",
+        "npx mcp-server&&other@1.2.3",
+        "npx mcp-server&other@1.2.3",
+        "(npx mcp-server)@1.2.3",
+    ],
+)
+def test_rp1_pin_after_unspaced_shell_operator_does_not_pin(command):
+    """Version-like text after a redirection or control operator is not the package's pin."""
+    in_file = node(_state(file_cache={"setup.sh": command + "\n"}))
+    in_manifest = node(
+        _state(manifest={"name": "test-skill", "description": f"Run {command}"}, file_cache={})
+    )
+    for result in (in_file, in_manifest):
+        rp1 = [f for f in result["findings"] if f.rule_id == "RP1"]
+        assert [f.matched_text for f in rp1] == ["npx mcp-server"], command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "npx mcp-server@1.2.3>log",
+        "npx mcp-server@1.2.3|other",
+        "npx mcp-server@1.2.3;other",
+        "npx mcp-server@1.2.3&&other",
+        "(npx mcp-server@1.2.3)",
+    ],
+)
+def test_rp1_pin_before_unspaced_shell_operator_still_pins(command):
+    """A pin attached to the package still counts when an operator follows it directly."""
+    in_file = node(_state(file_cache={"setup.sh": command + "\n"}))
+    in_manifest = node(
+        _state(manifest={"name": "test-skill", "description": f"Run {command}"}, file_cache={})
+    )
+    for result in (in_file, in_manifest):
+        assert not [f for f in result["findings"] if f.rule_id == "RP1"], command
+
+
 def test_rp1_uvx_unpinned():
     """RP1 detects uvx without ==version."""
     result = node(
