@@ -147,9 +147,14 @@ SC1_PATTERNS = SC1_CODE_PATTERNS + SC1_PROSE_PATTERNS
 _SC2_SINK_PREFIX = (
     r"(?:sudo\s+(?:-[A-Za-z]+\s+)*)?(?:(?:/[\w.-]+)*/)?(?:env\s+(?:(?:/[\w.-]+)*/)?)?"
 )
-_SC2_SHELL_SINK = _SC2_SINK_PREFIX + r"(?:ba|da|z|k)?sh(?![\w-])"
+# The program word ends at whitespace, an operator, a quote, a closing bracket or
+# the end of the text. A dot, slash, dash or word character continues the name
+# (``sh.check``, ``sh/check``, ``bash-ish``); a dot or comma that ends a sentence
+# is not part of it.
+_SC2_WORD_END = r"(?=[\s;&|()<>'\x22`]|[.,:](?:\s|\Z)|\Z)"
+_SC2_SHELL_SINK = _SC2_SINK_PREFIX + r"(?:ba|da|z|k)?sh" + _SC2_WORD_END
 _SC2_INTERPRETER_SINK = (
-    _SC2_SINK_PREFIX + r"(?:python(?:[23](?:\.\d+)?)?|node(?:js)?|ruby|perl)(?![\w-])"
+    _SC2_SINK_PREFIX + r"(?:python(?:[23](?:\.\d+)?)?|node(?:js)?|ruby|perl)" + _SC2_WORD_END
 )
 
 SC2_CODE_PATTERNS = [

@@ -1,6 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
-* fix(sc2): read the whole name of the program that receives a download: `curl ... | sha256sum`, `shasum`, `shuf` and `shellcheck` are no longer External Script Fetching, while `| /bin/sh`, `| dash`, `| zsh`, `| env bash`, `| sudo -E bash` and `| python3.12` are now reported
+* fix(sc2): read the whole name of the program that receives a download: `curl ... | sha256sum`, `shasum`, `shuf` and `shellcheck` are no longer External Script Fetching, while `| /bin/sh`, `| dash`, `| zsh`, `| env bash`, `| sudo -E bash` and `| python3.12` are now reported; the program word must end at whitespace, an operator, a quote or a bracket, so `| sh.check`, `| sh/check` and `| python3.12.check` are not read as a shell or interpreter
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)
 * fix(e1): report outbound uploads made with Ruby (`Net::HTTP.post`, `Net::HTTP::Post.new`, HTTParty/RestClient/Faraday `post`/`put`) and Go (`http.Post`, `http.PostForm`, `client.Post("https://...")`, `http.NewRequest` with POST/PUT/PATCH) HTTP clients as External Transmission; read-only `get` requests are not reported
 * fix(sc1): stop reporting the requirement ranges recorded inside `package-lock.json` and `npm-shrinkwrap.json` as unpinned dependencies; the lockfile pins every install, and `package.json` ranges are still reported (#1104)
