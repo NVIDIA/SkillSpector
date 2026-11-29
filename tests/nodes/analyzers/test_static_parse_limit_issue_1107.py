@@ -196,6 +196,59 @@ def test_assignment_prefix_before_printf_still_completes() -> None:
     assert tm.has_bounded_parse_exhaustion(source, lambda: None, file_type="shell") is False
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        pytest.param(
+            """env PATH=./tools printf '%s' "$(printf '%s' "$value" | sed 's/x/y/g')" """,
+            id="env-path-assignment",
+        ),
+        pytest.param(
+            """env PATH+=./tools printf '%s' "$(printf '%s' "$value" | sed 's/x/y/g')" """,
+            id="env-path-append",
+        ),
+        pytest.param(
+            """FOO=bar PATH=./tools printf '%s' "$(printf '%s' "$value" | sed 's/x/y/g')" """,
+            id="path-after-benign-prefix",
+        ),
+    ],
+)
+def test_lookup_override_before_printf_keeps_coverage_warning(line: str) -> None:
+    """Review #1109: a PATH assignment before printf changes command lookup.
+
+    ``env`` applies its assignments before resolving the command, and a
+    prefix assignment runs in the command environment, so either form
+    can substitute a different program for ``printf``. The consumer
+    proof must reject lookup-affecting assignments instead of skipping
+    every assignment word.
+    """
+    source = "#!/bin/sh\n" + line.strip() + "\n"
+    assert tm.has_bounded_parse_exhaustion(source, lambda: None, file_type="shell") is True
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        pytest.param(
+            """env printf '%s' "$(printf '%s' "$value" | sed 's/x/y/g')" """,
+            id="env-plain",
+        ),
+        pytest.param(
+            """env FOO=bar printf '%s' "$(printf '%s' "$value" | sed 's/x/y/g')" """,
+            id="env-benign-assignment",
+        ),
+        pytest.param(
+            """env -i printf '%s' "$(printf '%s' "$value" | sed 's/x/y/g')" """,
+            id="env-clear-environment",
+        ),
+    ],
+)
+def test_env_wrapper_printf_still_completes(line: str) -> None:
+    """Review #1109: a normal env wrapper keeps the #1107 exemption."""
+    source = "#!/bin/sh\n" + line.strip() + "\n"
+    assert tm.has_bounded_parse_exhaustion(source, lambda: None, file_type="shell") is False
+
+
 def test_printf_clause_beyond_lookback_keeps_coverage_warning() -> None:
     """The data-consumer proof looks back a bounded window for the clause.
 
@@ -213,6 +266,35 @@ def test_printf_clause_beyond_lookback_keeps_coverage_warning() -> None:
     separated = "echo '" + "a" * 9000 + "'; printf '%s' " + substitution
     source = "#!/bin/sh\n" + separated + "\n"
     assert tm.has_bounded_parse_exhaustion(source, lambda: None, file_type="shell") is False
+
+
+def test_repeated_printf_candidates_reuse_source_facts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review #1109: redefinition facts are computed once per source.
+
+    A file with many copies of the supported cron argument must not
+    rescan the whole source for every candidate that reaches the role
+    proof. Behavior is unchanged (every copy completes) while the
+    fact computation count stays flat as copies are added.
+    """
+    line = """printf '%s' "$(printf '%s' "$1" | sed 's/a/b/')" """
+    counts: list[int] = []
+    original = tm._printf_redefinition_facts
+
+    def counted(content: str) -> tm._PrintfRedefinitionFacts:
+        counts.append(len(content))
+        return original(content)
+
+    monkeypatch.setattr(tm, "_printf_redefinition_facts", counted)
+    for copies in (1, 20):
+        counts.clear()
+        source = "#!/bin/sh\n" + "\n".join([line.strip()] * copies) + "\n"
+        assert tm.has_bounded_parse_exhaustion(source, lambda: None, file_type="shell") is False
+        if copies == 1:
+            single = len(counts)
+        else:
+            assert len(counts) == single
 
 
 def test_operator_scan_honors_runtime_check() -> None:

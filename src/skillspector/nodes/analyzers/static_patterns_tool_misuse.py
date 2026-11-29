@@ -189,6 +189,11 @@ _VALUE_PARAMETER_EXPANSION_HEAD_RE = re.compile(
 _VALUE_PARAMETER_EXPANSION_START_RE = re.compile(r"\$\{")
 _EXECUTABLE_EXPANSION_MARKERS = ("`", "$(", "$[", "<(", ">(")
 _SHELL_ASSIGNMENT_PREFIX_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
+# Variables whose assignment changes how the shell resolves a command
+# name. A wrapper or prefix that sets one can substitute a different
+# program for the proven command, so proofs that rely on the resolved
+# program must reject it.
+_SHELL_COMMAND_LOOKUP_NAMES = frozenset({"PATH"})
 _SHELL_ASSIGNMENT_NAME_CHARACTERS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
 )
@@ -2450,8 +2455,65 @@ def _is_bounded_printf_pipeline(
     return True
 
 
+def _assignment_sets_command_lookup(match: re.Match[str] | None) -> bool:
+    """Return whether an assignment prefix sets a command-lookup variable."""
+    if match is None:
+        return False
+    return match.group(0).split("=", 1)[0].rstrip("+") in _SHELL_COMMAND_LOOKUP_NAMES
+
+
+def _is_benign_assignment_word(word: str) -> bool:
+    """Return whether a word is an assignment that keeps command lookup."""
+    match = _SHELL_ASSIGNMENT_PREFIX_RE.match(word)
+    return match is not None and not _assignment_sets_command_lookup(match)
+
+
+@dataclass(frozen=True)
+class _PrintfRedefinitionFacts:
+    """Source-level facts that disqualify the printf data-consumer proof.
+
+    Computed once per scanned source and carried into each candidate
+    proof, so a file with many qualifying words does not rescan the
+    whole source for every candidate.
+    """
+
+    path_assignment: bool
+    function_definition: bool
+    alias_definition: bool
+
+    @property
+    def redefined(self) -> bool:
+        return self.path_assignment or self.function_definition or self.alias_definition
+
+
+def _printf_redefinition_facts(content: str) -> _PrintfRedefinitionFacts:
+    """Scan one source once for printf-primitive redefinitions."""
+    return _PrintfRedefinitionFacts(
+        path_assignment=(
+            re.search(
+                r"(?:^|[;\n|&({])\s*(?:export\s+|local\s+|declare\s+|readonly\s+|typeset\s+)?PATH\+?=",
+                content,
+            )
+            is not None
+        ),
+        function_definition=(
+            re.search(
+                r"(?:^|[;\n])\s*(?:function\s+)?(?:printf|sed|tr|head|grep)\s*\(\s*\)", content
+            )
+            is not None
+        ),
+        alias_definition=(
+            re.search(r"\balias\s+(?:printf|sed|tr|head|grep)=", content) is not None
+        ),
+    )
+
+
 def _is_printf_data_consumer_position(
-    content: str, start: int, check_runtime: Callable[[], None] | None = None
+    content: str,
+    start: int,
+    check_runtime: Callable[[], None] | None = None,
+    *,
+    redefinition_facts: _PrintfRedefinitionFacts | None = None,
 ) -> bool:
     """Return whether the word at ``start`` is a proven printf data argument.
 
@@ -2461,7 +2523,11 @@ def _is_printf_data_consumer_position(
     a static format, and the clause must carry no pipeline, list, or
     redirection past the printf words. Command names, redirection
     targets, test operands, unknown commands, and redefined filters
-    keep the existing coverage diagnostic.
+    keep the existing coverage diagnostic. A lookup-affecting
+    assignment (PATH) in a prefix or wrapper also disqualifies the
+    proof, since it can substitute a different program for printf.
+    ``redefinition_facts`` carries the source-level redefinition scan
+    computed once per scanned source; when omitted it is computed here.
     """
     runtime_check = check_runtime or (lambda: None)
     if start < 0 or start >= len(content):
@@ -2534,9 +2600,15 @@ def _is_printf_data_consumer_position(
             break
         if command is None:
             if wrapper == "env":
-                if word in {"-i", "--"} or (
-                    _SHELL_ASSIGNMENT_PREFIX_RE.match(content, word_start) is not None
-                ):
+                if word in {"-i", "--"}:
+                    continue
+                assignment = _SHELL_ASSIGNMENT_PREFIX_RE.match(content, word_start)
+                if assignment is not None:
+                    # env applies the assignment before resolving the
+                    # command, so a lookup override (PATH) can substitute
+                    # a different program for printf.
+                    if _assignment_sets_command_lookup(assignment):
+                        return False
                     continue
                 if word != "printf":
                     return False
@@ -2551,7 +2623,13 @@ def _is_printf_data_consumer_position(
                 continue
             if word in _SHELL_CLAUSE_PREFIX_WORDS or word in {"if", "while", "until"}:
                 continue
-            if _SHELL_ASSIGNMENT_PREFIX_RE.match(content, word_start) is not None:
+            assignment = _SHELL_ASSIGNMENT_PREFIX_RE.match(content, word_start)
+            if assignment is not None:
+                # A prefix assignment runs in the command environment, so
+                # a lookup override (PATH) can substitute a different
+                # program for printf even behind a benign prefix.
+                if _assignment_sets_command_lookup(assignment):
+                    return False
                 continue
             if word.isdigit():
                 peek = cursor
@@ -2588,20 +2666,12 @@ def _is_printf_data_consumer_position(
         or saw_redirection
     ):
         return False
-    if (
-        re.search(
-            r"(?:^|[;\n|&({])\s*(?:export\s+|local\s+|declare\s+|readonly\s+|typeset\s+)?PATH\+?=",
-            content,
-        )
-        is not None
-    ):
-        return False
-    if (
-        re.search(r"(?:^|[;\n])\s*(?:function\s+)?(?:printf|sed|tr|head|grep)\s*\(\s*\)", content)
-        is not None
-    ):
-        return False
-    if re.search(r"\balias\s+(?:printf|sed|tr|head|grep)=", content) is not None:
+    facts = (
+        redefinition_facts
+        if redefinition_facts is not None
+        else _printf_redefinition_facts(content)
+    )
+    if facts.redefined:
         return False
     while True:
         gap_start = cursor
@@ -3239,6 +3309,7 @@ def _parse_shell_command_word(
     source_end: int | None = None,
     quoted_substitution_starts: Container[int] | None = None,
     quoted_data_position: bool | None = None,
+    printf_redefinition_facts: _PrintfRedefinitionFacts | None = None,
 ) -> _ShellCommandWord | None:
     runtime_check = check_runtime or (lambda: None)
     # The shell recognizes ``NAME=value`` before expansion and never runs the
@@ -3254,7 +3325,7 @@ def _parse_shell_command_word(
         # roles proving a bounded printf consumer. A fragment parsed on
         # its own (start 0) proves nothing, so it stays fail-closed.
         quoted_data_position = native_argument or _is_printf_data_consumer_position(
-            content, start, runtime_check
+            content, start, runtime_check, redefinition_facts=printf_redefinition_facts
         )
 
     output: list[str] = []
@@ -3607,6 +3678,9 @@ def _destructive_command_words(
     if check_runtime is not None:
         check_runtime()
     runtime_kwargs = {"check_runtime": check_runtime} if check_runtime is not None else {}
+    # Carry the source-level printf redefinition facts into each word
+    # parse instead of rescanning the source per candidate.
+    printf_facts = _printf_redefinition_facts(content)
     parsed_through = 0
     parameter_end_cache: dict[int, _ParameterExpansionEnd] = {}
     substitution_end_cache: dict[int, int | None] = {}
@@ -3630,6 +3704,7 @@ def _destructive_command_words(
                 parameter_end_cache,
                 substitution_end_cache,
                 backtick_end_cache,
+                printf_redefinition_facts=printf_facts,
                 **runtime_kwargs,
             )
             if parsed is not None and _plain_quoted_assignment_word(parsed):
@@ -3658,6 +3733,7 @@ def _destructive_command_words(
             parameter_end_cache,
             substitution_end_cache,
             backtick_end_cache,
+            printf_redefinition_facts=printf_facts,
             **runtime_kwargs,
         )
         if parsed is None:
@@ -4716,6 +4792,8 @@ def _quoted_candidate_is_complete(
     quote_limits: dict[int, int] | None,
     check_runtime: Callable[[], None],
     quoted_printf_allowed: bool = True,
+    *,
+    printf_redefinition_facts: _PrintfRedefinitionFacts | None = None,
 ) -> bool:
     """Refine a failure only inside a lexically proven shell quote.
 
@@ -4752,7 +4830,9 @@ def _quoted_candidate_is_complete(
         quoted_substitution_starts={0}
         if quote_limits is not None and start in quote_limits and content.startswith("$(", start)
         else None,
-        quoted_data_position=_is_printf_data_consumer_position(content, start, check_runtime),
+        quoted_data_position=_is_printf_data_consumer_position(
+            content, start, check_runtime, redefinition_facts=printf_redefinition_facts
+        ),
     )
     if parsed is None or parsed.limited:
         return False
@@ -4979,6 +5059,9 @@ def _has_shell_command_word_exhaustion(
     quoted_printf_allowed = _quoted_printf_allowed and not _shell_redefines_command(
         content, check_runtime
     )
+    # The printf data-consumer proof consults source-level redefinition
+    # facts for every candidate; compute them once for this source.
+    printf_facts = _printf_redefinition_facts(content)
 
     # A Perl comment before the first statement owns only its physical line.
     # Later # characters may belong to heredocs, regexes or quote operators.
@@ -5222,6 +5305,7 @@ def _has_shell_command_word_exhaustion(
                 check_runtime=check_runtime,
                 owned_word_positions=assignment_positions,
                 quoted_substitution_starts=quoted_substitution_starts,
+                printf_redefinition_facts=printf_facts,
                 **reader_options,
             )
             retain_operand_bounds(value_span, start, parsed, native_backticks)
@@ -5264,6 +5348,7 @@ def _has_shell_command_word_exhaustion(
             quoted_printf_allowed=quoted_printf_allowed,
             diagnostics=word_diagnostics,
             quoted_substitution_starts=quoted_substitution_starts,
+            printf_redefinition_facts=printf_facts,
             **reader_options,
         )
         retain_operand_bounds(value_span, start, parsed, native_backticks)
@@ -5306,12 +5391,17 @@ def _has_shell_command_word_exhaustion(
                     # reconstruction diagnostic.
                     quoted_result=substitution_start == start + 1 and content[start] == '"',
                     quoted_data_position=_is_printf_data_consumer_position(
-                        content, start, check_runtime
+                        content, start, check_runtime, redefinition_facts=printf_facts
                     ),
                     check_runtime=check_runtime,
                 ):
                     if not _quoted_candidate_is_complete(
-                        content, start, quote_limits, check_runtime, quoted_printf_allowed
+                        content,
+                        start,
+                        quote_limits,
+                        check_runtime,
+                        quoted_printf_allowed,
+                        printf_redefinition_facts=printf_facts,
                     ):
                         return (
                             word_diagnostics[0]
@@ -5385,7 +5475,12 @@ def _has_shell_command_word_exhaustion(
                 unresolved_end = min(unresolved_end, javascript_source.word_end(start))
             if unresolved_end - start > _SHELL_COMMAND_WORD_CHARS:
                 if not _quoted_candidate_is_complete(
-                    content, start, quote_limits, check_runtime, quoted_printf_allowed
+                    content,
+                    start,
+                    quote_limits,
+                    check_runtime,
+                    quoted_printf_allowed,
+                    printf_redefinition_facts=printf_facts,
                 ):
                     return (
                         word_diagnostics[0]
@@ -5490,7 +5585,12 @@ def _has_shell_command_word_exhaustion(
                         return value_diagnostic.enclosed(*value_source_range)
                     continue
             if not _quoted_candidate_is_complete(
-                content, start, quote_limits, check_runtime, quoted_printf_allowed
+                content,
+                start,
+                quote_limits,
+                check_runtime,
+                quoted_printf_allowed,
+                printf_redefinition_facts=printf_facts,
             ):
                 assert parsed.diagnostic is not None
                 return parsed.diagnostic
@@ -5528,7 +5628,12 @@ def _has_shell_command_word_exhaustion(
                 comment = perl_header.span()
             if comment is None:
                 if _quoted_candidate_is_complete(
-                    content, start, quote_limits, check_runtime, quoted_printf_allowed
+                    content,
+                    start,
+                    quote_limits,
+                    check_runtime,
+                    quoted_printf_allowed,
+                    printf_redefinition_facts=printf_facts,
                 ):
                     continue
                 # Host code after a Python string's closing quote is not shell
@@ -8877,14 +8982,17 @@ def _bounded_shell_tokens(
             break
         _outer_words.append(_outer_word)
         if _outer_word == "printf":
+            # A lookup-affecting assignment (PATH) before printf can
+            # substitute a different program, so it disqualifies the
+            # outer-printf proof even behind an allowlisted wrapper.
             outer_printf = all(
                 word in {"command", "builtin", "env", "-p", "-i", "--"}
-                or _SHELL_ASSIGNMENT_PREFIX_RE.match(word) is not None
+                or _is_benign_assignment_word(word)
                 for word in _outer_words[:-1]
             )
             break
         if _outer_word not in {"command", "builtin", "env", "-p", "-i", "--"} and (
-            _SHELL_ASSIGNMENT_PREFIX_RE.match(_outer_word) is None
+            not _is_benign_assignment_word(_outer_word)
         ):
             break
 
