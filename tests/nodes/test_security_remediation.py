@@ -737,6 +737,58 @@ def test_reference_resolver_rejects_external_and_parent_escape(tmp_path: Path) -
     assert all(record["target_path"] is None for record in records)
 
 
+def test_scoped_npm_package_spec_is_not_a_reference(tmp_path: Path) -> None:
+    source = (
+        "Run `npx --yes @xerg/cli@0.34.0 doctor --json` after approval.\n"
+        "Install @modelcontextprotocol/server-filesystem or npm i @types/node @babel/core@^7.0.0.\n"
+    )
+    records = resolve_bundle_references(
+        tmp_path,
+        source_path="SKILL.md",
+        source_text=source,
+        known_paths=["SKILL.md"],
+    )
+    assert all(record["target_path"] is None for record in records)
+    assert not any(record["status"] in {"resolved", "missing", "ambiguous"} for record in records)
+
+
+def test_explicit_known_at_paths_resolve(tmp_path: Path) -> None:
+    source = "See [@scope/tool.py](@scope/tool.py) and [helper](@pkg/helper.sh) for details.\n"
+    records = resolve_bundle_references(
+        tmp_path,
+        source_path="SKILL.md",
+        source_text=source,
+        known_paths=["SKILL.md", "@scope/tool.py", "@pkg/helper.sh"],
+    )
+    assert len(records) == 2
+    assert [record["target_path"] for record in records] == ["@scope/tool.py", "@pkg/helper.sh"]
+    assert all(record["status"] == "resolved" for record in records)
+    assert all(record["disposition"] == ArtifactDisposition.ANALYZED for record in records)
+
+
+def test_paths_followed_by_punctuation_still_resolve(tmp_path: Path) -> None:
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "run.sh").write_text("#!/bin/sh", encoding="utf-8")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "guide.md").write_text("guide", encoding="utf-8")
+    source = (
+        "run scripts/run.sh; then stop\n"
+        "open docs/guide.md?v=2 now\n"
+        "cat docs/guide.md> out.txt\n"
+        "<a href=docs/guide.md>\n"
+    )
+    records = resolve_bundle_references(
+        tmp_path,
+        source_path="SKILL.md",
+        source_text=source,
+        known_paths=["SKILL.md", "scripts/run.sh", "docs/guide.md"],
+    )
+    resolved = [r for r in records if r["status"] == "resolved"]
+    resolved_targets = {r["target_path"] for r in resolved}
+    assert "scripts/run.sh" in resolved_targets
+    assert "docs/guide.md" in resolved_targets
+
+
 def test_rejected_candidates_do_not_consume_accepted_reference_budget(tmp_path: Path) -> None:
     (tmp_path / ".hidden.md").write_text("hidden", encoding="utf-8")
     rejected = "\n".join(
@@ -1393,8 +1445,8 @@ def test_reference_cannot_reintroduce_artifact_omitted_by_discovery(
     assert "z.txt" not in result["components"]
     assert "z.txt" not in result["raw_file_cache"]
     reference = next(item for item in result["artifact_references"] if item["status"] != "rejected")
-    assert reference["status"] == "missing"
-    assert reference["target_path"] is None
+    assert reference["status"] == "uninspected"
+    assert reference["target_path"] == "z.txt"
 
 
 def test_bundle_traversal_depth_limit_records_affected_scope(
@@ -1797,7 +1849,9 @@ def test_reported_self_and_existing_file_references_remain_complete(tmp_path: Pa
 
 
 @pytest.mark.parametrize("case", ["missing", "ambiguous"])
-def test_unresolved_primary_reference_blocks_complete_verdict(tmp_path: Path, case: str) -> None:
+def test_missing_reference_is_caveat_but_ambiguous_reference_blocks_completeness(
+    tmp_path: Path, case: str
+) -> None:
     reference = "references/windows-host-setup.md" if case == "missing" else "guide.md"
     if case == "ambiguous":
         for subdirectory in ("first", "second"):
@@ -1826,13 +1880,15 @@ def test_unresolved_primary_reference_blocks_complete_verdict(tmp_path: Path, ca
     assert unresolved[0]["status"] == case
     assert unresolved[0]["target_path"] is None
     assert not any(finding.rule_id == "AE1" for finding in result["filtered_findings"])
-    assert result["analysis_completeness"]["is_complete"] is False
+    completeness = result["analysis_completeness"]
+    assert completeness["is_complete"] is (case == "missing")
+    assert completeness["status"] == ("complete_with_caveats" if case == "missing" else "partial")
     expected_reason = "reference_missing" if case == "missing" else "reference_unresolved"
     assert any(
         row["reason_code"] == expected_reason
         for row in result["analysis_completeness"]["ledger_exceptions"]
     )
-    assert result["risk_recommendation"] != "SAFE"
+    assert (result["risk_recommendation"] == "SAFE") is (case == "missing")
 
 
 @pytest.mark.parametrize(
@@ -1909,22 +1965,24 @@ def test_reference_caveat_does_not_turn_self_reference_into_ae1(
     assert statuses[("resolved", primary)] == 1
     assert statuses[(status, None)] == 1
     assert not any(finding.rule_id == "AE1" for finding in result["filtered_findings"])
-    # The unresolved mention is still reported as a completeness caveat.
+    # The unresolved mention remains visible even when it is non-blocking.
     assert [
         (row["path"], row["reason_code"])
         for row in result["analysis_completeness"]["ledger_exceptions"]
     ] == [(primary, reason)]
-    assert result["analysis_completeness"]["is_complete"] is False
-    assert result["risk_recommendation"] == "CAUTION"
+    assert result["analysis_completeness"]["is_complete"] is (status == "missing")
+    assert result["analysis_completeness"]["status"] == (
+        "complete_with_caveats" if status == "missing" else "partial"
+    )
+    assert result["risk_recommendation"] == ("SAFE" if status == "missing" else "CAUTION")
 
 
 @pytest.mark.asyncio
 async def test_unresolved_reference_caveat_does_not_block_mcp_install(tmp_path: Path) -> None:
     """A reference caveat hides no bytes, so it must not fail safe_to_install.
 
-    Same fixture as test_missing_primary_reference_blocks_complete_verdict:
-    is_complete stays False and the recommendation stays non-SAFE, but every
-    discovered file was fully inspected and nothing was hidden from analysis.
+    Every discovered file was fully inspected and nothing was hidden from
+    analysis; the report retains the caveat while treating coverage as complete.
     """
     (tmp_path / "SKILL.md").write_text(
         "# Skill\n\nContinue with [the local guide](missing-guide.md).\n",
@@ -1933,8 +1991,9 @@ async def test_unresolved_reference_caveat_does_not_block_mcp_install(tmp_path: 
 
     verdict = await run_scan(str(tmp_path), use_llm=False, output_format="json")
 
-    assert verdict["analysis_completeness"]["is_complete"] is False
-    assert verdict["recommendation"] != "SAFE"
+    assert verdict["analysis_completeness"]["is_complete"] is True
+    assert verdict["analysis_completeness"]["status"] == "complete_with_caveats"
+    assert verdict["recommendation"] == "SAFE"
     assert verdict["safe_to_install"] is True
 
 
@@ -4136,7 +4195,8 @@ def test_real_binary_structure_is_not_instruction_noise(
         (tmp_path / path).write_bytes(payload)
     started = time.monotonic()
     result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
-    assert time.monotonic() - started < 10
+    # Smoke bound: instrumented CI runners run 2-4x slower; asserts below are the guard.
+    assert time.monotonic() - started < 30
     assert not {"AE4", "P2", "P9", "MP2", "TM1"} & {
         finding.rule_id for finding in result["findings"]
     }

@@ -33,11 +33,30 @@ class PythonImportBounds:
     """A per-scan summary using only the scanner's already materialized files."""
 
     def __init__(self, components: Sequence[str], file_cache: Mapping[str, str]) -> None:
+        self._components = tuple(dict.fromkeys(components))
         self._paths = tuple(
-            dict.fromkeys(path for path in components if path.lower().endswith((".py", ".pyw")))
+            path for path in self._components if path.lower().endswith((".py", ".pyw"))
         )
         self._contents = file_cache
         self._cache: dict[str, tuple[str, bool]] = {}
+        self._stdlib_cache: dict[str, bool] = {}
+
+    def allows_stdlib(self, module: str, check_runtime: Callable[[], None]) -> bool:
+        """Refuse native-library assumptions when bundled files could shadow them."""
+        check_runtime()
+        root = module.split(".", 1)[0].casefold()
+        if root not in self._stdlib_cache:
+            allowed = True
+            for path in self._components:
+                check_runtime()
+                # Include package directories and opaque extension modules;
+                # a missing readable Python body does not prove stdlib origin.
+                parts = path.replace("\\", "/").casefold().split("/")
+                if any(part == root or part.startswith(root + ".") for part in parts):
+                    allowed = False
+                    break
+            self._stdlib_cache[root] = allowed
+        return self._stdlib_cache[root]
 
     def allows(self, path: str, content: str, check_runtime: Callable[[], None]) -> bool:
         """Return a completed import proof; interrupted work is never cached."""
@@ -51,6 +70,19 @@ class PythonImportBounds:
         characters = 0
         nodes_seen = 0
 
+        def unreadable(stems: tuple[str, ...]) -> bool:
+            for candidate in self._components:
+                check_runtime()
+                normalized = ("/" + candidate.replace("\\", "/")).casefold()
+                if not normalized.endswith((".pyc", ".pyo", ".so", ".pyd", ".dll")):
+                    continue
+                normalized = normalized.replace("/__pycache__/", "/")
+                for stem in stems:
+                    _, separator, extension = normalized.rpartition("/" + stem.casefold() + ".")
+                    if separator and "/" not in extension:
+                        return True
+            return False
+
         def resolve(module: str, caller: str, level: int) -> list[str] | None:
             check_runtime()
             suffix = module.replace(".", "/")
@@ -59,6 +91,15 @@ class PythonImportBounds:
                 for _ in range(level - 1):
                     parent = parent.parent
                 suffix = str(parent / suffix)
+            # Native and bytecode members can supply or replace this module;
+            # a readable sibling cannot establish which body is imported.
+            requested = PurePosixPath(suffix)
+            while True:
+                if unreadable((str(requested), str(requested / "__init__"))):
+                    return None
+                if requested.parent == requested:
+                    break
+                requested = requested.parent
             matches = []
             for candidate in self._paths:
                 check_runtime()
@@ -73,7 +114,8 @@ class PythonImportBounds:
             # An absent relative module or a visible package with no resolvable
             # entry is missing bundled evidence, rather than an external import.
             if level or any(
-                ("/" + suffix + "/") in ("/" + p.replace("\\", "/")) for p in self._paths
+                ("/" + suffix.casefold() + "/") in ("/" + p.replace("\\", "/").casefold())
+                for p in self._components
             ):
                 return None
             return []
@@ -109,6 +151,8 @@ class PythonImportBounds:
             # package. A namespace package with no initializer adds no code.
             for parent in PurePosixPath(module_path.replace("\\", "/")).parents:
                 check_runtime()
+                if unreadable((str(parent), str(parent / "__init__"))):
+                    return False
                 initializer = str(parent / "__init__.py")
                 matches = [p for p in self._paths if p.replace("\\", "/") == initializer]
                 if len(matches) > 1:

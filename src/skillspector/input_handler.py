@@ -54,6 +54,7 @@ from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 
+from skillspector.cleanup import remove_temp_tree
 from skillspector.logging_config import get_logger
 
 logger = get_logger(__name__)
@@ -774,6 +775,7 @@ class InputHandler:
         self._temp_dir: Path | None = None
         self._transitive_budget = transitive_budget
         self.primary_file_path: str | None = None
+        self.primary_file_parent_path: str | None = None
 
     def resolve(self, input_path: str) -> tuple[Path, str]:
         """
@@ -794,6 +796,7 @@ class InputHandler:
         """
         input_path = input_path.strip()
         self.primary_file_path = None
+        self.primary_file_parent_path = None
 
         git_target = self._github_tree_target(input_path)
         if git_target is not None:
@@ -816,7 +819,7 @@ class InputHandler:
         if self._is_file_url(input_path):
             return self._download_file(input_path), "url"
         normalized_local_path = validate_local_input_path(Path(input_path))
-        if input_path.endswith(".zip"):
+        if input_path.lower().endswith(".zip"):
             return self._extract_zip(normalized_local_path), "zip"
         if input_path.endswith(".md"):
             return self._wrap_single_file(normalized_local_path), "file"
@@ -832,7 +835,7 @@ class InputHandler:
     def cleanup(self) -> None:
         """Clean up temporary files created during resolution."""
         if self._temp_dir and self._temp_dir.exists():
-            shutil.rmtree(self._temp_dir, ignore_errors=True)
+            remove_temp_tree(self._temp_dir)
             self._temp_dir = None
 
     def temp_dir_for_cleanup(self) -> Path | None:
@@ -1359,6 +1362,12 @@ class InputHandler:
             self._terminate_git_process(process)
             shutil.rmtree(clone_dir, ignore_errors=True)
             raise ValueError("Failed to clone repository") from exc
+        except BaseException:
+            # An interrupt or a cancellation while Git is still writing: stop
+            # the child before the tree it writes into is removed.
+            self._terminate_git_process(process)
+            shutil.rmtree(clone_dir, ignore_errors=True)
+            raise
         return clone_dir
 
     @staticmethod
@@ -1442,7 +1451,7 @@ class InputHandler:
             download_path.unlink(missing_ok=True)
             raise
 
-        is_zip = filename.endswith(".zip") or content_type.startswith("application/zip")
+        is_zip = filename.lower().endswith(".zip") or content_type.startswith("application/zip")
         if is_zip:
             zip_path = temp_dir / "download.zip"
             download_path.replace(zip_path)
@@ -1465,7 +1474,7 @@ class InputHandler:
             raise ValueError(f"Failed to download file: {exc}") from exc
         temp_dir = self._get_temp_dir()
         self._record_artifacts(1)
-        if filename.endswith(".zip") or headers.get("content-type", "").startswith(
+        if filename.lower().endswith(".zip") or headers.get("content-type", "").startswith(
             "application/zip"
         ):
             zip_path = temp_dir / "download.zip"
@@ -1702,4 +1711,5 @@ class InputHandler:
                 dest.unlink(missing_ok=True)
                 raise
         self.primary_file_path = file_path.name
+        self.primary_file_parent_path = str(file_path.parent)
         return temp_dir

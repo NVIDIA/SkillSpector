@@ -1,5 +1,30 @@
+### Unreleased maintenance fixes
+### Fixes
+* Backport scoped `allowed-tools` grant handling from #768: recognize declarations such as `Bash(git:*)`, preserve spaces and commas inside scopes, and keep malformed grants or embedded tool names from declaring shell capability. Command restrictions remain intact in the manifest.
+* Retain up to 64 OSV advisories per locked package (was 16), so a dependency such as `filelock` with 17 advisories no longer leaves `poetry.lock` partial with `output_limit`. Per-scan detail and result budgets are unchanged.
+---
+### 2.13.3 (Unreleased)
+### Security and integrity fixes
+* Prevent baseline and recursive reports from overwriting primary and child inputs, including aliases. (#924, #938)
+* Keep unavailable requested custom YARA rule directories explicitly incomplete. (#919)
+* Score non-English gap-fill findings in batch recommendations and exit status. (#772)
+* Inspect CRLF-shebang Python launchers and retain PowerShell SC3/P2 coverage. (#906, #874)
+* Keep Markdown code fences from merging distinct shell lines into one marker directive, without rescanning long rejected backtick runs or reading beyond the bounded scope. (#882)
+* Track credentials nested in urllib request headers through network sinks. (#826)
+* Inspect npx commands in JSON MCP configurations, preserve source lines for escaped and duplicate keys, require package-owned version pins, and recognize additional MCP credential/configuration filenames. (#776, dependency #683, #881)
+* Detect writes to agent-memory files from automatically run test carriers. (#893)
+* Detect bounded multiline walk/encrypt/write behavior while preserving stronger ransomware signatures. (#860)
+* Inspect Pipenv dependencies and locked versions with explicit declaration-coverage limits. (#765)
+* Refresh four advisory-affected dependency lockfile pins. (#915)
+* Continue artifact inspection after a local matcher timeout while retaining incomplete coverage. (#949)
+---
 ### 2.13.1 (Unreleased)
 ### Fixes
+* Preserve quote boundaries in inline JSON examples and inline-code ownership in nested Markdown list paragraphs, avoiding false incomplete inspection while retaining shell-command checks.
+* Treat explicitly documented dotted configuration fields as data when no bundled file matches; explicit file references and existing or ambiguous artifact matches retain normal reference accounting.
+* Treat quoted version numbers in YAML version fields as metadata while preserving real numeric file references and missing-reference reporting. (#525)
+* Avoid format-only AE1 findings for corroborated passive PNG/JPEG documentation images while retaining partial image coverage and genuine security findings. (#877)
+* Inspect imported setup callables during the bounded bundled-helper proof so shell execution cannot incorrectly produce a complete/SAFE result. (#897)
 * Stop ordinary code comparisons after removal verbs from causing false incomplete inspection while retaining real and ambiguous tag-marker directives. (#777)
 * Retain incomplete inspection when a declared-marker instruction exposes an obfuscated curl command, using the minimal command-token prerequisite from #697.
 * Preserve Python and Perl host-language ownership when checking embedded shell text, so ordinary regexes, quoted script text, and report strings do not falsely exhaust the shell parser. (#778, #784, #849)
