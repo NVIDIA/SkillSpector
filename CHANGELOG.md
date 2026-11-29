@@ -1,6 +1,5 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
-* fix(sc9): treat `.whl` as the expected suffix of a ZIP container, so a visible Python wheel no longer turns each of its executable members into a concealed-executable HIGH; wheel members are still inspected, and a dot-prefixed wheel or a non-ZIP file named `.whl` still raises SC9 (#1139)
 * fix(sc1): stop reporting the requirement ranges recorded inside `package-lock.json` and `npm-shrinkwrap.json` as unpinned dependencies; the lockfile pins every install, and `package.json` ranges are still reported (#1104)
 * fix(supply-chain): read JSON and TOML dependency manifests (`package.json`, `package-lock.json`, `npm-shrinkwrap.json`, `Pipfile`, `Pipfile.lock`, `pyproject.toml`, `uv.lock`, `poetry.lock`) that start with a UTF-8 byte-order mark instead of reporting a dependency parse error for them
 * fix(deps): bump the locked `pyasn1` from 0.6.4 to 0.6.5 (CVE-2026-119194, CVE-2026-119195, CVE-2026-119196, CVE-2026-119197), `cryptography` from 49.0.0 to 50.0.2 (CVE-2026-69247) and the `[mcp]` extra's `pyjwt` from 2.13.0 to 2.15.1 (CVE-2026-102268 and related advisories) (#1146)
@@ -8,6 +7,7 @@
 * fix(pi): accept scans from symlinked workspace roots while preserving the CLI's checks on symlinks below the workspace. Custom YARA rules loaded with `--yara-rules-dir` cannot use `include`; place each rule directly in the selected directory.
 * fix(tp): tag TP1-TP4 findings with MITRE ATLAS AML.T0110 (AI Agent Tool Poisoning) instead of AML.T0080 (AI Agent Context Poisoning)
 * fix(coverage): account for successfully inspected linked ZIP containers while retaining member failures and archive limits
+* fix(sc9): treat `.whl` as the expected suffix of a ZIP container, so a visible Python wheel no longer turns each of its executable members into a concealed-executable HIGH; wheel members are still inspected, and a dot-prefixed wheel or a non-ZIP file named `.whl` still raises SC9 (#1139)
 * fix(supply-chain): resolve npm manifest dependencies within their owning lockfile and workspace installation paths
 * fix(supply-chain): stop npm workspace `link: true` and versionless lockfile slots from borrowing an ancestor install's pinned version
 * fix(static): stop Markdown code fence lines from reading as an open quote that merges consecutive shell lines into one marker directive (#868)
