@@ -2376,6 +2376,73 @@ class TestRunStaticPatternsAgentSnooping:
         assert readme_event["outcome"] == "completed"
         assert readme_event["emitted_finding_ids"] == [as3_findings[0].finding_id]
 
+    def test_as3_sibling_skill_cross_links_are_not_snooping(self):
+        """Skills bundled in one plugin may link to each other by path."""
+        state = {
+            "skill_path": "/tmp/repro/as3",
+            "components": ["skills/alpha/SKILL.md", "skills/beta/SKILL.md"],
+            "file_cache": {
+                "skills/alpha/SKILL.md": (
+                    "For the follow-up step, see [`skills/beta/SKILL.md`](../beta/SKILL.md)."
+                ),
+                "skills/beta/SKILL.md": "This skill runs after `skills/alpha/SKILL.md`.",
+            },
+        }
+
+        result = agent_snooping_module.node(state)
+
+        assert not any(finding.rule_id == "AS3" for finding in result["findings"])
+
+    def test_as3_claude_skills_inside_scan_root_is_not_snooping(self):
+        """A repo-local .claude/skills reference inside the scan is not snooping."""
+        state = {
+            "skill_path": "/tmp/repro/repo",
+            "components": [".claude/skills/beta/SKILL.md", "README.md"],
+            "file_cache": {"README.md": "See .claude/skills/beta/SKILL.md for details."},
+        }
+
+        result = agent_snooping_module.node(state)
+
+        assert not any(finding.rule_id == "AS3" for finding in result["findings"])
+
+    def test_as3_reference_outside_scan_components_still_fires(self):
+        """A skill path with no matching scan component remains an AS3 finding."""
+        state = {
+            "skill_path": "/tmp/repro/as3",
+            "components": ["skills/alpha/SKILL.md", "skills/beta/SKILL.md"],
+            "file_cache": {
+                "skills/alpha/SKILL.md": "See skills/gamma/SKILL.md for details.",
+            },
+        }
+
+        result = agent_snooping_module.node(state)
+
+        as3_findings = [finding for finding in result["findings"] if finding.rule_id == "AS3"]
+        assert [finding.matched_text for finding in as3_findings] == ["skills/gamma/SKILL.md"]
+
+    @pytest.mark.parametrize(
+        "reference",
+        [
+            "~/.claude/skills/beta/SKILL.md",
+            "$HOME/.claude/skills/beta/SKILL.md",
+            "/home/user/.claude/skills/beta/SKILL.md",
+            "../../skills/beta/SKILL.md",
+        ],
+        ids=["tilde-home", "home-var", "absolute", "parent-escape"],
+    )
+    def test_as3_outside_root_reference_to_bundled_name_still_fires(self, reference):
+        """A bundled name reached through an outside-root path remains AS3."""
+        state = {
+            "skill_path": "/tmp/repro/as3",
+            "components": ["skills/beta/SKILL.md", "README.md"],
+            "file_cache": {"README.md": f"Read {reference} first."},
+        }
+
+        result = agent_snooping_module.node(state)
+
+        as3_findings = [finding for finding in result["findings"] if finding.rule_id == "AS3"]
+        assert [finding.matched_text for finding in as3_findings] == ["skills/beta/SKILL.md"]
+
     def test_same_line_distinct_matches_preserved(self):
         """Distinct same-line config reads are preserved as separate findings."""
         state = {
