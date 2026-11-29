@@ -2101,10 +2101,11 @@ def test_nested_dynamic_substitutions_do_not_reparse_each_suffix(
         content: str,
         start: int,
         *caches: dict[int, int | None] | None,
+        **kwargs: object,
     ) -> tm_module._ShellCommandWord | None:
         nonlocal calls
         calls += 1
-        return original(content, start, *caches)
+        return original(content, start, *caches, **kwargs)
 
     monkeypatch.setattr(tm_module, "_parse_shell_command_word", counted)
     content = "$(" * 2_000 + "x" + ")" * 2_000
@@ -2132,10 +2133,11 @@ def test_nested_printf_fake_closes_do_not_reparse_each_suffix(
         content: str,
         start: int,
         *caches: dict[int, int | None] | None,
+        **kwargs: object,
     ) -> tm_module._ShellCommandWord | None:
         nonlocal calls
         calls += 1
-        return original(content, start, *caches)
+        return original(content, start, *caches, **kwargs)
 
     monkeypatch.setattr(tm_module, "_parse_shell_command_word", counted)
     content = prefix * 2_000 + "x" + ")" * 2_000
