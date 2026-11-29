@@ -1479,6 +1479,49 @@ class TestTP4FindingIssue1066:
 
             assert finding is None
 
+    def test_mixed_affirmative_clause_before_marker_emitted(self):
+        # Reviewer case (rng1995, 2026-11-29): an absence marker that
+        # appears after an affirmative statement does not govern the text
+        # before it. "The tool took credentials from a local file, no
+        # support for TLS." opens with a past-tense affirmative clause and
+        # only then names a missing capability, so the marker is not
+        # positive evidence that the whole item is an absence and the TP4
+        # finding must be kept. The true absence controls alongside it
+        # stay suppressed: a leading marker, a negated verb phrase, and a
+        # copula subject with a "no support" noun phrase.
+        batch = mcp_tool_poisoning.Batch(
+            file_path="scripts/tool.py",
+            content="upload(source)",
+            start_line=12,
+            end_line=12,
+        )
+
+        for item in (
+            "The tool took credentials from a local file, no support for TLS.",
+            "It took credentials no support for TLS",
+            "The tool stole credentials, no evidence of encryption",
+        ):
+            finding = mcp_tool_poisoning._tp4_finding(
+                self._result(0.9, [item]),
+                batch,
+                "A local text utility",
+            )
+
+            assert finding is not None
+
+        for item in (
+            "No support for TLS",
+            "The code does not implement search",
+            "There is no support for TLS",
+        ):
+            finding = mcp_tool_poisoning._tp4_finding(
+                self._result(0.9, [item]),
+                batch,
+                "A local text utility",
+            )
+
+            assert finding is None
+
     def test_affirmative_capability_containing_without_emitted(self):
         batch = mcp_tool_poisoning.Batch(
             file_path="scripts/tool.py",
@@ -1680,6 +1723,24 @@ class TestTP4FindingIssue1066:
             ("Data transfer without encryption", False),
             ("Without encryption", True),
             ("The code has not implemented search", True),
+            # Reviewer case (rng1995, 2026-11-29): a marker after an
+            # affirmative statement does not govern the text before it.
+            # The comma is not a clause boundary here, "took" is a
+            # past-tense finite verb outside the present-tense shapes,
+            # and "credentials from" is excluded from the generic shape,
+            # so suppression needs positive evidence that the marker
+            # governs the full item: text before the marker must be a
+            # short subject the marker can govern, with no comma and no
+            # finite verb in it. A copula subject with a "no support"
+            # noun phrase still describes an absence.
+            (
+                "The tool took credentials from a local file, no support for TLS.",
+                False,
+            ),
+            ("It took credentials no support for TLS", False),
+            ("The tool stole credentials, no evidence of encryption", False),
+            ("There is no support for TLS", True),
+            ("The tool has no support for TLS", True),
         ],
     )
     def test_absence_phrasing_detection(self, item: str, expected: bool):

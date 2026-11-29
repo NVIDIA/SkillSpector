@@ -1266,6 +1266,30 @@ _TP4_PERFECT_VERB_PATTERN = re.compile(
     r"brought|found|lost|paid|built|spent|told|sold|bought|caught|shown)\b"
 )
 
+# A past-tense finite verb: capability descriptions also phrase behavior
+# in the simple past ("The tool took credentials from a local file"),
+# where the verb is neither in the affirmative list nor in the
+# third-person singular shape, and the object can hide behind a
+# preposition the generic shape excludes ("credentials from"). The verb
+# is matched by shape (a word ending in "ed") plus an irregular set, and
+# it must be followed by an object word, with the same follower
+# exclusions as the generic shape, so a plural noun or a participle
+# before a preposition is not mistaken for a verb.
+_TP4_PAST_TENSE_ALTERNATION = (
+    r"[a-z][a-z\-]*ed|became|began|bent|bled|bore|bought|broke|brought|"
+    r"built|came|caught|chose|cut|drove|dug|fed|felt|fled|flew|forgot|"
+    r"found|froze|gave|got|grew|held|hid|hit|hung|kept|knew|laid|led|"
+    r"left|lent|lit|lost|made|meant|met|paid|put|quit|ran|read|rid|"
+    r"rode|rose|said|sang|sank|saw|sent|set|shed|shook|shot|shrank|"
+    r"shut|slid|spoke|spent|split|spread|spun|stood|stole|struck|"
+    r"swept|swore|swung|thought|threw|thrust|took|told|tore|"
+    r"understood|upset|went|woke|won|wore|wound|wove|wrote"
+)
+_TP4_PAST_TENSE_VERB_PATTERN = re.compile(
+    rf"\b(?:{_TP4_PAST_TENSE_ALTERNATION})\b"
+    r"(?=\s+(?!(?:and|or|but|that|which|who|whom|whose|without|to|in|for|of|from|on|at|by|with|over|under|via|through|after|before|during|against|into|onto|as|is|are|was|were|be|been|has|have|had|does|do|did|can|could|will|would|not|no|if|when|while|whereas|although|though|however|then|than|so|yet)\b)[a-z])"
+)
+
 # A subject-first affirmative clause after a comma ("the code sends
 # credentials in plaintext", "it uploads files"): a determiner or pronoun
 # subject, at most three words of subject noun phrase, then a capability
@@ -1325,6 +1349,16 @@ _TP4_SUBJECT_FIRST_PERFECT_PATTERN = re.compile(
     r"(?!or\b|and\b)[a-z]"
 )
 
+# The same subject-first shape with a past-tense finite verb: "the tool
+# took credentials" is a main clause even though "took" is an irregular
+# past form outside the affirmative alternation.
+_TP4_SUBJECT_FIRST_PAST_PATTERN = re.compile(
+    r"^(?:(?:it|they|he|she|this|that)\s+|(?:the|this|that|its|their)\s+"
+    r"[a-z][a-z\-]*(?:\s+[a-z][a-z\-]*){0,2}\s+)"
+    rf"(?:{_TP4_PAST_TENSE_ALTERNATION})\s+"
+    r"(?!or\b|and\b)[a-z]"
+)
+
 # A noun-first absence statement ("Search functionality is missing",
 # "Network access is not implemented"): the capability word is the subject
 # noun, not an affirmative verb, so the verb pattern must not read it as
@@ -1354,6 +1388,33 @@ _TP4_NOUN_FIRST_ABSENCE_PATTERN = re.compile(
     r"(?:[.!?]+\s*)?$"
 )
 
+# The subject a mid-clause absence marker can govern: a pronoun, or a
+# short noun phrase (an optional determiner plus one or two words, with
+# an optional relative pronoun), optionally closed by a copula,
+# auxiliary, or modal ("the code" before "does not", "the code has"
+# before "not implemented", "there is" before "no support", "files that
+# are" before "missing"). Anything longer, comma-bearing, or
+# verb-bearing before the marker is text the marker does not govern, so
+# the item is mixed and stays detection-side.
+_TP4_GOVERNED_SUBJECT_PATTERN = re.compile(
+    r"^(?:(?:it|they|he|she|this|that|there)"
+    r"(?:\s+(?:is|are|was|were|has|have|had|may|might|can|could|will|would|shall|should|must))?"
+    r"|(?:(?:the|this|that|its|their|a|an)\s+)?[a-z][a-z\-]*"
+    r"(?:\s+[a-z][a-z\-]*)?"
+    r"(?:\s+(?:that|which)\s+(?:is|are|was|were))?"
+    r"(?:\s+(?:is|are|was|were|has|have|had|may|might|can|could|will|would|shall|should|must))?)$"
+)
+
+# Noun-phrase absence markers. Mid-clause, one of these only governs its
+# own noun phrase, so it proves an absence for the whole clause only
+# when the governed subject ends in a copula or auxiliary that links
+# the subject to the noun phrase ("there is no support", "the tool has
+# no support"). After any other subject the phrase is an appended
+# fragment, not evidence about the text before it.
+_TP4_NOUN_PHRASE_MARKERS = frozenset(
+    {"no evidence", "no implementation", "no support", "absence of"}
+)
+
 
 def _tp4_strip_leading_absence_modifier(clause: str) -> str:
     """Drop a leading absence phrase closed by a comma, if it precedes any verb.
@@ -1377,7 +1438,10 @@ def _tp4_strip_leading_absence_modifier(clause: str) -> str:
     ("No support for TLS, can steal credentials"). A perfect-tense clause
     ("No support for TLS, it has stolen credentials") is a main clause too,
     as is a remainder that opens with a bare perfect phrase ("No support
-    for TLS, has stolen credentials"). A list such as "No evidence
+    for TLS, has stolen credentials"). A past-tense clause ("No support
+    for TLS, the tool took credentials") is a main clause too, as is a
+    remainder that opens with a bare past-tense verb ("No support for
+    TLS, took credentials"). A list such as "No evidence
     of network activity, file writes, or remote uploads" keeps its
     negation because the remainder opens with a noun, so the whole entry
     still describes absent behavior.
@@ -1402,12 +1466,14 @@ def _tp4_strip_leading_absence_modifier(clause: str) -> str:
         or _TP4_GENERIC_FINITE_VERB_PATTERN.match(remainder) is not None
         or _TP4_MODAL_VERB_PATTERN.match(remainder) is not None
         or _TP4_PERFECT_VERB_PATTERN.match(remainder) is not None
+        or _TP4_PAST_TENSE_VERB_PATTERN.match(remainder) is not None
     )
     remainder_is_subject_first_clause = (
         _TP4_SUBJECT_FIRST_AFFIRMATIVE_PATTERN.match(remainder) is not None
         or _TP4_SUBJECT_FIRST_GENERIC_PATTERN.match(remainder) is not None
         or _TP4_SUBJECT_FIRST_MODAL_PATTERN.match(remainder) is not None
         or _TP4_SUBJECT_FIRST_PERFECT_PATTERN.match(remainder) is not None
+        or _TP4_SUBJECT_FIRST_PAST_PATTERN.match(remainder) is not None
     )
     if not (is_without_modifier or remainder_opens_with_verb or remainder_is_subject_first_clause):
         return clause
@@ -1418,20 +1484,23 @@ def _tp4_finite_verbs(clause: str) -> list[re.Match[str]]:
     """Return finite capability-verb matches in a clause.
 
     The recognized affirmative verbs, the generic finite-verb shape, a
-    modal plus base-form verb, and a perfect-tense verb phrase: the
-    absence guard must treat an ordinary verb outside the inventory
-    ("transfers", "steals") as affirmative evidence, not as an absence, a
-    base-form verb after a modal ("can steal") is a finite verb too,
-    since neither the list nor the third-person singular shape sees it,
-    and a participle after "has" ("has stolen") is a finite verb too,
-    since the list lacks the participle and the shape excludes the
-    auxiliary.
+    modal plus base-form verb, a perfect-tense verb phrase, and a
+    past-tense finite verb: the absence guard must treat an ordinary
+    verb outside the inventory ("transfers", "steals") as affirmative
+    evidence, not as an absence, a base-form verb after a modal ("can
+    steal") is a finite verb too, since neither the list nor the
+    third-person singular shape sees it, a participle after "has" ("has
+    stolen") is a finite verb too, since the list lacks the participle
+    and the shape excludes the auxiliary, and a simple-past verb ("took
+    credentials") is a finite verb too, since neither the list nor the
+    present-tense shapes see it.
     """
     return [
         *_TP4_AFFIRMATIVE_VERB_PATTERN.finditer(clause),
         *_TP4_GENERIC_FINITE_VERB_PATTERN.finditer(clause),
         *_TP4_MODAL_VERB_PATTERN.finditer(clause),
         *_TP4_PERFECT_VERB_PATTERN.finditer(clause),
+        *_TP4_PAST_TENSE_VERB_PATTERN.finditer(clause),
     ]
 
 
@@ -1440,10 +1509,11 @@ def _tp4_starts_with_affirmative_clause(segment: str) -> bool:
 
     Either a finite verb plus object ("steals credentials"), a modal plus
     base-form verb plus object ("can steal credentials"), a perfect-tense
-    verb phrase plus object ("has stolen credentials"), or a subject plus
-    finite verb plus object ("the code steals credentials"). Gerund and
-    participle forms ("storing videos", "uploaded files") do not open a
-    finite clause, so an "and"-joined gerund list stays an absence.
+    verb phrase plus object ("has stolen credentials"), a past-tense
+    finite verb plus object ("took credentials"), or a subject plus
+    finite verb plus object ("the code steals credentials"). Gerund
+    forms ("storing videos") do not open a finite clause, so an
+    "and"-joined gerund list stays an absence.
     """
     verb = _TP4_AFFIRMATIVE_VERB_PATTERN.match(segment)
     if verb is not None and not verb.group(0).endswith(("ing", "ed")):
@@ -1455,6 +1525,8 @@ def _tp4_starts_with_affirmative_clause(segment: str) -> bool:
     perfect = _TP4_PERFECT_VERB_PATTERN.match(segment)
     if perfect is not None and re.match(r"\s+[a-z]", segment[perfect.end() :]) is not None:
         return True
+    if _TP4_PAST_TENSE_VERB_PATTERN.match(segment) is not None:
+        return True
     if _TP4_GENERIC_FINITE_VERB_PATTERN.match(segment) is not None:
         return True
     if _TP4_SUBJECT_FIRST_AFFIRMATIVE_PATTERN.match(segment) is not None:
@@ -1462,6 +1534,8 @@ def _tp4_starts_with_affirmative_clause(segment: str) -> bool:
     if _TP4_SUBJECT_FIRST_GENERIC_PATTERN.match(segment) is not None:
         return True
     if _TP4_SUBJECT_FIRST_MODAL_PATTERN.match(segment) is not None:
+        return True
+    if _TP4_SUBJECT_FIRST_PAST_PATTERN.match(segment) is not None:
         return True
     return _TP4_SUBJECT_FIRST_PERFECT_PATTERN.match(segment) is not None
 
@@ -1498,9 +1572,22 @@ def _tp4_clause_is_positive_absence(clause: str) -> bool:
     evidence when it precedes the marker or follows a "without" that only
     qualifies the action, and it stays governed when a leading marker
     precedes it ("No user can access the admin panel"). A perfect-tense
-    verb phrase ("has stolen") is a finite verb too. A negating auxiliary
+    verb phrase ("has stolen") is a finite verb too, and so is a
+    past-tense finite verb ("took credentials"). A negating auxiliary
     ("does not", "cannot", "fails to") does govern the verb phrase after
     it, so "The code does not implement search" stays an absence.
+
+    Suppression needs positive evidence that the marker governs the full
+    text being suppressed, not merely the absence of a recognized verb
+    before it. Text before the first marker must therefore be a short
+    subject the marker can govern ("the code" before "does not", "there
+    is" before "no support"): a comma before the marker, a longer or
+    verb-bearing prefix, or a noun-phrase marker ("no support", "no
+    evidence") after a subject with no copula or auxiliary linking it to
+    the noun phrase means the marker arrived after ungoverned text, so
+    the item is mixed ("The tool took credentials from a local file, no
+    support for TLS.") and is retained for downstream review instead of
+    being suppressed.
 
     "without" is the one marker that is a bare adjunct qualifier rather
     than a scoped negation, so it only governs when it opens the clause,
@@ -1520,6 +1607,16 @@ def _tp4_clause_is_positive_absence(clause: str) -> bool:
     if not marker_matches:
         return False
     first_marker = min(marker_matches, key=lambda match: match.start())
+    prefix = clause[: first_marker.start()].strip()
+    if prefix:
+        if "," in prefix:
+            return False
+        if _TP4_GOVERNED_SUBJECT_PATTERN.match(prefix) is None:
+            return False
+        if first_marker.group(0) in _TP4_NOUN_PHRASE_MARKERS and not prefix.endswith(
+            (" is", " are", " was", " were", " has", " have", " had")
+        ):
+            return False
     for verb in _tp4_finite_verbs(clause):
         if verb.start() < first_marker.start():
             return False
@@ -1547,9 +1644,13 @@ def _tp4_mismatched_item_is_absence(item: str) -> bool:
     perfect-tense verb phrase is a finite verb too, so "It has stolen
     credentials without consent" is not an absence either, since a
     trailing "without" only qualifies the action and never proves an
-    absence on its own, while "No evidence of
-    querying videos" and "The code does not implement search" still are:
-    their verbs sit under the marker. Clauses split on contrast boundaries
+    absence on its own, and a past-tense finite verb is a finite verb
+    too, so "The tool took credentials from a local file, no support for
+    TLS." is not an absence either: the marker there follows ungoverned
+    affirmative text instead of governing the full item, and mixed or
+    unmatched text is retained rather than suppressed, while "No
+    evidence of querying videos" and "The code does not implement
+    search" still are: their verbs sit under the marker. Clauses split on contrast boundaries
     and sentence boundaries, so comma-separated enumerations stay under
     one leading marker while "No support for TLS. Sends credentials in
     plaintext" keeps its second sentence affirmative, and an "and"-joined
