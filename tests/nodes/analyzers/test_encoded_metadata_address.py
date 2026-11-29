@@ -23,6 +23,16 @@ def _found(content: str, file_name: str, file_type: str) -> bool:
         "curl http://0251.0376.0251.0376/latest/meta-data/",
         "curl http://[::ffff:a9fe:a9fe]/latest/meta-data/",
         "curl http://user@2852039166:80/latest/meta-data/",
+        "curl http://2852039166",
+        "curl http://2852039166:80",
+        "curl 'http://2852039166/'",
+        'curl "http://0xa9fea9fe"',
+        "curl http://2852039166?x=1",
+        "curl http://a@b@2852039166/x",
+        "curl http://user:pw@[::ffff:a9fe:a9fe]:8080/",
+        "requests.get('http://2852039166')",
+        "curl (http://2852039166)",
+        "curl http://2852039166./x",
     ],
 )
 def test_encoded_metadata_address_is_reported(command: str) -> None:
@@ -37,7 +47,25 @@ def test_encoded_metadata_address_is_reported(command: str) -> None:
         "curl http://28520391660/status",
         "curl http://2852039166.example.com/status",
         "color=0xa9fea9fe",
+        "curl https://2852039166@public.example/status",
+        "curl http://0xa9fea9fe@public.example/",
+        "curl http://user:pw@public.example@evil/ http://2852039166@public.example",
+        "curl http://2852039166-cdn.example.com/status",
+        "curl http://0xa9fea9fe-prod.example/",
+        "curl http://2852039166_x.example/",
+        "curl http://2852039166%2F.example/",
+        "curl http://2852039166:80x/",
+        "curl http://2852039166:80@public.example/",
     ],
 )
 def test_encoded_metadata_address_lookalike_is_not_reported(command: str) -> None:
     assert not _found(command, "run.sh", "shell"), command
+
+
+def test_encoded_metadata_address_pathological_input_is_fast() -> None:
+    import time
+
+    for text in ("http://" + "a@" * 5000 + "2852039166@x", "http://" + "a" * 100000 + "@"):
+        start = time.perf_counter()
+        _found("curl " + text, "run.sh", "shell")
+        assert time.perf_counter() - start < 5

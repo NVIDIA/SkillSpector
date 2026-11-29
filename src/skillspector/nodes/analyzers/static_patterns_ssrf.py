@@ -42,11 +42,14 @@ SSRF1_ENDPOINT_PATTERNS = [
     (r"100\.100\.100\.200", 0.85),  # Alibaba Cloud
     (r"fd00:ec2::254", 0.85),  # AWS IMDS over IPv6
     # Other spellings of 169.254.169.254 that HTTP clients accept. Matched only
-    # as a URL host, so the same digits elsewhere are not reported.
+    # as a URL host, so the same digits elsewhere are not reported. The host must
+    # end at an authority boundary (optional port, then a path, query, fragment,
+    # quote, bracket, shell separator or whitespace); an `@` or `-` after the digits
+    # means they are userinfo or part of a longer public hostname.
     (
-        r"https?://(?:[^\s/?#@'\"]{0,100}@)?"
+        r"https?://(?:[^\s/?#'\"]{0,100}@)?"
         r"(?:2852039166|0xa9fea9fe|025177524776|0xa9\.0xfe\.0xa9\.0xfe"
-        r"|0251\.0376\.0251\.0376|\[::ffff:a9fe:a9fe\])(?![\w.])",
+        r"|0251\.0376\.0251\.0376|\[::ffff:a9fe:a9fe\])\.?(?::\d{0,5})?(?=[/?#\s'\"`)\]>,;<|&\\]|$)",
         0.9,
     ),
 ]
