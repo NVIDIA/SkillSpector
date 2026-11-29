@@ -799,6 +799,192 @@ class TestLP4GoCapabilityPatterns:
             f"Expected no LP1 for file_read, got: {[(f.rule_id, f.message) for f in findings]}"
         )
 
+    @pytest.mark.parametrize(
+        ("permission", "category", "go_code"),
+        [
+            pytest.param(
+                "file_read: config.json",
+                "file_read",
+                'package main\n\nimport "os"\n\nfunc main() {\n'
+                '\t// f, err := os.Open("config.json")\n\tprintln("hello")\n}\n',
+                id="line_comment_open",
+            ),
+            pytest.param(
+                "file_read: config.json",
+                "file_read",
+                'package main\n\nimport "os"\n\nfunc main() {\n'
+                '\t/* f, err := os.Open("config.json") */\n\tprintln("hello")\n}\n',
+                id="block_comment_open",
+            ),
+            pytest.param(
+                "file_read: config.json",
+                "file_read",
+                'package main\n\nimport "os"\n\nfunc main() {\n'
+                '\t/*\n\tdata, _ := os.ReadFile("config.json")\n\t_ = data\n\t*/\n'
+                '\tprintln("hello")\n}\n',
+                id="multiline_block_readfile",
+            ),
+            pytest.param(
+                "file_write: out.json",
+                "file_write",
+                'package main\n\nimport "os"\n\nfunc main() {\n'
+                '\t// _ = os.WriteFile("out.json", []byte("x"), 0644)\n'
+                '\tprintln("hello")\n}\n',
+                id="line_comment_writefile",
+            ),
+            pytest.param(
+                "env: MY_TOOL_CONFIG",
+                "env",
+                'package main\n\nimport "os"\n\nfunc main() {\n'
+                '\t// path, ok := os.LookupEnv("MY_TOOL_CONFIG")\n'
+                '\tprintln("hello")\n}\n',
+                id="line_comment_lookupenv",
+            ),
+        ],
+    )
+    def test_go_commented_out_call_is_not_capability(self, permission, category, go_code):
+        """A commented-out Go call is not capability evidence: the declared
+        permission stays over-declared (LP4) and no LP1 fires for it. The
+        real-call controls above (os.Open, os.ReadFile, os.WriteFile,
+        os.LookupEnv) still count."""
+        state = self._go_state([permission], go_code)
+        result = mcp_least_privilege.node(state)
+        findings = result["findings"]
+        lp4 = self._lp4_for_category(findings, category)
+        assert len(lp4) == 1, (
+            f"Expected one LP4 for {category}, got: {[(f.rule_id, f.message) for f in findings]}"
+        )
+        lp1 = [f for f in findings if f.rule_id == "LP1" and category in (f.message or "")]
+        assert lp1 == [], (
+            f"Expected no LP1 for {category}, got: {[(f.rule_id, f.message) for f in findings]}"
+        )
+
+    @pytest.mark.parametrize(
+        ("permission", "category", "go_code"),
+        [
+            pytest.param(
+                "file_read: config.json",
+                "file_read",
+                'package main\n\nfunc main() {\n\ts := "os.Open(\\"config.json\\")"\n\t_ = s\n}\n',
+                id="interpreted_string_open",
+            ),
+            pytest.param(
+                "file_read: config.json",
+                "file_read",
+                'package main\n\nfunc main() {\n\ts := `os.Open("config.json")`\n\t_ = s\n}\n',
+                id="raw_string_open",
+            ),
+            pytest.param(
+                "file_write: out.json",
+                "file_write",
+                "package main\n\nfunc main() {\n"
+                '\ts := "os.WriteFile(\\"out.json\\", data, 0644)"\n\t_ = s\n}\n',
+                id="interpreted_string_writefile",
+            ),
+        ],
+    )
+    def test_go_quoted_call_is_not_capability(self, permission, category, go_code):
+        """Call text inside a Go string literal is not capability evidence:
+        the declared permission stays over-declared (LP4) and no LP1 fires."""
+        state = self._go_state([permission], go_code)
+        result = mcp_least_privilege.node(state)
+        findings = result["findings"]
+        lp4 = self._lp4_for_category(findings, category)
+        assert len(lp4) == 1, (
+            f"Expected one LP4 for {category}, got: {[(f.rule_id, f.message) for f in findings]}"
+        )
+        lp1 = [f for f in findings if f.rule_id == "LP1" and category in (f.message or "")]
+        assert lp1 == [], (
+            f"Expected no LP1 for {category}, got: {[(f.rule_id, f.message) for f in findings]}"
+        )
+
+    def test_go_active_call_counts_beside_commented_out_call(self):
+        """Paired control for LP4: an active os.ReadFile satisfies file_read
+        while a commented-out os.WriteFile in the same file does not satisfy
+        file_write, so only file_write is over-declared and no LP1 fires."""
+        state = self._go_state(
+            ["file_read: config.json", "file_write: out.json"],
+            'package main\n\nimport "os"\n\nfunc main() {\n'
+            '\tdata, _ := os.ReadFile("config.json")\n'
+            '\t// _ = os.WriteFile("out.json", data, 0644)\n\t_ = data\n}\n',
+        )
+        result = mcp_least_privilege.node(state)
+        findings = result["findings"]
+        assert self._lp4_for_category(findings, "file_read") == [], (
+            f"Active os.ReadFile should satisfy file_read, got: "
+            f"{[(f.rule_id, f.message) for f in findings]}"
+        )
+        lp4_write = self._lp4_for_category(findings, "file_write")
+        assert len(lp4_write) == 1, (
+            f"Expected one LP4 for file_write, got: {[(f.rule_id, f.message) for f in findings]}"
+        )
+        lp1 = [f for f in findings if f.rule_id == "LP1"]
+        assert lp1 == [], (
+            f"Expected no LP1 findings, got: {[(f.rule_id, f.message) for f in findings]}"
+        )
+
+    def test_go_commented_out_call_beside_active_call_fires_no_lp1(self):
+        """Paired control for LP1: an active os.LookupEnv satisfies env
+        while a commented-out os.Open in the same file does not count as
+        file_read, so no LP1 fires for file_read."""
+        state = self._go_state(
+            ["env: MY_TOOL_CONFIG"],
+            'package main\n\nimport "os"\n\nfunc main() {\n'
+            '\tpath, ok := os.LookupEnv("MY_TOOL_CONFIG")\n'
+            '\t// f, _ := os.Open("config.json")\n\t_, _ = path, ok\n}\n',
+        )
+        result = mcp_least_privilege.node(state)
+        findings = result["findings"]
+        assert self._lp4_for_category(findings, "env") == [], (
+            f"Active os.LookupEnv should satisfy env, got: "
+            f"{[(f.rule_id, f.message) for f in findings]}"
+        )
+        lp1_read = [f for f in findings if f.rule_id == "LP1" and "file_read" in (f.message or "")]
+        assert lp1_read == [], (
+            f"Expected no LP1 for file_read, got: {[(f.rule_id, f.message) for f in findings]}"
+        )
+
+    @pytest.mark.parametrize(
+        "go_code",
+        [
+            pytest.param(
+                'package main\n\nimport "os"\n\nfunc main() {\n'
+                '\tu := "https://example.com"\n\t_ = u\n'
+                '\tf, _ := os.Open("config.json")\n\t_ = f\n}\n',
+                id="url_string_then_active",
+            ),
+            pytest.param(
+                'package main\n\nimport "os"\n\nfunc main() {\n'
+                "\t// don't remove this\n"
+                '\tdata, _ := os.ReadFile("config.json")\n\t_ = data\n}\n',
+                id="apostrophe_comment_then_active",
+            ),
+            pytest.param(
+                'package main\n\nimport "os"\n\nfunc main() {\n'
+                '\t/* "quoted" // still comment */\n'
+                '\tf, _ := os.Open("config.json")\n\t_ = f\n}\n',
+                id="block_comment_quotes_then_active",
+            ),
+            pytest.param(
+                'package main\n\nimport "os"\n\nfunc main() {\n'
+                "\tq := '\"'\n\t_ = q\n"
+                '\tf, _ := os.Open("config.json")\n\t_ = f\n}\n',
+                id="rune_quote_then_active",
+            ),
+        ],
+    )
+    def test_go_active_call_after_comment_and_string_markers_still_counts(self, go_code):
+        """Comment and string markers in unrelated code must not hide a
+        real call: the active call still satisfies file_read (no LP4)."""
+        state = self._go_state(["file_read: config.json"], go_code)
+        result = mcp_least_privilege.node(state)
+        findings = result["findings"]
+        lp4 = self._lp4_for_category(findings, "file_read")
+        assert lp4 == [], (
+            f"Active Go call should satisfy file_read, got: "
+            f"{[(f.rule_id, f.message) for f in findings]}"
+        )
+
     def test_go_skill_without_capability_calls_still_lp4(self):
         """A Go skill declaring permissions its code never uses still gets
         LP4 for each one: the fix must not blanket-suppress LP4 for Go."""

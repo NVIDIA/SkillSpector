@@ -131,7 +131,9 @@ _COMPILED_CAPABILITY_PATTERNS = {
 # function reference such as ``var _ = os.Open`` is not a call and proves
 # nothing, and a longer identifier such as filepath.WalkFoo must not match
 # through the filepath.Walk prefix, so Walk and WalkDir are listed
-# explicitly and the parenthesis anchors the end of the name.
+# explicitly and the parenthesis anchors the end of the name. These
+# patterns run on code text with comments and literals blanked out (see
+# _go_code_only_text), so a commented-out or quoted call is not evidence.
 _GO_CAPABILITY_PATTERNS: dict[str, list[str]] = {
     "file_read": [
         r"\bos\.ReadFile\s*\(",
@@ -322,6 +324,99 @@ def _normalize_allowed_tools(
     return tools
 
 
+def _go_code_only_text(
+    content: str,
+    budget: _LeastPrivilegeBudget | None = None,
+    path: str = "SKILL.md",
+) -> str:
+    """Return Go source with comments and literals blanked to spaces.
+
+    One linear pass tracks line comments, block comments, interpreted
+    strings, raw strings, and rune literals. Masked characters become
+    spaces and newlines are kept, so offsets and line breaks are
+    unchanged and the result can be windowed exactly like the original.
+    An unterminated interpreted string or rune literal ends at the next
+    newline, so malformed input cannot swallow the rest of the file.
+    Runtime is checked once per capability window, keeping the pass
+    inside the same cooperative bound as the pattern scans.
+    """
+    chars = list(content)
+    total = len(chars)
+    index = 0
+    state = "code"
+    next_check = _CAPABILITY_WINDOW_CHARS
+    while index < total:
+        if budget is not None and index >= next_check:
+            budget.check_runtime(path)
+            next_check = index + _CAPABILITY_WINDOW_CHARS
+        char = chars[index]
+        if state == "code":
+            if char == "/" and index + 1 < total and chars[index + 1] == "/":
+                chars[index] = chars[index + 1] = " "
+                index += 2
+                state = "line_comment"
+            elif char == "/" and index + 1 < total and chars[index + 1] == "*":
+                chars[index] = chars[index + 1] = " "
+                index += 2
+                state = "block_comment"
+            elif char == '"':
+                chars[index] = " "
+                index += 1
+                state = "string"
+            elif char == "`":
+                chars[index] = " "
+                index += 1
+                state = "raw_string"
+            elif char == "'":
+                chars[index] = " "
+                index += 1
+                state = "rune"
+            else:
+                index += 1
+        elif state == "line_comment":
+            if char == "\n":
+                state = "code"
+            else:
+                chars[index] = " "
+            index += 1
+        elif state == "block_comment":
+            if char == "*" and index + 1 < total and chars[index + 1] == "/":
+                chars[index] = chars[index + 1] = " "
+                index += 2
+                state = "code"
+            else:
+                if char != "\n":
+                    chars[index] = " "
+                index += 1
+        elif state in ("string", "rune"):
+            quote = '"' if state == "string" else "'"
+            if char == "\\" and index + 1 < total:
+                chars[index] = " "
+                if chars[index + 1] != "\n":
+                    chars[index + 1] = " "
+                index += 2
+            elif char == quote:
+                chars[index] = " "
+                index += 1
+                state = "code"
+            elif char == "\n":
+                state = "code"
+                index += 1
+            else:
+                chars[index] = " "
+                index += 1
+        else:  # raw_string
+            if char == "`":
+                chars[index] = " "
+                index += 1
+                state = "code"
+            else:
+                if char != "\n":
+                    chars[index] = " "
+                index += 1
+    return "".join(chars)
+
+
 def _detect_capabilities(
     content: str,
     budget: _LeastPrivilegeBudget | None = None,
@@ -330,10 +425,14 @@ def _detect_capabilities(
     """Return capabilities using bounded windows and cooperative checks.
 
     Go-only patterns apply only to .go files, so a Go call never counts as
-    evidence in a Python or JavaScript file.
+    evidence in a Python or JavaScript file. They run on code text with
+    comments and literals blanked out, so a commented-out or quoted Go
+    call is not capability evidence. The shared table keeps its
+    historical raw-text behavior.
     """
     found: set[str] = set()
     is_go = Path(path).suffix.lower() == ".go"
+    go_text = _go_code_only_text(content, budget, path) if is_go else content
     step = _CAPABILITY_WINDOW_CHARS - _CAPABILITY_WINDOW_OVERLAP_CHARS
     for start in range(0, max(1, len(content)), step):
         if budget is not None:
@@ -349,13 +448,14 @@ def _detect_capabilities(
                     found.add(capability)
                     break
         if is_go:
+            go_window = go_text[start : start + _CAPABILITY_WINDOW_CHARS]
             for capability, patterns in _COMPILED_GO_CAPABILITY_PATTERNS.items():
                 if capability in found:
                     continue
                 for pattern in patterns:
                     if budget is not None:
                         budget.check_runtime(path)
-                    if pattern.search(window) is not None:
+                    if pattern.search(go_window) is not None:
                         found.add(capability)
                         break
         if start + _CAPABILITY_WINDOW_CHARS >= len(content):
