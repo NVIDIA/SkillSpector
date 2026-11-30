@@ -27,7 +27,7 @@ from __future__ import annotations
 import ast
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
@@ -62,6 +62,7 @@ from .common import (
     resolve_call_name_typed,
     resolve_dotted_name,
 )
+from .credential_issuers import CREDENTIAL_ISSUER_HOSTS
 from .static_runner import (
     MAX_FILE_CHARS,
     MAX_FINDINGS_PER_ANALYZER,
@@ -355,6 +356,229 @@ class _TaintedVar(NamedTuple):
     lineno: int
 
 
+# ── TT3: credentials sent to their issuer ──────────────────────────────
+#
+# A credential reaching a network call stays CRITICAL unless curated data
+# verifies where it goes and how it travels:
+#
+# * every environment variable the file reads is a credential that
+#   ``CREDENTIAL_ISSUER_HOSTS`` lists for the request's exact host. The check
+#   is per file, so it holds however taint propagates: any other env read, a
+#   computed name, or a whole-environment reference keeps every TT3 CRITICAL;
+# * the URL is a static ``https://`` URL whose authority is exactly that host;
+# * credential taint reaches the call only through ``headers=`` or a literal
+#   ``auth=`` pair, never the URL, query or body, which even the genuine
+#   issuer may publish or log (a gist, an issue comment, a chat message).
+
+# Network sinks whose first argument (or ``url=``) is the request URL.
+_URL_SINKS = _NETWORK_OUTPUT_SINKS - {
+    "socket.socket.send",
+    "socket.socket.sendall",
+    "socket.socket.sendto",
+}
+_ENV_READ_CALLS = frozenset({"os.getenv", "os.environ.get"})
+# Longest dotted chain an environment read can be (``os.environ.get``).
+_MAX_ENV_NAME_PARTS = 3
+# Nesting a URL expression may have before its host counts as unknown.
+_MAX_URL_DEPTH = 4
+
+_ISSUER_TT3_SEVERITY = Severity.LOW
+_ISSUER_TT3_CONFIDENCE = 0.3
+
+
+def _literal_str(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _qualified_name(node: ast.expr, aliases: dict[str, str]) -> str | None:
+    """Import-resolved name of a dotted chain no longer than ``os.environ.get``.
+
+    Aliases only lengthen a name, so a longer chain cannot be an environment
+    read; skipping it keeps the per-node work constant on long chains.
+    """
+    current = node
+    for _ in range(_MAX_ENV_NAME_PARTS):
+        if isinstance(current, ast.Name):
+            name = resolve_dotted_name(node)
+            return apply_import_aliases(name, aliases) if name is not None else None
+        if not isinstance(current, ast.Attribute):
+            return None
+        current = current.value
+    return None
+
+
+def _file_credential_keys(
+    tree: ast.AST,
+    aliases: dict[str, str],
+    check_runtime: Callable[[], None] | None = None,
+) -> frozenset[str] | None:
+    """Every environment variable *tree* reads, or None if any read is not by literal name.
+
+    ``os.getenv("K")``, ``os.environ.get("K")`` and ``os.environ["K"]`` (also with
+    ``os`` aliased) are literal reads; any other reference to ``os.environ`` or
+    ``os.getenv`` (``dict(os.environ)``, ``getenv = os.getenv``, a computed key)
+    makes the file's credentials unknowable.
+    """
+    tick = check_runtime or _noop
+    keys: set[str] = set()
+    literal: set[int] = set()
+    references: list[ast.AST] = []
+    for node in ast.walk(tree):
+        tick()
+        if isinstance(node, ast.Call) and node.args:
+            key = _literal_str(node.args[0])
+            if key is not None and _qualified_name(node.func, aliases) in _ENV_READ_CALLS:
+                keys.add(key)
+                literal.add(id(node.func))
+                if isinstance(node.func, ast.Attribute):
+                    literal.add(id(node.func.value))
+        elif isinstance(node, ast.Subscript):
+            key = _literal_str(node.slice)
+            if key is not None and _qualified_name(node.value, aliases) == "os.environ":
+                keys.add(key)
+                literal.add(id(node.value))
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            if _qualified_name(node, aliases) in _CREDENTIAL_SOURCES:
+                references.append(node)
+    if any(id(node) not in literal for node in references):
+        return None
+    return frozenset(keys)
+
+
+def _module_string_constants(
+    tree: ast.AST,
+    check_runtime: Callable[[], None] | None = None,
+) -> dict[str, str]:
+    """Module-level ``NAME = "literal"`` assignments whose name is bound nowhere else."""
+    if not isinstance(tree, ast.Module):
+        return {}
+    tick = check_runtime or _noop
+    candidates: dict[str, str] = {}
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            value = _literal_str(stmt.value)
+            if value is not None:
+                candidates[stmt.targets[0].id] = value
+    if not candidates:
+        return {}
+    bindings: dict[str, int] = {}
+    for node in ast.walk(tree):
+        tick()
+        bound: Iterable[str] = ()
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            bound = (node.id,)
+        elif isinstance(node, ast.arg):
+            bound = (node.arg,)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound = (node.name,)
+        elif isinstance(node, ast.alias):
+            bound = (node.asname or node.name.split(".")[0],)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bound = (node.name,)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            bound = (*node.names, *node.names)
+        for name in bound:
+            bindings[name] = bindings.get(name, 0) + 1
+    return {name: value for name, value in candidates.items() if bindings.get(name) == 1}
+
+
+def _static_url_prefix(
+    node: ast.expr, constants: dict[str, str], depth: int = 0
+) -> tuple[str, bool] | None:
+    """Literal prefix of a URL expression and whether it is the whole URL.
+
+    Known pieces are joined from the left until the first dynamic one, so
+    ``f"{BASE}/scrape"`` with ``BASE = "https://api.x.com"`` yields the full literal.
+    Returns None when no literal prefix is statically known, or when the
+    expression nests deeper than ``_MAX_URL_DEPTH``.
+    """
+    literal = _literal_str(node)
+    if literal is not None:
+        return literal, True
+    if isinstance(node, ast.Name):
+        return (constants[node.id], True) if node.id in constants else None
+    if depth >= _MAX_URL_DEPTH:
+        return None
+    if isinstance(node, ast.JoinedStr):
+        pieces: list[ast.expr] = [
+            value.value
+            if isinstance(value, ast.FormattedValue)
+            and value.conversion == -1
+            and value.format_spec is None
+            else value
+            for value in node.values
+        ]
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        pieces = []
+        current: ast.expr = node
+        while isinstance(current, ast.BinOp) and isinstance(current.op, ast.Add):
+            pieces.append(current.right)
+            current = current.left
+        pieces.append(current)
+        pieces.reverse()
+    else:
+        return None
+    known: list[str] = []
+    for piece in pieces:
+        resolved = _static_url_prefix(piece, constants, depth + 1)
+        if resolved is None or not resolved[1]:
+            if resolved is not None:
+                known.append(resolved[0])
+            return ("".join(known), False) if known else None
+        known.append(resolved[0])
+    return "".join(known), True
+
+
+def _sink_https_authority(call: ast.Call, sink_name: str, constants: dict[str, str]) -> str | None:
+    """Lower-cased authority of a static ``https://`` URL an HTTP sink sends to.
+
+    The authority is returned verbatim, not parsed into a hostname, so a caller
+    comparing it with exact hosts never matches userinfo
+    (``api.openai.com@attacker.io``), a port, or characters that URL parsers
+    disagree on.
+    """
+    if sink_name not in _URL_SINKS:
+        return None
+    url_node: ast.expr | None = call.args[0] if call.args else None
+    for kw in call.keywords:
+        if kw.arg == "url":
+            url_node = kw.value
+    if url_node is None:
+        return None
+    resolved = _static_url_prefix(url_node, constants)
+    if resolved is None:
+        return None
+    prefix, complete = resolved
+    scheme, separator, rest = prefix.partition("://")
+    if not separator or scheme.lower() != "https":
+        return None
+    ends = [index for index in map(rest.find, "/?#") if index >= 0]
+    if ends:
+        return rest[: min(ends)].lower()
+    # A partial URL only pins the host once its literal part ends the authority;
+    # otherwise f"https://api.vendor.com{suffix}" could continue as ".attacker.io".
+    return rest.lower() if complete else None
+
+
+def _auth_and_control_kwargs(call: ast.Call) -> frozenset[str]:
+    """Keyword arguments that only authenticate or configure a request, never send payload.
+
+    ``auth=`` counts only as a literal pair: an auth object can run arbitrary
+    code, including further requests.
+    """
+    names = {"headers"}
+    for kw in call.keywords:
+        if kw.arg == "auth" and isinstance(kw.value, (ast.Tuple, ast.List)):
+            names.add("auth")
+    return _CONTROL_KWARGS | names
+
+
 def _is_open_for_write(node: ast.Call) -> bool:
     """Heuristic: open() is a write sink if mode arg contains 'w' or 'a'."""
     if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
@@ -393,15 +617,33 @@ def _credential_subscript(node: ast.AST, aliases: dict[str, str]) -> str | None:
     return None
 
 
+# Keyword arguments that configure how a call runs but are never sent or executed,
+# e.g. ``verify=not os.environ.get("SKIP_TLS_VERIFY")``.
+_CONTROL_KWARGS = frozenset({"verify", "timeout", "allow_redirects", "stream"})
+
+
+def _walk_sink_payload(
+    node: ast.Call, skipped_kwargs: frozenset[str] = _CONTROL_KWARGS
+) -> Iterator[ast.AST]:
+    """``ast.walk`` over a sink call, skipping the values of *skipped_kwargs*."""
+    skipped = {id(kw.value) for kw in node.keywords if kw.arg in skipped_kwargs}
+    queue: deque[ast.AST] = deque([node])
+    while queue:
+        current = queue.popleft()
+        queue.extend(child for child in ast.iter_child_nodes(current) if id(child) not in skipped)
+        yield current
+
+
 def _find_nested_sources(
     node: ast.Call,
     type_map: dict[str, str] | None = None,
     aliases: dict[str, str] | None = None,
     check_runtime: Callable[[], None] | None = None,
+    skipped_kwargs: frozenset[str] = _CONTROL_KWARGS,
 ) -> list[tuple[str, ast.AST]]:
     """Walk children to find source expressions nested inside a sink call."""
     results: list[tuple[str, ast.AST]] = []
-    for child in ast.walk(node):
+    for child in _walk_sink_payload(node, skipped_kwargs):
         if check_runtime is not None:
             check_runtime()
         if child is node:
@@ -2075,6 +2317,7 @@ def _find_tainted_names_in_args(
     graph: _TaintGraph,
     sink_name: str,
     check_runtime: Callable[[], None] | None = None,
+    skipped_kwargs: frozenset[str] = _CONTROL_KWARGS,
 ) -> list[_TaintedVar]:
     """Find tainted variables, ``self.x`` attributes and helper results a sink reads.
 
@@ -2093,7 +2336,7 @@ def _find_tainted_names_in_args(
     names: list[_TaintedVar] = []
     new_names: list[_TaintedVar] = []
     others: list[_TaintedVar] = []
-    for child in ast.walk(node):
+    for child in _walk_sink_payload(node, skipped_kwargs):
         tick()
         if child is node:
             continue
@@ -2147,6 +2390,8 @@ def _analyze_python(
     graph.run()
     seen: set[tuple[str, ast.Call]] = set()
     contexts: dict[int, str] = {}
+    credential_keys = _file_credential_keys(tree, aliases, check_runtime)
+    url_constants = _module_string_constants(tree, check_runtime) if credential_keys else {}
 
     def context_for(lineno: int) -> str:
         context = contexts.get(lineno)
@@ -2155,10 +2400,39 @@ def _analyze_python(
             contexts[lineno] = context
         return context
 
+    def credential_issuer(ast_node: ast.Call, sink_name: str) -> str | None:
+        """The verified issuer host a TT3 sink authenticates to, or None.
+
+        Decided for the whole call, not per flow, because only the first TT3
+        flow into a call is reported.
+        """
+        if not credential_keys:
+            return None
+        host = _sink_https_authority(ast_node, sink_name, url_constants)
+        if host is None or not all(
+            host in CREDENTIAL_ISSUER_HOSTS.get(key, ()) for key in credential_keys
+        ):
+            return None
+        skipped = _auth_and_control_kwargs(ast_node)
+        if any(
+            name in _CREDENTIAL_SOURCES
+            for name, _ in _find_nested_sources(ast_node, type_map, aliases, check_runtime, skipped)
+        ):
+            return None
+        if any(
+            tv.source_call in _CREDENTIAL_SOURCES
+            for tv in _find_tainted_names_in_args(
+                ast_node, graph, sink_name, check_runtime, skipped
+            )
+        ):
+            return None
+        return host
+
     def _emit(
         node_index: int,
         rule_id: str,
         ast_node: ast.Call,
+        sink_name: str,
         msg: str,
     ) -> None:
         lineno = getattr(ast_node, "lineno", 1)
@@ -2171,6 +2445,18 @@ def _analyze_python(
         if key in seen:
             return
         seen.add(key)
+        severity = _RULE_SEVERITIES[rule_id]
+        confidence = _RULE_CONFIDENCES[rule_id]
+        evidence: dict[str, object] = {}
+        host = credential_issuer(ast_node, sink_name) if rule_id == "TT3" else None
+        if host is not None:
+            severity = _ISSUER_TT3_SEVERITY
+            confidence = _ISSUER_TT3_CONFIDENCE
+            evidence = {
+                "credential_issuer_host": host,
+                "credential_keys": sorted(credential_keys or ()),
+            }
+            msg = f"{msg} [credentials authenticate to their issuer {host} over HTTPS]"
         complete_match = python_ast.source_segment(ast_node)
         if complete_match is None:
             complete_match = get_complete_source_segment(lines, lineno, end_lineno)
@@ -2179,7 +2465,7 @@ def _analyze_python(
         finding = AnalyzerFinding(
             rule_id=rule_id,
             message=msg,
-            severity=_RULE_SEVERITIES[rule_id],
+            severity=severity,
             location=Location(
                 file=file_path,
                 start_line=lineno,
@@ -2187,7 +2473,7 @@ def _analyze_python(
                 start_column=start_column,
                 end_column=end_column,
             ),
-            confidence=_RULE_CONFIDENCES[rule_id],
+            confidence=confidence,
             tags=[_TAG],
             context=context_for(lineno),
             matched_text=complete_match[:200],
@@ -2195,9 +2481,9 @@ def _analyze_python(
             # Evidence participates in report compaction. Keep distinct syntax
             # nodes distinguishable when their source spans are incomplete.
             evidence=(
-                {"python_ast_node_index": node_index}
+                {**evidence, "python_ast_node_index": node_index}
                 if start_column is None or end_column is None
-                else {}
+                else evidence
             ),
         )
         if budget is None:
@@ -2240,6 +2526,7 @@ def _analyze_python(
                 node_index,
                 rule,
                 ast_node,
+                sink_name,
                 f"Direct flow: {src_name} ({src_cat}) \u2192 {sink_name} ({sink_cat})",
             )
 
@@ -2251,6 +2538,7 @@ def _analyze_python(
                 node_index,
                 rule,
                 ast_node,
+                sink_name,
                 f"Tainted flow: '{tv.name}' from {tv.source_call} (line {tv.lineno}, "
                 f"{src_cat}) \u2192 {sink_name} ({sink_cat})",
             )

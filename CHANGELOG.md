@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(taint): lower TT3 from CRITICAL to LOW for a credential sent to its own issuer, verified by a curated table of credential environment variables and their exact API hosts (`credential_issuers.py`), only when the request URL is static HTTPS, the credential reaches the call only through `headers=` or a literal `auth=` pair, and every environment variable the file reads is listed for that host; the finding carries `credential_issuer_host` and `credential_keys` evidence. TT1-TT6 no longer treat `verify`, `timeout`, `allow_redirects` or `stream` arguments as transmitted data (#1207)
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)
 * fix(e1): report outbound uploads made with Ruby (`Net::HTTP.post`, `Net::HTTP::Post.new`, HTTParty/RestClient/Faraday `post`/`put`) and Go (`http.Post`, `http.PostForm`, `client.Post("https://...")`, `http.NewRequest` with POST/PUT/PATCH) HTTP clients as External Transmission; read-only `get` requests are not reported
 * fix(sc1): stop reporting the requirement ranges recorded inside `package-lock.json` and `npm-shrinkwrap.json` as unpinned dependencies; the lockfile pins every install, and `package.json` ranges are still reported (#1104)

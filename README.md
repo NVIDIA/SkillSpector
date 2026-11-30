@@ -811,7 +811,7 @@ remain unproved; literal absolute file destinations are still eligible.
 |----|---------|----------|-------------|
 | TT1 | Direct Taint Flow | HIGH | Data flows directly from a source to a sink without sanitization |
 | TT2 | Variable-Mediated Taint Flow | MEDIUM | Data flows from source to sink through intermediate variables |
-| TT3 | Credential Exfiltration Chain | CRITICAL | Credentials (env vars, secrets) flow to network output sinks |
+| TT3 | Credential Exfiltration Chain | CRITICAL | Credentials (env vars, secrets) flow to network output sinks. LOW when every env var the file reads is a credential the curated issuer table lists for the request's exact host, the URL is static HTTPS, and the credential travels only in `headers=` or a literal `auth=` pair |
 | TT4 | File Read to Network Exfiltration | HIGH | File contents flow to network output sinks |
 | TT5 | External Input to Code Execution | CRITICAL | Network or user input flows to exec/eval/subprocess sinks |
 
