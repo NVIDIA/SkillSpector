@@ -241,6 +241,96 @@ def _extract_metadata_texts(manifest: dict) -> list[tuple[str, str, bool]]:
     return results
 
 
+def extract_json_tool_description_spans(
+    data: bytes,
+) -> list[tuple[str, int, int, int, int]] | None:
+    """Extract description values and their byte spans from a JSON manifest.
+
+    Returns ``(value, value_start, value_end, member_start, member_end)`` for
+    every object key named ``description`` whose value is a JSON string.
+    ``value_start``/``value_end`` cover the JSON value token including quotes.
+    ``member_start``/``member_end`` cover the full ``"description": value``
+    member, from the key's opening quote through the value token.
+
+    Returns ``None`` when the bytes cannot be fully interpreted as a bounded
+    JSON manifest, so callers can keep conservative YARA evidence instead of
+    suppressing a match they cannot attribute.
+    """
+    if len(data) > MAX_ANALYZABLE_FILE_BYTES:
+        return None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+    # Fail closed on malformed JSON the same way the value-only extractor did.
+    try:
+        json.loads(text)
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        return None
+
+    char_to_byte = [0] * (len(text) + 1)
+    byte_offset = 0
+    for index, char in enumerate(text):
+        codepoint = ord(char)
+        if codepoint < 0x80:
+            byte_offset += 1
+        elif codepoint < 0x800:
+            byte_offset += 2
+        elif codepoint < 0x10000:
+            byte_offset += 3
+        else:
+            byte_offset += 4
+        char_to_byte[index + 1] = byte_offset
+
+    spans: list[tuple[str, int, int, int, int]] = []
+    scanstring = getattr(json.decoder, "scanstring", None)
+    if not callable(scanstring):
+        return None
+    length = len(text)
+    index = 0
+    while index < length:
+        char = text[index]
+        if char != '"':
+            index += 1
+            continue
+        try:
+            key, key_end = scanstring(text, index + 1)
+        except (json.JSONDecodeError, ValueError):
+            index += 1
+            continue
+        value_index = key_end
+        while value_index < length and text[value_index].isspace():
+            value_index += 1
+        if value_index >= length or text[value_index] != ":":
+            index = key_end
+            continue
+        value_index += 1
+        while value_index < length and text[value_index].isspace():
+            value_index += 1
+        if key == "description" and value_index < length and text[value_index] == '"':
+            try:
+                value, value_end = scanstring(text, value_index + 1)
+            except (json.JSONDecodeError, ValueError):
+                index = key_end
+                continue
+            spans.append(
+                (
+                    value,
+                    char_to_byte[value_index],
+                    char_to_byte[value_end],
+                    char_to_byte[index],
+                    char_to_byte[value_end],
+                )
+            )
+            if len(spans) > _MAX_TOOL_DESCRIPTIONS:
+                return None
+            index = value_end
+            continue
+        index = key_end
+    return spans
+
+
 def extract_json_tool_descriptions(data: bytes) -> list[str] | None:
     """Extract description strings from a JSON tool or plugin manifest.
 
@@ -248,30 +338,10 @@ def extract_json_tool_descriptions(data: bytes) -> list[str] | None:
     JSON manifest, so callers can keep conservative YARA evidence instead of
     suppressing a match they cannot re-evaluate.
     """
-    if len(data) > MAX_ANALYZABLE_FILE_BYTES:
+    spans = extract_json_tool_description_spans(data)
+    if spans is None:
         return None
-    try:
-        manifest = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
-        return None
-
-    descriptions: list[str] = []
-    stack: list[object] = [manifest]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, dict):
-            for key, value in node.items():
-                if key == "description" and isinstance(value, str):
-                    descriptions.append(value)
-                    if len(descriptions) > _MAX_TOOL_DESCRIPTIONS:
-                        return None
-                elif isinstance(value, (dict, list)):
-                    stack.append(value)
-        elif isinstance(node, list):
-            for value in node:
-                if isinstance(value, (dict, list)):
-                    stack.append(value)
-    return descriptions
+    return [value for value, *_ in spans]
 
 
 _METADATA_TRANSFER_CONTEXT_CHARS = 240

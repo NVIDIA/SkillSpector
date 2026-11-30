@@ -1054,12 +1054,14 @@ def _filter_prohibited_prompt_reveals(
 def _filter_benign_metadata_transfer_instances(
     match: yara.Match, instances: list[tuple[str, object]], data: bytes
 ) -> list[tuple[str, object]]:
-    """Drop weak transfer phrases that are benign inside their own description.
+    """Drop weak transfer phrases only when proven inside a benign description.
 
-    This only applies to the built-in metadata-poisoning rule when its only
-    non-schema evidence is ``$param_injection``. Hidden markup, encoded blobs,
-    invisible characters, strong injection phrases, and manifests that cannot
-    be fully parsed keep the original high-severity finding.
+    This applies only to the built-in metadata-poisoning rule when its only
+    non-schema evidence is ``$param_injection``. A weak match is suppressed
+    only when its source byte range falls entirely within a parsed JSON
+    description member (``"description": value``) that was fully evaluated as
+    benign. Matches whose owning field or complete context cannot be
+    established keep the original finding.
     """
     if match.namespace != _METADATA_POISONING_NAMESPACE or match.rule != _METADATA_POISONING_RULE:
         return instances
@@ -1073,28 +1075,44 @@ def _filter_benign_metadata_transfer_instances(
         return instances
 
     from .mcp_tool_poisoning import (
-        extract_json_tool_descriptions,
+        extract_json_tool_description_spans,
         has_genuine_metadata_transfer,
         has_strong_metadata_injection,
     )
 
-    descriptions = extract_json_tool_descriptions(data)
-    if descriptions is None:
+    description_spans = extract_json_tool_description_spans(data)
+    if description_spans is None:
         return instances
+
     if any(
         has_strong_metadata_injection(text) or has_genuine_metadata_transfer(text)
-        for text in descriptions
+        for text, *_ in description_spans
     ):
         return instances
+
+    benign_description_spans = [
+        (member_start, member_end) for _, _, _, member_start, member_end in description_spans
+    ]
+
     for identifier, instance in instances:
         if identifier != _METADATA_INJECTION_IDENTIFIER:
             continue
         matched = getattr(instance, "matched_data", None)
-        if not isinstance(matched, bytes):
+        offset = getattr(instance, "offset", None)
+        if not isinstance(matched, bytes | bytearray) or not isinstance(offset, int):
             return instances
-        matched_text = matched.decode("utf-8", errors="replace")
+        match_start = offset
+        match_end = offset + len(matched)
+        if match_start < 0 or match_end > len(data):
+            return instances
+        matched_text = bytes(matched).decode("utf-8", errors="replace")
         if has_strong_metadata_injection(matched_text) or has_genuine_metadata_transfer(
             matched_text
+        ):
+            return instances
+        if not any(
+            match_start >= span_start and match_end <= span_end
+            for span_start, span_end in benign_description_spans
         ):
             return instances
     return []
