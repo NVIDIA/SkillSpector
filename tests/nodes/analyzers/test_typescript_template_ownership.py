@@ -502,6 +502,442 @@ def test_lowercase_keywords_still_open_a_regex(source: str) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            "function label() { const await = 12; return `value ${await / eval(input) / 2}`; }",
+            id="await-script-identifier",
+        ),
+        pytest.param(
+            "function label() { const yield = 12; return `value ${yield / eval(input) / 2}`; }",
+            id="yield-script-identifier",
+        ),
+    ],
+)
+def test_contextual_await_or_yield_identifier_division_keeps_template_unowned(
+    source: str,
+) -> None:
+    # ``await`` and ``yield`` can name local values in ordinary CommonJS script
+    # functions. A keyword-only regex reading would skip the ``eval`` call, so
+    # the scanner must keep ownership conservative when that role is unproven.
+    assert typescript_template_spans(source, lambda: None) is None
+    assert (
+        tm.has_bounded_parse_exhaustion(source + _PADDING, lambda: None, file_type="typescript")
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            "function label() { const await = 12; return `value ${await / eval(input) / 2}`; }",
+            id="await-script-identifier",
+        ),
+        pytest.param(
+            "function label() { const yield = 12; return `value ${yield / eval(input) / 2}`; }",
+            id="yield-script-identifier",
+        ),
+    ],
+)
+def test_ledger_keeps_partial_status_for_contextual_await_or_yield_identifier_division(
+    source: str,
+) -> None:
+    path = "scripts/run.ts"
+
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": [path], "file_cache": {path: source + _PADDING}}, [tm]
+    )
+
+    row = result["inspection_ledger"][0]
+    assert row["outcome"] is LedgerOutcome.PARTIAL
+    assert row["reason_code"] is LedgerReason.STATIC_PARSE_LIMIT
+
+
+@pytest.mark.parametrize(
+    "source,regex_text",
+    [
+        pytest.param(
+            "async function f() { const x = await /ab+c/g; const label = `${x}`; }",
+            "/ab+c/g",
+            id="await-regex-expression",
+        ),
+        pytest.param(
+            "function* g() { const x = yield /ab+c/g; const label = `${x}`; }",
+            "/ab+c/g",
+            id="yield-regex-expression",
+        ),
+    ],
+)
+def test_genuine_await_and_yield_regex_expressions_have_exact_regex_spans(
+    source: str, regex_text: str
+) -> None:
+    # A proven async function makes ``await`` a keyword and a proven generator
+    # makes ``yield`` one. The slash must therefore be scanned as a regex token,
+    # not as division, and the later template must remain owned.
+    regex_spans: list[tuple[int, int]] = []
+    result = typescript_template_spans(source, lambda: None, regex_spans=regex_spans)
+
+    assert result is not None
+    start = source.index(regex_text)
+    assert regex_spans == [(start, start + len(regex_text))]
+    assert (
+        tm.has_bounded_parse_exhaustion(source + _PADDING, lambda: None, file_type="typescript")
+        is False
+    )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            "async function f() { const x = await /ab+c/g; const label = `${x}`; }",
+            id="await-regex-expression",
+        ),
+        pytest.param(
+            "function* g() { const x = yield /ab+c/g; const label = `${x}`; }",
+            id="yield-regex-expression",
+        ),
+    ],
+)
+def test_ledger_keeps_completed_status_for_genuine_await_or_yield_regex_contexts(
+    source: str,
+) -> None:
+    path = "scripts/render.ts"
+
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": [path], "file_cache": {path: source + _PADDING}}, [tm]
+    )
+
+    row = result["inspection_ledger"][0]
+    assert row["outcome"] is LedgerOutcome.COMPLETED
+    assert "reason_code" not in row
+
+
+@pytest.mark.parametrize(
+    "source,regex_text",
+    [
+        pytest.param(
+            "function outer() { async function inner() { const x = await /ab+c/g; "
+            "return `x ${x}`; } return `y`; }",
+            "/ab+c/g",
+            id="async-function-inside-script-function",
+        ),
+        pytest.param(
+            "function outer() { const inner = async () => { const x = await /ab+c/g; "
+            "return `x ${x}`; }; return `y`; }",
+            "/ab+c/g",
+            id="async-arrow-inside-script-function",
+        ),
+        pytest.param(
+            "function outer() { function* inner() { const x = yield /ab+c/g; "
+            "return `x ${x}`; } return `y`; }",
+            "/ab+c/g",
+            id="generator-inside-script-function",
+        ),
+    ],
+)
+def test_nested_async_or_generator_function_establishes_its_own_regex_context(
+    source: str, regex_text: str
+) -> None:
+    regex_spans: list[tuple[int, int]] = []
+    result = typescript_template_spans(source, lambda: None, regex_spans=regex_spans)
+
+    assert result is not None
+    start = source.index(regex_text)
+    assert regex_spans == [(start, start + len(regex_text))]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            "async function outer() { function inner() { const await = 1; "
+            "return `x ${await / eval(input) / 2}`; } return `y`; }",
+            id="script-function-inside-async-function",
+        ),
+        pytest.param(
+            "function* outer() { function inner() { const yield = 1; "
+            "return `x ${yield / eval(input) / 2}`; } yield 1; }",
+            id="script-function-inside-generator",
+        ),
+        pytest.param(
+            "async function outer() { const inner = () => { const await = 1; "
+            "return `x ${await / eval(input) / 2}`; }; return `y`; }",
+            id="script-arrow-inside-async-function",
+        ),
+    ],
+)
+def test_enclosing_async_or_generator_context_does_not_leak_into_nested_script_function(
+    source: str,
+) -> None:
+    # An ordinary nested function or arrow must not inherit the enclosing async
+    # or generator role. ``await`` and ``yield`` stay identifiers, so the slash
+    # divides and the ``eval`` call keeps the template unowned.
+    assert typescript_template_spans(source, lambda: None) is None
+    assert (
+        tm.has_bounded_parse_exhaustion(source + _PADDING, lambda: None, file_type="typescript")
+        is True
+    )
+
+
+def test_async_generator_recognizes_both_await_and_yield_regex_expressions() -> None:
+    source = (
+        "async function* stream() { const a = await /ab+c/g; const b = yield /de+f/i; "
+        "const label = `${a}${b}`; }"
+    )
+    regex_spans: list[tuple[int, int]] = []
+    result = typescript_template_spans(source, lambda: None, regex_spans=regex_spans)
+
+    assert result is not None
+    first = source.index("/ab+c/g")
+    second = source.index("/de+f/i")
+    assert regex_spans == [(first, first + len("/ab+c/g")), (second, second + len("/de+f/i"))]
+
+
+def test_nested_expression_arrows_end_before_enclosing_async_await() -> None:
+    # Two expression-bodied arrows at the same depth both end at the semicolon.
+    # Neither may leave an unproven context behind that masks the genuine
+    # ``await`` regex in the enclosing async function.
+    source = (
+        "async function f() { const g = () => () => 1; const x = await /ab+c/g; return `x ${x}`; }"
+    )
+    regex_spans: list[tuple[int, int]] = []
+    result = typescript_template_spans(source, lambda: None, regex_spans=regex_spans)
+
+    assert result is not None
+    start = source.index("/ab+c/g")
+    assert regex_spans == [(start, start + len("/ab+c/g"))]
+
+
+def test_async_prefix_before_a_line_break_is_not_a_function_modifier() -> None:
+    # A line terminator after ``async`` makes it an identifier statement, so the
+    # following declaration is an ordinary function and ``await`` stays a local
+    # identifier. The division expression must keep its execution call visible.
+    source = (
+        "async\nfunction label() { const await = 12; return `value ${await / eval(input) / 2}`; }"
+    )
+    assert typescript_template_spans(source, lambda: None) is None
+    assert (
+        tm.has_bounded_parse_exhaustion(source + _PADDING, lambda: None, file_type="typescript")
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            "async function outer() { class C { m() { const await = 1; "
+            "return `x ${await / eval(input) / 2}`; } } return `y`; }",
+            id="class-method",
+        ),
+        pytest.param(
+            "async function outer() { const o = { m() { const await = 1; "
+            "return `x ${await / eval(input) / 2}`; } }; return `y`; }",
+            id="object-method",
+        ),
+        pytest.param(
+            "async function outer() { const o = { if(x) { const await = 1; "
+            "return `x ${await / eval(input) / 2}`; } }; return `y`; }",
+            id="object-method-named-if",
+        ),
+        pytest.param(
+            "async function outer() { class C { if(x) { const await = 1; "
+            "return `x ${await / eval(input) / 2}`; } } return `y`; }",
+            id="class-method-named-if",
+        ),
+    ],
+)
+def test_method_body_does_not_inherit_enclosing_async_context(source: str) -> None:
+    # A class or object method is its own function scope. Its async or generator
+    # role is not proven here, so it must fail closed instead of inheriting the
+    # enclosing async context and treating ``await / eval(input) /`` as a regex.
+    assert typescript_template_spans(source, lambda: None) is None
+    assert (
+        tm.has_bounded_parse_exhaustion(source + _PADDING, lambda: None, file_type="typescript")
+        is True
+    )
+
+
+def test_control_block_inside_async_keeps_genuine_await_regex() -> None:
+    # A control statement body is not a new function scope, so it must keep the
+    # enclosing async context and classify the slash as a regex.
+    source = (
+        "async function f() { if (ready) { const x = await /ab+c/g; "
+        "return `x ${x}`; } return `y`; }"
+    )
+    regex_spans: list[tuple[int, int]] = []
+    result = typescript_template_spans(source, lambda: None, regex_spans=regex_spans)
+
+    assert result is not None
+    start = source.index("/ab+c/g")
+    assert regex_spans == [(start, start + len("/ab+c/g"))]
+
+
+def test_for_await_control_block_keeps_genuine_await_regex() -> None:
+    source = (
+        "async function f() { for await (const item of items) { "
+        "const x = await /ab+c/g; } return `x`; }"
+    )
+    regex_spans: list[tuple[int, int]] = []
+    result = typescript_template_spans(source, lambda: None, regex_spans=regex_spans)
+
+    assert result is not None
+    start = source.index("/ab+c/g")
+    assert regex_spans == [(start, start + len("/ab+c/g"))]
+
+
+def test_async_arrow_class_field_keeps_genuine_await_regex() -> None:
+    source = "class C { task = async () => { const x = await /ab+c/g; return `x ${x}`; }; }"
+    regex_spans: list[tuple[int, int]] = []
+    result = typescript_template_spans(source, lambda: None, regex_spans=regex_spans)
+
+    assert result is not None
+    start = source.index("/ab+c/g")
+    assert regex_spans == [(start, start + len("/ab+c/g"))]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            "async function outer() {\n"
+            "  function inner(): { value: string } {\n"
+            "    const await = 12;\n"
+            "    return `value ${await / eval(input) / 2}`;\n"
+            "  }\n"
+            "  return `outer`;\n"
+            "}",
+            id="function-return-type-object",
+        ),
+        pytest.param(
+            "async function outer() {\n"
+            "  const o = {\n"
+            "    m(): { value: string } {\n"
+            "      const await = 12;\n"
+            "      return `value ${await / eval(input) / 2}`;\n"
+            "    }\n"
+            "  };\n"
+            "  return `outer`;\n"
+            "}",
+            id="object-method-return-type-object",
+        ),
+        pytest.param(
+            "async function outer() {\n"
+            "  class C {\n"
+            "    m(): { value: string } {\n"
+            "      const await = 12;\n"
+            "      return `value ${await / eval(input) / 2}`;\n"
+            "    }\n"
+            "  }\n"
+            "  return `outer`;\n"
+            "}",
+            id="class-method-return-type-object",
+        ),
+    ],
+)
+def test_return_type_object_literal_does_not_leak_async_context(source: str) -> None:
+    # A TypeScript return type may contain an object literal type. That brace is
+    # not the function body; the nested ordinary function must keep its own
+    # script context so ``await`` stays an identifier and division is visible.
+    assert typescript_template_spans(source, lambda: None) is None
+    assert (
+        tm.has_bounded_parse_exhaustion(source + _PADDING, lambda: None, file_type="typescript")
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            "async function outer() {\n"
+            "  function inner(): { value: string } {\n"
+            "    const await = 12;\n"
+            "    return `value ${await / eval(input) / 2}`;\n"
+            "  }\n"
+            "  return `outer`;\n"
+            "}",
+            id="function-return-type-object",
+        ),
+        pytest.param(
+            "async function outer() {\n"
+            "  const o = {\n"
+            "    m(): { value: string } {\n"
+            "      const await = 12;\n"
+            "      return `value ${await / eval(input) / 2}`;\n"
+            "    }\n"
+            "  };\n"
+            "  return `outer`;\n"
+            "}",
+            id="object-method-return-type-object",
+        ),
+        pytest.param(
+            "async function outer() {\n"
+            "  class C {\n"
+            "    m(): { value: string } {\n"
+            "      const await = 12;\n"
+            "      return `value ${await / eval(input) / 2}`;\n"
+            "    }\n"
+            "  }\n"
+            "  return `outer`;\n"
+            "}",
+            id="class-method-return-type-object",
+        ),
+    ],
+)
+def test_ledger_keeps_partial_status_for_return_type_object_literal_scope_boundary(
+    source: str,
+) -> None:
+    path = "scripts/run.ts"
+
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": [path], "file_cache": {path: source + _PADDING}}, [tm]
+    )
+
+    row = result["inspection_ledger"][0]
+    assert row["outcome"] is LedgerOutcome.PARTIAL
+    assert row["reason_code"] is LedgerReason.STATIC_PARSE_LIMIT
+
+
+@pytest.mark.parametrize(
+    "source,regex_text",
+    [
+        pytest.param(
+            "async function outer(): { value: string } {\n"
+            "  const x = await /ab+c/g;\n"
+            "  return { value: `x ${x}` };\n"
+            "}",
+            "/ab+c/g",
+            id="async-function-return-type-object",
+        ),
+        pytest.param(
+            "function* outer(): { value: string } {\n"
+            "  const x = yield /ab+c/g;\n"
+            "  return { value: `x ${x}` };\n"
+            "}",
+            "/ab+c/g",
+            id="generator-return-type-object",
+        ),
+    ],
+)
+def test_genuine_async_or_generator_with_object_return_type_keeps_regex_context(
+    source: str, regex_text: str
+) -> None:
+    regex_spans: list[tuple[int, int]] = []
+    result = typescript_template_spans(source, lambda: None, regex_spans=regex_spans)
+
+    assert result is not None
+    start = source.index(regex_text)
+    assert regex_spans == [(start, start + len(regex_text))]
+    assert (
+        tm.has_bounded_parse_exhaustion(source + _PADDING, lambda: None, file_type="typescript")
+        is False
+    )
+
+
 def test_a_genuine_control_head_still_opens_a_regex() -> None:
     # The member-role check must not suppress the regex after a real
     # ``if (...)`` statement head.
