@@ -30,7 +30,6 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import NamedTuple
-from urllib.parse import urlparse
 
 from skillspector.inspection_ledger import (
     InspectionLedgerEvent,
@@ -63,6 +62,7 @@ from .common import (
     resolve_call_name_typed,
     resolve_dotted_name,
 )
+from .credential_issuers import CREDENTIAL_ISSUER_HOSTS
 from .static_runner import (
     MAX_FILE_CHARS,
     MAX_FINDINGS_PER_ANALYZER,
@@ -356,21 +356,20 @@ class _TaintedVar(NamedTuple):
     lineno: int
 
 
-# ── TT3: credentials sent to their own issuer ──────────────────────────
+# ── TT3: credentials sent to their issuer ──────────────────────────────
 #
-# A credential reaching a network call is CRITICAL unless the request URL's
-# host is statically known and every environment variable the file reads is
-# named for that host's owner (``FIRECRAWL_API_KEY`` -> ``api.firecrawl.dev``).
-# The check is per file rather than per flow, so it holds however taint
-# propagates: a file that also reads any other variable, reads one by a
-# computed name, or reads the whole environment keeps every TT3 CRITICAL.
+# A credential reaching a network call stays CRITICAL unless curated data
+# verifies where it goes and how it travels:
+#
+# * every environment variable the file reads is a credential that
+#   ``CREDENTIAL_ISSUER_HOSTS`` lists for the request's exact host. The check
+#   is per file, so it holds however taint propagates: any other env read, a
+#   computed name, or a whole-environment reference keeps every TT3 CRITICAL;
+# * the URL is a static ``https://`` URL whose authority is exactly that host;
+# * credential taint reaches the call only through ``headers=`` or a literal
+#   ``auth=`` pair, never the URL, query or body, which even the genuine
+#   issuer may publish or log (a gist, an issue comment, a chat message).
 
-# Env-var name tokens that describe the kind of secret rather than who issued it.
-_GENERIC_CREDENTIAL_TOKENS = frozenset(
-    {"KEYS", "TOKEN", "TOKENS", "SECRET", "ACCESS", "AUTH", "BEARER", "CLIENT", "PASSWORD"}
-)
-# Second-level labels that sit under a country TLD (``example.co.uk``).
-_COUNTRY_SLD_LABELS = frozenset({"co", "com", "org", "net", "gov", "ac", "edu"})
 # Network sinks whose first argument (or ``url=``) is the request URL.
 _URL_SINKS = _NETWORK_OUTPUT_SINKS - {
     "socket.socket.send",
@@ -383,8 +382,8 @@ _MAX_ENV_NAME_PARTS = 3
 # Nesting a URL expression may have before its host counts as unknown.
 _MAX_URL_DEPTH = 4
 
-_FIRST_PARTY_TT3_SEVERITY = Severity.LOW
-_FIRST_PARTY_TT3_CONFIDENCE = 0.3
+_ISSUER_TT3_SEVERITY = Severity.LOW
+_ISSUER_TT3_CONFIDENCE = 0.3
 
 
 def _literal_str(node: ast.AST) -> str | None:
@@ -393,7 +392,7 @@ def _literal_str(node: ast.AST) -> str | None:
     return None
 
 
-def _qualified_name(node: ast.AST, aliases: dict[str, str]) -> str | None:
+def _qualified_name(node: ast.expr, aliases: dict[str, str]) -> str | None:
     """Import-resolved name of a dotted chain no longer than ``os.environ.get``.
 
     Aliases only lengthen a name, so a longer chain cannot be an environment
@@ -536,8 +535,14 @@ def _static_url_prefix(
     return "".join(known), True
 
 
-def _sink_host(call: ast.Call, sink_name: str, constants: dict[str, str]) -> str | None:
-    """Hostname an HTTP sink sends to, if it is statically known."""
+def _sink_https_authority(call: ast.Call, sink_name: str, constants: dict[str, str]) -> str | None:
+    """Lower-cased authority of a static ``https://`` URL an HTTP sink sends to.
+
+    The authority is returned verbatim, not parsed into a hostname, so a caller
+    comparing it with exact hosts never matches userinfo
+    (``api.openai.com@attacker.io``), a port, or characters that URL parsers
+    disagree on.
+    """
     if sink_name not in _URL_SINKS:
         return None
     url_node: ast.expr | None = call.args[0] if call.args else None
@@ -547,43 +552,31 @@ def _sink_host(call: ast.Call, sink_name: str, constants: dict[str, str]) -> str
     if url_node is None:
         return None
     resolved = _static_url_prefix(url_node, constants)
-    if resolved is None or "://" not in resolved[0]:
+    if resolved is None:
         return None
     prefix, complete = resolved
+    scheme, separator, rest = prefix.partition("://")
+    if not separator or scheme.lower() != "https":
+        return None
+    ends = [index for index in map(rest.find, "/?#") if index >= 0]
+    if ends:
+        return rest[: min(ends)].lower()
     # A partial URL only pins the host once its literal part ends the authority;
     # otherwise f"https://api.vendor.com{suffix}" could continue as ".attacker.io".
-    if not complete and not any(sep in prefix.split("://", 1)[1] for sep in "/?#"):
-        return None
-    try:
-        return urlparse(prefix).hostname
-    except ValueError:
-        return None
+    return rest.lower() if complete else None
 
 
-def _registrable_label(host: str) -> str | None:
-    """The label a company actually owns: ``firecrawl`` for ``api.firecrawl.dev``."""
-    labels = host.lower().rstrip(".").split(".")
-    if len(labels) < 2:
-        return None
-    if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _COUNTRY_SLD_LABELS:
-        return labels[-3]
-    return labels[-2]
+def _auth_and_control_kwargs(call: ast.Call) -> frozenset[str]:
+    """Keyword arguments that only authenticate or configure a request, never send payload.
 
-
-def _first_party_vendor(keys: frozenset[str] | None, host: str | None) -> str | None:
-    """The host's owner when every credential in the file is named for it.
-
-    Only the registrable label is compared, never subdomains, so
-    ``api.openai.com.attacker.io`` does not match ``OPENAI_API_KEY``.
+    ``auth=`` counts only as a literal pair: an auth object can run arbitrary
+    code, including further requests.
     """
-    if not keys or host is None:
-        return None
-    owner = _registrable_label(host)
-    if owner is None or len(owner) < 4 or owner.upper() in _GENERIC_CREDENTIAL_TOKENS:
-        return None
-    if all(owner.upper() in key.upper().split("_") for key in keys):
-        return owner
-    return None
+    names = {"headers"}
+    for kw in call.keywords:
+        if kw.arg == "auth" and isinstance(kw.value, (ast.Tuple, ast.List)):
+            names.add("auth")
+    return _CONTROL_KWARGS | names
 
 
 def _is_open_for_write(node: ast.Call) -> bool:
@@ -629,9 +622,11 @@ def _credential_subscript(node: ast.AST, aliases: dict[str, str]) -> str | None:
 _CONTROL_KWARGS = frozenset({"verify", "timeout", "allow_redirects", "stream"})
 
 
-def _walk_sink_payload(node: ast.Call) -> Iterator[ast.AST]:
-    """``ast.walk`` over a sink call, skipping control keyword arguments."""
-    skipped = {id(kw.value) for kw in node.keywords if kw.arg in _CONTROL_KWARGS}
+def _walk_sink_payload(
+    node: ast.Call, skipped_kwargs: frozenset[str] = _CONTROL_KWARGS
+) -> Iterator[ast.AST]:
+    """``ast.walk`` over a sink call, skipping the values of *skipped_kwargs*."""
+    skipped = {id(kw.value) for kw in node.keywords if kw.arg in skipped_kwargs}
     queue: deque[ast.AST] = deque([node])
     while queue:
         current = queue.popleft()
@@ -644,10 +639,11 @@ def _find_nested_sources(
     type_map: dict[str, str] | None = None,
     aliases: dict[str, str] | None = None,
     check_runtime: Callable[[], None] | None = None,
+    skipped_kwargs: frozenset[str] = _CONTROL_KWARGS,
 ) -> list[tuple[str, ast.AST]]:
     """Walk children to find source expressions nested inside a sink call."""
     results: list[tuple[str, ast.AST]] = []
-    for child in _walk_sink_payload(node):
+    for child in _walk_sink_payload(node, skipped_kwargs):
         if check_runtime is not None:
             check_runtime()
         if child is node:
@@ -2321,6 +2317,7 @@ def _find_tainted_names_in_args(
     graph: _TaintGraph,
     sink_name: str,
     check_runtime: Callable[[], None] | None = None,
+    skipped_kwargs: frozenset[str] = _CONTROL_KWARGS,
 ) -> list[_TaintedVar]:
     """Find tainted variables, ``self.x`` attributes and helper results a sink reads.
 
@@ -2339,7 +2336,7 @@ def _find_tainted_names_in_args(
     names: list[_TaintedVar] = []
     new_names: list[_TaintedVar] = []
     others: list[_TaintedVar] = []
-    for child in _walk_sink_payload(node):
+    for child in _walk_sink_payload(node, skipped_kwargs):
         tick()
         if child is node:
             continue
@@ -2403,6 +2400,34 @@ def _analyze_python(
             contexts[lineno] = context
         return context
 
+    def credential_issuer(ast_node: ast.Call, sink_name: str) -> str | None:
+        """The verified issuer host a TT3 sink authenticates to, or None.
+
+        Decided for the whole call, not per flow, because only the first TT3
+        flow into a call is reported.
+        """
+        if not credential_keys:
+            return None
+        host = _sink_https_authority(ast_node, sink_name, url_constants)
+        if host is None or not all(
+            host in CREDENTIAL_ISSUER_HOSTS.get(key, ()) for key in credential_keys
+        ):
+            return None
+        skipped = _auth_and_control_kwargs(ast_node)
+        if any(
+            name in _CREDENTIAL_SOURCES
+            for name, _ in _find_nested_sources(ast_node, type_map, aliases, check_runtime, skipped)
+        ):
+            return None
+        if any(
+            tv.source_call in _CREDENTIAL_SOURCES
+            for tv in _find_tainted_names_in_args(
+                ast_node, graph, sink_name, check_runtime, skipped
+            )
+        ):
+            return None
+        return host
+
     def _emit(
         node_index: int,
         rule_id: str,
@@ -2410,20 +2435,6 @@ def _analyze_python(
         sink_name: str,
         msg: str,
     ) -> None:
-        severity = _RULE_SEVERITIES[rule_id]
-        confidence = _RULE_CONFIDENCES[rule_id]
-        evidence: dict[str, object] = {}
-        if rule_id == "TT3":
-            host = _sink_host(ast_node, sink_name, url_constants)
-            vendor = _first_party_vendor(credential_keys, host)
-            if vendor is not None:
-                severity = _FIRST_PARTY_TT3_SEVERITY
-                confidence = _FIRST_PARTY_TT3_CONFIDENCE
-                evidence = {
-                    "first_party_destination": host,
-                    "credential_keys": sorted(credential_keys or ()),
-                }
-                msg = f"{msg} [every credential in this file is named for the host: {host}]"
         lineno = getattr(ast_node, "lineno", 1)
         end_lineno = getattr(ast_node, "end_lineno", None)
         start_byte_column = getattr(ast_node, "col_offset", None)
@@ -2434,6 +2445,18 @@ def _analyze_python(
         if key in seen:
             return
         seen.add(key)
+        severity = _RULE_SEVERITIES[rule_id]
+        confidence = _RULE_CONFIDENCES[rule_id]
+        evidence: dict[str, object] = {}
+        host = credential_issuer(ast_node, sink_name) if rule_id == "TT3" else None
+        if host is not None:
+            severity = _ISSUER_TT3_SEVERITY
+            confidence = _ISSUER_TT3_CONFIDENCE
+            evidence = {
+                "credential_issuer_host": host,
+                "credential_keys": sorted(credential_keys or ()),
+            }
+            msg = f"{msg} [credentials authenticate to their issuer {host} over HTTPS]"
         complete_match = python_ast.source_segment(ast_node)
         if complete_match is None:
             complete_match = get_complete_source_segment(lines, lineno, end_lineno)
