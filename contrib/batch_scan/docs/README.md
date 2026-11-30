@@ -205,7 +205,11 @@ Key differences in batch output:
 - `enhancements.gap_fill_applied` — true only if every gap-fill batch completed;
   partial passes can still have `gap_fill_findings > 0`
 - `enhancements.english_keyword_rules_skipped` — count of static rules bypassed
-- `skill.language` — detected language tag
+- `batch.enhancements.language_detection` — `"unicode-script-ratio"` for auto mode
+  or `"manual-override"` when `--lang` forces a language
+- `batch.enhancements.languages_detected` — counts of non-English labels on
+  successful scans, using assigned labels when the language is forced
+- `skill.language` — detected or assigned language tag
 
 ## All Commands
 
