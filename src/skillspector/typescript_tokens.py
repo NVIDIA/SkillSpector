@@ -34,6 +34,12 @@ _IDENTIFIER_ESCAPE = r"\\u\{[0-9a-fA-F]{1,6}\}|\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{
 _ESCAPED_IDENTIFIER = re.compile(
     rf"(?:[A-Za-z_$]|{_IDENTIFIER_ESCAPE})(?:[A-Za-z0-9_$]|{_IDENTIFIER_ESCAPE})*"
 )
+# ``await`` and ``yield`` are contextual in JavaScript and TypeScript: inside
+# ordinary CommonJS script functions they can name local values. Treating them
+# as regex-opening keywords would let a slash after such an identifier hide an
+# execution call from the conservative guard, so the scanner keeps them out of
+# the prefix list and preserves the diagnostic when their keyword role cannot be
+# proven from this bounded lexical pass.
 _EXPRESSION_PREFIX_WORDS = frozenset(
     {
         "return",
@@ -43,8 +49,6 @@ _EXPRESSION_PREFIX_WORDS = frozenset(
         "void",
         "typeof",
         "new",
-        "yield",
-        "await",
         "in",
         "instanceof",
         "else",
@@ -158,8 +162,14 @@ def _decode_string_source(source: str, check_runtime: Callable[[], None]) -> str
 def typescript_template_spans(
     content: str,
     check_runtime: Callable[[], None],
+    *,
+    regex_spans: list[tuple[int, int]] | None = None,
 ) -> JavaScriptTemplateSpans | None:
-    """Return proven template literal ranges for complete TypeScript source."""
+    """Return proven template literal ranges for complete TypeScript source.
+
+    ``regex_spans`` is an optional test hook that records the byte ranges the
+    bounded pass classified as regex literals.
+    """
     if "`" not in content or len(content) > MAX_PYTHON_AST_SOURCE_CHARS:
         return None
     check_runtime()
@@ -179,6 +189,51 @@ def typescript_template_spans(
     spans: list[tuple[int, int]] = []
     values: dict[int, str | None] = {}
     callee: str | None = None
+    # Function context is tracked lexically, only far enough to prove whether an
+    # ``await`` or ``yield`` spelling is a keyword. Each entry is
+    # ``(is_async, is_generator)`` for a function whose role is proven, or
+    # ``None`` when the body exists but its role cannot be proven (for example
+    # an expression-bodied arrow). An empty stack means the top-level context,
+    # where the role is never assumed.
+    function_stack: list[tuple[bool, bool] | None] = []
+    # For each ``{`` delimiter, whether it opened a tracked function body, so
+    # the matching ``}`` pops exactly one context.
+    brace_function_stack: list[bool] = []
+    # Whether each ``{`` delimiter opened an object literal or class body. A
+    # ``)`` followed by ``{`` inside one of those is a method body, not a
+    # control statement.
+    brace_object_stack: list[bool] = []
+    # Expression-bodied arrows introduce an unproven context that ends at the
+    # first statement separator or closing delimiter at the arrow's depth. The
+    # scan depth is recorded so an interpolation cannot close an outer context.
+    expression_arrow_depths: list[tuple[int, int, int]] = []
+    class_header_active = False
+    class_header_phase = ""
+    class_header_paren_depth = 0
+    class_header_square_depth = 0
+    function_header_active = False
+    function_header_async = False
+    function_header_generator = False
+    function_header_phase = ""
+    function_header_paren_depth = 0
+    function_header_square_depth = 0
+    pending_function: tuple[bool, bool] | None = None
+    pending_function_paren_depth = 0
+    pending_function_square_depth = 0
+    pending_function_depth = 0
+    pending_function_from_arrow = False
+    pending_function_unknown = False
+    pending_function_has_return_type = False
+    pending_function_return_type_object_depth: int | None = None
+    pending_function_return_type_top_level_seen = False
+    last_was_async = False
+    last_was_for = False
+    pending_for_await = False
+    paren_async: list[bool] = []
+    last_closed_async_paren = False
+    pending_async_arrow_param = False
+    async_arrow_uncertain = False
+    saw_line_break = False
 
     def check(position: int) -> None:
         nonlocal next_check
@@ -215,12 +270,24 @@ def typescript_template_spans(
             return True
         return None
 
-    def regex_allowed() -> bool:
+    def regex_allowed() -> bool | None:
         if last_kind is None:
             return True
         if last_kind == "identifier":
             if last_member:
                 return False
+            if last_value in {"await", "yield"}:
+                # These are contextual keywords. A proven async function makes
+                # ``await`` a keyword, a proven generator makes ``yield`` one,
+                # and an ordinary function makes both identifiers. With no
+                # proven context, the slash is ambiguous and fails closed.
+                if not function_stack:
+                    return None
+                context = function_stack[-1]
+                if context is None:
+                    return None
+                is_async, is_generator = context
+                return is_async if last_value == "await" else is_generator
             return keyword_role(last_value, _EXPRESSION_PREFIX_WORDS)
         if last_kind in {"number", "string", "template", "regex", "postfix"}:
             return False
@@ -354,6 +421,19 @@ def typescript_template_spans(
 
     def scan_code(cursor: int, depth: int, *, interpolation: bool = False) -> int | None:
         nonlocal last_kind, last_value, last_closed_control, last_member, callee
+        nonlocal function_header_active, function_header_async, function_header_generator
+        nonlocal function_header_phase, function_header_paren_depth
+        nonlocal function_header_square_depth
+        nonlocal pending_function, pending_function_paren_depth, pending_function_square_depth
+        nonlocal pending_function_depth, pending_function_from_arrow
+        nonlocal last_was_async, last_closed_async_paren, pending_async_arrow_param
+        nonlocal last_was_for, pending_for_await
+        nonlocal class_header_active, class_header_phase
+        nonlocal class_header_paren_depth, class_header_square_depth
+        nonlocal pending_function_unknown, pending_function_has_return_type
+        nonlocal pending_function_return_type_object_depth
+        nonlocal pending_function_return_type_top_level_seen
+        nonlocal async_arrow_uncertain, saw_line_break
         if depth >= _MAX_NESTING:
             return None
         outer_callee = callee
@@ -369,6 +449,8 @@ def typescript_template_spans(
             check(cursor)
             character = content[cursor]
             if character.isspace():
+                if character in _LINE_ENDS:
+                    saw_line_break = True
                 cursor += 1
                 continue
             if content.startswith("//", cursor):
@@ -379,12 +461,113 @@ def typescript_template_spans(
             if content.startswith("/*", cursor):
                 cursor += 2
                 while cursor < len(content) and not content.startswith("*/", cursor):
+                    if content[cursor] in _LINE_ENDS:
+                        saw_line_break = True
                     check(cursor)
                     cursor += 1
                 if cursor == len(content):
                     return None
                 cursor += 2
                 continue
+            if saw_line_break:
+                # A line terminator ends an ``async`` prefix: ``async`` on its
+                # own line is an identifier statement, not a function modifier.
+                last_was_async = False
+                last_was_for = False
+                pending_for_await = False
+                last_closed_async_paren = False
+                pending_async_arrow_param = False
+                saw_line_break = False
+            if (
+                function_header_active
+                and len(paren_stack) == function_header_paren_depth
+                and len(square_stack) == function_header_square_depth
+                and not (
+                    character == "*"
+                    or character == "("
+                    or _ESCAPED_IDENTIFIER.match(content, cursor) is not None
+                )
+            ):
+                # Only ``function``, ``*``, an optional name, and ``(`` belong
+                # to a header. Anything else means this ``function`` spelling
+                # was not a declaration, so the context stays unproven.
+                function_header_active = False
+                function_header_phase = ""
+            if (
+                class_header_active
+                and class_header_phase == "name"
+                and len(paren_stack) == class_header_paren_depth
+                and len(square_stack) == class_header_square_depth
+                and not (
+                    character == "{"
+                    or character == "<"
+                    or _ESCAPED_IDENTIFIER.match(content, cursor) is not None
+                )
+            ):
+                # A ``class`` spelling followed by anything other than a name,
+                # type parameters, or a body was a property or method name.
+                class_header_active = False
+                class_header_phase = ""
+            while expression_arrow_depths:
+                arrow_parens, arrow_squares, arrow_depth = expression_arrow_depths[-1]
+                if not (
+                    arrow_depth == depth
+                    and character in {";", ",", ")", "]", "}"}
+                    and len(paren_stack) == arrow_parens
+                    and len(square_stack) == arrow_squares
+                    and function_stack
+                    and function_stack[-1] is None
+                ):
+                    break
+                # Nested expression-bodied arrows that start at this depth all
+                # end at the same separator, so close every unproven context
+                # that is still on top of the stack.
+                expression_arrow_depths.pop()
+                function_stack.pop()
+            was_async = last_was_async
+            last_was_async = False
+            was_for = last_was_for
+            last_was_for = False
+            for_await_head = pending_for_await
+            pending_for_await = False
+            closed_async = last_closed_async_paren
+            last_closed_async_paren = False
+            async_arrow_param = pending_async_arrow_param
+            pending_async_arrow_param = False
+            if (
+                pending_function is not None
+                and not pending_function_from_arrow
+                and pending_function_depth == depth
+                and len(paren_stack) == pending_function_paren_depth
+                and len(square_stack) == pending_function_square_depth
+                and character == ":"
+            ):
+                # A declared function/method return type can contain object
+                # literal types; do not mistake them for the function body.
+                pending_function_has_return_type = True
+                pending_function_return_type_object_depth = 0
+                pending_function_return_type_top_level_seen = False
+            if (closed_async and character == ":") or (
+                (was_async or async_arrow_param) and character == "<"
+            ):
+                # An ``async`` arrow head interrupted by a return type or type
+                # parameters cannot be proven async or ordinary by this bounded
+                # pass. Keep the arrow body unproven instead of guessing.
+                async_arrow_uncertain = True
+            if pending_function is not None and pending_function_from_arrow and character != "{":
+                # An arrow with an expression body still introduces a function
+                # scope. Its role is not proven here, so it becomes a
+                # conservative context instead of inheriting an enclosing async
+                # or generator role.
+                function_stack.append(None)
+                expression_arrow_depths.append(
+                    (pending_function_paren_depth, pending_function_square_depth, depth)
+                )
+                pending_function = None
+                pending_function_unknown = False
+                pending_function_has_return_type = False
+                pending_function_return_type_object_depth = None
+                pending_function_return_type_top_level_seen = False
             if character in "'\"":
                 end = skip_string(cursor, character)
                 if end is None:
@@ -417,8 +600,8 @@ def typescript_template_spans(
                 if end is None:
                     return None
                 if last_kind == "punct" and last_value == "[":
-                    member = template_member_value((cursor, end))
-                    if member is None or execution_name(member):
+                    template_member = template_member_value((cursor, end))
+                    if template_member is None or execution_name(template_member):
                         return None
                 elif (
                     last_kind == "punct"
@@ -432,8 +615,8 @@ def typescript_template_spans(
                 elif last_kind == "punct" and last_value == "{":
                     # A brace body such as ``cp.exec({ command: `...` })`` is a
                     # call argument; one we cannot place stays unproven.
-                    member = brace_member()
-                    if not member:
+                    brace_is_member = brace_member()
+                    if not brace_is_member:
                         return None
                 cursor = end
                 last_kind, last_value, last_closed_control = "template", "", False
@@ -441,10 +624,18 @@ def typescript_template_spans(
             if character == "/":
                 if last_kind == "punct" and last_value == ">":
                     return None
-                if regex_allowed():
+                allowed = regex_allowed()
+                if allowed is None:
+                    # A contextual ``await`` or ``yield`` has no proven function
+                    # role here, so the slash could be division or a regex. Keep
+                    # the conservative reading instead of guessing.
+                    return None
+                if allowed:
                     end = skip_regex(cursor)
                     if end is None:
                         return None
+                    if regex_spans is not None:
+                        regex_spans.append((cursor, end))
                     cursor = end
                     last_kind, last_value, last_closed_control = "regex", "", False
                     continue
@@ -452,14 +643,25 @@ def typescript_template_spans(
                 last_kind, last_value, last_closed_control = "punct", "/", False
                 continue
             if character == "(":
+                if (
+                    function_header_active
+                    and function_header_phase in {"start", "star", "name"}
+                    and len(paren_stack) == function_header_paren_depth
+                    and len(square_stack) == function_header_square_depth
+                ):
+                    function_header_phase = "params"
                 # A keyword member call such as ``obj.if()`` is not a statement
                 # head; its closing paren must not make the following slash a
                 # regex opener.
                 paren_stack.append(
-                    last_kind == "identifier"
-                    and not last_member
-                    and keyword_role(last_value, _CONTROL_WORDS)
+                    for_await_head
+                    or (
+                        last_kind == "identifier"
+                        and not last_member
+                        and keyword_role(last_value, _CONTROL_WORDS)
+                    )
                 )
+                paren_async.append(was_async)
                 callee = last_value if last_kind == "identifier" else None
                 delimiters.append(("(", ")"))
                 cursor += 1
@@ -470,12 +672,149 @@ def typescript_template_spans(
                     return None
                 delimiters.pop()
                 last_closed_control = paren_stack.pop()
+                if paren_async.pop():
+                    last_closed_async_paren = True
+                if (
+                    function_header_active
+                    and function_header_phase == "params"
+                    and len(paren_stack) == function_header_paren_depth
+                    and len(square_stack) == function_header_square_depth
+                ):
+                    pending_function = (function_header_async, function_header_generator)
+                    pending_function_paren_depth = function_header_paren_depth
+                    pending_function_square_depth = function_header_square_depth
+                    pending_function_depth = depth
+                    pending_function_from_arrow = False
+                    pending_function_unknown = False
+                    pending_function_has_return_type = False
+                    pending_function_return_type_object_depth = None
+                    pending_function_return_type_top_level_seen = False
+                    async_arrow_uncertain = False
+                    function_header_active = False
+                    function_header_phase = ""
+                elif brace_object_stack and brace_object_stack[-1]:
+                    # A parameter list closed directly inside an object literal or
+                    # class body is a method, constructor, getter, or setter. Its
+                    # role is unproven here; keep it pending so a TypeScript return
+                    # type object is not mistaken for the method body.
+                    pending_function = (False, False)
+                    pending_function_paren_depth = len(paren_stack)
+                    pending_function_square_depth = len(square_stack)
+                    pending_function_depth = depth
+                    pending_function_from_arrow = False
+                    pending_function_unknown = True
+                    pending_function_has_return_type = False
+                    pending_function_return_type_object_depth = None
+                    pending_function_return_type_top_level_seen = False
                 callee = None
                 cursor += 1
                 last_kind, last_value = "punct", ")"
                 continue
             if character == "{":
                 braces += 1
+                opened_function = False
+                object_like = False
+                if (
+                    pending_function is not None
+                    and pending_function_depth == depth
+                    and len(paren_stack) == pending_function_paren_depth
+                    and len(square_stack) == pending_function_square_depth
+                ):
+                    if pending_function_has_return_type and not pending_function_from_arrow:
+                        in_return_type_object = (
+                            pending_function_return_type_object_depth is not None
+                            and pending_function_return_type_object_depth > 0
+                        )
+                        return_type_object_start = last_kind == "punct" and last_value in {
+                            ":",
+                            "|",
+                            "&",
+                            "(",
+                            ",",
+                            "<",
+                            "=",
+                            "[",
+                        }
+                        if in_return_type_object or (
+                            not pending_function_return_type_top_level_seen
+                            and return_type_object_start
+                        ):
+                            # A TypeScript function or method may have an object type
+                            # in its return annotation. That brace is not the body;
+                            # keep the pending function until the real body opens.
+                            object_like = True
+                            pending_function_return_type_object_depth = (
+                                pending_function_return_type_object_depth or 0
+                            ) + 1
+                            if pending_function_return_type_object_depth == 1:
+                                pending_function_return_type_top_level_seen = True
+                        else:
+                            function_stack.append(
+                                None if pending_function_unknown else pending_function
+                            )
+                            pending_function = None
+                            pending_function_unknown = False
+                            pending_function_has_return_type = False
+                            pending_function_return_type_object_depth = None
+                            pending_function_return_type_top_level_seen = False
+                            opened_function = True
+                    else:
+                        if (
+                            pending_function_has_return_type
+                            and pending_function_return_type_top_level_seen
+                        ):
+                            pending_function_has_return_type = False
+                            pending_function_return_type_object_depth = None
+                            pending_function_return_type_top_level_seen = False
+                        function_stack.append(
+                            None if pending_function_unknown else pending_function
+                        )
+                        pending_function = None
+                        pending_function_unknown = False
+                        pending_function_has_return_type = False
+                        pending_function_return_type_object_depth = None
+                        pending_function_return_type_top_level_seen = False
+                        opened_function = True
+                elif (
+                    class_header_active
+                    and len(paren_stack) == class_header_paren_depth
+                    and len(square_stack) == class_header_square_depth
+                ):
+                    object_like = True
+                    class_header_active = False
+                    class_header_phase = ""
+                elif (
+                    last_kind == "punct"
+                    and last_value == ")"
+                    and (not last_closed_control or (brace_object_stack and brace_object_stack[-1]))
+                ):
+                    # A brace after a parameter list is a method body when the
+                    # list is not a control head, or when the enclosing brace is
+                    # an object literal or class body (a method named ``if`` or
+                    # ``for`` is still a method). The body is a function scope,
+                    # but its async or generator role is not proven here, so it
+                    # becomes an unproven context rather than inheriting an
+                    # enclosing async or generator role.
+                    function_stack.append(None)
+                    opened_function = True
+                elif (
+                    (last_kind == "punct" and last_value in {"=", "(", "[", ",", "?"})
+                    or (
+                        last_kind == "punct"
+                        and last_value == ":"
+                        and brace_object_stack
+                        and brace_object_stack[-1]
+                    )
+                    or (last_kind == "identifier" and last_value in {"return", "yield"})
+                ):
+                    # A colon starts an object property only inside an object or
+                    # class body. At statement level it is a label or type
+                    # annotation, so treating it as an object literal would turn
+                    # later control blocks into false method bodies.
+                    object_like = True
+                async_arrow_uncertain = False
+                brace_function_stack.append(opened_function)
+                brace_object_stack.append(object_like)
                 delimiters.append(("{", "}"))
                 callee = None
                 cursor += 1
@@ -491,6 +830,26 @@ def typescript_template_spans(
                     callee = outer_callee
                     return cursor + 1
                 delimiters.pop()
+                if not brace_function_stack or not brace_object_stack:
+                    return None
+                if brace_function_stack.pop():
+                    function_stack.pop()
+                was_return_type_object = brace_object_stack.pop()
+                if pending_function_return_type_object_depth is not None and was_return_type_object:
+                    pending_function_return_type_object_depth -= 1
+                    if (
+                        pending_function_return_type_object_depth == 0
+                        and pending_function_return_type_top_level_seen
+                    ):
+                        # The top-level return-type object has closed. Keep the
+                        # fact that it was seen so the next brace at this depth is
+                        # treated as the real function body, not another return
+                        # type object literal.
+                        pending_function_has_return_type = False
+                        pending_function_return_type_object_depth = None
+                async_arrow_uncertain = False
+                class_header_active = False
+                class_header_phase = ""
                 if interpolation:
                     braces -= 1
                 else:
@@ -554,6 +913,29 @@ def typescript_template_spans(
                 continue
             if character == "=" and cursor + 1 < len(content) and content[cursor + 1] == ">":
                 cursor += 2
+                if async_arrow_uncertain:
+                    pending_function = (False, False)
+                    pending_function_unknown = True
+                else:
+                    pending_function = (closed_async or async_arrow_param, False)
+                    pending_function_unknown = False
+                pending_function_paren_depth = len(paren_stack)
+                pending_function_square_depth = len(square_stack)
+                pending_function_depth = depth
+                pending_function_from_arrow = True
+                pending_function_has_return_type = False
+                pending_function_return_type_object_depth = None
+                pending_function_return_type_top_level_seen = False
+                async_arrow_uncertain = False
+                if (
+                    function_header_active
+                    and len(paren_stack) == function_header_paren_depth
+                    and len(square_stack) == function_header_square_depth
+                ):
+                    # An arrow at the header's own depth cannot belong to the
+                    # parameter list, so the header was not a declaration.
+                    function_header_active = False
+                    function_header_phase = ""
                 last_kind, last_value, last_closed_control = "punct", "=>", False
                 continue
             if character == ">" and cursor + 1 < len(content) and content[cursor + 1] == "=":
@@ -567,6 +949,37 @@ def typescript_template_spans(
                     and last_value.casefold() in _INVALID_ASSIGNMENT_KEYWORDS
                 ):
                     return None
+                if (
+                    character == "*"
+                    and function_header_active
+                    and function_header_phase == "start"
+                    and len(paren_stack) == function_header_paren_depth
+                    and len(square_stack) == function_header_square_depth
+                ):
+                    function_header_generator = True
+                    function_header_phase = "star"
+                if character == ";":
+                    if (
+                        function_header_active
+                        and len(paren_stack) == function_header_paren_depth
+                        and len(square_stack) == function_header_square_depth
+                    ):
+                        function_header_active = False
+                        function_header_phase = ""
+                    if (
+                        pending_function is not None
+                        and pending_function_depth == depth
+                        and len(paren_stack) == pending_function_paren_depth
+                        and len(square_stack) == pending_function_square_depth
+                    ):
+                        pending_function = None
+                        pending_function_unknown = False
+                        pending_function_has_return_type = False
+                        pending_function_return_type_object_depth = None
+                        pending_function_return_type_top_level_seen = False
+                    async_arrow_uncertain = False
+                    class_header_active = False
+                    class_header_phase = ""
                 cursor += 1
                 last_kind, last_value, last_closed_control = "punct", character, False
                 continue
@@ -587,6 +1000,53 @@ def typescript_template_spans(
                 ):
                     return None
                 member = last_kind == "punct" and last_value in {".", "#"}
+                header_position = (
+                    function_header_active
+                    and not member
+                    and len(paren_stack) == function_header_paren_depth
+                    and len(square_stack) == function_header_square_depth
+                )
+                if word == "async" and not member:
+                    last_was_async = True
+                elif word == "for" and not member:
+                    last_was_for = True
+                elif word == "await" and was_for and not member:
+                    # ``for await (...)`` is a control head, so the following
+                    # brace is a block in the same function scope.
+                    pending_for_await = True
+                elif word == "class" and not member:
+                    class_header_active = True
+                    class_header_phase = "name"
+                    class_header_paren_depth = len(paren_stack)
+                    class_header_square_depth = len(square_stack)
+                elif (
+                    class_header_active
+                    and class_header_phase == "name"
+                    and not member
+                    and len(paren_stack) == class_header_paren_depth
+                    and len(square_stack) == class_header_square_depth
+                ):
+                    # The class name (or ``extends``) moves the header past the
+                    # point where a property or method name could be mistaken
+                    # for a class declaration.
+                    class_header_phase = "heritage"
+                elif word == "function" and not member:
+                    function_header_active = True
+                    function_header_async = was_async
+                    function_header_generator = False
+                    function_header_phase = "start"
+                    function_header_paren_depth = len(paren_stack)
+                    function_header_square_depth = len(square_stack)
+                elif header_position and function_header_phase in {"start", "star"}:
+                    function_header_phase = "name"
+                elif header_position:
+                    # A second name is not part of a function header.
+                    function_header_active = False
+                    function_header_phase = ""
+                elif was_async and not member:
+                    # ``async value => ...``: remember the async role until the
+                    # arrow token, where it becomes the function context.
+                    pending_async_arrow_param = True
                 callee = None
                 cursor = identifier.end()
                 last_kind, last_value, last_closed_control = "identifier", word, False
