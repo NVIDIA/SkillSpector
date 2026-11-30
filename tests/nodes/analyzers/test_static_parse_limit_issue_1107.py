@@ -297,6 +297,25 @@ def test_repeated_printf_candidates_reuse_source_facts(
             assert len(counts) == single
 
 
+def test_redefinition_facts_stay_linear_on_whitespace_source() -> None:
+    """CI #1109: the redefinition scan must not backtrack over blank lines.
+
+    The anchor whitespace in the facts patterns is horizontal only, so a
+    whitespace-only source at the full window size stays linear instead
+    of rescanning the whole run at every newline anchor. Redefinitions
+    after blank lines still match through the last newline anchor.
+    """
+    import time
+
+    started = time.thread_time()
+    facts = tm._printf_redefinition_facts("\n" * 256_000)
+    assert time.thread_time() - started < 2
+    assert facts.redefined is False
+    assert tm._printf_redefinition_facts(";\n\n  PATH=/x\n").path_assignment is True
+    assert tm._printf_redefinition_facts("function printf() { :; }\n").function_definition is True
+    assert tm._printf_redefinition_facts("alias grep=rg\n").alias_definition is True
+
+
 def test_operator_scan_honors_runtime_check() -> None:
     """Review #1109: the operator scan must not bypass cancellation.
 

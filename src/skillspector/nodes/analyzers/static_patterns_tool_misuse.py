@@ -2487,23 +2487,31 @@ class _PrintfRedefinitionFacts:
 
 
 def _printf_redefinition_facts(content: str) -> _PrintfRedefinitionFacts:
-    """Scan one source once for printf-primitive redefinitions."""
+    """Scan one source once for printf-primitive redefinitions.
+
+    The whitespace after each anchor is horizontal only: a newline in the
+    run is itself an anchor, so blank lines before a command still match
+    through the last newline, while a ``\\s*`` there backtracks over the
+    whole run at every anchor and turns a whitespace-only source
+    quadratic.
+    """
     return _PrintfRedefinitionFacts(
         path_assignment=(
             re.search(
-                r"(?:^|[;\n|&({])\s*(?:export\s+|local\s+|declare\s+|readonly\s+|typeset\s+)?PATH\+?=",
+                r"(?:^|[;\n|&({])[ \t]*(?:export[ \t]+|local[ \t]+|declare[ \t]+|readonly[ \t]+|typeset[ \t]+)?PATH\+?=",
                 content,
             )
             is not None
         ),
         function_definition=(
             re.search(
-                r"(?:^|[;\n])\s*(?:function\s+)?(?:printf|sed|tr|head|grep)\s*\(\s*\)", content
+                r"(?:^|[;\n])[ \t]*(?:function[ \t]+)?(?:printf|sed|tr|head|grep)[ \t]*\([ \t]*\)",
+                content,
             )
             is not None
         ),
         alias_definition=(
-            re.search(r"\balias\s+(?:printf|sed|tr|head|grep)=", content) is not None
+            re.search(r"\balias[ \t]+(?:printf|sed|tr|head|grep)=", content) is not None
         ),
     )
 
