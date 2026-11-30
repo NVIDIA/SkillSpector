@@ -538,7 +538,7 @@ TM1_PATTERNS = TM1_CODE_PATTERNS + TM1_PROSE_PATTERNS
 TM2_CODE_PATTERNS = [
     # Shell command chaining with dangerous commands (\b prevents substring matches)
     (r"(?:&&|;)\s*\b(?:rm\b|del\b|erase\b)\s+-", 0.75),
-    (r"(?:&&|;)\s*(?:curl|wget)\s+[^|]*\|\s*(?:ba)?sh", 0.9),
+    (r"(?:&&|;)\s*(?:curl|wget)\s+[^|]*\|\s*(?:ba)?sh\b", 0.9),
     (r"(?:&&|;)\s*(?:sudo|su\s+)", 0.75),
     (r"(?:&&|;)\s*(?:chmod|chown)\s+(?:777|666|a\+rwx|-R)", 0.75),
     # Pipe chains with escalating danger

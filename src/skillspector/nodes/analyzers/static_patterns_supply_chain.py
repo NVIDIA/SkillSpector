@@ -141,12 +141,12 @@ SC1_PROSE_PATTERNS = [
 ]
 SC1_PATTERNS = SC1_CODE_PATTERNS + SC1_PROSE_PATTERNS
 SC2_CODE_PATTERNS = [
-    (r"curl\s+[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh", 0.9),
-    (r"wget\s+[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh", 0.9),
-    (r"curl\s+[^|]*\|\s*(?:sudo\s+)?(?:python|python3|node|ruby|perl)", 0.9),
-    (r"wget\s+[^|]*\|\s*(?:sudo\s+)?(?:python|python3|node|ruby|perl)", 0.9),
-    (r"curl\s+[^&]*-o\s+\S+\s*&&\s*(?:sudo\s+)?(?:ba)?sh", 0.8),
-    (r"wget\s+[^&]*-O\s+\S+\s*&&\s*(?:sudo\s+)?(?:ba)?sh", 0.8),
+    (r"curl\s+[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b", 0.9),
+    (r"wget\s+[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b", 0.9),
+    (r"curl\s+[^|]*\|\s*(?:sudo\s+)?(?:python|python3|node|ruby|perl)\b", 0.9),
+    (r"wget\s+[^|]*\|\s*(?:sudo\s+)?(?:python|python3|node|ruby|perl)\b", 0.9),
+    (r"curl\s+[^&]*-o\s+\S+\s*&&\s*(?:sudo\s+)?(?:ba)?sh\b", 0.8),
+    (r"wget\s+[^&]*-O\s+\S+\s*&&\s*(?:sudo\s+)?(?:ba)?sh\b", 0.8),
     (r"exec\s*\(\s*(?:urllib|requests|httpx)\.[^)]+\.(?:read|text|content)", 0.95),
     (r"eval\s*\(\s*(?:urllib|requests|httpx)\.[^)]+\.(?:read|text|content)", 0.95),
     (r"eval\s*\(\s*(?:await\s+)?fetch\s*\(", 0.9),
@@ -162,8 +162,16 @@ _SC2_SHELL_PATTERNS = frozenset(SC2_CODE_PATTERNS[:6])
 _SC2_FETCH_COMMAND = re.compile(r"(?:curl|wget)\s+", re.IGNORECASE)
 _SC2_SUBSTITUTION_START = re.compile(r"\$\(|`")
 _SC2_ATTACHED_EXECUTOR = re.compile(
-    r"(?:\||&&)\s*(?:sudo\s+)?(?:bash|sh|python3?|node|ruby|perl)",
+    r"(?:\||&&)\s*(?:sudo\s+)?(?:bash|sh|python3?|node|ruby|perl)\b",
     re.IGNORECASE,
+)
+# A blank line ends a Markdown block. In the unproved-boundary fallback, a
+# fetch and an executor separated by one belong to different blocks, so the
+# wildcard gap between them must not span it. Single line breaks stay
+# crossable: continuations, quoted arguments and substitutions use them.
+# The atomic groups keep a CRLF pair counting as one break, not two.
+_SC2_BLANK_LINE = re.compile(
+    rf"(?>{LOGICAL_LINE_BREAK.pattern})[ \t]*(?>{LOGICAL_LINE_BREAK.pattern})"
 )
 _SC2_FENCE_LINE = re.compile(
     rf"(?:\A|{LOGICAL_LINE_BREAK.pattern})[ \t]*(?P<marker>`{{3,}}|~{{3,}})"
@@ -2487,6 +2495,19 @@ def _sc2_shell_command_ranges(content: str, file_type: str) -> tuple[tuple[int, 
     return tuple(ranges)
 
 
+def _sc2_gap_crosses_blank_line(pattern: str, matched: str) -> bool:
+    """Return whether a shell-pattern match spans a blank line before its operator.
+
+    The gap wildcard stops at the first pipe (or ampersand for the download
+    forms), so the text before that operator is the fetch command itself. A
+    blank line inside it means the executor sits in a later document block,
+    not in the same command.
+    """
+    delimiter = "&" if "[^&]*" in pattern else "|"
+    gap = matched.split(delimiter, 1)[0]
+    return _SC2_BLANK_LINE.search(gap) is not None
+
+
 def _iter_sc2_shell_matches(
     pattern: str,
     content: str,
@@ -2496,9 +2517,12 @@ def _iter_sc2_shell_matches(
     covered = 0
     for start, end in command_ranges:
         if end is None:
-            yield from static_runner.iter_pattern_matches(
+            for match in static_runner.iter_pattern_matches(
                 compiled, content, start=max(start, covered)
-            )
+            ):
+                if _sc2_gap_crosses_blank_line(pattern, match.group(0)):
+                    continue
+                yield match
             return
         if start < covered:
             continue
