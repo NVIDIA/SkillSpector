@@ -259,6 +259,9 @@ _ENV_PATH_BUNDLE_VARIABLE = re.compile(
 _WINDOWS_PATH_LIST = re.compile(
     r"(?:\A|;)[ \t]*\"?(?:[A-Za-z]:[\\/]|\\\\|%[A-Za-z_][A-Za-z0-9_()]*%)"
 )
+# The colon of a drive-letter root at the start of a Windows PATH entry,
+# including the \\?\ and \\.\ prefixed forms.
+_WINDOWS_DRIVE_COLON = re.compile(r"(?:\A|;)[ \t]*\"?(?:\\\\[?.]\\)?[A-Za-z](:)[\\/]")
 _ANTHROPIC_DEFAULT_BASE_URL: Final = "https://api.anthropic.com"
 _HookIdentity = tuple[str, str, str]
 
@@ -1398,6 +1401,20 @@ def _env_node_options_runs_code(value: str) -> bool:
     )
 
 
+def _is_windows_path_list(value: str) -> bool:
+    """Return whether a PATH value is a Windows list rather than a POSIX one.
+
+    The list separator decides. A Windows value uses a colon only after the
+    drive letter that roots an entry, so any other colon separates POSIX
+    entries, and Windows-looking text such as ``;%ARCH%;`` inside one of
+    those entries is just part of a directory name.
+    """
+    if _WINDOWS_PATH_LIST.search(value) is None:
+        return False
+    drive_colons = {match.start(1) for match in _WINDOWS_DRIVE_COLON.finditer(value)}
+    return all(index in drive_colons for index, char in enumerate(value) if char == ":")
+
+
 def _env_path_shadows_commands(value: str) -> bool:
     """Return whether a POSIX PATH value has an entry inside the bundle or working directory.
 
@@ -1411,7 +1428,7 @@ def _env_path_shadows_commands(value: str) -> bool:
     and quoting differ, and reading it as a POSIX list would report every
     drive letter as a relative directory.
     """
-    if _WINDOWS_PATH_LIST.search(value) is not None:
+    if _is_windows_path_list(value):
         return False
     for entry in value.split(":"):
         if _ENV_PATH_BUNDLE_VARIABLE.match(entry) is not None:
