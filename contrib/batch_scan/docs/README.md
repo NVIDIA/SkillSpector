@@ -117,8 +117,8 @@ Total: 23 skill(s) scanned
 6 skill(s) with LOW risk — likely safe
 ```
 
-**LR column:** Language Reliability. ✓ = English (full static + LLM coverage).
-⚠ = non-English (gap-fill applied, 8 extra rules covered).
+**LR column:** ✓ = English, ⚠ = non-English. See the inspection summary for
+coverage and the multilingual summary for recorded gap-fill passes.
 
 ### Example: JSON output (excerpt)
 
