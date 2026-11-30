@@ -316,6 +316,31 @@ def test_redefinition_facts_stay_linear_on_whitespace_source() -> None:
     assert tm._printf_redefinition_facts("alias grep=rg\n").alias_definition is True
 
 
+def test_clause_start_lookup_stays_fast_on_separator_dense_source() -> None:
+    """CI #1109: the clause-start lookup must not walk every separator.
+
+    The proof runs for every candidate word, and only the last separator
+    before the target opens its clause. Scanning the whole lookback
+    window forwards per candidate made separator-dense documents (the
+    repeated root-glob documentation fixture) miss its time bound. The
+    backward lookup keeps the same clause boundaries: a printf consumer
+    after dense separators still proves, and other commands still do not.
+    """
+    import time
+
+    dense = "echo a; echo b; " * 500
+    printf_clause = dense + "printf '%s' VALUE"
+    assert tm._is_printf_data_consumer_position(printf_clause, printf_clause.index("VALUE"))
+    cat_clause = dense + "cat VALUE"
+    assert not tm._is_printf_data_consumer_position(cat_clause, cat_clause.index("VALUE"))
+
+    content = "The rm command accepts -r and -f while * denotes a wildcard; " * 2_000
+    started = time.thread_time()
+    findings = tm.analyze(content, "README.md", "markdown")
+    assert time.thread_time() - started < 2
+    assert findings == []
+
+
 def test_operator_scan_honors_runtime_check() -> None:
     """Review #1109: the operator scan must not bypass cancellation.
 
