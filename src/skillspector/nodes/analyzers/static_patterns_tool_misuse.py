@@ -160,7 +160,7 @@ _PRINTF_STATIC_ARGUMENTS = 32
 # the existing coverage diagnostic instead of scanning to the start of a
 # large single-line document for every candidate.
 _PRINTF_CLAUSE_LOOKBACK_CHARS = 8192
-_PRINTF_CLAUSE_SEPARATOR_RE = re.compile(r"[\n\r;|&(){}]")
+_PRINTF_CLAUSE_SEPARATORS = "\n\r;|&(){}"
 _PRINTF_STATIC_WORD_RE = re.compile(r"[-A-Za-z0-9_./*?%]{0,64}")
 _PRINTF_QUOTED_WORD_RE = re.compile(r"[-A-Za-z0-9_./*?% \t\r\n]{0,64}")
 # A bounded ``printf`` format operand may also carry POSIX backslash escapes.
@@ -2547,9 +2547,15 @@ def _is_printf_data_consumer_position(
     # punctuation separators, so an unbounded scan would walk to the
     # start of a large single-line document for every candidate word.
     window_start = max(0, start - _PRINTF_CLAUSE_LOOKBACK_CHARS)
+    # Only the last separator before the target opens the clause, so scan
+    # backwards for it. Walking every separator in the window forwards
+    # costs a Python-level step per separator for every candidate word,
+    # which makes separator-dense documents quadratic in practice.
     segment_start = window_start
-    for match in _PRINTF_CLAUSE_SEPARATOR_RE.finditer(content, window_start, start):
-        segment_start = match.end()
+    for separator in _PRINTF_CLAUSE_SEPARATORS:
+        found = content.rfind(separator, window_start, start)
+        if found + 1 > segment_start:
+            segment_start = found + 1
     if (
         segment_start == window_start
         and window_start > 0
