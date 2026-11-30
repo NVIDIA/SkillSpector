@@ -407,9 +407,10 @@ class TestSubprocessGuidance:
         remediation = (finding.remediation or "").lower()
 
         assert "batch-file target" in explanation
-        assert "dynamic argument vector" in explanation
+        assert "non-literal argument vector" in explanation
         assert "system command shell" in explanation
-        assert "caller-controlled" in explanation
+        assert "cannot be determined statically" in explanation
+        assert "caller-controlled" not in explanation
         assert "fixed argument vector" not in explanation
         assert "literal arguments" not in explanation
         assert "does not prove that shell parsing is impossible" in explanation
@@ -425,6 +426,50 @@ class TestSubprocessGuidance:
 
         assert "literal arguments" in explanation
         assert "dynamic argument vector" not in explanation
+
+    def test_shell_script_operand_is_not_treated_as_inline_command(self):
+        """`bash fixed.sh -c value` passes -c to the script, not to the shell."""
+        code = (
+            "import subprocess\n"
+            "value = get_argument()\n"
+            "subprocess.run(['bash', 'fixed.sh', '-c', value], shell=False)\n"
+        )
+        finding = next(f for f in _run(code) if f.rule_id == "AST4")
+
+        explanation = (finding.explanation or "").lower()
+
+        assert "shell script invocation" in explanation
+        assert "fixed.sh" not in explanation  # 不给具体字面量
+        assert "shell command string" not in explanation
+        assert "inject additional commands" not in explanation
+
+    def test_real_bash_dash_c_is_still_inline_command(self):
+        """`bash -c value` does invoke the shell inline and must keep that guidance."""
+        code = (
+            "import subprocess\n"
+            "value = get_argument()\n"
+            "subprocess.run(['bash', '-c', value], shell=False)\n"
+        )
+        finding = next(f for f in _run(code) if f.rule_id == "AST4")
+
+        explanation = (finding.explanation or "").lower()
+
+        assert "shell command" in explanation
+        assert "inject additional commands" in explanation
+
+    def test_shell_option_value_before_dash_c_is_still_inline(self):
+        """`bash -o pipefail -c cmd` must still resolve -c as the inline flag."""
+        code = (
+            "import subprocess\n"
+            "value = get_argument()\n"
+            "subprocess.run(['bash', '-o', 'pipefail', '-c', value], shell=False)\n"
+        )
+        finding = next(f for f in _run(code) if f.rule_id == "AST4")
+
+        explanation = (finding.explanation or "").lower()
+
+        assert "shell command" in explanation
+        assert "inject additional commands" in explanation
 
     def test_popen_positional_shell_executable_uses_shell_guidance(self):
         """`Popen` accepts `executable` as its third positional argument."""

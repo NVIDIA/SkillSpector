@@ -253,16 +253,26 @@ _AST4_BATCH_FILE_REMEDIATION = (
     "arguments, or launch a non-batch executable or explicit interpreter instead."
 )
 _AST4_BATCH_FILE_DYNAMIC_EXPLANATION = (
-    "Batch-file target with a dynamic argument vector: subprocess names a .cmd/.bat file with "
-    "shell=False, but at least one argument is caller-controlled rather than a literal value. "
-    "CPython documents that Windows may launch these files through the system command shell "
-    "regardless of the shell flag, so those dynamic values can still be subject to shell parsing. "
-    "This call does not prove that shell parsing is impossible."
+    "Batch-file target with a non-literal argument vector: subprocess names a .cmd/.bat file with "
+    "shell=False, but at least one argument value cannot be determined statically. CPython "
+    "documents that Windows may launch these files through the system command shell regardless of "
+    "the shell flag, so if any of those values is attacker-controlled they can be subject to shell "
+    "parsing. This call does not prove that shell parsing is impossible."
 )
 _AST4_BATCH_FILE_DYNAMIC_REMEDIATION = (
     "Keep shell=False and validate or allowlist every dynamic argument before launch. Do not treat "
     "shell=False as proof that a .cmd/.bat target cannot be parsed by the system shell. Resolve the "
     "batch file to a trusted path, or launch a non-batch executable or explicit interpreter instead."
+)
+_AST4_SHELL_SCRIPT_EXPLANATION = (
+    "Shell script invocation: subprocess launches a shell interpreter with a script file, so the "
+    "script's own contents and the arguments it receives determine what executes. Treat the script "
+    "path as executable code and keep it in a trusted location."
+)
+_AST4_SHELL_SCRIPT_REMEDIATION = (
+    "Keep shell=False and pass a literal, trusted absolute script path. Validate any constraints on "
+    "the arguments the script receives, and avoid running scripts from writable or "
+    "attacker-influenced locations."
 )
 _AST4_SHELL_BUILD_EXPLANATION = (
     "Shell command construction: subprocess runs a command string with shell=True, so "
@@ -464,6 +474,10 @@ def _subprocess_shell_mode(node: ast.Call, attr: str) -> bool | None:
     return False
 
 
+# POSIX shells take a value for these flags, so the next element is not the
+# script operand (e.g. `bash -o pipefail -c cmd`).
+_POSIX_SHELL_OPTIONS_WITH_VALUE = frozenset({"-o", "+o"})
+
 _SHELL_INTERPRETERS = frozenset({"bash", "dash", "ksh", "sh", "zsh"})
 _CMD_INTERPRETERS = frozenset({"cmd", "cmd.exe"})
 _POWERSHELL_INTERPRETERS = frozenset({"powershell", "powershell.exe", "pwsh", "pwsh.exe"})
@@ -501,10 +515,44 @@ def _is_batch_file_name(executable: str | None) -> bool:
     return _executable_basename(executable).endswith(_BATCH_FILE_EXTENSIONS)
 
 
+def _literal_shell_script_operand(node: ast.expr | None, executable: str) -> str | None:
+    """Return the literal script path when argv launches a shell with a script file.
+
+    ``bash fixed.sh -c value`` runs ``fixed.sh`` and passes ``-c value`` to it, so
+    the risk is the script itself rather than an inline command string.
+    """
+    if not isinstance(node, (ast.List, ast.Tuple)) or len(node.elts) < 2:
+        return None
+    basename = executable.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
+    if basename not in _SHELL_INTERPRETERS:
+        return None
+    expects_option_value = False
+    for option in node.elts[1:]:
+        flag = _constant_string(option)
+        if flag is None:
+            return None
+        if expects_option_value:
+            expects_option_value = False
+            continue
+        if flag in _POSIX_SHELL_OPTIONS_WITH_VALUE:
+            expects_option_value = True
+            continue
+        if flag.startswith(("-", "+")):
+            continue
+        return flag
+    return None
+
+
 def _literal_inline_shell_command(
     node: ast.expr | None, executable: str | None = None
 ) -> tuple[bool, ast.expr | None]:
-    """Return the command argument when literal argv explicitly invokes a shell."""
+    """Return the command argument when literal argv explicitly invokes a shell.
+
+    For POSIX shells the scan stops at the first non-option operand: that is the
+    script file, and everything after it is an argument to that script rather
+    than to the shell. So `bash fixed.sh -c value` is a script invocation, while
+    `bash -c value` is an inline command.
+    """
     if not isinstance(node, (ast.List, ast.Tuple)) or len(node.elts) < 2:
         return False, None
     if executable is None:
@@ -513,18 +561,36 @@ def _literal_inline_shell_command(
         return False, None
 
     basename = executable.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
+    expects_option_value = False
     for index, option in enumerate(node.elts[1:], start=1):
         flag = _constant_string(option)
         if flag is None:
+            if basename in _SHELL_INTERPRETERS:
+                # A dynamic element could be an option or the script operand, so
+                # the remaining layout cannot be determined.
+                return False, None
             continue
         normalized_flag = flag.lower()
         if basename in _SHELL_INTERPRETERS:
+            if expects_option_value:
+                expects_option_value = False
+                continue
+            if flag in _POSIX_SHELL_OPTIONS_WITH_VALUE:
+                expects_option_value = True
+                continue
             inline = flag == "-c" or (
                 flag.startswith("-") and not flag.startswith("--") and "c" in flag[1:]
             )
-        elif basename in _CMD_INTERPRETERS:
+            if inline:
+                return True, node.elts[index + 1] if index + 1 < len(node.elts) else None
+            if not flag.startswith(("-", "+")):
+                return False, None
+            continue
+        if basename in _CMD_INTERPRETERS:
             inline = normalized_flag == "/c"
         elif basename in _POWERSHELL_INTERPRETERS:
+            if normalized_flag in {"-file", "-f"}:
+                return False, None
             inline = normalized_flag in {"-c", "-command", "/c", "/command"}
         else:
             inline = False
@@ -618,6 +684,8 @@ def _ast4_guidance(node: ast.Call, attr: str) -> tuple[str, str]:
             return _AST4_SHELL_BUILD_EXPLANATION, _AST4_SHELL_BUILD_REMEDIATION
         return _AST4_SHELL_STRING_EXPLANATION, _AST4_SHELL_STRING_REMEDIATION
     if _is_shell_interpreter_name(executable.name):
+        if _literal_shell_script_operand(command, executable.name) is not None:
+            return _AST4_SHELL_SCRIPT_EXPLANATION, _AST4_SHELL_SCRIPT_REMEDIATION
         return _AST4_SHELL_STRING_EXPLANATION, _AST4_SHELL_STRING_REMEDIATION
     if _is_batch_file_name(executable.name):
         # The literal-argument wording is only true when every element is a
