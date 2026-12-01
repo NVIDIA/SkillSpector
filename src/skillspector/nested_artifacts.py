@@ -475,6 +475,30 @@ def _zip_member_is_link(info: zipfile.ZipInfo) -> bool:
     return bool(mode and stat.S_ISLNK(mode))
 
 
+def _zipapp_has_root_entry_point(infos: list[zipfile.ZipInfo], budget: _Budget) -> bool:
+    """Check the bounded member table for an unambiguous regular Python entry point."""
+    entry_name = "__main__.py"
+    found = False
+    for info in infos:
+        _check_archive_time(budget)
+        member_name = _safe_member_name(info.filename) or ""
+        if member_name.startswith(f"{entry_name}/"):
+            return False
+        if member_name != entry_name:
+            continue
+        mode = info.external_attr >> 16
+        if (
+            found
+            or info.orig_filename != entry_name
+            or stat.S_IFMT(mode) not in (0, stat.S_IFREG)
+            or info.external_attr & 0x10  # DOS directory attribute
+            or info.flag_bits & 0x1  # Encrypted member
+        ):
+            return False
+        found = True
+    return found
+
+
 _BINARY_EXECUTABLE_MAGICS = (
     b"MZ",
     b"\x7fELF",
@@ -998,6 +1022,11 @@ def _inspect_zip_bytes(
             else outer_expected_type is None or outer_expected_type != current_type
         )
         if depth == 1:
+            if (
+                not effective_outer_disguised
+                and Path(outer_path).suffix.lower() in PYTHON_ZIPAPP_SUFFIXES
+            ):
+                effective_outer_disguised = not _zipapp_has_root_entry_point(infos, budget)
             _record_outer_metadata(
                 result,
                 path=outer_path,

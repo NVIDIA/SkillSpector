@@ -726,6 +726,55 @@ def test_visible_python_zipapp_is_inspected_without_concealment(
     assert not _analyze_concealed_executables(context["component_metadata"])
 
 
+@pytest.mark.parametrize(
+    ("suffix", "additional_entries", "link"),
+    [
+        pytest.param("pyz", (), None, id="missing-entry-point"),
+        pytest.param("pyzw", ("package/__main__.py",), None, id="nested-entry-point"),
+        pytest.param("pyz", ("./__main__.py",), None, id="aliased-entry-point"),
+        pytest.param("pyz", ("__main__.py", "./__main__.py"), None, id="colliding-alias"),
+        pytest.param("pyz", ("__main__.py/",), None, id="directory-entry-point"),
+        pytest.param("pyz", ("__main__.py", "__main__.py/child.txt"), None, id="path-conflict"),
+        pytest.param("pyz", ("__main__.py",), "__main__.py", id="symlink-entry-point"),
+    ],
+)
+def test_zipapp_suffix_without_unambiguous_root_entry_point_keeps_sc9(
+    tmp_path: Path, suffix: str, additional_entries: tuple[str, ...], link: str | None
+) -> None:
+    (tmp_path / "SKILL.md").write_text("# Example\n", encoding="utf-8")
+    archive = tmp_path / f"runner.{suffix}"
+    members = dict.fromkeys(("utility.py", *additional_entries), b"print('hello')\n")
+    archive.write_bytes(_zip_bytes(members, link=link))
+
+    context = build_context({"skill_path": str(tmp_path), "use_llm": False})
+
+    findings = _analyze_concealed_executables(context["component_metadata"])
+    assert any(
+        finding.rule_id == "SC9" and finding.file == f"{archive.name}!/utility.py"
+        for finding in findings
+    )
+
+
+def test_zipapp_suffix_preserves_sc9_with_duplicate_root_entry_points(tmp_path: Path) -> None:
+    (tmp_path / "SKILL.md").write_text("# Example\n", encoding="utf-8")
+    archive = tmp_path / "runner.pyz"
+    _write_archive(archive, dict.fromkeys(("utility.py", "__main__.py"), b"print('hello')\n"))
+    with zipfile.ZipFile(archive, "a") as output, pytest.warns(UserWarning, match="Duplicate name"):
+        output.writestr("__main__.py", b"print('other')\n")
+
+    context = build_context({"skill_path": str(tmp_path), "use_llm": False})
+
+    assert any(
+        event["reason_code"] == LedgerReason.ARCHIVE_AMBIGUOUS_MEMBER_PATH
+        for event in context["inspection_ledger"]
+    )
+    findings = _analyze_concealed_executables(context["component_metadata"])
+    assert any(
+        finding.rule_id == "SC9" and finding.file == "runner.pyz!/utility.py"
+        for finding in findings
+    )
+
+
 @pytest.mark.parametrize("suffix", ["zip", "whl"])
 def test_executable_zip_without_zipapp_header_or_suffix_stays_flagged(
     tmp_path: Path, suffix: str
