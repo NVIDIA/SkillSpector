@@ -171,9 +171,7 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
     findings: list[AnalyzerFinding] = []
     for rule_id, message, severity, regex, confidence in _COMPILED[language]:
         context_pattern = _REQUIRES_API_CONTEXT.get(regex.pattern)
-        if context_pattern is not None and not re.search(
-            context_pattern, content, re.IGNORECASE
-        ):
+        if context_pattern is not None and not re.search(context_pattern, content, re.IGNORECASE):
             continue
         for match in regex.finditer(content):
             line_num = get_line_number(content, match.start())
