@@ -11118,10 +11118,19 @@ def _documented_path_lookup(content: str, start: int, end: int) -> bool:
 
 
 def _markdown_syntax_example(content: str, start: int, end: int) -> bool:
-    """Identify a literal Markdown code span demonstrated inside a longer delimiter."""
+    """Identify Markdown syntax demonstrated inside a paired code span."""
     if end - start > 80 or content[start - 2 : start] != "``" or content[end : end + 2] != "``":
         return False
     body = content[start:end]
+    if re.fullmatch(r" `{3,} ", body):
+        return True
+    if re.fullmatch(r" (`{3,})code\1 ", body):
+        # The placeholder alone can resemble a command. Require prose that
+        # explicitly describes its inline Markdown rendering.
+        return bool(
+            re.search(r"\binline[ \t]+`{2,}$", content[max(0, start - 40) : start], re.I)
+            and re.match(r"`{2,}[ \t]+on one line is not a fence\b", content[end : end + 60], re.I)
+        )
     if re.fullmatch(r" `{3,6}[A-Za-z][A-Za-z0-9_-]* ", body):
         return bool(
             re.search(r"(?:^|\n)[ \t]*[-*+] +$", content[max(0, start - 30) : start - 2])
