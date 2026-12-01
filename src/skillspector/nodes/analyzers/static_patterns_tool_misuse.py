@@ -11122,7 +11122,7 @@ def _markdown_syntax_example(content: str, start: int, end: int) -> bool:
     if end - start > 80 or content[start - 2 : start] != "``" or content[end : end + 2] != "``":
         return False
     body = content[start:end]
-    if re.fullmatch(r" `{3,} ", body):
+    if re.fullmatch(r" +`{3,} +", body):
         return True
     if re.fullmatch(r" (`{3,})code\1 ", body):
         # The placeholder alone can resemble a command. Require prose that

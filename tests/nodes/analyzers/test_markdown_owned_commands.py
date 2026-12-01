@@ -63,6 +63,7 @@ def test_literal_references_data_and_proved_printf_values_stay_complete(source: 
     "source",
     [
         "Use ```` ``` ```` for the fence marker.",
+        "Use ````  ```   ```` for the fence marker.",
         "Inline ```` ```code``` ```` on one line is not a fence.",
     ],
 )
