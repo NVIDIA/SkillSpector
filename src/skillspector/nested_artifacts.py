@@ -45,7 +45,11 @@ from skillspector.inspection_ledger import (
     ledger_event,
 )
 from skillspector.passive_svg import is_structurally_valid_passive_svg
-from skillspector.python_ast import PythonSourceClassification, classify_python_source
+from skillspector.python_ast import (
+    MAX_PYTHON_SHEBANG_CHARS,
+    PythonSourceClassification,
+    classify_python_source,
+)
 from skillspector.resource_limits import bounded_capacity
 
 ARCHIVE_MAX_DEPTH = 3
@@ -60,6 +64,7 @@ ARCHIVE_MAX_SECONDS = 5.0
 ARCHIVE_MAX_METADATA_DEPTH = 32
 ARCHIVE_MAX_VIRTUAL_PATH_BYTES = 65535
 
+PYTHON_ZIPAPP_SUFFIXES = frozenset({".pyz", ".pyzw"})
 _ZIP_SIGNATURES = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
 _EXECUTABLE_SUFFIXES = frozenset(
     {
@@ -115,8 +120,8 @@ _EXPECTED_SUFFIXES: dict[str, frozenset[str]] = {
     "docx": frozenset({".docx", ".docm", ".dotx", ".dotm"}),
     "xlsx": frozenset({".xlsx", ".xlsm", ".xltx", ".xltm"}),
     "pptx": frozenset({".pptx", ".pptm", ".potx", ".potm", ".ppsx", ".ppsm"}),
-    # A Python wheel is a ZIP archive under its own standard suffix (PEP 427).
-    "zip": frozenset({".zip", ".whl"}),
+    # Wheels and Python zipapps use standard ZIP suffixes (PEPs 427 and 441).
+    "zip": frozenset({".zip", ".whl"}) | PYTHON_ZIPAPP_SUFFIXES,
     "tar": frozenset({".tar"}),
     "gzip": frozenset({".gz", ".tgz"}),
 }
@@ -355,8 +360,19 @@ def _count_central_directory_entries(
 
 
 def is_zip_content(data: bytes) -> bool:
-    """Return whether bytes begin with a supported ZIP-family signature."""
-    return data.startswith(_ZIP_SIGNATURES)
+    """Recognize a ZIP signature, optionally preceded by a Python shebang."""
+    if data.startswith(_ZIP_SIGNATURES):
+        return True
+    if not data.startswith(b"#!"):
+        return False
+    newline = data.find(b"\n", 2, MAX_PYTHON_SHEBANG_CHARS + 1)
+    if newline < 0 or not data.startswith(_ZIP_SIGNATURES, newline + 1):
+        return False
+    shebang = data[: newline + 1]
+    return (
+        b"\0" not in shebang
+        and classify_python_source("", shebang) is PythonSourceClassification.PYTHON
+    )
 
 
 def _archive_type(data: bytes) -> str | None:
@@ -457,6 +473,30 @@ def _member_name(
 def _zip_member_is_link(info: zipfile.ZipInfo) -> bool:
     mode = info.external_attr >> 16
     return bool(mode and stat.S_ISLNK(mode))
+
+
+def _zipapp_has_root_entry_point(infos: list[zipfile.ZipInfo], budget: _Budget) -> bool:
+    """Check the bounded member table for an unambiguous regular Python entry point."""
+    entry_name = "__main__.py"
+    found = False
+    for info in infos:
+        _check_archive_time(budget)
+        member_name = _safe_member_name(info.filename) or ""
+        if member_name.startswith(f"{entry_name}/"):
+            return False
+        if member_name != entry_name:
+            continue
+        mode = info.external_attr >> 16
+        if (
+            found
+            or info.orig_filename != entry_name
+            or stat.S_IFMT(mode) not in (0, stat.S_IFREG)
+            or info.external_attr & 0x10  # DOS directory attribute
+            or info.flag_bits & 0x1  # Encrypted member
+        ):
+            return False
+        found = True
+    return found
 
 
 _BINARY_EXECUTABLE_MAGICS = (
@@ -982,6 +1022,11 @@ def _inspect_zip_bytes(
             else outer_expected_type is None or outer_expected_type != current_type
         )
         if depth == 1:
+            if (
+                not effective_outer_disguised
+                and Path(outer_path).suffix.lower() in PYTHON_ZIPAPP_SUFFIXES
+            ):
+                effective_outer_disguised = not _zipapp_has_root_entry_point(infos, budget)
             _record_outer_metadata(
                 result,
                 path=outer_path,

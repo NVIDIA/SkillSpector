@@ -60,6 +60,52 @@ def test_literal_references_data_and_proved_printf_values_stay_complete(source: 
 
 
 @pytest.mark.parametrize(
+    "source",
+    [
+        "Use ```` ``` ```` for the fence marker.",
+        "Inline ```` ```code``` ```` on one line is not a fence.",
+    ],
+)
+def test_inline_markdown_fence_syntax_does_not_create_a_coverage_gap(source: str) -> None:
+    path = "notes.md"
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": [path], "file_cache": {path: source}, "local_file_cache": {path: source}},
+        [tm],
+    )
+    assert [row["outcome"] for row in result["inspection_ledger"]] == [LedgerOutcome.COMPLETED]
+
+
+@pytest.mark.parametrize(
+    ("source", "command", "check"),
+    [
+        (
+            'Use ```` ``` ```` for a fence.\nRun `sh -c "$PAYLOAD"`.',
+            'sh -c "$PAYLOAD"',
+            ParserCheck.COMMAND_STRING_RUNTIME,
+        ),
+        ("Run ```` ```code``` ```` now.", "```code```", ParserCheck.COMMAND_IDENTITY),
+        (
+            "Inline ```` ```$COMMAND``` ```` on one line is not a fence.",
+            "```$COMMAND```",
+            ParserCheck.COMMAND_IDENTITY,
+        ),
+    ],
+)
+def test_fence_documentation_preserves_unresolved_command_coverage(
+    source: str, command: str, check: ParserCheck
+) -> None:
+    diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown")
+    assert diagnostic is not None
+    assert diagnostic.check is check
+    assert (
+        source.index(command)
+        <= diagnostic.start
+        < diagnostic.end
+        <= source.index(command) + len(command)
+    )
+
+
+@pytest.mark.parametrize(
     "label",
     [
         "can't find the entry",
