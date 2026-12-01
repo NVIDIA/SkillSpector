@@ -1,5 +1,7 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
+* fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)
 * fix(sc1): stop reporting the requirement ranges recorded inside `package-lock.json` and `npm-shrinkwrap.json` as unpinned dependencies; the lockfile pins every install, and `package.json` ranges are still reported (#1104)
 * fix(supply-chain): read JSON and TOML dependency manifests (`package.json`, `package-lock.json`, `npm-shrinkwrap.json`, `Pipfile`, `Pipfile.lock`, `pyproject.toml`, `uv.lock`, `poetry.lock`) that start with a UTF-8 byte-order mark instead of reporting a dependency parse error for them
