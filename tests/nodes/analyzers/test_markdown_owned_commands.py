@@ -63,6 +63,7 @@ def test_literal_references_data_and_proved_printf_values_stay_complete(source: 
     "source",
     [
         "Use ```` ``` ```` for the fence marker.",
+        "Use ````  ```   ```` for the fence marker.",
         "Inline ```` ```code``` ```` on one line is not a fence.",
     ],
 )
@@ -73,6 +74,40 @@ def test_inline_markdown_fence_syntax_does_not_create_a_coverage_gap(source: str
         [tm],
     )
     assert [row["outcome"] for row in result["inspection_ledger"]] == [LedgerOutcome.COMPLETED]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "**Text:** `**bold**`, `*italic*`, `~~strike~~`, `` `inline code` ``, link (`<url>`)",
+        "- `status` footer → inline code (`` `state: ...` ``) in the report.",
+    ],
+)
+def test_displayed_inline_markdown_syntax_is_complete(source: str) -> None:
+    path = "notes.md"
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": [path], "file_cache": {path: source}, "local_file_cache": {path: source}},
+        [tm],
+    )
+    assert [row["outcome"] for row in result["inspection_ledger"]] == [LedgerOutcome.COMPLETED]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "Run `` `inline code` `` now.",
+        "Run `` `state: ...` `` now.",
+        "Run `sh -c` `` `state: ...` `` now.",
+        "eval `status` footer → inline code (`` `state: ...` ``) in the report.",
+        '- `status` footer → inline code (`` `sh -c "$CMD"` ``) in the report.',
+        "- `status` footer → inline code (`` `$CMD: ...` ``) in the report.",
+        '**Text:** `**bold**`, `*italic*`, `~~strike~~`, `` `sh -c "$CMD"` ``, link (`<url>`)',
+    ],
+)
+def test_nested_code_examples_with_execution_uncertainty_stay_partial(source: str) -> None:
+    diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown")
+    assert diagnostic is not None
+    assert diagnostic.check is ParserCheck.COMMAND_IDENTITY
 
 
 @pytest.mark.parametrize(

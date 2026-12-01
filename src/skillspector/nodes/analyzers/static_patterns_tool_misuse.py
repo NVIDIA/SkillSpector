@@ -11117,12 +11117,20 @@ def _documented_path_lookup(content: str, start: int, end: int) -> bool:
     )
 
 
+_MARKDOWN_TEXT_FORMAT_LIST = re.compile(
+    r"\*\*Text:\*\*[ \t]+`\*\*[A-Za-z]+\*\*`,[ \t]+`\*[A-Za-z]+\*`,"
+    r"[ \t]+`~~[A-Za-z]+~~`,[ \t]+",
+    re.I,
+)
+_MARKDOWN_INLINE_CODE_LABEL = re.compile(r"- `[A-Za-z][A-Za-z0-9_-]*` [A-Za-z]+ → inline code \(")
+
+
 def _markdown_syntax_example(content: str, start: int, end: int) -> bool:
     """Identify Markdown syntax demonstrated inside a paired code span."""
     if end - start > 80 or content[start - 2 : start] != "``" or content[end : end + 2] != "``":
         return False
     body = content[start:end]
-    if re.fullmatch(r" `{3,} ", body):
+    if re.fullmatch(r" +`{3,} +", body):
         return True
     if re.fullmatch(r" (`{3,})code\1 ", body):
         # The placeholder alone can resemble a command. Require prose that
@@ -11135,6 +11143,21 @@ def _markdown_syntax_example(content: str, start: int, end: int) -> bool:
         return bool(
             re.search(r"(?:^|\n)[ \t]*[-*+] +$", content[max(0, start - 30) : start - 2])
             and re.match(r" +(?:blocks|fences) +(?:→|are|denote)\s", content[end + 2 : end + 52])
+        )
+    inline_code = body == " `inline code` "
+    if inline_code or re.fullmatch(r" `[A-Za-z][A-Za-z0-9_-]*: \.\.\.` ", body):
+        # A format list or rendering note supplies the literal display role.
+        # Require the whole line prefix, with no shell expression before it.
+        line_start = content.rfind("\n", max(0, start - 100), start - 2) + 1
+        if start - line_start > 100:
+            return False
+        prefix = content[line_start : start - 2]
+        if inline_code:
+            return bool(
+                _MARKDOWN_TEXT_FORMAT_LIST.fullmatch(prefix) and content.startswith("``, ", end)
+            )
+        return bool(
+            _MARKDOWN_INLINE_CODE_LABEL.fullmatch(prefix) and content.startswith("``) ", end)
         )
     match = re.fullmatch(r" `([A-Za-z][A-Za-z0-9_-]*)` ", body)
     if match is None:
