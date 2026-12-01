@@ -111,6 +111,10 @@ _LANG_RULES: dict[str, list[tuple[str, str, Severity, list[tuple[str, float]]]]]
                 # The readObject() call itself. Empty parens only, so a
                 # `private void readObject(ObjectInputStream in)` method
                 # declaration (custom deserialization hook) does not match.
+                # Gated on ObjectInputStream construction in the same file
+                # (see _REQUIRES_API_CONTEXT): Jakarta JSON-P's
+                # JsonReader.readObject() is a safe JSON parser sharing this
+                # method name and must not flag as deserialization.
                 (r"\breadObject\s*\(\s*\)", 0.7),
                 # java.beans.XMLDecoder: XML-encoded Java objects, known RCE.
                 (r"\bnew\s+XMLDecoder\s*\(", 0.8),
@@ -126,6 +130,17 @@ _LANG_RULES: dict[str, list[tuple[str, str, Severity, list[tuple[str, float]]]]]
             ],
         ),
     ],
+}
+
+# Signatures that only fire when the same file also establishes the dangerous
+# API named by the value (searched against the same content window). A bare
+# `readObject()` call is ambiguous on its own: Jakarta JSON-P's
+# `JsonReader.readObject()` is a safe JSON parser with the same zero-arg
+# method name, so the call only counts as Java deserialization once the file
+# proves an ObjectInputStream exists. This keeps the static API detector
+# honest without turning it into a taint model.
+_REQUIRES_API_CONTEXT: dict[str, str] = {
+    r"\breadObject\s*\(\s*\)": r"\bnew\s+ObjectInputStream\s*\(",
 }
 
 # Pre-compiled: language -> [(rule_id, message, severity, compiled_regex, confidence), ...]
@@ -155,6 +170,11 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
     tag = [PatternCategory.DESERIALIZATION.value]
     findings: list[AnalyzerFinding] = []
     for rule_id, message, severity, regex, confidence in _COMPILED[language]:
+        context_pattern = _REQUIRES_API_CONTEXT.get(regex.pattern)
+        if context_pattern is not None and not re.search(
+            context_pattern, content, re.IGNORECASE
+        ):
+            continue
         for match in regex.finditer(content):
             line_num = get_line_number(content, match.start())
             findings.append(

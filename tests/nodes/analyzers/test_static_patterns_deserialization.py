@@ -88,9 +88,23 @@ class TestJava:
         assert len(ds5) == 2
         assert all(f.severity == "HIGH" for f in ds5)
 
-    def test_read_object_call_alone_produces_ds5(self):
+    def test_read_object_call_alone_no_finding(self):
+        # A bare readObject() call proves nothing on its own: without an
+        # ObjectInputStream established in the file it may be any API sharing
+        # the method name (e.g. Jakarta JSON-P JsonReader.readObject()).
         findings = _run("Object obj = ois.readObject();\n", "loader.java")
-        assert any(f.rule_id == "DS5" for f in findings)
+        assert not any(f.rule_id == "DS5" for f in findings)
+
+    def test_jsonp_json_reader_read_object_no_finding(self):
+        # Jakarta JSON Processing: JsonReader.readObject() parses data-only
+        # JSON into the standard JSON object model; it is not Java object
+        # deserialization and must not produce DS5.
+        code = (
+            "JsonReader reader = Json.createReader(input);\n"
+            "JsonObject value = reader.readObject();\n"
+        )
+        findings = _run(code, "parser.java")
+        assert not any(f.rule_id == "DS5" for f in findings)
 
     def test_xml_decoder_produces_ds5(self):
         code = 'XMLDecoder decoder = new XMLDecoder(new FileInputStream("data.xml"));\n'
