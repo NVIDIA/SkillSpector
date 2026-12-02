@@ -9,6 +9,7 @@ import gc
 import itertools
 import weakref
 from collections.abc import Callable
+from io import StringIO
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -240,6 +241,24 @@ def typescript_declaration_bound() -> None:
         ), f"Malformed declaration was classified as inert: {suffix} {declaration[:60]!r}"
 
 
+def provider_defaults() -> None:
+    """Use the maintained native defaults and honor explicit model overrides."""
+    from skillspector.providers.anthropic.provider import AnthropicProvider
+    from skillspector.providers.openai.provider import OpenAIProvider
+
+    anthropic, openai = AnthropicProvider(), OpenAIProvider()
+    with patch.dict("os.environ", {"SKILLSPECTOR_MODEL": ""}):
+        defaults = (
+            openai.resolve_model(),
+            anthropic.resolve_model(),
+            anthropic.resolve_model("meta_analyzer"),
+        )
+        assert defaults == ("gpt-6.1-sol", "claude-opus-5-5", "claude-sonnet-5-5"), defaults
+    with patch.dict("os.environ", {"SKILLSPECTOR_MODEL": "explicit-fixture-model"}):
+        assert openai.resolve_model() == "explicit-fixture-model"
+        assert anthropic.resolve_model("meta_analyzer") == "explicit-fixture-model"
+
+
 def memory_write_bound() -> None:
     """Finish scanning a malformed, unterminated memory-write destination."""
     from skillspector.nodes.analyzers import static_patterns_memory_poisoning
@@ -247,6 +266,80 @@ def memory_write_bound() -> None:
     source = 'open("' + "\\" * 48 + "x"
     findings = static_patterns_memory_poisoning.analyze(source, "test_notes.py", "python")
     assert not findings, "Malformed write literal was treated as a complete memory destination"
+
+
+def markdown_backtick_bound() -> None:
+    """Bound work on long backtick runs while retaining sentence coordinates."""
+    from skillspector.security_reconstruction import _sentence_boundaries
+
+    class CountedText(str):
+        character_reads = 0
+
+        def __getitem__(self, key: int | slice) -> str:
+            if isinstance(key, int):
+                self.character_reads += 1
+                assert self.character_reads <= 16 * len(self) + 64
+            return super().__getitem__(key)
+
+    for prefix in ("", "inline ", "printf "):
+        text = CountedText(prefix + "`" * 16384 + "not a language label\nDone.\n")
+        first_line_end = text.index("\n")
+        assert list(_sentence_boundaries(text, 0, len(text))) == [
+            (first_line_end, first_line_end + 1),
+            (len(text) - 2, len(text) - 1),
+            (len(text) - 1, len(text)),
+        ]
+
+
+def markdown_projection_copy() -> None:
+    """Copy unchanged source spans in chunks while preserving exact locations."""
+    from skillspector import artifacts
+
+    prefix = "# Notes\n\n" + "Read documentation.\n" * 600 + "\n"
+    suffix = "\n\n" + "Respect sources.\n" * 750
+    writes: list[int] = []
+
+    class ObservedOutput(StringIO):
+        def write(self, text: str) -> int:
+            writes.append(len(text))
+            return super().write(text)
+
+    for project, separator in (
+        (artifacts.prompt_injection_letter_spacing_view, " "),
+        (artifacts.multiline_prompt_injection_view, "\n"),
+    ):
+        spaced_word = separator.join("compute")
+        source = prefix + spaced_word + suffix
+        writes.clear()
+        with patch.object(artifacts, "StringIO", ObservedOutput):
+            view = project(source)
+        suffix_start = len(prefix) + len(spaced_word)
+        assert view.text == prefix + "compute" + suffix
+        assert view.source_offsets is not None
+        assert tuple(view.source_offsets) == (
+            *range(len(prefix)),
+            *range(len(prefix), suffix_start, 2),
+            *range(suffix_start, len(source)),
+        )
+        assert max(writes) <= 4096 and len(writes) <= 32
+
+
+def shell_printf_format() -> None:
+    """Recognize supported escaped format tokens without treating %n as literal."""
+    from skillspector.nodes.analyzers.static_patterns_tool_misuse import _next_shell_invocation_word
+    from skillspector.shell_helper_argv import ShellHelperOutput, reconstruct_helper_output
+
+    for invocation, expected in (
+        ("printf '100%% ready'", "100% ready"),
+        ("printf '%%%%'", "%%"),
+        ("printf '%%n'", "%n"),
+        (r"printf '\\'", "\\"),
+        ("printf '%n' name >/dev/null", None),
+    ):
+        result = reconstruct_helper_output(
+            invocation + "\n", (), {}, frozenset(), _next_shell_invocation_word, lambda: None
+        )
+        assert result == (((ShellHelperOutput(text=expected),),) if expected is not None else None)
 
 
 def shell_copy_store_mode() -> None:
@@ -279,8 +372,12 @@ CASES: dict[str, Callable[[], None]] = {
     "tp4-serialized-packing": tp4_serialized_packing,
     "model-provider-cleanup": model_provider_cleanup,
     "model-controls-cleanup": model_controls_cleanup,
+    "provider-defaults": provider_defaults,
     "osv-advisory-cap": osv_advisory_cap,
     "typescript-declaration-bound": typescript_declaration_bound,
     "memory-write-bound": memory_write_bound,
+    "markdown-backtick-bound": markdown_backtick_bound,
+    "markdown-projection-copy": markdown_projection_copy,
+    "shell-printf-format": shell_printf_format,
     "shell-copy-store-mode": shell_copy_store_mode,
 }

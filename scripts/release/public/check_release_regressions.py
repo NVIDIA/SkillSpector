@@ -72,9 +72,13 @@ CASES = (
     Case("tp4-serialized-packing", "runtime", "2.13.6"),
     Case("model-provider-cleanup", "runtime", "2.13.6"),
     Case("model-controls-cleanup", "runtime", "2.13.6"),
+    Case("provider-defaults", "runtime", "2.13.6"),
     Case("osv-advisory-cap", "runtime", "2.13.8"),
     Case("typescript-declaration-bound", "runtime", "2.13.6"),
     Case("memory-write-bound", "runtime", "2.13.4"),
+    Case("markdown-backtick-bound", "runtime", "2.13.4"),
+    Case("markdown-projection-copy", "runtime", "2.13.4"),
+    Case("shell-printf-format", "runtime", "2.13.4"),
     # The active shell copy path preserves the mode. Retain the old internal contract as evidence.
     Case("shell-copy-store-mode", "runtime", "2.13.4", required=False),
 )
