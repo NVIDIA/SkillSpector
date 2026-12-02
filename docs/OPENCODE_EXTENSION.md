@@ -110,6 +110,6 @@ node --test tests/opencode/skillspector_scan_lib.test.ts
 
 ## Remove
 
-In the directory where you installed the extension, remove
-`tools/skillspector_scan.ts`, `tools/skillspector_scan_lib.ts`, and
-`commands/skillspector.md`.
+Remove `tools/skillspector_scan.ts`, `tools/skillspector_scan_lib.ts`, and
+`commands/skillspector.md` from your project's `.opencode/` directory or
+the global `$opencode_config` directory used above.
