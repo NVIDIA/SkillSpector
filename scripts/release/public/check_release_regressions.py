@@ -160,11 +160,14 @@ def run_command(
             raise
 
 
-def install_distribution(artifact: Path, env_dir: Path, log_dir: Path) -> Path:
+def install_distribution(
+    artifact: Path, env_dir: Path, log_dir: Path, *, constraints: Path | None = None
+) -> Path:
     python = env_dir / "bin" / "python"
     env = process_environment()
     if cache := os.environ.get("UV_CACHE_DIR"):
         env["UV_CACHE_DIR"] = str(Path(cache).resolve())
+    install_constraints = ["--constraint", str(constraints)] if constraints else []
     with (log_dir / "install.log").open("w", encoding="utf-8") as output:
         for command in (
             ["uv", "venv", "--no-config", "--python", "3.12", str(env_dir)],
@@ -177,6 +180,7 @@ def install_distribution(artifact: Path, env_dir: Path, log_dir: Path) -> Path:
                 DEPENDENCY_INDEX,
                 "--python",
                 str(python),
+                *install_constraints,
                 str(artifact),
             ],
             [str(python), "-I", "-B", "-c", VERIFY_VERSION, artifact_version(artifact)],
@@ -224,9 +228,17 @@ def run_probe(
     }
 
 
-def check(wheel: Path, sdist: Path, output: Path, baseline_cache: Path | None) -> int:
+def check(
+    wheel: Path,
+    sdist: Path,
+    output: Path,
+    baseline_cache: Path | None,
+    *,
+    constraints: Path | None = None,
+) -> int:
     if artifact_version(wheel) != artifact_version(sdist):
         raise ValueError("The wheel and sdist must be for the same SkillSpector version")
+    constraints = constraints.resolve(strict=True) if constraints else None
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     artifacts = {}
@@ -251,7 +263,9 @@ def check(wheel: Path, sdist: Path, output: Path, baseline_cache: Path | None) -
                     "sha256": file_sha256(artifact),
                     "version": artifact_version(artifact),
                 }
-                python = install_distribution(artifact, scratch_path / key, log_dir)
+                python = install_distribution(
+                    artifact, scratch_path / key, log_dir, constraints=constraints
+                )
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 errors[key] = str(exc)
                 continue
@@ -293,6 +307,7 @@ def check(wheel: Path, sdist: Path, output: Path, baseline_cache: Path | None) -
     report = {
         "passed": passed,
         "artifacts": artifacts,
+        "constraints_sha256": file_sha256(constraints) if constraints else None,
         "results": results,
         "open": OPEN_CASES,
         "installation_errors": errors,
@@ -339,11 +354,18 @@ def main() -> int:
     parser.add_argument(
         "--baseline-cache", type=Path, help="Directory for checksum-pinned controls"
     )
+    parser.add_argument("--constraints", type=Path, help="Shared runtime dependency constraints")
     args = parser.parse_args()
     if not args.wheel.name.endswith(".whl") or not args.sdist.name.endswith(".tar.gz"):
         parser.error("Provide one .whl and one .tar.gz")
     try:
-        return check(args.wheel, args.sdist, args.output, args.baseline_cache)
+        return check(
+            args.wheel,
+            args.sdist,
+            args.output,
+            args.baseline_cache,
+            constraints=args.constraints,
+        )
     except (OSError, ValueError) as error:
         parser.error(str(error))
 

@@ -81,12 +81,15 @@ updates and deletions. Run the gate locally on Linux or macOS with Python
 3.12, uv, and already built distributions.
 
 ```bash
+uv export --locked --no-default-groups --no-emit-project --no-hashes > runtime-constraints.txt
 python scripts/release/public/check_release_regressions.py \
-  --wheel dist/*.whl --sdist dist/*.tar.gz --output release-evidence
+  --wheel dist/*.whl --sdist dist/*.tar.gz \
+  --constraints runtime-constraints.txt --output release-evidence
 ```
 
 The output directory must be new. Each required case must pass on its
-checksum-pinned published control and both candidate formats. The report
+checksum-pinned published control and both candidate formats. The workflow
+uses the same locked dependency constraints for those installations. The report
 labels the historical internal copy-store check as diagnostic. The JSON
 evidence and process logs remain available when a case fails or times out.
 When a reporter supplies an open fixture, add a minimal offline case with a

@@ -53,6 +53,8 @@ def test_gate_checks_both_distributions_and_keeps_failed_evidence() -> None:
     check = next(step for step in steps if "check_release_regressions.py" in step.get("run", ""))
     assert check["shell"] == "bash"
     assert "--wheel dist/*.whl --sdist dist/*.tar.gz" in check["run"]
+    assert "uv export --locked --no-default-groups --no-emit-project --no-hashes" in check["run"]
+    assert '--constraints "$RUNNER_TEMP/release-evidence/runtime-constraints.txt"' in check["run"]
     assert "sha256sum --check dist/SHA256SUMS" in check["run"]
     assert "results.json" in check["run"]
     evidence = next(step for step in steps if step.get("name") == "Upload release evidence")

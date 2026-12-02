@@ -72,10 +72,17 @@ def test_install_uses_public_index_without_inheriting_credentials(
         return 0
 
     monkeypatch.setattr(gate, "run_command", capture)
-    gate.install_distribution(tmp_path / "skillspector-2.13.9.tar.gz", tmp_path / "env", tmp_path)
+    constraints = tmp_path / "runtime-constraints.txt"
+    gate.install_distribution(
+        tmp_path / "skillspector-2.13.9.tar.gz",
+        tmp_path / "env",
+        tmp_path,
+        constraints=constraints,
+    )
 
     install, env = executions[1]
     assert install[install.index("--default-index") + 1] == "https://pypi.org/simple/"
+    assert install[install.index("--constraint") + 1] == str(constraints)
     assert not {"UV_INDEX", "OPENAI_API_KEY", "GH_TOKEN"} & env.keys()
 
 
@@ -114,7 +121,7 @@ def test_gate_requires_both_candidate_formats_and_a_passing_control(
     monkeypatch.setattr(gate, "CONTROLS", {"2.13.6": gate.PublishedWheel(control.name, "")})
     monkeypatch.setattr(gate, "fetch_control", lambda *args: control)
     monkeypatch.setattr(
-        gate, "install_distribution", lambda artifact, env, log: Path(sys.executable)
+        gate, "install_distribution", lambda artifact, env, log, **kwargs: Path(sys.executable)
     )
     monkeypatch.setattr(
         gate,

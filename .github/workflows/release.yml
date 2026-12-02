@@ -136,10 +136,13 @@ jobs:
       - name: Run installed distribution regression checks
         shell: bash
         run: |
+          uv export --locked --no-default-groups --no-emit-project --no-hashes \
+            > "$RUNNER_TEMP/release-evidence/runtime-constraints.txt"
           sha256sum dist/*.whl dist/*.tar.gz > dist/SHA256SUMS
           cp dist/SHA256SUMS "$RUNNER_TEMP/release-evidence/SHA256SUMS"
           python scripts/release/public/check_release_regressions.py \
             --wheel dist/*.whl --sdist dist/*.tar.gz \
+            --constraints "$RUNNER_TEMP/release-evidence/runtime-constraints.txt" \
             --output "$RUNNER_TEMP/release-evidence/regressions" \
             2>&1 | tee "$RUNNER_TEMP/release-evidence/regression.log"
           sha256sum --check dist/SHA256SUMS
