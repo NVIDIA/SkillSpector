@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 
 from skillspector.graph import create_graph, graph
+from skillspector.llm_analyzer_base import Batch
 
 
 def test_graph_invoke_with_output_format_json(tmp_path: Path) -> None:
@@ -197,6 +198,8 @@ def test_graph_surfaces_degraded_llm_stage(tmp_path: Path, monkeypatch: pytest.M
     def boom(*_a: object, **_k: object) -> object:
         raise RuntimeError("simulated LLM transport failure")
 
+    attempted_batches: list[Batch] = []
+
     class FailingTP4Analyzer:
         """Simulate an attempted TP4 request failing after analyzer setup."""
 
@@ -207,7 +210,14 @@ def test_graph_surfaces_degraded_llm_stage(tmp_path: Path, monkeypatch: pytest.M
         def __init__(self, _model: str, **_kwargs: object) -> None:
             pass
 
-        async def arun_batches_detailed(self, _batches: object) -> object:
+        def build_prompt(self, batch: Batch) -> str:
+            return batch.content
+
+        def _prompt_fits_budget(self, prompt: str) -> bool:
+            return bool(prompt)
+
+        async def arun_batches_detailed(self, batches: list[Batch]) -> object:
+            attempted_batches.extend(batches)
             raise RuntimeError("simulated LLM transport failure")
 
     # Semantic analyzers and meta_analyzer fail while constructing their shared
@@ -227,6 +237,7 @@ def test_graph_surfaces_degraded_llm_stage(tmp_path: Path, monkeypatch: pytest.M
         {"skill_path": str(tmp_path), "use_llm": True, "output_format": "json"}
     )
 
+    assert [batch.file_path for batch in attempted_batches] == ["run.py"]
     log = result["llm_call_log"]
     assert log, "expected LLM telemetry records"
     assert all(r["ok"] is False for r in log), log
