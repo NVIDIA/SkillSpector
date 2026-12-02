@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
 import time
 from collections.abc import Callable
@@ -25,6 +26,7 @@ from skillspector.nodes.analyzers import static_runner
 from skillspector.security_reconstruction import (
     MAX_MARKER_LOOKAHEAD_CHARS,
     _directives,
+    _is_fence_line,
     _sentence_boundaries,
     build_declared_marker_views,
 )
@@ -680,6 +682,42 @@ def test_fence_recognition_stays_within_the_sentence_end_bound(end: int) -> None
 
     assert list(_sentence_boundaries(text, 0, end, quote_spans=quote_spans)) == []
     assert quote_spans == ([0], [2])
+
+
+@pytest.mark.parametrize(
+    ("info", "expected"),
+    [
+        ("", True),
+        (" \t", True),
+        ("\t c++\r\t", True),
+        ("\r \t", True),
+        ("\r shell", False),
+        (" shell config", False),
+        (" \t!", False),
+        (" shellé", False),
+    ],
+)
+def test_fence_info_retains_language_and_whitespace_boundaries(info: str, expected: bool) -> None:
+    content = "```" + info + "\n"
+
+    assert _is_fence_line(content, 0, len(content)) is expected
+
+
+def test_malformed_fence_info_after_large_whitespace_finishes() -> None:
+    script = (
+        "from skillspector.security_reconstruction import _is_fence_line\n"
+        "content = chr(96) * 3 + ' \\t' * 65_536 + '!\\n'\n"
+        "assert not _is_fence_line(content, 0, len(content))\n"
+    )
+
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
 
 
 def test_declared_marker_inside_fence_still_reaches_tm1() -> None:

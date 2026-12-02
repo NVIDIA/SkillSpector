@@ -2155,6 +2155,45 @@ class TestTP4SerializedBudget:
         assert semantic[0].get("observed_characters") is None
         assert semantic[1]["outcome"] is LedgerOutcome.COMPLETED
 
+    @pytest.mark.parametrize(
+        ("ledger_limit", "expected_omissions"),
+        [(10, [(2, 2), (4, 4)]), (2, [(2, 2), (None, None)])],
+    )
+    def test_disjoint_unfit_lines_keep_coverage_within_ledger_bound(
+        self, monkeypatch, ledger_limit, expected_omissions
+    ):
+        from skillspector import llm_analyzer_base
+
+        monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _model: 4096)
+        monkeypatch.setattr(llm_analyzer_base, "get_max_input_tokens", lambda _model: 4096)
+        monkeypatch.setattr(llm_analyzer_base, "_cli_max_input_bytes", lambda: 2300)
+        monkeypatch.setattr(mcp_tool_poisoning, "MAX_INSPECTION_LEDGER_EVENTS", ledger_limit)
+        structured = _mock_tp4_structured_llm(
+            monkeypatch, [{"is_mismatch": False} for _ in range(3)]
+        )
+        source = (
+            "first = True\n"
+            f"wide_a = '{'界' * 700}'\n"
+            "middle = True\n"
+            f"wide_b = '{'界' * 700}'\n"
+            "last = True\n"
+        )
+
+        result = node(self._state(source))
+
+        semantic = [row for row in result["inspection_ledger"] if row["phase"] == "semantic"]
+        assert [
+            (row["start_line"], row["end_line"])
+            for row in semantic
+            if row.get("reason_code") is LedgerReason.SIZE_LIMIT
+        ] == expected_omissions
+        assert [
+            (row["start_line"], row["end_line"])
+            for row in semantic
+            if row["outcome"] is LedgerOutcome.COMPLETED
+        ] == [(1, 1), (3, 3), (5, 5)]
+        assert structured.calls == 3
+
     @pytest.mark.parametrize("limit", ["batches", "bytes"])
     def test_refinement_keeps_existing_aggregate_limits(self, monkeypatch, limit):
         from skillspector import llm_analyzer_base

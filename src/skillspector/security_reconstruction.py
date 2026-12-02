@@ -75,7 +75,8 @@ _QUOTE_OPEN_TO_CLOSE: Final = {
 }
 _QUOTE_OPEN_CLASS = "'\"`‘“"
 _MARKDOWN_FENCE_MIN_BACKTICKS: Final = 3
-_FENCE_INFO_RE: Final = re.compile(r"[ \t]*[A-Za-z0-9_+#.-]*[ \t\r]*")
+# A language label cannot start with whitespace. Consume the leading run once.
+_FENCE_INFO_RE: Final = re.compile(r"[ \t]*+[A-Za-z0-9_+#.-]*[ \t\r]*")
 _ALL_QUOTE_CHARACTERS = frozenset((*_QUOTE_OPEN_TO_CLOSE, *_QUOTE_OPEN_TO_CLOSE.values()))
 _PAYLOAD_QUOTE_OPEN_RE: Final = re.compile(rf"[{_QUOTE_OPEN_CLASS}]")
 _DIRECTIVE_PREFILTER_RE: Final = re.compile(

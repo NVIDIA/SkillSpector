@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from skillspector.inference_usage import InferenceUsageRecord
 from skillspector.inspection_ledger import (
+    MAX_INSPECTION_LEDGER_EVENTS,
     InspectionLedgerEvent,
     LedgerOutcome,
     LedgerReason,
@@ -1301,6 +1302,14 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                 result.ledger.append(event)
                 partial_paths.add(path)
 
+        def record_unfit_range(event: InspectionLedgerEvent) -> None:
+            # Range events identify separate omissions in one file. If detail
+            # saturates the ledger, leave room for a file-level size limitation.
+            if len(result.ledger) < MAX_INSPECTION_LEDGER_EVENTS - 1:
+                result.ledger.append(event)
+            else:
+                add_partial_once(_tp4_partial_event(event["path"], LedgerReason.SIZE_LIMIT))
+
         retained_total_bytes = 0
         total_prompt_bytes = 0
         stop_reason: LedgerReason | None = None
@@ -1407,7 +1416,7 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                     break
                 first_chunk = False
                 if chunk.content is None:
-                    add_partial_once(
+                    record_unfit_range(
                         _tp4_partial_event(
                             path,
                             LedgerReason.SIZE_LIMIT,
@@ -1442,7 +1451,7 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                     + _TP4_PROMPT_SUFFIX
                 )
                 if estimate_tokens(prompt) > batch_input_tokens:
-                    add_partial_once(
+                    record_unfit_range(
                         _tp4_partial_event(
                             path,
                             LedgerReason.SIZE_LIMIT,

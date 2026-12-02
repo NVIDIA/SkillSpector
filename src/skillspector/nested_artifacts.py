@@ -139,6 +139,10 @@ _OFFICE_RELATIONSHIP_PREFIXES = (
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/",
     "http://purl.oclc.org/ooxml/officeDocument/relationships/",
 )
+_SPREADSHEET_NAMESPACES = (
+    "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+    "http://purl.oclc.org/ooxml/spreadsheetml/main",
+)
 _WORKSHEET_CONTENT_TYPE = (
     "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
 )
@@ -503,6 +507,39 @@ def _zip_member_is_link(info: zipfile.ZipInfo) -> bool:
     return bool(mode and stat.S_ISLNK(mode))
 
 
+def _reject_office_xml(*_args: object) -> None:
+    raise ValueError("Unsupported Office package XML")
+
+
+def _parse_office_xml(
+    data: bytes,
+    *,
+    budget: _Budget,
+    max_bytes: int,
+    start: Callable[[str, dict[str, str]], None],
+    end: Callable[[str], None] | None = None,
+    characters: Callable[[str], None] | None = None,
+) -> bool:
+    if len(data) > max_bytes or budget.expired():
+        return False
+    parser = expat.ParserCreate(namespace_separator="}")
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.CharacterDataHandler = characters
+    parser.StartDoctypeDeclHandler = _reject_office_xml
+    parser.EntityDeclHandler = _reject_office_xml
+    parser.ExternalEntityRefHandler = lambda *_args: 0
+    try:
+        for offset in range(0, len(data), 65_536):
+            if budget.expired():
+                return False
+            parser.Parse(data[offset : offset + 65_536], False)
+        parser.Parse(b"", True)
+    except (expat.ExpatError, ValueError):
+        return False
+    return not budget.expired()
+
+
 def _office_xml_records(
     data: bytes, *, relationships: bool, budget: _Budget
 ) -> list[tuple[str, dict[str, str]]] | None:
@@ -512,13 +549,10 @@ def _office_xml_records(
     records: list[tuple[str, dict[str, str]]] = []
     depth = 0
 
-    def reject(*_args: object) -> None:
-        raise ValueError("Unsupported Office package metadata")
-
     def start(name: str, attributes: dict[str, str]) -> None:
         nonlocal depth
         if budget.expired():
-            reject()
+            _reject_office_xml()
         depth += 1
         if depth == 1 and name == f"{namespace}}}{root}" and not attributes:
             return
@@ -530,7 +564,7 @@ def _office_xml_records(
             or local_name not in allowed
             or len(records) >= ARCHIVE_MAX_MEMBERS
         ):
-            reject()
+            _reject_office_xml()
         records.append((local_name, attributes))
 
     def end(_name: str) -> None:
@@ -539,26 +573,31 @@ def _office_xml_records(
 
     def characters(text: str) -> None:
         if text.strip():
-            reject()
+            _reject_office_xml()
 
-    if len(data) > MAX_FILE_BYTES or budget.expired():
-        return None
-    parser = expat.ParserCreate(namespace_separator="}")
-    parser.StartElementHandler = start
-    parser.EndElementHandler = end
-    parser.CharacterDataHandler = characters
-    parser.StartDoctypeDeclHandler = reject
-    parser.EntityDeclHandler = reject
-    parser.ExternalEntityRefHandler = lambda *_args: 0
-    try:
-        for offset in range(0, len(data), 65_536):
-            if budget.expired():
-                return None
-            parser.Parse(data[offset : offset + 65_536], False)
-        parser.Parse(b"", True)
-    except (expat.ExpatError, ValueError):
-        return None
-    return records if not budget.expired() else None
+    if _parse_office_xml(
+        data, budget=budget, max_bytes=MAX_FILE_BYTES, start=start, end=end, characters=characters
+    ):
+        return records
+    return None
+
+
+def _office_spreadsheet_xml(data: bytes, root: str, budget: _Budget) -> bool:
+    """Establish a well-formed workbook or worksheet without building a tree."""
+    allowed_roots = {f"{namespace}}}{root}" for namespace in _SPREADSHEET_NAMESPACES}
+    saw_root = False
+
+    def start(name: str, _attributes: dict[str, str]) -> None:
+        nonlocal saw_root
+        if not saw_root:
+            if name not in allowed_roots:
+                _reject_office_xml()
+            saw_root = True
+
+    return (
+        _parse_office_xml(data, budget=budget, max_bytes=MAX_ANALYZABLE_FILE_BYTES, start=start)
+        and saw_root
+    )
 
 
 def _office_content_types(data: bytes, budget: _Budget) -> dict[str, str] | None:
@@ -1222,6 +1261,7 @@ def _inspect_zip_bytes(
         office_content_types: dict[str, str] | None = None
         office_relationships: dict[str, dict[str, tuple[str, str]] | None] = {}
         worksheet_parts: set[str] = set()
+        workbook_part_valid = False
         name_counts: dict[str, int] = {}
         if current_type == "xlsx":
             for info in infos:
@@ -1234,7 +1274,7 @@ def _inspect_zip_bytes(
                 for info in infos
                 if name_counts.get(info.filename.casefold()) == 1
                 and not info.is_dir()
-                and not _zip_member_is_link(info)
+                and stat.S_IFMT(info.external_attr >> 16) in {0, stat.S_IFREG}
                 and not info.flag_bits & 0x1
             }
             # Inspect metadata and its owning workbook before worksheet data.
@@ -1401,7 +1441,7 @@ def _inspect_zip_bytes(
                 continue
             member_limit = (
                 min(ARCHIVE_MAX_WORKSHEET_BYTES, MAX_ANALYZABLE_FILE_BYTES)
-                if safe_name in worksheet_parts and "xl/workbook.xml" in owned_parts
+                if safe_name in worksheet_parts and workbook_part_valid
                 else budget.max_member_bytes
             )
             if info.file_size > member_limit:
@@ -1607,6 +1647,9 @@ def _inspect_zip_bytes(
                     office_content_types = _office_content_types(member_data, budget)
                     metadata_changed = True
                     metadata_parsed = True
+                elif safe_name == "xl/workbook.xml" and worksheet_parts:
+                    workbook_part_valid = _office_spreadsheet_xml(member_data, "workbook", budget)
+                    metadata_parsed = True
                 elif safe_name.endswith(".rels"):
                     parent, _, filename = safe_name.rpartition("/")
                     if parent.endswith("/_rels"):
@@ -1640,7 +1683,7 @@ def _inspect_zip_bytes(
             if budget.halted:
                 return
 
-        if not worksheet_parts or "xl/workbook.xml" not in owned_parts:
+        if not workbook_part_valid:
             if len(result.ledger_events) == initial_exceptions:
                 result.inspected_containers[container_virtual_path] = member_paths
             return
@@ -1652,7 +1695,8 @@ def _inspect_zip_bytes(
                 _time_exception(result, path=container_virtual_path, budget=budget)
                 return
             worksheet_path = f"{container_virtual_path}!/{worksheet}"
-            if worksheet not in owned_parts or worksheet_path not in result.raw_file_cache:
+            worksheet_data = result.raw_file_cache.get(worksheet_path)
+            if worksheet not in owned_parts or worksheet_data is None:
                 continue
             printer_parts = _office_related_parts(
                 office_relationships.get(worksheet), "printerSettings"
@@ -1674,6 +1718,15 @@ def _inspect_zip_bytes(
                 or _office_part_type(printer_part, office_content_types) != _PRINTER_CONTENT_TYPE
                 or not _is_office_devmode(printer_data, printer_info.external_attr >> 16)
             ):
+                continue
+            # The worksheet is already admitted and scanned under the archive limits.
+            # Parse its XML only for the optional printer classification.
+            worksheet_valid = _office_spreadsheet_xml(worksheet_data, "worksheet", budget)
+            if budget.expired():
+                budget.halted = True
+                _time_exception(result, path=worksheet_path, budget=budget)
+                return
+            if not worksheet_valid:
                 continue
             metadata = metadata_by_path[printer_path]
             metadata["executable"] = False

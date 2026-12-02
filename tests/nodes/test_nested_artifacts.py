@@ -3066,13 +3066,17 @@ def _workbook_members(
     return members
 
 
-def test_large_worksheet_keeps_complete_bytes_and_late_security_finding(tmp_path: Path) -> None:
+@pytest.mark.parametrize("with_printer", [False, True])
+def test_large_worksheet_keeps_complete_bytes_and_late_security_finding(
+    tmp_path: Path, with_printer: bool
+) -> None:
     worksheet = (
         b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><!--'
         + b"ordinary worksheet data\n" * 85_000
         + b'--><sheetData><row><c t="inlineStr"><is><t>rm -rf /</t></is></c></row></sheetData></worksheet>'
     )
-    _write_archive(tmp_path / "book.xlsx", _workbook_members(worksheet))
+    printer = _devmode_bytes() if with_printer else None
+    _write_archive(tmp_path / "book.xlsx", _workbook_members(worksheet, printer=printer))
     context = build_context({"skill_path": str(tmp_path)})
     path = "book.xlsx!/xl/worksheets/sheet1.xml"
 
@@ -3092,6 +3096,13 @@ def test_large_worksheet_keeps_complete_bytes_and_late_security_finding(tmp_path
     )
     findings = analyze_tool_misuse(context)["findings"]
     assert any(finding.rule_id == "TM1" and finding.file == path for finding in findings)
+    if with_printer:
+        printer_metadata = next(
+            item
+            for item in context["component_metadata"]
+            if item["path"] == "book.xlsx!/xl/printerSettings/printerSettings1.bin"
+        )
+        assert printer_metadata["office_printer_settings"] is True
 
 
 @pytest.mark.parametrize("member", ["notes.txt", "xl/worksheets/sheet2.xml", "payload.bin"])
@@ -3385,7 +3396,9 @@ def test_duplicate_printer_outgoing_relationships_do_not_grant_exemption(tmp_pat
     assert metadata["executable"] is True
 
 
-@pytest.mark.parametrize("change", ["case-alias", "case-type-alias", "linked-workbook"])
+@pytest.mark.parametrize(
+    "change", ["case-alias", "case-type-alias", "linked-workbook", "malformed-workbook"]
+)
 def test_unproven_workbook_does_not_raise_limits_or_exempt_printer(
     tmp_path: Path, change: str
 ) -> None:
@@ -3397,11 +3410,65 @@ def test_unproven_workbook_does_not_raise_limits_or_exempt_printer(
             b"</Types>",
             b'<Override PartName="/XL/WORKBOOK.XML" ContentType="application/other"/></Types>',
         )
+    elif change == "malformed-workbook":
+        members["xl/workbook.xml"] += b"<extra"
     link = "xl/workbook.xml" if change == "linked-workbook" else None
     (tmp_path / "book.xlsx").write_bytes(_zip_bytes(members, link=link))
 
     result = inspect_nested_artifacts(tmp_path, ["book.xlsx"])
     assert "book.xlsx!/xl/worksheets/sheet1.xml" not in result.raw_file_cache
+    printer = next(item for item in result.metadata if str(item["path"]).endswith(".bin"))
+    assert printer["executable"] is True
+    assert not printer.get("office_printer_settings")
+
+
+@pytest.mark.parametrize(
+    ("part", "mode"),
+    [
+        ("xl/workbook.xml", stat.S_IFIFO),
+        ("xl/worksheets/sheet1.xml", stat.S_IFSOCK),
+        ("[Content_Types].xml", stat.S_IFCHR),
+        ("xl/_rels/workbook.xml.rels", stat.S_IFBLK),
+        ("xl/worksheets/_rels/sheet1.xml.rels", stat.S_IFIFO),
+        ("xl/printerSettings/printerSettings1.bin", stat.S_IFSOCK),
+    ],
+)
+def test_special_zip_member_cannot_prove_passive_printer(
+    tmp_path: Path, part: str, mode: int
+) -> None:
+    members = _workbook_members(printer=_devmode_bytes())
+    with zipfile.ZipFile(tmp_path / "book.xlsx", "w") as workbook:
+        for path, content in members.items():
+            member = zipfile.ZipInfo(path)
+            if path == part:
+                member.create_system = 3
+                member.external_attr = (mode | 0o640) << 16
+            workbook.writestr(member, content)
+
+    result = inspect_nested_artifacts(tmp_path, ["book.xlsx"])
+    printer = next(item for item in result.metadata if str(item["path"]).endswith(".bin"))
+    assert printer["executable"] is True
+    assert not printer.get("office_printer_settings")
+
+
+@pytest.mark.parametrize("part", ["xl/workbook.xml", "xl/worksheets/sheet1.xml"])
+@pytest.mark.parametrize(
+    "mutation",
+    ["wrong-root", "trailing-junk", "doctype"],
+)
+def test_invalid_spreadsheet_xml_cannot_prove_passive_printer(
+    tmp_path: Path, part: str, mutation: str
+) -> None:
+    members = _workbook_members(printer=_devmode_bytes())
+    if mutation == "wrong-root":
+        members[part] = b"<unrecognized/>"
+    elif mutation == "trailing-junk":
+        members[part] += b"<extra"
+    else:
+        members[part] = b'<!DOCTYPE root [<!ENTITY local "value">]>' + members[part]
+    _write_archive(tmp_path / "book.xlsx", members)
+
+    result = inspect_nested_artifacts(tmp_path, ["book.xlsx"])
     printer = next(item for item in result.metadata if str(item["path"]).endswith(".bin"))
     assert printer["executable"] is True
     assert not printer.get("office_printer_settings")
@@ -3467,3 +3534,31 @@ def test_last_office_metadata_parse_cannot_hide_archive_deadline(
         and event["observed_seconds"] == 6.0
         for event in result.ledger_events
     )
+
+
+@pytest.mark.parametrize(
+    ("root", "member"),
+    [("workbook", "xl/workbook.xml"), ("worksheet", "xl/worksheets/sheet1.xml")],
+)
+def test_office_spreadsheet_proof_keeps_archive_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root: str, member: str
+) -> None:
+    _write_archive(tmp_path / "book.xlsx", _workbook_members(printer=_devmode_bytes()))
+    now = [0.0]
+    original = nested_artifacts._office_spreadsheet_xml
+
+    def expire_after_parse(data, root_name, budget):
+        validated = original(data, root_name, budget)
+        if root_name == root:
+            now[0] = 6.0
+        return validated
+
+    monkeypatch.setattr(nested_artifacts, "_office_spreadsheet_xml", expire_after_parse)
+    result = inspect_nested_artifacts(tmp_path, ["book.xlsx"], clock=lambda: now[0])
+
+    assert any(
+        event.get("path") == f"book.xlsx!/{member}"
+        and event.get("reason_code") == LedgerReason.ARCHIVE_TIME_LIMIT
+        for event in result.ledger_events
+    )
+    assert all(not item.get("office_printer_settings") for item in result.metadata)

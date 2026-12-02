@@ -120,6 +120,15 @@ def _assert_partial_marker_text(result: dict) -> None:
     [
         ('subprocess.run(["bash", "--noprofile", "-c", command])', LedgerOutcome.PARTIAL),
         ("print(command)", LedgerOutcome.COMPLETED),
+        (
+            'import os\nprint(command)\nprint(os.environ.get("RELEASE_NOTE"))',
+            LedgerOutcome.COMPLETED,
+        ),
+        ('print(command)\nsubprocess.run(["bash", "-c", "true"])', LedgerOutcome.COMPLETED),
+        (
+            'subprocess.run(["bash", "-c", "true"], input=command, text=True)',
+            LedgerOutcome.PARTIAL,
+        ),
     ],
 )
 def test_transformed_python_report_retains_uncertain_shell_operands(

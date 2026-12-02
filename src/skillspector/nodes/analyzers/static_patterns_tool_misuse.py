@@ -5088,7 +5088,9 @@ def _has_shell_command_word_exhaustion(
                     operand_diagnostic is not None
                     and python_source is not None
                     and content.startswith("`", start)
-                    and not python_source.allows_isolated_string_values()
+                    and not python_source.allows_isolated_string_values(
+                        allow_literal_subprocess_argv=True
+                    )
                 ):
                     # Native delimiters cannot rule out transformed backticks reaching a shell.
                     return operand_diagnostic
@@ -7635,7 +7637,7 @@ class _PythonSourceOwnership:
     ) -> None:
         self._python_import_check = python_import_check
         self._python_stdlib_check = python_stdlib_check
-        self._allows_isolated_string_values: bool | None = None
+        self._isolated_string_value_proofs: dict[bool, bool] = {}
         self._constant_fields: tuple[tuple[int, int, str], ...] | None = None
         self._literal_runs: dict[tuple[int, int], PythonLiteralSpans | None] = {}
         self._field_ends: dict[int, int] = {}
@@ -7690,15 +7692,22 @@ class _PythonSourceOwnership:
         start, end = _python_string_body(self._content, *owner)
         return not start <= position < end
 
-    def allows_isolated_string_values(self) -> bool:
+    def allows_isolated_string_values(self, *, allow_literal_subprocess_argv: bool = False) -> bool:
         """Prove conservatively that later execution cannot extend literal values."""
-        if self._allows_isolated_string_values is None:
-            self._allows_isolated_string_values = python_string_value_bounds_allowed(
-                self._content, self._check_runtime
-            ) and (
-                self._python_import_check is None or self._python_import_check(self._check_runtime)
+        if allow_literal_subprocess_argv and self.allows_isolated_string_values():
+            return True
+        if allow_literal_subprocess_argv not in self._isolated_string_value_proofs:
+            options = (
+                {"allow_literal_subprocess_argv": True} if allow_literal_subprocess_argv else {}
             )
-        return self._allows_isolated_string_values
+            self._isolated_string_value_proofs[allow_literal_subprocess_argv] = (
+                python_string_value_bounds_allowed(self._content, self._check_runtime, **options)
+                and (
+                    self._python_import_check is None
+                    or self._python_import_check(self._check_runtime)
+                )
+            )
+        return self._isolated_string_value_proofs[allow_literal_subprocess_argv]
 
     def string_value(
         self,
