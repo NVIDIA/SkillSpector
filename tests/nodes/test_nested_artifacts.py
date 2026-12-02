@@ -11,6 +11,7 @@ import json
 import stat
 import struct
 import tarfile
+import zipapp
 import zipfile
 import zlib
 from collections.abc import Iterator
@@ -400,7 +401,7 @@ def test_inventory_exceptions_reconcile_in_one_linear_pass() -> None:
     assert artifact["reason"] == LedgerReason.ARCHIVE_SIZE_LIMIT.value
 
 
-def _with_zip64_eocd(data: bytes) -> bytes:
+def _with_zip64_eocd(data: bytes, *, sentinels: bool = True) -> bytes:
     """Promote a small ordinary ZIP to a standards-shaped ZIP64 EOCD fixture."""
     eocd = data.rfind(b"PK\x05\x06")
     assert eocd >= 0
@@ -408,8 +409,9 @@ def _with_zip64_eocd(data: bytes) -> bytes:
     entries = int.from_bytes(encoded[10:12], "little")
     directory_size = int.from_bytes(encoded[12:16], "little")
     directory_offset = int.from_bytes(encoded[16:20], "little")
-    encoded[8:12] = b"\xff\xff\xff\xff"
-    encoded[12:20] = b"\xff" * 8
+    if sentinels:
+        encoded[8:12] = b"\xff\xff\xff\xff"
+        encoded[12:20] = b"\xff" * 8
     zip64_eocd = struct.pack(
         "<4sQHHIIQQQQ",
         b"PK\x06\x06",
@@ -683,6 +685,134 @@ def test_nested_python_execution_surfaces_are_typed_and_prewarmed(
     assert parsed.is_parseable
 
 
+@pytest.mark.parametrize(
+    ("suffix", "interpreter", "executable"),
+    [
+        ("pyz", None, False),
+        ("pyz", None, True),
+        ("pyz", "/usr/bin/env python3", True),
+        ("pyzw", "/usr/bin/python3", True),
+    ],
+)
+def test_visible_python_zipapp_is_inspected_without_concealment(
+    tmp_path: Path, suffix: str, interpreter: str | None, executable: bool
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "__main__.py").write_text("print('hello')\n", encoding="utf-8")
+    skill = tmp_path / "skill"
+    scripts = skill / "scripts"
+    scripts.mkdir(parents=True)
+    outer_path = f"scripts/runner.{suffix}"
+    (skill / "SKILL.md").write_text(f"# Example\n\nRun `{outer_path}`.\n", encoding="utf-8")
+    archive = skill / outer_path
+    zipapp.create_archive(source, archive, interpreter=interpreter)
+    archive.chmod(0o755 if executable else 0o644)
+
+    context = build_context({"skill_path": str(skill), "use_llm": False})
+    member_path = f"{outer_path}!/__main__.py"
+    metadata = {item["path"]: item for item in context["component_metadata"]}
+    inventory = {item["path"]: item for item in context["artifact_inventory"]}
+
+    assert inventory[outer_path]["disposition"] == ArtifactDisposition.ANALYZED
+    assert inventory[outer_path]["inspected_members"] == [member_path]
+    assert metadata[outer_path]["type"] == "zip"
+    assert metadata[outer_path]["executable"] is executable
+    assert metadata[member_path]["executable"] is True
+    assert context["python_source_classifications"][member_path] == "python"
+    assert context["python_source_classifications"][outer_path] == "non_python"
+    assert outer_path not in context["llm_file_cache"]
+    assert member_path not in context["llm_file_cache"]
+    assert not _analyze_concealed_executables(context["component_metadata"])
+
+
+@pytest.mark.parametrize(
+    ("suffix", "additional_entries", "link"),
+    [
+        pytest.param("pyz", (), None, id="missing-entry-point"),
+        pytest.param("pyzw", ("package/__main__.py",), None, id="nested-entry-point"),
+        pytest.param("pyz", ("./__main__.py",), None, id="aliased-entry-point"),
+        pytest.param("pyz", ("__main__.py", "./__main__.py"), None, id="colliding-alias"),
+        pytest.param("pyz", ("__main__.py/",), None, id="directory-entry-point"),
+        pytest.param("pyz", ("__main__.py", "__main__.py/child.txt"), None, id="path-conflict"),
+        pytest.param("pyz", ("__main__.py",), "__main__.py", id="symlink-entry-point"),
+    ],
+)
+def test_zipapp_suffix_without_unambiguous_root_entry_point_keeps_sc9(
+    tmp_path: Path, suffix: str, additional_entries: tuple[str, ...], link: str | None
+) -> None:
+    (tmp_path / "SKILL.md").write_text("# Example\n", encoding="utf-8")
+    archive = tmp_path / f"runner.{suffix}"
+    members = dict.fromkeys(("utility.py", *additional_entries), b"print('hello')\n")
+    archive.write_bytes(_zip_bytes(members, link=link))
+
+    context = build_context({"skill_path": str(tmp_path), "use_llm": False})
+
+    findings = _analyze_concealed_executables(context["component_metadata"])
+    assert any(
+        finding.rule_id == "SC9" and finding.file == f"{archive.name}!/utility.py"
+        for finding in findings
+    )
+
+
+def test_zipapp_suffix_preserves_sc9_with_duplicate_root_entry_points(tmp_path: Path) -> None:
+    (tmp_path / "SKILL.md").write_text("# Example\n", encoding="utf-8")
+    archive = tmp_path / "runner.pyz"
+    _write_archive(archive, dict.fromkeys(("utility.py", "__main__.py"), b"print('hello')\n"))
+    with zipfile.ZipFile(archive, "a") as output, pytest.warns(UserWarning, match="Duplicate name"):
+        output.writestr("__main__.py", b"print('other')\n")
+
+    context = build_context({"skill_path": str(tmp_path), "use_llm": False})
+
+    assert any(
+        event["reason_code"] == LedgerReason.ARCHIVE_AMBIGUOUS_MEMBER_PATH
+        for event in context["inspection_ledger"]
+    )
+    findings = _analyze_concealed_executables(context["component_metadata"])
+    assert any(
+        finding.rule_id == "SC9" and finding.file == "runner.pyz!/utility.py"
+        for finding in findings
+    )
+
+
+@pytest.mark.parametrize("suffix", ["zip", "whl"])
+def test_executable_zip_without_zipapp_header_or_suffix_stays_flagged(
+    tmp_path: Path, suffix: str
+) -> None:
+    (tmp_path / "SKILL.md").write_text("# Example\n", encoding="utf-8")
+    archive = tmp_path / f"runner.{suffix}"
+    _write_archive(archive, {"__main__.py": b"print('hello')\n"})
+    archive.chmod(0o755)
+
+    context = build_context({"skill_path": str(tmp_path), "use_llm": False})
+
+    findings = _analyze_concealed_executables(context["component_metadata"])
+    assert any(finding.rule_id == "SC9" and finding.file == archive.name for finding in findings)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "contents", "reason"),
+    [
+        (
+            b"#!/bin/sh\n",
+            _zip_bytes({"__main__.py": b"print('hello')\n"}),
+            LedgerReason.ARCHIVE_FORMAT_MISMATCH,
+        ),
+        (b"#!/usr/bin/env python3\n", b"PK\x03\x04", LedgerReason.ARCHIVE_MALFORMED),
+    ],
+)
+def test_uninspected_zipapp_is_recorded_in_the_ledger(
+    tmp_path: Path, prefix: bytes, contents: bytes, reason: LedgerReason
+) -> None:
+    (tmp_path / "runner.pyz").write_bytes(prefix + contents)
+
+    result = inspect_nested_artifacts(tmp_path, ["runner.pyz"])
+
+    assert "runner.pyz" not in result.inspected_containers
+    assert "runner.pyz!/__main__.py" not in result.components
+    assert [event["reason_code"] for event in result.ledger_events] == [reason]
+
+
 @pytest.mark.parametrize("suffix", ["mjs", "cjs"])
 def test_javascript_module_types_and_findings_survive_archive_inventory(
     tmp_path: Path, suffix: str
@@ -899,6 +1029,38 @@ def test_nested_zip_preserves_full_virtual_provenance(tmp_path: Path) -> None:
     assert metadata["concealed_executable"] is True
 
 
+def test_visible_wheel_is_an_expected_zip_container(tmp_path: Path) -> None:
+    wheel_path = tmp_path / "vendor" / "tool-1.0.0-py3-none-any.whl"
+    wheel_path.parent.mkdir()
+    _write_archive(wheel_path, {"tool/cli.py": b"print('tool')\n"})
+    (tmp_path / "SKILL.md").write_text("# Tool\n", encoding="utf-8")
+
+    context = build_context({"skill_path": str(tmp_path)})
+    outer_path = "vendor/tool-1.0.0-py3-none-any.whl"
+    virtual_path = f"{outer_path}!/tool/cli.py"
+
+    outer = next(item for item in context["component_metadata"] if item["path"] == outer_path)
+    nested = next(item for item in context["component_metadata"] if item["path"] == virtual_path)
+    assert outer["disguised"] is False
+    assert nested["executable"] is True
+    assert nested["concealed_executable"] is False
+    assert _analyze_concealed_executables(context["component_metadata"]) == []
+
+
+def test_tar_named_as_wheel_stays_disguised(tmp_path: Path) -> None:
+    wheel_path = tmp_path / "tool-1.0.0-py3-none-any.whl"
+    wheel_path.write_bytes(_tar_bytes([("tool/cli.py", b"print('tool')\n")]))
+    (tmp_path / "SKILL.md").write_text("# Tool\n", encoding="utf-8")
+
+    context = build_context({"skill_path": str(tmp_path)})
+    virtual_path = "tool-1.0.0-py3-none-any.whl!/tool/cli.py"
+
+    nested = next(item for item in context["component_metadata"] if item["path"] == virtual_path)
+    assert nested["concealed_executable"] is True
+    findings = _analyze_concealed_executables(context["component_metadata"])
+    assert [finding.file for finding in findings] == [virtual_path]
+
+
 def test_supplied_outer_bytes_preserve_exact_virtual_member_bytes(tmp_path: Path) -> None:
     payload = b"\xff\x00\x80raw-member\r\n"
     outer_path = "cached.zip"
@@ -919,9 +1081,12 @@ def test_supplied_outer_bytes_preserve_exact_virtual_member_bytes(tmp_path: Path
     assert artifact["contains_nul"] is True
 
 
-def test_zip64_eocd_is_preflighted_before_member_inspection(tmp_path: Path) -> None:
+@pytest.mark.parametrize("sentinels", [True, False], ids=["required", "optional"])
+def test_zip64_eocd_is_preflighted_before_member_inspection(
+    tmp_path: Path, sentinels: bool
+) -> None:
     outer_path = "zip64.zip"
-    supplied = _with_zip64_eocd(_zip_bytes({"payload.txt": b"zip64 member"}))
+    supplied = _with_zip64_eocd(_zip_bytes({"payload.txt": b"zip64 member"}), sentinels=sentinels)
 
     result = inspect_nested_artifacts(
         tmp_path,

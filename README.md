@@ -116,6 +116,24 @@ The upstream [wheel-build update](https://github.com/VirusTotal/yara-python/pull
 is separate from publishing a new release to PyPI. Check the published files
 before choosing a newer interpreter; a source build may still be required.
 
+### Windows Application Control (WDAC)
+
+On Windows endpoints managed by Windows Application Control, SkillSpector
+cannot start a scan when the policy blocks unsigned native modules. The
+scanner depends on compiled extensions (notably `ormsgpack`, pulled in
+transitively through `langgraph-checkpoint`, and `yara-python`, a direct
+dependency); when WDAC blocks one of their `.pyd` files at import, every
+scan fails. SkillSpector fails fast with a diagnostic naming the blocked
+module instead of running a scan that cannot complete.
+
+Workarounds until signed wheels are available (tracked in
+[NVIDIA/SkillSpector#1166](https://github.com/NVIDIA/SkillSpector/issues/1166)):
+
+- Run SkillSpector in WSL or the provided Docker image (see
+  [Docker](#docker-no-python-required)).
+- Ask your administrator to allowlist the SkillSpector install directory
+  (or the `ormsgpack` and `yara-python` wheels) in the WDAC policy.
+
 ### Docker (no Python required)
 
 Run SkillSpector without installing Python by building it locally from the included [Dockerfile](Dockerfile). The image is based on the Docker Official Python `3.12-slim-bookworm` image.
@@ -612,12 +630,23 @@ claude mcp add skillspector -- skillspector mcp
 > - For remote access, put an authenticating reverse proxy (e.g. nginx + mTLS)
 >   in front of the loopback listener.
 > - Local paths and `file://` URLs are **automatically rejected** over HTTP to
->   prevent unauthenticated callers from reading arbitrary host files. Only
->   remote Git and `.zip` URLs are accepted.
+>   prevent unauthenticated callers from reading arbitrary host files.
 >
-> HTTP scans accept only credential-free `https://` targets. Git scans never use
-> the server's Git login or Git config. If a proxy or custom CA is needed, set
-> `HTTPS_PROXY`, `NO_PROXY` or `GIT_SSL_CAINFO` in the server environment.
+> HTTP scans accept only credential-free `https://` targets on allowed hosts.
+> Targets include public Git repositories, ZIP archives, and direct file URLs
+> such as a raw `SKILL.md`. These `scan_skill` arguments scan a public Markdown
+> file with static analysis:
+>
+> ```json
+> {
+>   "target": "https://raw.githubusercontent.com/NVIDIA/SkillSpector/main/tests/fixtures/safe_skill/SKILL.md",
+>   "use_llm": false
+> }
+> ```
+>
+> Git scans never use the server's Git login or Git config. If a proxy or custom
+> CA is needed, set `HTTPS_PROXY`, `NO_PROXY` or `GIT_SSL_CAINFO` in the server
+> environment.
 > Use stdio or the CLI for private repositories. Git redirects are rejected;
 > use the current repository URL after a rename or transfer.
 
@@ -648,7 +677,7 @@ SkillSpector detects **71 vulnerability patterns** across 17 categories:
 
 | ID | Pattern | Severity | Description |
 |----|---------|----------|-------------|
-| E1 | External Transmission | MEDIUM | Sending data to external URLs |
+| E1 | External Transmission | MEDIUM | Sending data to external URLs (Python, JavaScript, shell, Ruby and Go HTTP clients) |
 | E2 | Env Variable Harvesting | HIGH | Enumerating, copying, or searching environment data to collect secrets. A copy traced only to a child process's `env=` is reported LOW |
 | E3 | File System Enumeration | MEDIUM | Scanning directories for sensitive files |
 | E4 | Context Leakage | HIGH | Transmitting conversation context externally |
@@ -802,20 +831,45 @@ All detected patterns are listed in the tables above.
 
 ### Score Calculation
 
-- **CRITICAL issues**: +50 points
-- **HIGH issues**: +25 points
-- **MEDIUM issues**: +10 points
-- **LOW issues**: +5 points
-- **Executable scripts**: 1.3x multiplier
+Each skill's score uses active findings after baseline suppression. Each
+active finding starts with base points for its severity.
+
+- **CRITICAL**: 50 points
+- **HIGH**: 25 points
+- **MEDIUM**: 10 points
+- **LOW**: 5 points
+
+The score scales each contribution by the finding's confidence, bounded
+between 0 and 1. Within each rule ID, findings with positive confidence are
+scored in descending severity order. The first three count at full, half,
+and quarter weight. Further findings with the same rule ID can still
+appear in the report without adding points.
+
+A 1.3× multiplier applies to a finding when its file is an executable
+component. The total is rounded down and capped at 100. Some conditions,
+such as an unapproved exclusion of executable content, impose a minimum score.
+
+In a single-skill JSON report, `risk_assessment.severity` is the band for
+the aggregate `risk_assessment.score`. `risk_assessment.max_issue_severity` is the highest
+severity in the report's `issues` list, or `NONE` when that list is empty.
+For example, a report with one HIGH finding at 0.4 confidence in Markdown
+can show a score of 10, an aggregate severity of LOW, and a maximum issue
+severity of HIGH.
+
+Check [scan completeness](docs/scan-completeness.md) when using a report
+to make an installation decision.
 
 ### Severity Levels
 
-| Score | Severity | Recommendation |
+| Score | Severity | Base Recommendation |
 |-------|----------|----------------|
 | 0-20 | LOW | SAFE |
 | 21-50 | MEDIUM | CAUTION |
 | 51-80 | HIGH | DO NOT INSTALL |
 | 81-100 | CRITICAL | DO NOT INSTALL |
+
+An incomplete or degraded scan can change a base recommendation of SAFE
+to CAUTION while keeping the score and severity.
 
 ## Example Output
 
@@ -968,9 +1022,9 @@ The top-level shape is (this example shows a full LLM-backed scan; with `--no-ll
   "skill": { "name": "...", "source": "...", "scanned_at": "<ISO 8601>" },
   "execution_successful": true,
   "analysis_completeness": { "status": "complete", "is_complete": true },
-  "risk_assessment": { "score": 0, "severity": "LOW", "recommendation": "SAFE" },
+  "risk_assessment": { "score": 0, "severity": "LOW", "recommendation": "SAFE", "max_issue_severity": "NONE" },
   "components": [ { "path": "...", "type": "...", "lines": 0, "executable": false, "size_bytes": 0 } ],
-  "issues": [ { "id": "...", "category": "...", "severity": "...", "confidence": 0.0, "location": { "file": "...", "start_line": 0 }, "surface": "code" } ],
+  "issues": [],
   "metadata": {
     "has_executable_scripts": false,
     "skillspector_version": "...",
@@ -996,7 +1050,8 @@ The top-level shape is (this example shows a full LLM-backed scan; with `--no-ll
 ```
 
 - `risk_assessment.severity` ∈ `LOW | MEDIUM | HIGH | CRITICAL`.
-- `risk_assessment.recommendation` ∈ `SAFE | CAUTION | DO_NOT_INSTALL`, mapped from severity: `LOW → SAFE`, `MEDIUM → CAUTION`, `HIGH`/`CRITICAL → DO_NOT_INSTALL`.
+- `risk_assessment.recommendation` ∈ `SAFE | CAUTION | DO_NOT_INSTALL`. See
+  [Severity Levels](#severity-levels) for the base mapping and coverage override.
 - `issues[].surface` and `suppressed[].surface` are advisory, heuristic labels for where a finding landed:
   `code | instructions | docs | tests | comments | config`. JSON expands compacted groups into one `issues[]` entry
   per occurrence, each with its own `surface`; SARIF emits `properties.surface` on each result. The label is
