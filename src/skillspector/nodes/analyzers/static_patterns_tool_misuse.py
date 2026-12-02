@@ -4459,6 +4459,7 @@ def _has_shell_command_word_exhaustion(
     _xargs_contexts: tuple[tuple[str, list[bool | None]], ...] = (),
     complete_context: bool = True,
     shell_fences: tuple[tuple[int, int], ...] = (),
+    python_fence_strings: _PythonFenceStrings | None = None,
     native_argument_spans: tuple[tuple[int, int], ...] = (),
     native_argument_work: list[int] | None = None,
     batch_operand_starts: frozenset[int] = frozenset(),
@@ -4861,6 +4862,14 @@ def _has_shell_command_word_exhaustion(
                 # Template literal delimiters and their host-language
                 # expressions cannot continue a shell word into later code.
                 unresolved_end = min(unresolved_end, javascript_source.word_end(start))
+            elif (
+                unresolved_end - start > _SHELL_COMMAND_WORD_CHARS
+                and python_fence_strings is not None
+            ):
+                # The same holds for a string literal in a Markdown Python fence.
+                literal_end = python_fence_strings.word_end(start)
+                if literal_end is not None:
+                    unresolved_end = min(unresolved_end, literal_end)
             if unresolved_end - start > _SHELL_COMMAND_WORD_CHARS:
                 if not _quoted_candidate_is_complete(
                     content, start, quote_limits, check_runtime, quoted_printf_allowed
@@ -8170,6 +8179,51 @@ class _PythonSourceOwnership:
             cursor = segment_end
         self._cached_word_start, self._cached_word_end = start, result
         return result
+
+
+class _PythonFenceStrings:
+    """Lazily proven string literals in the closed Python fences of a Markdown document.
+
+    A shell word that starts inside such a literal cannot continue past its
+    closing quote into later code, prose or fences. Fences that are not valid
+    Python, or that have a recognized shell path, own nothing.
+    """
+
+    def __init__(
+        self,
+        document: str,
+        fences: list[tuple[int, int]],
+        check_runtime: Callable[[], None],
+    ) -> None:
+        self._document = document
+        self._fences = fences
+        self._starts = [start for start, _ in fences]
+        self._check_runtime = check_runtime
+        self._spans: dict[int, PythonLiteralSpans | None] = {}
+
+    def word_end(self, position: int) -> int | None:
+        """Return the closing quote of the literal whose body holds ``position``."""
+        index = bisect_right(self._starts, position) - 1
+        if index < 0 or position >= self._fences[index][1]:
+            return None
+        start, end = self._fences[index]
+        section = self._document[start:end]
+        if index not in self._spans:
+            self._spans[index] = (
+                _python_literal_spans(section, self._check_runtime)
+                if python_string_value_bounds_allowed(section, self._check_runtime)
+                else None
+            )
+        spans = self._spans[index]
+        if spans is None:
+            return None
+        starts, ends = spans
+        offset = position - start
+        literal = bisect_right(starts, offset) - 1
+        if literal < 0 or offset >= ends[literal] or section[starts[literal]] == "#":
+            return None
+        body_start, body_end = _python_string_body(section, starts[literal], ends[literal])
+        return start + body_end if body_start <= offset < body_end else None
 
 
 class _JavaScriptTemplateOwnership:
@@ -15316,6 +15370,7 @@ def _has_bounded_parse_exhaustion(
     json_strings: list[tuple[int, int]] = []
     json_operand_spans: list[tuple[int, int]] = []
     python_source = None
+    python_fence_strings = None
     javascript_source = None
     unresolved_executables: list[int] = []
     powershell = (
@@ -15440,6 +15495,16 @@ def _has_bounded_parse_exhaustion(
             hardware_apostrophe_locations=hardware_apostrophe_locations,
             powershell_blocks=powershell_blocks,
         )
+        if complete_context:
+            python_fences = [
+                (start, end)
+                for start, end, language in document_fences
+                if language in {"python", "py"} and end < len(original_document)
+            ]
+            if python_fences:
+                python_fence_strings = _PythonFenceStrings(
+                    original_document, python_fences, check_runtime
+                )
         if complete_context and structural_quote_closers is not None:
             for start, end, language in document_fences:
                 if language not in {"python", "py"} or end >= len(content):
@@ -15632,6 +15697,7 @@ def _has_bounded_parse_exhaustion(
         structural_quote_closers=structural_quote_closers,
         structural_quote_openers=structural_quote_openers,
         python_source=python_source,
+        python_fence_strings=python_fence_strings,
         javascript_source=javascript_source,
         powershell=powershell,
         perl_eval_blocks=file_type == "perl",
