@@ -33,7 +33,7 @@ def discover_skills(root: Path) -> list[Path]:
     skills: list[Path] = []
     for skill_md in sorted(root.rglob("SKILL.md")):
         skill_dir = skill_md.parent
-        if skill_dir == root:
+        if skill_dir == root or not skill_md.is_file():
             continue
         skills.append(skill_dir)
     return skills
