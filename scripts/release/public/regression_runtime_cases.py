@@ -347,23 +347,30 @@ def shell_copy_store_mode() -> None:
     from skillspector.shell_artifacts import ShellArtifact, ShellArtifactStore
     from skillspector.shell_sources import ShellSourceValue
 
+    source_path = "/tmp/copies/source.sh"
+    destination_path = "/tmp/copies/destination.sh"
+    new_path = "/tmp/copies/new.sh"
     source = ShellSourceValue("printf source\n", "code", ())
     destination = ShellSourceValue("printf destination\n", "code", ())
     failures = []
     for source_mode, destination_mode in itertools.product((True, False, None), repeat=2):
         store = ShellArtifactStore(lambda: None)
-        assert store.write("source.sh", ShellArtifact(source, executable=source_mode))
+        assert store.create_empty_directory("/tmp/copies")
+        assert store.write(source_path, ShellArtifact(source, executable=source_mode))
         assert store.write(
-            "destination.sh", ShellArtifact(destination, executable=destination_mode)
+            destination_path, ShellArtifact(destination, executable=destination_mode)
         )
-        assert store.copy("source.sh", "destination.sh")
-        copied = store.read("destination.sh")
+        assert store.copy(source_path, destination_path)
+        copied = store.read(destination_path)
         assert copied is not None and copied.value == source
         if copied.executable is not destination_mode:
             failures.append((source_mode, destination_mode, copied.executable))
-        assert store.copy("source.sh", "new.sh")
-        new_file = store.read("new.sh")
-        assert new_file is not None and new_file.executable is source_mode
+        assert store.exists(new_path) is False
+        assert store.copy(source_path, new_path)
+        new_file = store.read(new_path)
+        assert (
+            new_file is not None and new_file.value == source and new_file.executable is source_mode
+        )
     assert not failures, f"Copy changed mode (source, destination, result): {failures!r}"
 
 
