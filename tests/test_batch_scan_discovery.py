@@ -5,6 +5,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from contrib.batch_scan.discovery import discover_skills
 
 
@@ -21,3 +23,24 @@ def test_discovers_only_child_skills_with_manifest_files(tmp_path: Path) -> None
     (direct / "SKILL.md").touch()
 
     assert discover_skills(tmp_path) == [direct, nested]
+
+
+def test_manifest_stat_error_keeps_other_skills_in_the_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inaccessible = tmp_path / "inaccessible"
+    accessible = tmp_path / "accessible"
+    for skill in (inaccessible, accessible):
+        skill.mkdir()
+        (skill / "SKILL.md").touch()
+
+    original_stat = Path.stat
+
+    def stat(path: Path, *, follow_symlinks: bool = True):
+        if path == inaccessible / "SKILL.md":
+            raise PermissionError("Cannot inspect manifest metadata")
+        return original_stat(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", stat)
+
+    assert discover_skills(tmp_path) == [accessible, inaccessible]
