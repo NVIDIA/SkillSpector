@@ -4,7 +4,8 @@ SkillSpector can be installed into OpenCode as a local extension. The extension 
 
 ## Requirements
 
-- OpenCode installed.
+- OpenCode 1.x. The extension uses the V1 custom tool API. OpenCode 2.x
+  requires a [plugin port](https://opencode.ai/docs/build/plugins/migrate-v1/#migrate-custom-tools).
 - Python in the [package's supported range](../pyproject.toml); Python 3.12 or 3.13
   is recommended for prebuilt YARA wheels. See the
   [installation notes](../README.md#python-installation-notes).
