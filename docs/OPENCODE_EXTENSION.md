@@ -14,11 +14,23 @@ SkillSpector can be installed into OpenCode as a local extension. The extension 
 
 ## Install
 
-Copy this repo's `.opencode/` directory into your project (or `~/.config/opencode/` for global use):
+For one project, copy this repo's `.opencode/` directory into the project root:
 
 ```bash
 cp -r /path/to/SkillSpector/.opencode /path/to/my-project/
 ```
+
+For all projects, copy `tools/` and `commands/` directly into your OpenCode
+configuration directory:
+
+```bash
+opencode_config="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+mkdir -p "$opencode_config"
+cp -R /path/to/SkillSpector/.opencode/tools /path/to/SkillSpector/.opencode/commands "$opencode_config/"
+```
+
+This puts the slash command at `$opencode_config/commands/skillspector.md` and
+the tool and its helper in `$opencode_config/tools/`.
 
 Make sure `skillspector` is on PATH, or point `SKILLSPECTOR_BIN` at the binary:
 
@@ -39,7 +51,7 @@ In OpenCode:
 Equivalent CLI (static analysis only):
 
 ```bash
-skillspector scan ./my-skill --no-llm
+skillspector scan ./my-skill --no-llm --format json
 ```
 
 Before starting the CLI, the tool asks OpenCode for the capabilities used by
@@ -97,4 +109,6 @@ node --test tests/opencode/skillspector_scan_lib.test.ts
 
 ## Remove
 
-Delete the copied `.opencode/tools/skillspector_scan.*` and `.opencode/commands/skillspector.md` files.
+In the directory where you installed the extension, remove
+`tools/skillspector_scan.ts`, `tools/skillspector_scan_lib.ts`, and
+`commands/skillspector.md`.
