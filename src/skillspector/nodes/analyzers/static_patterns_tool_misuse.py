@@ -4966,13 +4966,7 @@ def _has_shell_command_word_exhaustion(
                     )
                     if value_diagnostic is not None:
                         return value_diagnostic.enclosed(*value_source_range)
-                    if not content.startswith("`", start) or (
-                        python_word_source.allows_isolated_string_values()
-                    ):
-                        continue
-                    # Native delimiters cannot rule out transformed backticks
-                    # reaching a shell.
-                    # Keep the raw diagnostic when that flow cannot be ruled out.
+                    continue
             if not _quoted_candidate_is_complete(
                 content, start, quote_limits, check_runtime, quoted_printf_allowed
             ):
@@ -5090,6 +5084,14 @@ def _has_shell_command_word_exhaustion(
                             location_precision="enclosing_expression",
                         )
                     return value_diagnostic.enclosed(*value_source_range)
+                if (
+                    operand_diagnostic is not None
+                    and python_source is not None
+                    and content.startswith("`", start)
+                    and not python_source.allows_isolated_string_values()
+                ):
+                    # Native delimiters cannot rule out transformed backticks reaching a shell.
+                    return operand_diagnostic
                 continue
             # A native comment is prose that no shell receives, so a command
             # named in it can take operands only from the same comment, never
