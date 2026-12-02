@@ -4966,7 +4966,13 @@ def _has_shell_command_word_exhaustion(
                     )
                     if value_diagnostic is not None:
                         return value_diagnostic.enclosed(*value_source_range)
-                    continue
+                    if not content.startswith("`", start) or (
+                        python_word_source.allows_isolated_string_values()
+                    ):
+                        continue
+                    # Native delimiters cannot rule out transformed backticks
+                    # reaching a shell.
+                    # Keep the raw diagnostic when that flow cannot be ruled out.
             if not _quoted_candidate_is_complete(
                 content, start, quote_limits, check_runtime, quoted_printf_allowed
             ):
@@ -7627,6 +7633,7 @@ class _PythonSourceOwnership:
     ) -> None:
         self._python_import_check = python_import_check
         self._python_stdlib_check = python_stdlib_check
+        self._allows_isolated_string_values: bool | None = None
         self._constant_fields: tuple[tuple[int, int, str], ...] | None = None
         self._literal_runs: dict[tuple[int, int], PythonLiteralSpans | None] = {}
         self._field_ends: dict[int, int] = {}
@@ -7681,6 +7688,16 @@ class _PythonSourceOwnership:
         start, end = _python_string_body(self._content, *owner)
         return not start <= position < end
 
+    def allows_isolated_string_values(self) -> bool:
+        """Prove conservatively that later execution cannot extend literal values."""
+        if self._allows_isolated_string_values is None:
+            self._allows_isolated_string_values = python_string_value_bounds_allowed(
+                self._content, self._check_runtime
+            ) and (
+                self._python_import_check is None or self._python_import_check(self._check_runtime)
+            )
+        return self._allows_isolated_string_values
+
     def string_value(
         self,
         start: int,
@@ -7711,9 +7728,7 @@ class _PythonSourceOwnership:
             # and import guards. Refusing that proof preserves lexical handling
             # and unknown-field uncertainty from the existing parser.
             constant_fields: tuple[tuple[int, int, str], ...] = ()
-            if python_string_value_bounds_allowed(content, self._check_runtime) and (
-                self._python_import_check is None or self._python_import_check(self._check_runtime)
-            ):
+            if self.allows_isolated_string_values():
                 constant_fields = python_constant_string_fields(
                     content, self._check_runtime, stdlib_check=self._python_stdlib_check
                 )
