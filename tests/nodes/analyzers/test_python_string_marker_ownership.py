@@ -115,6 +115,33 @@ def _assert_partial_marker_text(result: dict) -> None:
     assert event["reason_code"] is LedgerReason.OBFUSCATED_INSTRUCTION_TEXT
 
 
+@pytest.mark.parametrize(
+    ("consumer", "outcome"),
+    [
+        ('subprocess.run(["bash", "--noprofile", "-c", command])', LedgerOutcome.PARTIAL),
+        ("print(command)", LedgerOutcome.COMPLETED),
+        (
+            'import os\nprint(command)\nprint(os.environ.get("RELEASE_NOTE"))',
+            LedgerOutcome.COMPLETED,
+        ),
+        ('print(command)\nsubprocess.run(["bash", "-c", "true"])', LedgerOutcome.COMPLETED),
+        (
+            'subprocess.run(["bash", "-c", "true"], input=command, text=True)',
+            LedgerOutcome.PARTIAL,
+        ),
+    ],
+)
+def test_transformed_python_report_retains_uncertain_shell_operands(
+    consumer: str, outcome: LedgerOutcome
+) -> None:
+    source = (
+        'import subprocess\ntool = "echo true"\ncommand = f"Report `{tool}`"\n'
+        'command = command.removeprefix("Report ")\ncommand += " --release-fixture /dev/null"\n'
+        f"{consumer}\n"
+    )
+    assert _ledger("command.py", source)["inspection_ledger"][0]["outcome"] is outcome
+
+
 # --- Proven closing delimiters ----------------------------------------------
 
 
