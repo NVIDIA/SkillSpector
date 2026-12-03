@@ -1193,6 +1193,7 @@ class PythonStringClosers:
         self._check_runtime = check_runtime
         self._spans: PythonLiteralSpans | None = None
         self._spans_computed = False
+        self._strip_calls: set[tuple[int, int]] | None = None
 
     def closes_string(self, offset: int) -> bool:
         """Return whether ``offset`` is in a proven string literal's closing delimiter."""
@@ -1210,6 +1211,49 @@ class PythonStringClosers:
         if content[start] == "#":
             return False
         return offset >= python_string_body(content, start, end)[1]
+
+    def owns_literal_strip(self, verb: int, quote: int) -> bool:
+        """Identify a literal argument of a parsed Python ``.strip`` call."""
+        self.closes_string(quote)
+        if self._spans is None:
+            return False
+        if self._strip_calls is None:
+            self._strip_calls = set()
+            with _PYTHON_OWNERSHIP_PARSE_LOCK, warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                parsed = parse_python_source(self._content, "<strip ownership>")
+            if parsed.tree is not None:
+                for index, node in enumerate(ast.walk(parsed.tree)):
+                    if index % 256 == 0:
+                        self._check_runtime()
+                    if index >= 100_000:
+                        self._strip_calls.clear()
+                        break
+                    if (
+                        not isinstance(node, ast.Call)
+                        or not isinstance(node.func, ast.Attribute)
+                        or node.func.attr != "strip"
+                        or len(node.args) != 1
+                        or node.keywords
+                        or not isinstance(node.args[0], ast.Constant)
+                        or not isinstance(node.args[0].value, str)
+                    ):
+                        continue
+                    func = node.func
+                    arg = node.args[0]
+                    if func.end_lineno is None:
+                        continue
+                    func_col = parsed.character_column(func.end_lineno, func.end_col_offset)
+                    arg_col = parsed.character_column(arg.lineno, arg.col_offset)
+                    if func_col is None or arg_col is None:
+                        continue
+                    verb_start = parsed.line_character_starts[func.end_lineno - 1] + func_col - 5
+                    arg_start = parsed.line_character_starts[arg.lineno - 1] + arg_col
+                    while arg_start < len(self._content) and self._content[arg_start] in "rRuUbB":
+                        arg_start += 1
+                    if self._content[arg_start : arg_start + 1] in {'"', "'"}:
+                        self._strip_calls.add((verb_start, arg_start))
+        return (verb, quote) in self._strip_calls
 
 
 def python_string_body(content: str, start: int, end: int) -> tuple[int, int]:

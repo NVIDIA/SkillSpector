@@ -294,6 +294,100 @@ def test_modern_javascript_preserves_template_host_ownership(source: str) -> Non
     )
 
 
+_UNSPACED_STRING_CONCATENATION = """for (const node of nodes) {
+  const label = (node.kind || "")+" "+node.id;
+}
+function render() {
+  panel.setAttribute("class", ``);
+  for (const e of edges) {
+    panel.addEventListener("click", (event) => {
+      summary.textContent = `${e.target}`;
+    });
+  }
+  log(" ");
+  return `${edges.length ? `` : ""}`;
+}
+"""
+
+
+def test_javascript_string_closer_does_not_open_shell_string() -> None:
+    # The opener of `" "` follows `+`, so only its closing quote is a shell
+    # word start; reading it as an opener swallows the later templates.
+    assert (
+        tm.has_bounded_parse_exhaustion(
+            _UNSPACED_STRING_CONCATENATION, lambda: None, file_type="javascript"
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        pytest.param(
+            'const { exec } = require("child_process");\nexec(`${tool} -rf /`);\n',
+            id="exec-call",
+        ),
+        pytest.param('const { exec } = require("child_process");\n', id="exec-import"),
+    ],
+)
+def test_string_closer_ownership_requires_no_execution_surface(prefix: str) -> None:
+    assert (
+        tm.has_bounded_parse_exhaustion(
+            prefix + _UNSPACED_STRING_CONCATENATION, lambda: None, file_type="javascript"
+        )
+        is True
+    )
+
+
+def test_string_closer_ownership_requires_parseable_javascript() -> None:
+    source = _UNSPACED_STRING_CONCATENATION + "const = `broken ${value}`;\n"
+
+    assert tm.has_bounded_parse_exhaustion(source, lambda: None, file_type="javascript") is True
+
+
+def _html_page(script: str, opening_tag: str = "<script>", closing_tag: str = "</script>") -> str:
+    return f"<!doctype html>\n<html><body>\n{opening_tag}\n{script}{closing_tag}\n</body></html>\n"
+
+
+def test_html_inline_script_completes_through_ledger() -> None:
+    path = "assets/page.html"
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": [path], "file_cache": {path: _html_page(_UNSPACED_STRING_CONCATENATION)}},
+        [tm],
+    )
+
+    row = result["inspection_ledger"][0]
+    assert row["outcome"] is LedgerOutcome.COMPLETED
+    assert "reason_code" not in row
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        pytest.param(
+            _html_page(
+                'const { exec } = require("child_process");\n' + _UNSPACED_STRING_CONCATENATION
+            ),
+            id="execution-surface",
+        ),
+        pytest.param(
+            _html_page(_UNSPACED_STRING_CONCATENATION + "const = `broken ${value}`;\n"),
+            id="unparseable-script",
+        ),
+        pytest.param(
+            _html_page(_UNSPACED_STRING_CONCATENATION, opening_tag='<script type="text/x-sh">'),
+            id="typed-script",
+        ),
+        pytest.param(
+            _html_page(_UNSPACED_STRING_CONCATENATION, closing_tag=""), id="unclosed-script"
+        ),
+    ],
+)
+def test_html_script_ownership_fails_closed(page: str) -> None:
+    assert tm.has_bounded_parse_exhaustion(page, lambda: None, file_type="html") is True
+
+
 def test_shared_parser_retains_exact_unicode_and_comment_offsets() -> None:
     source = "// café 😀\nconst label = `日本語 ${value?.name ?? 'none'}`;"
     program = js.parse_javascript_source(source, lambda: None)

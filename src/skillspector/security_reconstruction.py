@@ -1351,6 +1351,7 @@ def _quoted_directives(
     closes_owned_string: Callable[[int], bool] | None = None,
     pattern: re.Pattern[str] = _QUOTED_DIRECTIVE_START_RE,
     unsupported_header: bool = False,
+    owns_strip_call: Callable[[int, int], bool] | None = None,
 ) -> Iterator[_Directive]:
     # A complete JSON representation owns its closing quotes; JSON-looking
     # fragments in prose and instructions do not. Only structural closing
@@ -1367,6 +1368,12 @@ def _quoted_directives(
         if unsupported_header and _verb_is_in_cli_flag_token(text, match.start()):
             continue
         if unsupported_header and _verb_is_make_strip_function(text, match):
+            continue
+        if (
+            unsupported_header
+            and owns_strip_call is not None
+            and owns_strip_call(match.start(), match.start("quote"))
+        ):
             continue
         if unsupported_header and _is_quoted_mapping_key(text, match.start()):
             continue
@@ -1738,6 +1745,7 @@ def _directives(
     *,
     end_is_truncated: bool,
     closes_owned_string: Callable[[int], bool] | None = None,
+    owns_strip_call: Callable[[int, int], bool] | None = None,
 ) -> list[_Directive]:
     candidates = [
         *_passive_quoted_directives(
@@ -1763,6 +1771,7 @@ def _directives(
             closes_owned_string=closes_owned_string,
             pattern=_UNSUPPORTED_QUOTED_DIRECTIVE_START_RE,
             unsupported_header=True,
+            owns_strip_call=owns_strip_call,
         ),
         *_tag_directives(text, check_runtime, end_is_truncated=end_is_truncated),
         *_tag_directives(
@@ -2599,6 +2608,7 @@ def build_declared_marker_views(
     owned_source_end: int | None = None,
     source_end_is_truncated: bool = False,
     validated_string_closer: Callable[[int], bool] | None = None,
+    validated_strip_call: Callable[[int, int], bool] | None = None,
 ) -> DeclaredMarkerViewResult:
     """Build one-pass payload views for explicit literal-removal instructions.
 
@@ -2619,6 +2629,8 @@ def build_declared_marker_views(
     literal, so the loose fallback header never reads it as a marker opener,
     exactly as for a validated JSON string. Explicit declared-marker headers and
     callers without the test keep the lexical reading.
+    ``validated_strip_call`` excludes only a proven Python method call from the
+    loose fallback header; instructions inside its literal remain inspectable.
     """
     if check_runtime is not None:
         check_runtime()
@@ -2646,6 +2658,13 @@ def build_declared_marker_views(
         check_runtime,
         end_is_truncated=source_end_is_truncated,
         closes_owned_string=closes_owned_string,
+        owns_strip_call=(
+            None
+            if validated_strip_call is None
+            else lambda verb, quote: validated_strip_call(
+                view.source_offset(verb), view.source_offset(quote)
+            )
+        ),
     ):
         if check_runtime is not None:
             check_runtime()

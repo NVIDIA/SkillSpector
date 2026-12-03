@@ -65,7 +65,11 @@ from skillspector.inspection_ledger import (
     StaticParserDiagnostic,
 )
 from skillspector.javascript_ast import ParseFailure
-from skillspector.javascript_tokens import JavaScriptTemplateSpans, assertion_template_shell_text
+from skillspector.javascript_tokens import (
+    JavaScriptTemplateSpans,
+    assertion_template_shell_text,
+    html_script_bodies,
+)
 from skillspector.javascript_tokens import javascript_template_spans as _javascript_template_spans
 from skillspector.json_tokens import JSONSourceOwnership, prepare_json_source
 from skillspector.logging_config import get_logger
@@ -131,6 +135,7 @@ USES_PYTHON_IMPORT_BOUNDS = True
 USES_PREPARED_PARSER_ANALYSIS = True
 USES_RST_SOURCE_TYPE = True
 USES_BATCH_SOURCE_TYPE = True
+USES_HTML_SOURCE_TYPE = True
 USES_SOLE_ORIGINAL_SHELL = True
 ANALYZE_USES_POSTPROCESS = True
 POSTPROCESS_USES_PYTHON_AST = True
@@ -4446,7 +4451,7 @@ def _has_shell_command_word_exhaustion(
     json_value_spans: tuple[tuple[int, int], ...] = (),
     native_backtick_bounds: dict[int, _NativeBacktickOperandBounds] | None = None,
     python_source: _PythonSourceOwnership | None = None,
-    javascript_source: _JavaScriptTemplateOwnership | None = None,
+    javascript_source: _JavaScriptTemplateOwnership | _EmbeddedJavaScriptOwnership | None = None,
     powershell: PowerShellSource | None = None,
     perl_eval_blocks: bool = False,
     quote_limits: dict[int, int] | None = None,
@@ -4620,7 +4625,9 @@ def _has_shell_command_word_exhaustion(
         if start in owned_word_positions:
             continue
         if javascript_source is not None and (
-            javascript_source.owns(start) or javascript_source.regex_literal_end(start) is not None
+            javascript_source.owns(start)
+            or javascript_source.regex_literal_end(start) is not None
+            or javascript_source.is_string_closer(start)
         ):
             # Proven native matching patterns have no shell-word semantics.
             # This candidate owns no later host code or raw finding input.
@@ -8214,6 +8221,8 @@ class _JavaScriptTemplateOwnership:
         self._generated_markup: list[tuple[int, int]] = []
         self._regex_literals: list[tuple[int, int]] = []
         self._regex_starts: list[int] = []
+        self._string_delimiter_offsets: list[int] = []
+        self._string_delimiters: frozenset[int] = frozenset()
 
     def _owned_spans(self) -> JavaScriptTemplateSpans | None:
         if not self._spans_computed:
@@ -8225,10 +8234,22 @@ class _JavaScriptTemplateOwnership:
                 parse_failures=self._parse_failures,
                 regex_literals=self._regex_literals,
                 generated_markup=self._generated_markup,
+                string_delimiters=self._string_delimiter_offsets,
             )
             self._regex_starts = [start for start, _ in self._regex_literals]
+            if self._spans is not None:
+                self._string_delimiters = frozenset(self._string_delimiter_offsets)
             self._spans_computed = True
         return self._spans
+
+    def is_string_closer(self, position: int) -> bool:
+        """Return whether a proven string literal closes at this quote character."""
+        self._owned_spans()
+        return position in self._string_delimiters
+
+    def is_proven(self) -> bool:
+        """Return whether the complete source parsed with no execution surface."""
+        return self._owned_spans() is not None and self.unresolved_execution_diagnostic() is None
 
     def unresolved_execution_diagnostic(self) -> StaticParserDiagnostic | None:
         """Keep dynamic execution incomplete even when raw shell text is short."""
@@ -8297,6 +8318,62 @@ class _JavaScriptTemplateOwnership:
             if segment_end == len(content):
                 return segment_end
             cursor = segment_end
+
+
+class _EmbeddedJavaScriptOwnership:
+    """JavaScript ownership proven independently for each script body in a host text.
+
+    A body that does not parse, or that reaches an execution surface, receives
+    no ownership; its bytes keep every conservative shell-word bound.
+    """
+
+    def __init__(
+        self,
+        content: str,
+        check_runtime: Callable[[], None],
+        bodies: tuple[tuple[int, int], ...],
+    ) -> None:
+        self._length = len(content)
+        self._segments: list[tuple[int, int, _JavaScriptTemplateOwnership]] = []
+        for start, end in bodies:
+            check_runtime()
+            source = _JavaScriptTemplateOwnership(content[start:end], check_runtime)
+            if source.is_proven():
+                self._segments.append((start, end, source))
+        self._starts = [start for start, _, _ in self._segments]
+
+    def __bool__(self) -> bool:
+        return bool(self._segments)
+
+    def _segment(self, position: int) -> tuple[int, int, _JavaScriptTemplateOwnership] | None:
+        index = bisect_right(self._starts, position) - 1
+        if index >= 0 and position < self._segments[index][1]:
+            return self._segments[index]
+        return None
+
+    def owns(self, position: int) -> bool:
+        segment = self._segment(position)
+        return segment is not None and segment[2].owns(position - segment[0])
+
+    def regex_literal_end(self, position: int) -> int | None:
+        segment = self._segment(position)
+        if segment is None:
+            return None
+        end = segment[2].regex_literal_end(position - segment[0])
+        return None if end is None else segment[0] + end
+
+    def is_string_closer(self, position: int) -> bool:
+        segment = self._segment(position)
+        return segment is not None and segment[2].is_string_closer(position - segment[0])
+
+    def word_end(self, start: int) -> int:
+        segment = self._segment(start)
+        if segment is None:
+            return self._length
+        offset, end, source = segment
+        word_end = offset + source.word_end(start - offset)
+        # A word reaching the closing tag is not bounded by script syntax.
+        return self._length if word_end >= end else word_end
 
 
 def _skip_command_substitution(
@@ -15342,7 +15419,7 @@ def _has_bounded_parse_exhaustion(
     json_strings: list[tuple[int, int]] = []
     json_operand_spans: list[tuple[int, int]] = []
     python_source = None
-    javascript_source = None
+    javascript_source: _JavaScriptTemplateOwnership | _EmbeddedJavaScriptOwnership | None = None
     unresolved_executables: list[int] = []
     powershell = (
         powershell_source(content, check_runtime, unresolved_executables=unresolved_executables)
@@ -15356,6 +15433,13 @@ def _has_bounded_parse_exhaustion(
         # may begin inside a string and would invert code and literal bytes.
         python_source = _PythonSourceOwnership(
             content, check_runtime, python_import_check, python_stdlib_check
+        )
+    if file_type == "html" and complete_context:
+        javascript_source = (
+            _EmbeddedJavaScriptOwnership(
+                content, check_runtime, html_script_bodies(content, check_runtime)
+            )
+            or None
         )
     if file_type in {"javascript", "typescript", "tsx"} and complete_context:
         # Modern host syntax owns literal delimiters only after a bounded,
