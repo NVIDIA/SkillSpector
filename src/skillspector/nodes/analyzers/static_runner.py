@@ -1001,6 +1001,55 @@ def _markdown_fence_states(
     return states, transitions
 
 
+_WindowSecurityViewBuilder = Callable[[str, Callable[[], None]], tuple[SecurityTextView, ...]]
+# Cap copied maps at the size of one raw window's offset map.
+_MAX_SHARED_WINDOW_OFFSET_BYTES = SECURITY_VIEW_WINDOW_CHARS * array("I").itemsize
+
+
+def _share_single_window_security_views() -> _WindowSecurityViewBuilder:
+    """Reuse an exact window's completed views between the two artifact passes."""
+    saved: tuple[str, tuple[SecurityTextView, ...]] | None = None
+
+    def build(text: str, check_runtime: Callable[[], None]) -> tuple[SecurityTextView, ...]:
+        nonlocal saved
+        if saved is not None:
+            check_runtime()
+            saved_text, saved_views = saved
+            saved = None
+            if text == saved_text:
+                check_runtime()
+                return saved_views
+            return security_text_views(text, check_runtime=check_runtime)
+
+        views = security_text_views(text, check_runtime=check_runtime)
+        offset_bytes = sum(
+            len(offsets) * offsets.itemsize
+            for view in views
+            for offsets in (view.source_offsets, view.source_end_offsets)
+            if offsets is not None
+        )
+        if offset_bytes > _MAX_SHARED_WINDOW_OFFSET_BYTES:
+            return views
+        # Give each pass its own offset arrays even though the view is frozen.
+        saved_views = tuple(
+            replace(
+                view,
+                source_offsets=view.source_offsets[:] if view.source_offsets is not None else None,
+                source_end_offsets=(
+                    view.source_end_offsets[:] if view.source_end_offsets is not None else None
+                ),
+            )
+            if view.source_offsets is not None or view.source_end_offsets is not None
+            else view
+            for view in views
+        )
+        check_runtime()
+        saved = (text, saved_views)
+        return views
+
+    return build
+
+
 def _window_view_with_markdown_context(
     view: SecurityTextView, prefix_length: int
 ) -> SecurityTextView:
@@ -1406,6 +1455,26 @@ class _StaticScanMetrics(dict[str, int | float]):
     pattern_limits: tuple[_StaticResourceLimitError, ...] = ()
 
 
+def _parser_source_type(path: str, file_type: str, module: object) -> str:
+    # Finding applicability keeps its established inventory type.
+    if file_type != "other":
+        return file_type
+    lower_path = path.lower()
+    if lower_path.endswith(".rst") and getattr(module, "USES_RST_SOURCE_TYPE", False) is True:
+        return "rst"
+    if (
+        lower_path.endswith((".bat", ".cmd"))
+        and getattr(module, "USES_BATCH_SOURCE_TYPE", False) is True
+    ):
+        return "batch"
+    return {
+        "jsx": "javascript",
+        "tsx": "tsx",
+        "mts": "typescript",
+        "cts": "typescript",
+    }.get(lower_path.rsplit(".", 1)[-1], file_type)
+
+
 def _bounded_parser_incomplete(
     module: object,
     view: SecurityTextView,
@@ -1419,7 +1488,10 @@ def _bounded_parser_incomplete(
     python_import_bounds: PythonImportBounds | None = None,
     prepared_analysis: object | None = None,
 ) -> bool:
-    kwargs = {"file_type": file_type, "complete_context": complete_context}
+    kwargs = {
+        "file_type": _parser_source_type(path, file_type, module),
+        "complete_context": complete_context,
+    }
     if vars(module).get("USES_PREPARED_PARSER_ANALYSIS") is True:
         kwargs.update(
             prepared_analysis=prepared_analysis,
@@ -1615,7 +1687,19 @@ class _CompleteSourceCache:
     text: Mapping[str, str]
     raw: Mapping[str, bytes] | None
     inventory: object
+    only_planned_path: str | None = None
     _validated: Mapping[str, str] | None = None
+
+    def is_sole_original(self, path: str, content: str, check_runtime: Callable[[], None]) -> bool:
+        # A validated subset does not establish an absence of other callers.
+        return (
+            self.only_planned_path == path
+            and isinstance(self.inventory, list)
+            and len(self.inventory) == len(self.text) == 1
+            and self.raw is not None
+            and len(self.raw) == 1
+            and self.validated(check_runtime).get(path) == content
+        )
 
     def validated(self, check_runtime: Callable[[], None]) -> Mapping[str, str]:
         check_runtime()
@@ -2908,6 +2992,7 @@ def _scan_declared_marker_views(
     owned_starts: tuple[int, ...],
     raw_starts: tuple[int, ...],
     source_context: _WindowSourceContext,
+    security_views_for_window: _WindowSecurityViewBuilder,
     python_source: bool,
     defer_projected_output_limit: bool,
     complete_context: bool,
@@ -3024,10 +3109,7 @@ def _scan_declared_marker_views(
         check_runtime()
         full_views = tuple(
             _window_view_with_markdown_context(full_view, len(context_prefix))
-            for full_view in security_text_views(
-                context_prefix + raw_window,
-                check_runtime=check_runtime,
-            )
+            for full_view in security_views_for_window(context_prefix + raw_window, check_runtime)
         )
         if json_ownership is not None and json_ownership.decoded is not None:
             full_views += json_ownership.decoded.window_views(
@@ -3453,6 +3535,7 @@ def _scan_all_views_with_parser_diagnostics(
     raw_starts: tuple[int, ...] = ()
     source_context: _WindowSourceContext | None = None
     whole_artifact_window = False
+    security_views_for_window: _WindowSecurityViewBuilder = security_text_views
     prepared_analyses: dict[int, object] = {}
     prepared_sources: dict[int, object] = {}
     parser_analyses: dict[int, object] = {}
@@ -3534,6 +3617,8 @@ def _scan_all_views_with_parser_diagnostics(
             for owned_start in marker_owned_starts
         )
         whole_artifact_window = len(content) <= SECURITY_VIEW_WINDOW_CHARS
+        if whole_artifact_window and len(marker_owned_starts) == 1:
+            security_views_for_window = _share_single_window_security_views()
         raw_owned_starts = (
             (0,)
             if whole_artifact_window
@@ -3557,8 +3642,18 @@ def _scan_all_views_with_parser_diagnostics(
                 if prepare_parser is not None:
                     parser_analyses[id(module)] = prepare_parser(
                         content=content,
-                        file_type="json" if _oms_projected else _infer_file_type(path),
+                        file_type=_parser_source_type(path, parser_file_type, module),
                         check_runtime=finding_budget.check_runtime,
+                        **(
+                            {"sole_original_shell": True}
+                            if parser_file_type == "shell"
+                            and source_cache is not None
+                            and vars(module).get("USES_SOLE_ORIGINAL_SHELL") is True
+                            and source_cache.is_sole_original(
+                                path, content, finding_budget.check_runtime
+                            )
+                            else {}
+                        ),
                     )
                     finding_budget.check_runtime()
                 prepare = _explicit_analysis_hook(module, "prepare_analysis")
@@ -3626,6 +3721,7 @@ def _scan_all_views_with_parser_diagnostics(
                 owned_starts=marker_owned_starts,
                 raw_starts=marker_raw_starts,
                 source_context=source_context,
+                security_views_for_window=security_views_for_window,
                 python_source=python_source,
                 defer_projected_output_limit=coalesce is not None,
                 complete_context=whole_artifact_window,
@@ -3763,6 +3859,34 @@ def _scan_all_views_with_parser_diagnostics(
                             prepared_analysis=parser_analyses.get(id(module)),
                         )
                     )
+            prior = parser_diagnostics[0] if parser_diagnostics else None
+            if (
+                parser_file_type == "shell"
+                and source_cache is not None
+                and (
+                    prior is None
+                    and not bounded_parse_limited
+                    or prior is not None
+                    and prior.cause == ParserCause.RUNTIME_DEPENDENT
+                    and prior.location_precision == "source_span"
+                )
+            ):
+                for module in modules_for_windows:
+                    extra = _explicit_analysis_hook(module, "sourced_callable_diagnostic")
+                    if extra is None:
+                        continue
+                    diagnostic = extra(
+                        path,
+                        content,
+                        source_cache.validated(finding_budget.check_runtime),
+                        finding_budget.check_runtime,
+                    )
+                    if isinstance(diagnostic, StaticParserDiagnostic) and (
+                        prior is None or diagnostic.start < prior.start
+                    ):
+                        parser_diagnostics.insert(0, diagnostic)
+                        bounded_parse_limited = True
+                        break
         except _StaticResourceLimitError as exc:
             return (
                 _deduplicate_view_findings(findings)[:max_findings],
@@ -3853,9 +3977,8 @@ def _scan_all_views_with_parser_diagnostics(
             try:
                 full_views = tuple(
                     _window_view_with_markdown_context(full_view, len(context_prefix))
-                    for full_view in security_text_views(
-                        context_prefix + raw_window,
-                        check_runtime=finding_budget.check_runtime,
+                    for full_view in security_views_for_window(
+                        context_prefix + raw_window, finding_budget.check_runtime
                     )
                 )
                 if json_ownership is not None and json_ownership.decoded is not None:
@@ -4408,7 +4531,12 @@ def run_static_patterns(
         and "!/" not in str(metadata.get("path", ""))
     }
     raw_inventory = state.get("artifact_inventory", [])
-    source_cache = _CompleteSourceCache(file_cache, raw_file_cache, raw_inventory)
+    source_cache = _CompleteSourceCache(
+        file_cache,
+        raw_file_cache,
+        raw_inventory,
+        components[0] if len(components) == 1 and state.get("inspection_ledger") == [] else None,
+    )
     binary_paths = (
         {
             str(item.get("path", ""))
@@ -4553,7 +4681,12 @@ def run_static_patterns_with_ledger(
     events: list[InspectionLedgerEvent] = []
     notices: list[dict[str, object]] = []
     raw_inventory = state.get("artifact_inventory", [])
-    source_cache = _CompleteSourceCache(file_cache, raw_file_cache, raw_inventory)
+    source_cache = _CompleteSourceCache(
+        file_cache,
+        raw_file_cache,
+        raw_inventory,
+        components[0] if len(components) == 1 and state.get("inspection_ledger") == [] else None,
+    )
     inventory: dict[str, dict[str, object]] = (
         {str(item.get("path", "")): item for item in raw_inventory if isinstance(item, dict)}
         if isinstance(raw_inventory, list)

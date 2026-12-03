@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from skillspector.inference_usage import InferenceUsageRecord
 from skillspector.inspection_ledger import (
+    MAX_INSPECTION_LEDGER_EVENTS,
     InspectionLedgerEvent,
     LedgerOutcome,
     LedgerReason,
@@ -77,7 +78,7 @@ logger = logging.getLogger(__name__)
 # Module-level constants
 # ---------------------------------------------------------------------------
 
-_FRAMEWORK_TAGS = ["ASI02", "AML.T0080"]
+_FRAMEWORK_TAGS = ["ASI02", "AML.T0110"]
 TP3_MAX_PARAM_DESC_LENGTH = 500
 TP4_MAX_FILES = bounded_capacity("SKILLSPECTOR_TP4_MAX_FILES", 128, 10_000)
 TP4_MAX_TOTAL_CODE_BYTES = bounded_capacity(
@@ -1109,80 +1110,75 @@ def _tp4_serialized_bytes(prompt: str) -> int:
     return len(serialized.encode("utf-8"))
 
 
-def _tp4_fitting_chunks(
-    lines: list[str], start_line: int, fits: Callable[[str], bool]
-) -> Iterator[_TP4CodeChunk]:
-    """Split *lines* into the longest leading runs whose code passes *fits*."""
-    start = 0
-    while start < len(lines):
-        best = None
-        if fits("".join(lines[start:])):
-            best = len(lines)
-        else:
-            low, high = start + 1, len(lines) - 1
-            while low <= high:
-                middle = (low + high) // 2
-                if fits("".join(lines[start:middle])):
-                    best, low = middle, middle + 1
-                else:
-                    high = middle - 1
-        # An unfit single line is still yielded so the planner records it.
-        end = best or start + 1
-        yield _TP4CodeChunk("".join(lines[start:end]), start_line + start, start_line + end - 1)
-        start = end
-
-
 def _tp4_line_chunks(
     content: str,
     max_tokens: int,
     max_bytes: int | None = None,
-    fits: Callable[[str], bool] | None = None,
+    *,
+    fits_chunk: Callable[[str], bool] | None = None,
 ) -> Iterator[_TP4CodeChunk]:
     """Yield bounded line-aligned chunks; oversized single lines fail closed.
 
     When *max_bytes* is set each chunk also stays within that many UTF-8 bytes.
-    When *fits* is set, chunks it rejects are split further at line boundaries.
     """
-
-    def emit(chunk_lines: list[str], first_line: int) -> Iterator[_TP4CodeChunk]:
-        if fits is None:
-            yield _TP4CodeChunk("".join(chunk_lines), first_line, first_line + len(chunk_lines) - 1)
-        else:
-            yield from _tp4_fitting_chunks(chunk_lines, first_line, fits)
-
     lines = content.splitlines(keepends=True)
-    current: list[str] = []
-    current_tokens = 0
-    current_bytes = 0
-    start_line = 1
-    for line_number, line in enumerate(lines, start=1):
-        line_tokens = max(1, (len(line) + 3) // 4)
-        line_bytes = len(line.encode("utf-8"))
-        if line_tokens > max_tokens or (max_bytes is not None and line_bytes > max_bytes):
-            if current:
-                yield from emit(current, start_line)
+
+    def refine(text: str, start: int, end: int) -> Iterator[_TP4CodeChunk]:
+        if fits_chunk is None or fits_chunk(text):
+            yield _TP4CodeChunk(text, start, end)
+        elif start == end:
+            yield _TP4CodeChunk(None, start, end)
+        else:
+            parts = text.splitlines(keepends=True)
+            middle = len(parts) // 2
+            yield from refine("".join(parts[:middle]), start, start + middle - 1)
+            yield from refine("".join(parts[middle:]), start + middle, end)
+
+    def coarse_chunks() -> Iterator[_TP4CodeChunk]:
+        current: list[str] = []
+        current_tokens = 0
+        current_bytes = 0
+        start_line = 1
+        for line_number, line in enumerate(lines, start=1):
+            line_tokens = max(1, (len(line) + 3) // 4)
+            line_bytes = len(line.encode("utf-8"))
+            if line_tokens > max_tokens or (max_bytes is not None and line_bytes > max_bytes):
+                if current:
+                    yield _TP4CodeChunk("".join(current), start_line, line_number - 1)
+                    current = []
+                    current_tokens = 0
+                    current_bytes = 0
+                yield _TP4CodeChunk(None, line_number, line_number, len(line))
+                start_line = line_number + 1
+                continue
+            if current and (
+                current_tokens + line_tokens > max_tokens
+                or (max_bytes is not None and current_bytes + line_bytes > max_bytes)
+            ):
+                yield _TP4CodeChunk("".join(current), start_line, line_number - 1)
                 current = []
                 current_tokens = 0
                 current_bytes = 0
-            yield _TP4CodeChunk(None, line_number, line_number, len(line))
-            start_line = line_number + 1
+                start_line = line_number
+            if not current:
+                start_line = line_number
+            current.append(line)
+            current_tokens += line_tokens
+            current_bytes += line_bytes
+        if current:
+            yield _TP4CodeChunk("".join(current), start_line, len(lines))
+
+    wrapper_checked = False
+    for chunk in coarse_chunks():
+        if chunk.content is None or fits_chunk is None:
+            yield chunk
             continue
-        if current and (
-            current_tokens + line_tokens > max_tokens
-            or (max_bytes is not None and current_bytes + line_bytes > max_bytes)
-        ):
-            yield from emit(current, start_line)
-            current = []
-            current_tokens = 0
-            current_bytes = 0
-            start_line = line_number
-        if not current:
-            start_line = line_number
-        current.append(line)
-        current_tokens += line_tokens
-        current_bytes += line_bytes
-    if current:
-        yield from emit(current, start_line)
+        if not wrapper_checked:
+            wrapper_checked = True
+            if not fits_chunk(""):
+                yield _TP4CodeChunk(None, chunk.start_line, len(lines))
+                return
+        yield from refine(chunk.content, chunk.start_line, chunk.end_line)
 
 
 def _tp4_partial_event(
@@ -1272,6 +1268,8 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
     analyzer: _TP4Analyzer | None = None
     attempted = False
     batches: list[Batch] = []
+    planning_candidate: _TP4Candidate | None = None
+    planning_next_line: int | None = None
     try:
         manifest: dict = state.get("manifest") or {}
         description_value = manifest.get("description")
@@ -1339,11 +1337,6 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                 analyzer = _TP4Analyzer(model, timeout=timeout, max_input_tokens=configured_tokens)
             return analyzer
 
-        def full_input_fits(prompt: str, path: str) -> bool:
-            tp4 = get_analyzer()
-            built = tp4.build_prompt(Batch(file_path=path, content=prompt))
-            return tp4._count_prompt_tokens(built) <= tp4._input_budget
-
         code_token_budget = batch_input_tokens - overhead_tokens
 
         llm_cache = state.get("llm_file_cache")
@@ -1369,6 +1362,14 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                 result.ledger.append(event)
                 partial_paths.add(path)
 
+        def record_unfit_range(event: InspectionLedgerEvent) -> None:
+            # Range events identify separate omissions in one file. If detail
+            # saturates the ledger, leave room for a file-level size limitation.
+            if len(result.ledger) < MAX_INSPECTION_LEDGER_EVENTS - 1:
+                result.ledger.append(event)
+            else:
+                add_partial_once(_tp4_partial_event(event["path"], LedgerReason.SIZE_LIMIT))
+
         retained_total_bytes = 0
         total_prompt_bytes = 0
         stop_reason: LedgerReason | None = None
@@ -1392,7 +1393,7 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                 )
 
         def plan_candidate(candidate: _TP4Candidate) -> None:
-            nonlocal total_prompt_bytes
+            nonlocal analyzer, planning_next_line, total_prompt_bytes
             path = candidate.path
             record_declaration_limit()
             if code_token_budget < TP4_MIN_CODE_TOKENS:
@@ -1410,23 +1411,34 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                     )
                 )
                 return
-            header = f"### {candidate.path} ({candidate.language})\n"
-            code_byte_budget: int | None = None
-            if prompt_byte_cap is not None:
-                # Same augmented text the shared preflight checks, so a chunk that fits is kept.
-                fixed_bytes = _tp4_serialized_bytes(prefix + header + _TP4_PROMPT_SUFFIX)
-                code_byte_budget = max(0, prompt_byte_cap - fixed_bytes)
-            fits: Callable[[str], bool] | None = None
-            if configured_tokens is not None:
+            prompt_prefix = prefix + f"### {candidate.path} ({candidate.language})\n"
+            minimum_prompt_bytes = len((prompt_prefix + _TP4_PROMPT_SUFFIX).encode("utf-8"))
+            minimum_total_bytes = total_prompt_bytes + minimum_prompt_bytes
+            if minimum_total_bytes > TP4_MAX_TOTAL_INPUT_BYTES:
+                stop_planning(
+                    LedgerReason.TOTAL_BYTES_LIMIT,
+                    observed_bytes=minimum_total_bytes,
+                    limit_bytes=TP4_MAX_TOTAL_INPUT_BYTES,
+                )
+                add_partial_once(
+                    _tp4_partial_event(
+                        path,
+                        LedgerReason.TOTAL_BYTES_LIMIT,
+                        observed_bytes=minimum_total_bytes,
+                        limit_bytes=TP4_MAX_TOTAL_INPUT_BYTES,
+                    )
+                )
+                return
 
-                def fits(code: str, header: str = header) -> bool:
-                    return full_input_fits(prefix + header + code + _TP4_PROMPT_SUFFIX, path)
+            def fits_chunk(content: str) -> bool:
+                prompt = prompt_prefix + content + _TP4_PROMPT_SUFFIX
+                if estimate_tokens(prompt) > batch_input_tokens:
+                    return False
+                tp4 = get_analyzer()
+                batch = Batch(file_path=path, content=prompt)
+                return tp4._prompt_fits_budget(tp4.build_prompt(batch))
 
-            for chunk in _tp4_line_chunks(
-                candidate.content, code_token_budget, max_bytes=code_byte_budget, fits=fits
-            ):
-                chunk_start_line = candidate.start_line + chunk.start_line - 1
-                chunk_end_line = min(candidate.end_line, candidate.start_line + chunk.end_line - 1)
+            def runtime_exhausted() -> bool:
                 dynamic_remaining = transitive_remaining_seconds(state)
                 if dynamic_remaining is not None and dynamic_remaining <= 0:
                     stop_planning(
@@ -1442,18 +1454,39 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                             limit_seconds=max(0.0, shared_remaining or 0.0),
                         )
                     )
+                    return True
+                return False
+
+            if runtime_exhausted():
+                return
+            code_byte_budget: int | None = None
+            if prompt_byte_cap is not None:
+                # Same augmented text the shared preflight checks, so a chunk that fits is kept.
+                fixed_bytes = _tp4_serialized_bytes(prompt_prefix + _TP4_PROMPT_SUFFIX)
+                code_byte_budget = max(0, prompt_byte_cap - fixed_bytes)
+            first_chunk = True
+            for chunk in _tp4_line_chunks(
+                candidate.content, code_token_budget, code_byte_budget, fits_chunk=fits_chunk
+            ):
+                chunk_start_line = candidate.start_line + chunk.start_line - 1
+                chunk_end_line = min(candidate.end_line, candidate.start_line + chunk.end_line - 1)
+                if not first_chunk and runtime_exhausted():
                     break
+                first_chunk = False
                 if chunk.content is None:
-                    add_partial_once(
+                    record_unfit_range(
                         _tp4_partial_event(
                             path,
                             LedgerReason.SIZE_LIMIT,
                             start_line=chunk_start_line,
                             end_line=chunk_end_line,
-                            observed_characters=chunk.observed_characters,
-                            limit_characters=code_token_budget * 4,
+                            observed_characters=chunk.observed_characters or None,
+                            limit_characters=(
+                                code_token_budget * 4 if chunk.observed_characters else None
+                            ),
                         )
                     )
+                    planning_next_line = chunk_end_line + 1
                     continue
                 if len(batches) >= TP4_MAX_BATCHES:
                     stop_planning(
@@ -1470,11 +1503,13 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                         )
                     )
                     break
-                prompt = prefix + header + chunk.content + _TP4_PROMPT_SUFFIX
-                if estimate_tokens(prompt) > batch_input_tokens or (
-                    configured_tokens is not None and not full_input_fits(prompt, path)
-                ):
-                    add_partial_once(
+                prompt = (
+                    prefix
+                    + f"### {candidate.path} ({candidate.language})\n{chunk.content}"
+                    + _TP4_PROMPT_SUFFIX
+                )
+                if estimate_tokens(prompt) > batch_input_tokens:
+                    record_unfit_range(
                         _tp4_partial_event(
                             path,
                             LedgerReason.SIZE_LIMIT,
@@ -1484,6 +1519,7 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                             limit_characters=batch_input_tokens * 4,
                         )
                     )
+                    planning_next_line = chunk_end_line + 1
                     continue
                 prompt_bytes = len(prompt.encode("utf-8"))
                 sent_bytes = _tp4_serialized_bytes(prompt)
@@ -1525,6 +1561,7 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                         end_line=chunk_end_line,
                     )
                 )
+                planning_next_line = chunk_end_line + 1
 
         source_count = 0
 
@@ -1632,12 +1669,16 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                         break
 
         for candidate in iter_candidates():
+            planning_candidate = candidate
+            planning_next_line = candidate.start_line
             plan_candidate(candidate)
+            planning_candidate = None
+            planning_next_line = None
 
         if not batches:
             return result
 
-        analyzer = get_analyzer()
+        assert analyzer is not None
         attempted = True
         # Fan out like the semantic analyzers do. The shared limiter still honours
         # SKILLSPECTOR_MAX_LLM_CONCURRENCY, and results keep the batch order.
@@ -1817,7 +1858,22 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                         limit_seconds=0.0,
                     )
                 )
-        else:
+        if (
+            planning_candidate is not None
+            and planning_next_line is not None
+            and planning_next_line <= planning_candidate.end_line
+        ):
+            result.ledger.append(
+                _tp4_partial_event(
+                    planning_candidate.path,
+                    LedgerReason.RUNTIME_LIMIT,
+                    start_line=planning_next_line,
+                    end_line=planning_candidate.end_line,
+                    observed_seconds=0.0,
+                    limit_seconds=0.0,
+                )
+            )
+        elif not unfinished:
             result.ledger.append(
                 _tp4_partial_event(
                     "SKILL.md",
@@ -1839,7 +1895,22 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
             for batch in batches
             if (batch.file_path, batch.start_line, batch.end_line) not in terminal_ranges
         ]
-        failure_paths = unfinished or [Batch(file_path="SKILL.md", content="")]
+        failure_paths = list(unfinished)
+        if (
+            planning_candidate is not None
+            and planning_next_line is not None
+            and planning_next_line <= planning_candidate.end_line
+        ):
+            failure_paths.append(
+                Batch(
+                    file_path=planning_candidate.path,
+                    content="",
+                    start_line=planning_next_line,
+                    end_line=planning_candidate.end_line,
+                )
+            )
+        if not failure_paths:
+            failure_paths = [Batch(file_path="SKILL.md", content="")]
         for batch in failure_paths:
             result.ledger.append(
                 ledger_event(

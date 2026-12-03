@@ -47,6 +47,17 @@ logger = get_logger(__name__)
 DEFAULT_MAX_WORKFLOW_SECONDS = 1080.0
 
 
+@dataclass(frozen=True)
+class PreparedReport:
+    """Immutable, serialized presentation snapshot, never live workflow state.
+
+    Renderers decode their own copies, so neither a renderer nor a consumer of
+    its output can change the assessment used by subsequent formats.
+    """
+
+    payload: bytes
+
+
 def _workflow_max_seconds_from_environment(value: str | None) -> float:
     """Return a positive finite workflow deadline or the safe default."""
     if value is None:
@@ -237,6 +248,14 @@ def merge_inspection_notices(
     return bounded_inspection_notices([*existing, *updates])
 
 
+class ManifestVersionSource(TypedDict):
+    """Source coordinates retained by the bounded manifest parser."""
+
+    path: str
+    line: int
+    snippet: str | None
+
+
 class SkillspectorState(TypedDict, total=False):
     """Graph state shared by all nodes."""
 
@@ -244,6 +263,8 @@ class SkillspectorState(TypedDict, total=False):
     input_path: str | None
     # Only trusted local transports may use the operator's Git credentials.
     allow_git_credentials: bool
+    # Sanitized report-only acquisition identity; never used to resolve findings.
+    input_origin: dict[str, str] | None
     skill_path: str | None
     # Relative identity of a wrapped/downloaded explicit file, distinct from passive assets.
     primary_file_path: str | None
@@ -287,6 +308,7 @@ class SkillspectorState(TypedDict, total=False):
     # outside state because they are not checkpoint-serializable.
     python_ast_cache_key: str | None
     manifest: dict[str, object]
+    manifest_version_source: ManifestVersionSource | None
     previous_manifest: dict[str, object] | None
 
     # Accumulated canonical findings. Same-ID meta updates replace in place.
@@ -294,6 +316,7 @@ class SkillspectorState(TypedDict, total=False):
     inspection_ledger: Annotated[list[InspectionLedgerEvent], merge_inspection_ledger]
     inspection_notices: Annotated[list[dict[str, object]], merge_inspection_notices]
     analyzer_status_events: Annotated[list[AnalyzerStatusEvent], operator.add]
+    osv_lookup: dict[str, object]
     effective_finding_ids: list[str]
     # Whether meta-analysis had provider-eligible findings when it ran.  This
     # snapshot prevents later coverage findings from being mistaken for work
@@ -356,6 +379,7 @@ class SkillspectorState(TypedDict, total=False):
     # Output: report node writes formatted string here
     output_format: str
     report_body: str
+    prepared_report: PreparedReport
 
     # LLM: when False, LLM-based nodes (meta_analyzer, mcp_tool_poisoning's TP4,
     # and the semantic_* analyzers) return immediately without calling the LLM.
@@ -487,6 +511,7 @@ class AnalyzerNodeResponse(TypedDict):
     inspection_ledger: NotRequired[list[InspectionLedgerEvent]]
     inspection_notices: NotRequired[list[dict[str, object]]]
     analyzer_status_events: NotRequired[list[AnalyzerStatusEvent]]
+    osv_lookup: NotRequired[dict[str, object]]
     structured_summaries: NotRequired[list[dict[str, object]]]
     # LLM-backed analyzers also report one telemetry record; static analyzers
     # omit it (NotRequired keeps the key optional for them).

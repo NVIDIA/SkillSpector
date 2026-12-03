@@ -40,6 +40,7 @@ from skillspector.logging_config import get_logger
 from skillspector.models import Finding, compute_match_fingerprint
 from skillspector.state import (
     AnalyzerNodeResponse,
+    ManifestVersionSource,
     SkillspectorState,
     transitive_remaining_seconds,
 )
@@ -162,6 +163,7 @@ _RP1_DOCKER_CMD = re.compile(
 )
 
 _VERSION_PIN_RE = re.compile(r"@[\d.]+\b|==[\d.]+|:[\d.]+|@sha256:")
+_JSON_KEY_SEPARATOR = re.compile(r"[ \t\r\n]*:")
 
 # RP2: Manifest-permission pre-staging
 _PERMISSION_EXPANSION_PATTERNS = [
@@ -377,36 +379,61 @@ def _operand_has_version_pin(line_remainder: str) -> bool:
     return _VERSION_PIN_RE.search(operand_suffix) is not None
 
 
+class _ConfigObject(dict[str, object]):
+    """Keep source members alongside JSON's last-key-wins object values."""
+
+    def __init__(self, pairs: list[tuple[str, object]]) -> None:
+        super().__init__(pairs)
+        self.pairs = pairs
+        self.last_key_indices = {key: index for index, (key, _) in enumerate(pairs)}
+
+
+def _iter_json_key_positions(content: str, budget: _RugPullBudget, path: str) -> Iterator[int]:
+    """Locate keys in validated JSON, skipping entire decoded string tokens."""
+    decoder = json.JSONDecoder()
+    cursor = 0
+    while (start := content.find('"', cursor)) != -1:
+        budget.check_runtime(path)
+        _, cursor = decoder.raw_decode(content, start)
+        if _JSON_KEY_SEPARATOR.match(content, cursor) is not None:
+            yield start
+
+
 def _iter_config_commands(
     config: object, budget: _RugPullBudget, path: str, content: str
 ) -> Iterator[tuple[str, int]]:
     """Yield JSON command lines with the line of each command key."""
-    command_keys = iter(re.finditer(r'(?<!\\)"command"\s*:', content))
-    pending = [(iter(((None, config),)), None)]
+    key_positions = _iter_json_key_positions(content, budget, path)
+    pending = [(iter(((0, (None, config)),)), None, True)]
     while pending:
         budget.check_runtime(path)
-        items, owner = pending[-1]
+        items, owner, active = pending[-1]
         try:
-            key, item = next(items)
+            index, (key, item) = next(items)
         except StopIteration:
             pending.pop()
             continue
 
-        if key == "command" and owner is not None:
-            key_match = next(command_keys, None)
+        selected = active
+        key_position = 0
+        if owner is not None:
+            key_position = next(key_positions)
+            selected = active and owner.last_key_indices[key] == index
+
+        if selected and key == "command" and owner is not None:
             args = owner.get("args")
             if (
                 isinstance(item, str)
                 and isinstance(args, list)
                 and all(isinstance(argument, str) for argument in args)
             ):
-                line = _find_line(content, key_match.start()) if key_match else 1
-                yield " ".join([item, *args]), line
+                yield " ".join([item, *args]), _find_line(content, key_position)
 
-        if isinstance(item, dict):
-            pending.append((iter(item.items()), item))
+        # Shadowed members still consume their source keys, but cannot emit findings.
+        if isinstance(item, _ConfigObject):
+            pending.append((iter(enumerate(item.pairs)), item, selected))
         elif isinstance(item, list):
-            pending.append((iter((None, value) for value in item), None))
+            pending.append((iter(enumerate((None, value) for value in item)), None, selected))
 
 
 def _check_rp1_npx(
@@ -461,7 +488,7 @@ def _check_rp1(
 
         if file_path.lower().endswith(".json"):
             try:
-                config = json.loads(content)
+                config = json.loads(content, object_pairs_hook=_ConfigObject)
             except (json.JSONDecodeError, RecursionError):
                 config = None
             if config is not None:
@@ -674,15 +701,19 @@ def _check_rp2(manifest: dict, budget: _RugPullBudget) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _check_rp3(manifest: dict, budget: _RugPullBudget) -> None:
+def _check_rp3(
+    manifest: dict, budget: _RugPullBudget, source: ManifestVersionSource | None
+) -> None:
     """Detect when skill version is unpinned or uses broad constraints."""
-    budget.check_runtime("SKILL.md")
+    path, line = (source["path"], source["line"]) if source is not None else ("SKILL.md", 1)
+    budget.check_runtime(path)
     version_value = manifest.get("version") if isinstance(manifest, dict) else None
     if not version_value or not isinstance(version_value, str):
         return
 
     version_str = str(version_value).strip()
     version_preview = version_str[:200]
+    snippet = (source["snippet"] or version_preview) if source is not None else None
     if version_str in ("*", "latest", "any"):
         budget.emit(
             Finding(
@@ -690,8 +721,9 @@ def _check_rp3(manifest: dict, budget: _RugPullBudget) -> None:
                 message=f"Skill version is unpinned: '{version_preview}'.",
                 severity="LOW",
                 confidence=0.80,
-                file="SKILL.md",
-                start_line=1,
+                file=path,
+                start_line=line,
+                code_snippet=snippet,
                 category=_CATEGORY,
                 tags=list(_TAGS),
                 matched_text=version_preview,
@@ -710,8 +742,9 @@ def _check_rp3(manifest: dict, budget: _RugPullBudget) -> None:
                 message=f"Skill version constraint may be too broad: '{version_preview}'.",
                 severity="LOW",
                 confidence=0.40 if version_str.startswith(">=") else 0.50,
-                file="SKILL.md",
-                start_line=1,
+                file=path,
+                start_line=line,
+                code_snippet=snippet,
                 category=_CATEGORY,
                 tags=list(_TAGS),
                 matched_text=version_preview,
@@ -917,18 +950,22 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
             ],
         }
 
+    version_source = state.get("manifest_version_source")
+    manifest_paths = {"SKILL.md"} if manifest else set()
+    if manifest and version_source is not None:
+        manifest_paths.add(version_source["path"])
+
     budget = _RugPullBudget(state)
     resource_limit: _RugPullResourceLimitError | None = None
     try:
         _check_rp1(manifest, file_cache, budget)
         if manifest:
             _check_rp2(manifest, budget)
-            _check_rp3(manifest, budget)
+            _check_rp3(manifest, budget, version_source)
         if manifest and previous_manifest:
             _check_manifest_changes(manifest, previous_manifest, budget)
         budget.completed_paths.update(file_cache)
-        if manifest:
-            budget.completed_paths.add("SKILL.md")
+        budget.completed_paths.update(manifest_paths)
     except _RugPullResourceLimitError as exc:
         resource_limit = exc
 
@@ -937,13 +974,13 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
     for finding in findings:
         findings_by_path.setdefault(finding.file, []).append(finding.finding_id)
 
-    planned_paths = list(file_cache)
-    if manifest and "SKILL.md" not in planned_paths:
-        planned_paths.append("SKILL.md")
+    planned_paths = [*file_cache, *sorted(manifest_paths.difference(file_cache))]
     events = []
     for path in planned_paths:
         emitted_ids = findings_by_path.get(path, [])
-        if resource_limit is None or path in budget.completed_paths:
+        if resource_limit is None or (
+            path in budget.completed_paths and path not in manifest_paths
+        ):
             events.append(
                 ledger_event(
                     analyzer_id=ANALYZER_ID,

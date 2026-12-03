@@ -34,7 +34,7 @@ records setup and check results separately from full PR validation.
   - **`SKILLSPECTOR_PROVIDER`**: Selects the active LLM provider — `openai`, `anthropic`, `anthropic_proxy`, `bedrock`, `nv_build`, `ollama`, `azure_openai`, `openai_compatible`, `claude_cli`, `gemini_cli`, or `opencode_cli`. Defaults to `nv_build` when unset.
   - **Provider credential**: depends on the active provider. Hosted providers use the matching variables in [.env.example](../.env.example); Ollama and CLI providers do not require an API key. See [providers/](../src/skillspector/providers/).
   - **`OPENAI_BASE_URL`**: Override the OpenAI endpoint (e.g. point at Ollama).
-  - **`SKILLSPECTOR_MODEL`**: Override default model; see [constants.py](../src/skillspector/constants.py). OpenAI retains `gpt-5.4`; Anthropic retains `claude-opus-4-6` with `claude-sonnet-4-6` for `meta_analyzer`. Sol and Claude 5.5 remain opt-in pending the [live scanner acceptance described in the README](../README.md#llm-analysis).
+  - **`SKILLSPECTOR_MODEL`** overrides the defaults in [constants.py](../src/skillspector/constants.py). OpenAI defaults to `gpt-6.1-sol`. Anthropic defaults to `claude-opus-5-5` with `claude-sonnet-5-5` for `meta_analyzer`. See the [provider settings](../README.md#llm-analysis) for sampling controls.
   - **`SKILLSPECTOR_TEMPERATURE`**: Optional hosted-provider sampling temperature from `0` to `1`. `gpt-6.1-sol` rejects every explicit value. Claude Opus 4.7 and later, Sonnet 5, Fable 5, Mythos 5 and Haiku 5 models (for example `claude-opus-5-5`, `claude-fable-5-1`, `claude-haiku-5-5`) accept only `1.0` on the native Anthropic endpoint; other routes reject every explicit value. Unsupported settings on active LLM slots stop the scan before analysis. Static scans skip provider initialization and control validation.
   - **`SKILLSPECTOR_SEED`**: Optional integer seed for OpenAI-compatible and Azure OpenAI providers.
 
@@ -198,6 +198,8 @@ skillspector --version
 ```
 
 The CLI passes `input_path` to the graph. The **resolve_input** node (using [input_handler.py](../src/skillspector/input_handler.py)) resolves Git URL, file URL, .zip, single .md file, or directory to a local directory and sets `skill_path` (and `temp_dir_for_cleanup` when a temp dir was created). The CLI cleans up `temp_dir_for_cleanup` after invoke. Exit code 1 if risk_score > 50; exit code 2 on error. See [Integrating SkillSpector](../README.md#integrating-skillspector) for the full exit-code and JSON contract.
+
+Git URL scans disable Git templates for the temporary clone so host-local template files stay outside the scan. A local directory scan inspects the files already present under the selected path according to the normal scan rules.
 
 ### Programmatic
 
@@ -383,3 +385,17 @@ Base URL env vars are not needed for live provider tests; the tests intentionall
 | **Add analyzer** | Implement node returning `{"findings": list[Finding]}`, register in `nodes/analyzers/__init__.py` |
 | **Initial checks** | `make test-unit`, `make lint`, `make format-check`; see [Testing](#7-testing) for scope |
 | **Full contributor tests** | `make test` includes integration tests that may call a configured LLM provider; review [Testing](#7-testing) and provider prerequisites first |
+
+
+### Report input origin
+
+The resolver stores sanitized `input_origin` metadata separately from `skill_path`
+(the local scan root). JSON exposes it as `skill.origin`; SARIF exposes it as
+`runs[].properties.inputOrigin`. Both contain `source` and `type` (`directory`,
+`file`, `zip`, `url`, or `git`). Terminal and Markdown display the same metadata.
+The MCP rendered report includes it; compact MCP responses omit that report as usual.
+Local input spelling, including relative paths and whitespace, is retained. URL
+userinfo, the entire query and fragments are omitted. Git scp-style inputs are
+rendered as credential-free SSH URLs. This records acquisition origin, not a
+content digest or a resolved revision. Existing working-directory sources,
+finding locations, nested provenance and cleanup retain their semantics.

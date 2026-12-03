@@ -21,13 +21,18 @@ SkillSpector is part of the [NVIDIA Verified Skills pipeline](https://docs.nvidi
 - **[Analysis resource bounds](docs/ANALYSIS_RESOURCE_BOUNDS.md)** — Fail-closed bundle, parser, nested-artifact, ledger, and finding ceilings.
 - **[Pi extension](docs/PI_EXTENSION.md)** — Install SkillSpector as a Pi tool for scanning skills from inside agent sessions.
 - **[OpenCode extension](docs/OPENCODE_EXTENSION.md)** — Install SkillSpector as an OpenCode tool and `/skillspector` command for scanning skills from inside agent sessions.
+- **[LLM analyzer base guide](docs/LLM_ANALYZER_BASE_GUIDE.md)** — How to build LLM-powered analyzer nodes on top of `LLMAnalyzerBase`.
+- **[Dependency source redirection](docs/DEPENDENCY_SOURCE_REDIRECTION.md)** — How SC10 findings flag a skill that changes where its packages are fetched from.
+- **[Live vulnerability lookups (SC4)](docs/SC4-osv-live-vulnerability-lookups.md)** — How SC4 checks dependencies against OSV.dev.
+- **[Eval dataset scanning](docs/EVAL_DATASETS.md)** — Which eval dataset files the static pattern analyzers skip.
+- **[MCP least-privilege analysis (LP1–LP4)](docs/B.3.1-mcp-least-privilege.md)** and **[MCP tool-poisoning detection (TP1–TP4)](docs/B.3.2-mcp-tool-poisoning.md)** — Design notes for the MCP analyzers.
 
 ## Features
 
 - **Multi-format input**: Scan Git repos, URLs, zip files, directories, or single files
 - **71 vulnerability patterns** across 17 categories: prompt injection, data exfiltration, privilege escalation, supply chain, excessive agency, output handling, system prompt leakage, memory poisoning, tool misuse, rogue agent, anti-refusal, trigger abuse, dangerous code (AST), taint tracking, YARA signatures, MCP least privilege, and MCP tool poisoning
 - **Two-stage analysis**: Fast static analysis + optional LLM semantic evaluation
-- **Live vulnerability lookups**: SC4 queries [OSV.dev](https://osv.dev) for real-time CVE data with automatic offline fallback
+- **Live vulnerability lookups**: SC4 queries [OSV.dev](https://osv.dev) for real-time CVE data with optional local snapshots and a built-in fallback
 - **Multiple output formats**: Terminal, JSON, Markdown, and SARIF reports
 - **Risk scoring**: 0-100 score with severity labels and clear recommendations
 - **Baseline / false-positive suppression**: Accept known findings via a glob-rule or fingerprint baseline so re-scans surface only *new* issues ([docs](docs/SUPPRESSION.md))
@@ -38,19 +43,36 @@ SkillSpector is part of the [NVIDIA Verified Skills pipeline](https://docs.nvidi
 
 > **Open-source software notice:** This project will download and install additional third-party open source software projects. Review the license terms of these open source projects before use.
 
-Create and activate a virtual environment first (all `make` targets assume the venv is active). Use **uv** or **pip**; the Makefile uses `uv` if available, otherwise `pip`.
+Use **Python 3.12 or 3.13** for installation with prebuilt YARA wheels on supported
+platforms. The examples below select 3.13 explicitly; see the
+[Python installation notes](#python-installation-notes) for newer interpreters.
+For source installs, create and activate a virtual environment first (all `make`
+targets assume the venv is active). Use **uv** or **pip**; the Makefile uses `uv`
+if available, otherwise `pip`.
+
+Once a release is available on [PyPI](https://pypi.org/project/skillspector/),
+install or upgrade SkillSpector from a Python virtual environment:
+
+```bash
+python -m pip install --upgrade skillspector
+# To include the optional MCP server:
+python -m pip install --upgrade 'skillspector[mcp]'
+```
+
+Verify the installation with `skillspector --version`. The GitHub installation
+below works ahead of the first PyPI release and for users following development.
 
 **Quick install with uv (CLI-only):**
 
 ```bash
-uv tool install git+https://github.com/NVIDIA/skillspector.git
+uv tool install --python 3.13 git+https://github.com/NVIDIA/skillspector.git
 # Update later: uv tool update skillspector
 ```
 
 If you plan to run `skillspector mcp`, install the MCP extra at install time:
 
 ```bash
-uv tool install 'skillspector[mcp] @ git+https://github.com/NVIDIA/skillspector.git'
+uv tool install --python 3.13 'skillspector[mcp] @ git+https://github.com/NVIDIA/skillspector.git'
 ```
 
 **From source:**
@@ -61,8 +83,8 @@ git clone https://github.com/NVIDIA/skillspector.git
 cd skillspector
 
 # Create and activate virtual environment
-uv venv .venv && source .venv/bin/activate
-# or: python3 -m venv .venv && source .venv/bin/activate
+uv venv --python 3.13 .venv && source .venv/bin/activate
+# or: python3.13 -m venv .venv && source .venv/bin/activate
 
 # Install for production use
 make install
@@ -70,6 +92,47 @@ make install
 
 To contribute, follow the [Development setup](#setup) for a supported Python
 interpreter and development dependencies.
+
+### Python installation notes
+
+The package declares Python `>=3.12,<3.16` in [pyproject.toml](pyproject.toml).
+That range does not guarantee prebuilt wheels for every dependency and platform.
+[yara-python 4.5.4 on PyPI](https://pypi.org/project/yara-python/4.5.4/#files)
+provides CPython 3.12/3.13 wheels, but no CPython 3.14/3.15 wheels. Installing it
+on those newer interpreters requires a native source build with a C toolchain
+and Python development headers. Such builds can fail with OpenSSL 4 headers;
+[issue #1008](https://github.com/NVIDIA/SkillSpector/issues/1008) tracks that
+installation problem and upstream wheel availability.
+
+If installation fails while compiling YARA, select Python 3.12 or 3.13 explicitly
+using the commands above. For a new CLI-only installation with `pipx`, first
+install Python 3.13 and make `python3.13` available on PATH, then run:
+
+```bash
+pipx install --python python3.13 git+https://github.com/NVIDIA/skillspector.git
+```
+
+The upstream [wheel-build update](https://github.com/VirusTotal/yara-python/pull/281)
+is separate from publishing a new release to PyPI. Check the published files
+before choosing a newer interpreter; a source build may still be required.
+
+### Windows Application Control (WDAC)
+
+On Windows endpoints managed by Windows Application Control, SkillSpector
+cannot start a scan when the policy blocks unsigned native modules. The
+scanner depends on compiled extensions (notably `ormsgpack`, pulled in
+transitively through `langgraph-checkpoint`, and `yara-python`, a direct
+dependency); when WDAC blocks one of their `.pyd` files at import, every
+scan fails. SkillSpector fails fast with a diagnostic naming the blocked
+module instead of running a scan that cannot complete.
+
+Workarounds until signed wheels are available (tracked in
+[NVIDIA/SkillSpector#1166](https://github.com/NVIDIA/SkillSpector/issues/1166)):
+
+- Run SkillSpector in WSL or the provided Docker image (see
+  [Docker](#docker-no-python-required)).
+- Ask your administrator to allowlist the SkillSpector install directory
+  (or the `ormsgpack` and `yara-python` wheels) in the WDAC policy.
 
 ### Docker (no Python required)
 
@@ -170,10 +233,35 @@ skillspector scan ./my-skill/ --format markdown --output report.md
 skillspector scan ./my-skill/ --format sarif --output report.sarif
 ```
 
+Use repeatable `--report FORMAT=PATH` options to write additional file reports
+from the same scan results. `--format` and `--output` still select the primary
+report (stdout when `--output` is omitted). Each destination must be distinct;
+additional reports do not support `PATH=-`.
+
+```bash
+skillspector scan ./my-skill/ --format json --output report.json \
+  --report markdown=report.md --report sarif=report.sarif
+skillspector scan ./my-skills/ --recursive --no-llm \
+  --report json=collection.json --report markdown=collection.md
+python -m contrib.batch_scan.batch_scan ./my-skills/ --no-llm \
+  --report json=batch.json --report markdown=batch.md
+```
+
+Batch reports support terminal, JSON, and Markdown; registry scans remain
+JSON-only. Additional outputs do not rerun analyzers or change scan limits.
+
 ### Recursive Collection Scanning
 
-`--recursive` scans immediate subdirectories containing `SKILL.md` as independent
-skills, with a default aggregate limit of **32 skills**. To raise or lower it:
+Use `--recursive` to scan a local collection's immediate child directories as
+independent skills. A child can contain `SKILL.md`, `skill.md`, or a supported
+AISOP/AISP bundle, such as `.aisop/workflow.aisop.json`.
+
+If the scan root itself contains `SKILL.md` or `skill.md`, SkillSpector scans
+that root as one skill. To scan children independently, point the command at a
+collection root without a Markdown skill manifest. Recursive output combines
+the child results in one report.
+
+The default aggregate limit is **32 skills**. To raise or lower it:
 
 ```bash
 skillspector scan ./my-skills/ --recursive --max-skills 100 --no-llm --format json
@@ -183,9 +271,9 @@ skillspector scan ./my-skills/ --recursive --max-skills 100 --no-llm --format js
 does not mean unlimited. Discovery, byte, finding-record, time and report-size
 budgets still apply, so increasing the count does not guarantee complete coverage.
 When the count limit is reached, the CLI names the limit and suggests adjusting it
-or scanning sub-skills separately. Omitted skills remain visible in the aggregate
-report and coverage stays incomplete. Use `--fail-on-incomplete` in CI to fail on
-incomplete coverage; the default exit policy is unchanged.
+or scanning sub-skills separately. The aggregate report records the omission
+count and reason, and coverage stays incomplete. Use `--fail-on-incomplete` in
+CI to fail on incomplete coverage.
 
 ### Batch Scanning
 
@@ -224,8 +312,13 @@ all matching versions are assessed. The server name remains the report source:
 skillspector scan 'ac.inference.sh/mcp' --mcp-registry --format json --output current.json
 ```
 
-Use `https://registry.modelcontextprotocol.io/v0/servers` as the input to scan
-the full catalog. Local registry captures are also supported.
+Use `https://registry.modelcontextprotocol.io/v0.1/servers` as the input to scan
+the full catalog. Named lookups also use this stable API. The exact legacy URL
+`https://registry.modelcontextprotocol.io/v0/servers` remains supported. Other
+URLs, including URLs with queries or fragments, are rejected. Local registry
+captures are supported as UTF-8 JSON, with or without a leading UTF-8 byte-order
+mark (BOM). The same encoding is accepted for saved Registry reports used with
+`--mcp-registry-compare`.
 
 Start with raw registry payload captures (`registry-before.json` and
 `registry-after.json`). Save a scan report as `previous.json`, then compare a
@@ -320,8 +413,8 @@ inference gateways.
 
 | Provider (`SKILLSPECTOR_PROVIDER`) | Credential env var | Endpoint | Default model |
 | ---------- | ---- | ---- | ---- |
-| `openai` | `OPENAI_API_KEY` (+ optional `OPENAI_BASE_URL`) | api.openai.com (or any OpenAI-compatible URL) | `gpt-5.4` |
-| `anthropic` | `ANTHROPIC_API_KEY` | api.anthropic.com | `claude-opus-4-6` (`meta_analyzer`: `claude-sonnet-4-6`) |
+| `openai` | `OPENAI_API_KEY` (+ optional `OPENAI_BASE_URL`) | api.openai.com (or any OpenAI-compatible URL) | `gpt-6.1-sol` |
+| `anthropic` | `ANTHROPIC_API_KEY` | api.anthropic.com | `claude-opus-5-5` (`meta_analyzer`: `claude-sonnet-5-5`) |
 | `anthropic_proxy` | `ANTHROPIC_PROXY_API_KEY` + `ANTHROPIC_PROXY_ENDPOINT_URL` | Any Vertex-style raw-predict proxy | `claude-sonnet-4-6` |
 | `minimax` | `MINIMAX_API_KEY` (+ optional `MINIMAX_REGION`) | Global or China regional endpoint | `MiniMax-M3.1-Flash` |
 | `bedrock` | `AWS_PROFILE` (optional) + `AWS_REGION` — SigV4 via boto3 | AWS Bedrock Runtime | `us.anthropic.claude-sonnet-4-6` |
@@ -341,12 +434,10 @@ It must be a JSON object with string keys and values and applies to sync and asy
 Unset or blank values add no headers; invalid configuration is rejected without exposing header values.
 Treat this environment variable as a secret when it contains gateway API keys.
 
-`gpt-6.1-sol`, `claude-opus-5-5`, and `claude-sonnet-5-5` remain opt-in through
-`SKILLSPECTOR_MODEL` or per-slot overrides. Promoting them to defaults requires
-live scanner acceptance covering benign input, credential disclosure, prompt
-injection, refusals, and incomplete responses.
-Record findings, completion status, latency, and usage, and compare against
-previous defaults where accessible.
+For an endpoint or sampling configuration that requires a different model,
+set `SKILLSPECTOR_MODEL` or a per-slot override. The restored OpenAI default
+requires an unset `SKILLSPECTOR_TEMPERATURE`. The Claude 5.5 defaults accept
+only `1.0` when a temperature is set on the native Anthropic endpoint.
 
 For NVIDIA Build's `z-ai/glm-5.3-flash`, SkillSpector requests `high` reasoning effort.
 Set `SKILLSPECTOR_REASONING_EFFORT` to override it with `low`, `high`, or `max`.
@@ -530,7 +621,7 @@ out-of-band audit step.
 
 ```bash
 # Install, or reinstall if you already used the CLI-only path
-uv tool install --force 'skillspector[mcp] @ git+https://github.com/NVIDIA/skillspector.git'
+uv tool install --python 3.13 --force 'skillspector[mcp] @ git+https://github.com/NVIDIA/skillspector.git'
 
 # FastMCP stdio transport for local CLI agents
 skillspector mcp
@@ -575,12 +666,23 @@ claude mcp add skillspector -- skillspector mcp
 > - For remote access, put an authenticating reverse proxy (e.g. nginx + mTLS)
 >   in front of the loopback listener.
 > - Local paths and `file://` URLs are **automatically rejected** over HTTP to
->   prevent unauthenticated callers from reading arbitrary host files. Only
->   remote Git and `.zip` URLs are accepted.
+>   prevent unauthenticated callers from reading arbitrary host files.
 >
-> HTTP scans accept only credential-free `https://` targets. Git scans never use
-> the server's Git login or Git config. If a proxy or custom CA is needed, set
-> `HTTPS_PROXY`, `NO_PROXY` or `GIT_SSL_CAINFO` in the server environment.
+> HTTP scans accept only credential-free `https://` targets on allowed hosts.
+> Targets include public Git repositories, ZIP archives, and direct file URLs
+> such as a raw `SKILL.md`. These `scan_skill` arguments scan a public Markdown
+> file with static analysis:
+>
+> ```json
+> {
+>   "target": "https://raw.githubusercontent.com/NVIDIA/SkillSpector/main/tests/fixtures/safe_skill/SKILL.md",
+>   "use_llm": false
+> }
+> ```
+>
+> Git scans never use the server's Git login or Git config. If a proxy or custom
+> CA is needed, set `HTTPS_PROXY`, `NO_PROXY` or `GIT_SSL_CAINFO` in the server
+> environment.
 > Use stdio or the CLI for private repositories. Git redirects are rejected;
 > use the current repository URL after a rename or transfer.
 
@@ -611,7 +713,7 @@ SkillSpector detects **71 vulnerability patterns** across 17 categories:
 
 | ID | Pattern | Severity | Description |
 |----|---------|----------|-------------|
-| E1 | External Transmission | MEDIUM | Sending data to external URLs |
+| E1 | External Transmission | MEDIUM | Sending data to external URLs (Python, JavaScript, shell, Ruby and Go HTTP clients) |
 | E2 | Env Variable Harvesting | HIGH | Enumerating, copying, or searching environment data to collect secrets. A copy traced only to a child process's `env=` is reported LOW |
 | E3 | File System Enumeration | MEDIUM | Scanning directories for sensitive files |
 | E4 | Context Leakage | HIGH | Transmitting conversation context externally |
@@ -765,20 +867,45 @@ All detected patterns are listed in the tables above.
 
 ### Score Calculation
 
-- **CRITICAL issues**: +50 points
-- **HIGH issues**: +25 points
-- **MEDIUM issues**: +10 points
-- **LOW issues**: +5 points
-- **Executable scripts**: 1.3x multiplier
+Each skill's score uses active findings after baseline suppression. Each
+active finding starts with base points for its severity.
+
+- **CRITICAL**: 50 points
+- **HIGH**: 25 points
+- **MEDIUM**: 10 points
+- **LOW**: 5 points
+
+The score scales each contribution by the finding's confidence, bounded
+between 0 and 1. Within each rule ID, findings with positive confidence are
+scored in descending severity order. The first three count at full, half,
+and quarter weight. Further findings with the same rule ID can still
+appear in the report without adding points.
+
+A 1.3× multiplier applies to a finding when its file is an executable
+component. The total is rounded down and capped at 100. Some conditions,
+such as an unapproved exclusion of executable content, impose a minimum score.
+
+In a single-skill JSON report, `risk_assessment.severity` is the band for
+the aggregate `risk_assessment.score`. `risk_assessment.max_issue_severity` is the highest
+severity in the report's `issues` list, or `NONE` when that list is empty.
+For example, a report with one HIGH finding at 0.4 confidence in Markdown
+can show a score of 10, an aggregate severity of LOW, and a maximum issue
+severity of HIGH.
+
+Check [scan completeness](docs/scan-completeness.md) when using a report
+to make an installation decision.
 
 ### Severity Levels
 
-| Score | Severity | Recommendation |
+| Score | Severity | Base Recommendation |
 |-------|----------|----------------|
 | 0-20 | LOW | SAFE |
 | 21-50 | MEDIUM | CAUTION |
 | 51-80 | HIGH | DO NOT INSTALL |
 | 81-100 | CRITICAL | DO NOT INSTALL |
+
+An incomplete or degraded scan can change a base recommendation of SAFE
+to CAUTION while keeping the score and severity.
 
 ## Example Output
 
@@ -831,7 +958,7 @@ Issues (2)
 | `GOOGLE_CLOUD_LOCATION` | Google Cloud location for the `gemini` provider endpoint (e.g. `global`, `us`, `eu`, `us-central1`). Defaults to `global`. | Optional (used when `SKILLSPECTOR_PROVIDER=gemini`) |
 | `GOOGLE_APPLICATION_CREDENTIALS` | Optional path to ADC credential/config file (e.g. Workload or Workforce Identity Federation config; exported service account keys are discouraged). For local development, use `gcloud auth application-default login`; for GKE, use Workload Identity. | Optional (used when `SKILLSPECTOR_PROVIDER=gemini`) |
 | `NVIDIA_INFERENCE_KEY` | Credential for the `nv_build` provider (build.nvidia.com). | Required for LLM analysis when `SKILLSPECTOR_PROVIDER=nv_build` |
-| `OPENAI_API_KEY` | Credential for the OpenAI provider (`SKILLSPECTOR_PROVIDER=openai`). Also serves as the tier-2 fallback in the credential waterfall when the active provider returns no credentials; the fallback then uses the `openai` default model (`gpt-5.4`) for any slot without a model override. Claude Opus or Sonnet 5.5 gateway IDs are not supported through the fallback, because it keeps the active provider's structured-output method; select `SKILLSPECTOR_PROVIDER=openai` for them. | Required for LLM analysis when `SKILLSPECTOR_PROVIDER=openai` |
+| `OPENAI_API_KEY` | Credential for the OpenAI provider (`SKILLSPECTOR_PROVIDER=openai`). Also serves as the tier-2 fallback in the credential waterfall when the active provider returns no credentials; the fallback then uses the `openai` default model (`gpt-6.1-sol`) for any slot without a model override. Claude Opus or Sonnet 5.5 gateway IDs are not supported through the fallback, because it keeps the active provider's structured-output method; select `SKILLSPECTOR_PROVIDER=openai` for them. | Required for LLM analysis when `SKILLSPECTOR_PROVIDER=openai` |
 | `OPENAI_BASE_URL` | Override the OpenAI endpoint (e.g. point at Ollama). | Optional |
 | `SKILLSPECTOR_REASONING_EFFORT` | Optional provider- and model-dependent reasoning-effort setting. Non-empty values are trimmed and passed through unchanged. When unset or blank, SkillSpector sends `high` for `nv_build` with `z-ai/glm-5.3-flash`; other provider/model combinations keep their endpoint defaults. The value applies to every model slot, so the `anthropic` `meta_analyzer` default receives the same effort as the analyzers. `gpt-6.1-sol` accepts only `low`, `medium`, `high`, `xhigh`, or `max`; any other value stops a scan before analysis (exit code 2). | Optional |
 | `SKILLSPECTOR_OUTPUT_LANGUAGE` | Short, single-line language label (letters, numbers, spaces, `_`, or `-`; maximum 64 characters) for human-readable LLM finding text such as messages, explanations, and remediation. Rule IDs, severity values, paths, code, and other machine-readable values remain unchanged. Unset, blank, or invalid values preserve the default output language. | Optional |
@@ -886,7 +1013,7 @@ Options:
   --help                                       Show this message and exit
 
 # Generate a baseline of all current findings (see docs/SUPPRESSION.md)
-skillspector baseline <path> [-o FILE] [--no-llm] [--reason TEXT]
+skillspector baseline <path> [-o FILE] [--no-llm] [--yara-rules-dir PATH] [--reason TEXT]
 ```
 
 Report files and new baselines use private permissions (0600). Existing baselines
@@ -929,9 +1056,11 @@ The top-level shape is (this example shows a full LLM-backed scan; with `--no-ll
 ```json
 {
   "skill": { "name": "...", "source": "...", "scanned_at": "<ISO 8601>" },
-  "risk_assessment": { "score": 0, "severity": "LOW", "recommendation": "SAFE" },
+  "execution_successful": true,
+  "analysis_completeness": { "status": "complete", "is_complete": true },
+  "risk_assessment": { "score": 0, "severity": "LOW", "recommendation": "SAFE", "max_issue_severity": "NONE" },
   "components": [ { "path": "...", "type": "...", "lines": 0, "executable": false, "size_bytes": 0 } ],
-  "issues": [ { "id": "...", "category": "...", "severity": "...", "confidence": 0.0, "location": { "file": "...", "start_line": 0 }, "surface": "code" } ],
+  "issues": [],
   "metadata": {
     "has_executable_scripts": false,
     "skillspector_version": "...",
@@ -957,7 +1086,8 @@ The top-level shape is (this example shows a full LLM-backed scan; with `--no-ll
 ```
 
 - `risk_assessment.severity` ∈ `LOW | MEDIUM | HIGH | CRITICAL`.
-- `risk_assessment.recommendation` ∈ `SAFE | CAUTION | DO_NOT_INSTALL`, mapped from severity: `LOW → SAFE`, `MEDIUM → CAUTION`, `HIGH`/`CRITICAL → DO_NOT_INSTALL`.
+- `risk_assessment.recommendation` ∈ `SAFE | CAUTION | DO_NOT_INSTALL`. See
+  [Severity Levels](#severity-levels) for the base mapping and coverage override.
 - `issues[].surface` and `suppressed[].surface` are advisory, heuristic labels for where a finding landed:
   `code | instructions | docs | tests | comments | config`. JSON expands compacted groups into one `issues[]` entry
   per occurrence, each with its own `surface`; SARIF emits `properties.surface` on each result. The label is
@@ -997,7 +1127,48 @@ provenance instead of being rebased into the local skill directory.
 
 ### Recommended gate mapping
 
-When using SkillSpector as an install gate, map the recommendation to an action:
+For an install gate, check that the scan succeeded and completed the requested
+analysis before applying your recommendation policy. This example allows only
+complete, `SAFE` static scans:
+
+```bash
+python - ./my-skill <<'PYTHON'
+import json
+import subprocess
+import sys
+
+scan = subprocess.run(
+    ["skillspector", "scan", "--no-llm", "--format", "json", "--fail-on-incomplete", "--", sys.argv[1]],
+    capture_output=True,
+    text=True,
+)
+if scan.returncode not in (0, 1):
+    raise SystemExit(scan.stderr.strip() or f"SkillSpector failed (exit {scan.returncode})")
+
+try:
+    report = json.loads(scan.stdout)
+except json.JSONDecodeError:
+    raise SystemExit("SkillSpector did not return a valid JSON report")
+
+if report.get("execution_successful") is not True:
+    raise SystemExit("SkillSpector could not complete the scan")
+if report.get("metadata", {}).get("llm_requested") is not False:
+    raise SystemExit("SkillSpector did not report the requested static-only scope")
+if report.get("analysis_completeness", {}).get("is_complete") is not True:
+    raise SystemExit("SkillSpector analysis is incomplete")
+if scan.returncode != 0 or report.get("risk_assessment", {}).get("recommendation") != "SAFE":
+    raise SystemExit("SkillSpector blocked installation")
+PYTHON
+```
+
+For a semantic gate, configure your provider, omit `--no-llm`, and require
+`metadata.llm_requested` to be `true`. Keep the completeness check so a provider
+failure blocks installation. For `--recursive` scans, the combined report carries
+execution and completeness at the top level and reports the recommendation and
+analysis scope for each child under `skills`. Check each child's requested scope
+and recommendation before allowing installation.
+
+Once execution and coverage pass, map the recommendation to an action:
 
 | `recommendation` | Suggested action |
 |------------------|------------------|
@@ -1108,7 +1279,7 @@ verifies signatures, certificate chains, transparency logs, or signer identity.
 
 The LLM prompt includes anti-jailbreak protections to prevent malicious skills from manipulating the analysis.
 
-## Live Vulnerability Lookups (SC4)
+## Vulnerability Lookups (SC4)
 
 SC4 uses the [OSV.dev](https://osv.dev) API to check dependencies against the full Open Source Vulnerabilities database — covering tens of thousands of advisories across PyPI and npm.
 
@@ -1121,7 +1292,39 @@ SC4 uses the [OSV.dev](https://osv.dev) API to check dependencies against the fu
   can resolve unpinned manifest dependencies. Malformed entries and unsupported
   VCS/local sources are reported as incomplete dependency checks.
 
-The tool requires outbound HTTPS access to `api.osv.dev` for live vulnerability data. When that is not available, findings are limited to the static fallback list.
+### Offline OSV snapshots
+
+Set `SKILLSPECTOR_OSV_DB_PATH` to a directory containing the [OSV per-ecosystem
+snapshots](https://google.github.io/osv-scanner/usage/offline-mode/#manual-database-download):
+
+```text
+/opt/osv-db/
+├── PyPI/all.zip
+└── npm/all.zip
+```
+
+Provision the ecosystems you scan and refresh the archives outside SkillSpector.
+A read-only mount works. For example:
+
+```sh
+SKILLSPECTOR_OSV_DB_PATH=/opt/osv-db skillspector scan ./my-skill --no-llm --format json
+```
+
+When configured, SC4 only reads local snapshots and never calls OSV.dev,
+even if an archive is missing or unusable. It checks exact versions using
+PyPI or npm version ordering and reuses each ecosystem's index within the scan.
+JSON reports include the source, ecosystem, archive size, and file modification
+time in `metadata.osv_lookup`. File modification time reflects the local file,
+which may differ from the OSV publication date.
+
+Missing, malformed, unsupported, or truncated data is reported as incomplete
+coverage. This includes archives with records but no recognized entries for the
+requested ecosystem, and records with invalid withdrawal timestamps. The built-in
+list is used for unchecked coordinates. Unresolved
+versions may show advisory history and remain unchecked. Set
+`SKILLSPECTOR_OSV_TIMEOUT` to adjust the lookup timeout, subject to the scan's
+shared deadline. The snapshot setting only controls SC4, independently of the
+LLM provider and other features that may use the network.
 
 ## Locked npm dependency contents (opt-in)
 
@@ -1152,7 +1355,7 @@ SkillSpector is defense-in-depth, not a sandbox. Know what it does and does not 
 
 - **It never executes the scanned skill.** All analysis is static (regex, Python AST, YARA) plus optional LLM evaluation of file *contents* — the skill's code is never run.
 - **LLM analysis sends analyzer-eligible file contents to the configured provider.** When LLM analysis is enabled (the default), file contents are sent to the active `SKILLSPECTOR_PROVIDER` endpoint. DSSE payloads and readable signing metadata are included. Use `--no-llm` to keep contents local (static analysis only).
-- **SC4 sends dependency names to OSV.dev.** The supply-chain check queries [OSV.dev](https://osv.dev) with the package names and versions the skill declares, to look up known CVEs. This is fundamental to the check and runs even with `--no-llm`. It sends dependency coordinates (not file contents), requires no API key, and falls back to a bundled list when OSV.dev is unreachable.
+- **SC4 sends dependency names to OSV.dev by default.** The supply-chain check queries [OSV.dev](https://osv.dev) with the package names and versions the skill declares, to look up known CVEs. This is fundamental to the check and runs even with `--no-llm`. It sends dependency coordinates (not file contents), requires no API key, and falls back to a bundled list when OSV.dev is unreachable. Configure `SKILLSPECTOR_OSV_DB_PATH` to keep SC4 lookups local.
 - **It does not sandbox the host.** SkillSpector flags risky patterns *before* you install a skill; it does not contain or isolate a skill you choose to install anyway.
 
 ## Limitations
@@ -1176,22 +1379,29 @@ Based on research from "Agent Skills in the Wild: An Empirical Study of Security
 
 ```python
 from skillspector import graph
+from skillspector.cleanup import cleanup_result
 
 # Invoke the LangGraph workflow
 result = graph.invoke({
     "input_path": "/path/to/skill",
     "output_format": "json",   # terminal, json, markdown, or sarif
-    "use_llm": True,           # False for static-only analysis
+    "use_llm": False,          # Set True to use a configured LLM provider
 })
 
-# Access results
-print(f"Risk Score: {result['risk_score']}/100")
-print(f"Severity: {result['risk_severity']}")
-print(f"Recommendation: {result['risk_recommendation']}")
+try:
+    print(f"Risk Score: {result['risk_score']}/100")
+    print(f"Severity: {result['risk_severity']}")
+    print(f"Recommendation: {result['risk_recommendation']}")
 
-for finding in result["filtered_findings"]:
-    print(f"[{finding['severity']}] {finding['rule_id']}: {finding['message']}")
+    for finding in result["filtered_findings"]:
+        print(f"[{finding.severity}] {finding.rule_id}: {finding.message}")
+finally:
+    cleanup_result(result)
 ```
+
+The graph returns Python state, including `Finding` objects in
+`filtered_findings`. Set `output_format` to choose the rendered report in
+`result["report_body"]`.
 
 ## License
 
