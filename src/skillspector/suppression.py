@@ -234,31 +234,36 @@ def finding_fingerprint(
     if not isinstance(scanner_version, str) or not scanner_version.strip():
         raise ValueError("scanner_version is required to create an exact baseline fingerprint")
 
-    payload = {
+    finding_payload: dict[str, object] = {
+        "rule_id": finding.rule_id or "",
+        "severity": finding.severity or "",
+        "confidence": finding.confidence,
+        "start_line": finding.start_line,
+        "end_line": finding.end_line,
+        "category": (finding.category or "").strip(),
+        "message": (finding.message or "").strip(),
+        "pattern": (finding.pattern or "").strip(),
+        "matched_text": (finding.matched_text or "").strip(),
+        "finding": (finding.finding or "").strip(),
+        "explanation": (finding.explanation or "").strip(),
+        "remediation": (finding.remediation or "").strip(),
+        "intent": (finding.intent or "").strip(),
+        "tags": sorted(finding.tags),
+        "context": finding.context or "",
+        "code_snippet": finding.code_snippet or "",
+    }
+    schema_field_id = finding.evidence.get("schema_field_id")
+    if isinstance(schema_field_id, str) and schema_field_id:
+        finding_payload["schema_field_id"] = schema_field_id
+
+    payload: dict[str, object] = {
         "schema": _FINGERPRINT_SCHEMA,
         "scanner_version": scanner_version.strip(),
         "component": {
             "path": _normalize_component_path(finding.file or ""),
             "sha256": hashlib.sha256(file_content.encode("utf-8")).hexdigest(),
         },
-        "finding": {
-            "rule_id": finding.rule_id or "",
-            "severity": finding.severity or "",
-            "confidence": finding.confidence,
-            "start_line": finding.start_line,
-            "end_line": finding.end_line,
-            "category": (finding.category or "").strip(),
-            "message": (finding.message or "").strip(),
-            "pattern": (finding.pattern or "").strip(),
-            "matched_text": (finding.matched_text or "").strip(),
-            "finding": (finding.finding or "").strip(),
-            "explanation": (finding.explanation or "").strip(),
-            "remediation": (finding.remediation or "").strip(),
-            "intent": (finding.intent or "").strip(),
-            "tags": sorted(finding.tags),
-            "context": finding.context or "",
-            "code_snippet": finding.code_snippet or "",
-        },
+        "finding": finding_payload,
     }
     if (
         finding.source_identity
