@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import textwrap
 
 import pytest
 
@@ -994,3 +995,42 @@ def test_fenced_python_string_does_not_hide_a_later_command() -> None:
     assert diagnostic is not None
     assert diagnostic.check is ParserCheck.COMMAND_STRING_RUNTIME
     assert diagnostic.start >= source.index(command)
+
+
+@pytest.mark.parametrize(
+    ("opening", "indent"),
+    [("- item\n\n", "  "), ("1. item\n\n", "   ")],
+    ids=["bullet", "ordered"],
+)
+def test_fenced_python_string_in_a_list_item_ends_at_its_closing_quote(
+    opening: str, indent: str
+) -> None:
+    fence = textwrap.indent(f"```python\n{_PYTHON_ERROR_RESPONSE}```\n", indent)
+    source = opening + fence + _LONG_PROSE
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown") is None
+
+
+@pytest.mark.parametrize(
+    ("helper", "outcome"),
+    [
+        pytest.param(
+            "import os\ndef go(value):\n    os.system(value)\n", LedgerOutcome.PARTIAL, id="shell"
+        ),
+        pytest.param("def go(value):\n    return value\n", LedgerOutcome.COMPLETED, id="inert"),
+        pytest.param(None, LedgerOutcome.COMPLETED, id="external"),
+    ],
+)
+@pytest.mark.parametrize("indent", ["", "  "], ids=["top-level", "nested"])
+def test_fenced_python_string_requires_the_bundled_import_proof(
+    indent: str, helper: str | None, outcome: LedgerOutcome
+) -> None:
+    code = 'from helper import go\ntail = input()\ngo("".join(["username required", tail]))\n'
+    fence = textwrap.indent(f"```python\n{code}```\n", indent)
+    files = {"REFERENCE.md": ("- item\n\n" if indent else "") + fence + _LONG_PROSE}
+    if helper is not None:
+        files["helper.py"] = helper
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": list(files), "file_cache": files, "local_file_cache": files}, [tm]
+    )
+    outcomes = {row["path"]: row["outcome"] for row in result["inspection_ledger"]}
+    assert outcomes["REFERENCE.md"] == outcome

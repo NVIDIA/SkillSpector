@@ -8207,12 +8207,16 @@ class _PythonSourceOwnership:
         return result
 
 
+_PYTHON_FENCE_BLOCK_HEADER = "if True:\n"
+
+
 class _PythonFenceStrings:
     """Lazily proven string literals in the closed Python fences of a Markdown document.
 
     A shell word that starts inside such a literal cannot continue past its
     closing quote into later code, prose or fences. Fences that are not valid
-    Python, or that have a recognized shell path, own nothing.
+    Python, that have a recognized shell path, or that import a bundled module
+    without a completed import proof, own nothing.
     """
 
     def __init__(
@@ -8220,7 +8224,9 @@ class _PythonFenceStrings:
         document: str,
         fences: list[tuple[int, int]],
         check_runtime: Callable[[], None],
+        python_import_check: Callable[..., bool] | None = None,
     ) -> None:
+        self._python_import_check = python_import_check
         self._document = document
         self._fences = fences
         self._starts = [start for start, _ in fences]
@@ -8234,10 +8240,19 @@ class _PythonFenceStrings:
             return None
         start, end = self._fences[index]
         section = self._document[start:end]
+        if section.lstrip("\r\n")[:1] in {" ", "\t"}:
+            # A fence nested in a list keeps its container indentation. A block
+            # header makes it valid Python and shifts every offset equally.
+            section = _PYTHON_FENCE_BLOCK_HEADER + section
+            start -= len(_PYTHON_FENCE_BLOCK_HEADER)
         if index not in self._spans:
             self._spans[index] = (
                 _python_literal_spans(section, self._check_runtime)
                 if python_string_value_bounds_allowed(section, self._check_runtime)
+                and (
+                    self._python_import_check is None
+                    or self._python_import_check(self._check_runtime, section)
+                )
                 else None
             )
         spans = self._spans[index]
@@ -13623,7 +13638,7 @@ def has_bounded_parse_exhaustion(
     complete_context: bool = True,
     prepared_analysis: object | None = None,
     source_view: SecurityTextView | None = None,
-    python_import_check: Callable[[Callable[[], None]], bool] | None = None,
+    python_import_check: Callable[..., bool] | None = None,
     python_stdlib_check: Callable[[str, Callable[[], None]], bool] | None = None,
 ) -> bool:
     """Return whether the bounded static parser leaves an expression unresolved."""
@@ -13911,6 +13926,7 @@ def _markdown_structure_diagnostic(
     source_view: SecurityTextView | None = None,
     native_argument_spans: tuple[tuple[int, int], ...] = (),
     native_argument_work: list[int] | None = None,
+    python_import_check: Callable[..., bool] | None = None,
 ) -> StaticParserDiagnostic | None:
     """Retain the Markdown punctuation proof independently of execution checks."""
     native_options = (
@@ -13928,6 +13944,7 @@ def _markdown_structure_diagnostic(
         complete_context=complete_context,
         prepared_analysis=prepared_analysis,
         source_view=source_view,
+        python_import_check=python_import_check,
         **native_options,
     )
     if not complete_context:
@@ -13946,6 +13963,7 @@ def _markdown_structure_diagnostic(
         word_apostrophes=True,
         prepared_analysis=prepared_analysis,
         source_view=source_view,
+        python_import_check=python_import_check,
         **native_options,
     )
 
@@ -14618,6 +14636,7 @@ def _markdown_owned_commands_diagnostic(
     prepared_analysis: object | None = None,
     source_view: SecurityTextView | None = None,
     fence_regions: list[tuple[int, int, str]] | None = None,
+    python_import_check: Callable[..., bool] | None = None,
 ) -> StaticParserDiagnostic | None:
     if not complete_context:
         return _markdown_structure_diagnostic(
@@ -14716,6 +14735,7 @@ def _markdown_owned_commands_diagnostic(
         complete_context=True,
         prepared_analysis=prepared_analysis,
         source_view=source_view,
+        python_import_check=python_import_check,
         **(
             {
                 "native_argument_spans": tuple(native_arguments),
@@ -15034,7 +15054,7 @@ def bounded_parse_diagnostic(
     complete_context: bool = True,
     prepared_analysis: object | None = None,
     source_view: SecurityTextView | None = None,
-    python_import_check: Callable[[Callable[[], None]], bool] | None = None,
+    python_import_check: Callable[..., bool] | None = None,
     python_stdlib_check: Callable[[str, Callable[[], None]], bool] | None = None,
 ) -> StaticParserDiagnostic | None:
     """Explain the existing first incomplete parser scope without reparsing it."""
@@ -15053,12 +15073,16 @@ def bounded_parse_diagnostic(
             prepared_analysis=prepared_analysis,
             source_view=source_view,
             fence_regions=fenced,
+            python_import_check=python_import_check,
         )
         if original is not None and complete_context:
             projected = _audited_table_row(content, original, check_runtime)
             if projected is not None:
                 original = _markdown_owned_commands_diagnostic(
-                    projected, check_runtime, complete_context=True
+                    projected,
+                    check_runtime,
+                    complete_context=True,
+                    python_import_check=python_import_check,
                 )
         if original is not None and original.check is ParserCheck.COMMAND_WORD_BOUNDARY:
             for start, end, language in fenced:
@@ -15366,7 +15390,7 @@ def _has_bounded_parse_exhaustion(
     source_commands: Mapping[tuple[int, int], str | tuple[str, ...]] | None = None,
     prepared_analysis: object | None = None,
     source_view: SecurityTextView | None = None,
-    python_import_check: Callable[[Callable[[], None]], bool] | None = None,
+    python_import_check: Callable[..., bool] | None = None,
     python_stdlib_check: Callable[[str, Callable[[], None]], bool] | None = None,
     native_argument_spans: tuple[tuple[int, int], ...] = (),
     native_argument_work: list[int] | None = None,
@@ -15529,7 +15553,7 @@ def _has_bounded_parse_exhaustion(
             ]
             if python_fences:
                 python_fence_strings = _PythonFenceStrings(
-                    original_document, python_fences, check_runtime
+                    original_document, python_fences, check_runtime, python_import_check
                 )
         if complete_context and structural_quote_closers is not None:
             for start, end, language in document_fences:
