@@ -36,6 +36,11 @@ _RUNTIME_COMMANDS = [
     pytest.param("$($(resolve_tool)/printf %s rm) -rf /", id="runtime-selected-helper"),
     pytest.param("`$(resolve_tool).example` -rf /", id="literal-shell-backticks"),
 ]
+_MAKE_PATH_PLACEHOLDER = r"$(subst /,\\,...)"
+_MAKE_PATH_DOCUMENTATION = (
+    "- **Windows paths:** Make's shell interprets the separators.\n"
+    f"  Wrap each path in `{_MAKE_PATH_PLACEHOLDER}` in the `build<mode>.mk`.\n"
+)
 
 
 def test_make_error_extra_flags_documentation_is_complete_and_preserves_source() -> None:
@@ -51,6 +56,33 @@ def test_make_error_extra_flags_documentation_is_complete_and_preserves_source()
     for expression in ("$(error)", "--extra-jflags"):
         start = content.index(expression)
         assert projected[start : start + len(expression)] == expression
+
+
+def test_documented_make_path_substitution_keeps_complete_coverage() -> None:
+    path = "references/make-options.md"
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": [path], "file_cache": {path: _MAKE_PATH_DOCUMENTATION}}, [tm_module]
+    )
+
+    assert result["inspection_ledger"][0]["outcome"] is LedgerOutcome.COMPLETED
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"Run `{_MAKE_PATH_PLACEHOLDER}` now.",
+        f'Run `sh -c "{_MAKE_PATH_PLACEHOLDER}"`.',
+        _MAKE_PATH_DOCUMENTATION.replace("Make's shell", "The tool"),
+        _MAKE_PATH_DOCUMENTATION.replace("separators.\n", "separators.\n\n"),
+        _MAKE_PATH_DOCUMENTATION.replace(".mk", ".sh"),
+        _MAKE_PATH_DOCUMENTATION.replace("...", "$(shell echo sample)"),
+        _MAKE_PATH_DOCUMENTATION + '\nRun `sh -c "$PAYLOAD"`.\n',
+    ],
+)
+def test_make_path_substitution_requires_documentation_context(source: str) -> None:
+    assert (
+        tm_module.bounded_parse_diagnostic(source, lambda: None, file_type="markdown") is not None
+    )
 
 
 @pytest.mark.parametrize("expression", _MAKE_EXPRESSIONS)
