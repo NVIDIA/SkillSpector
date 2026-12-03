@@ -1228,6 +1228,7 @@ def python_string_value_bounds_allowed(
     check_runtime: Callable[[], None],
     *,
     allow_dynamic_subprocess: bool = True,
+    allow_literal_subprocess_argv: bool = False,
 ) -> bool:
     """Allow isolated string-value bounds only without a recognized shell path.
 
@@ -1237,6 +1238,8 @@ def python_string_value_bounds_allowed(
     fallback. Direct subprocess calls with default/false shell mode are eligible
     unless their literal argv names a shell. Unknown application calls
     and nonliteral argv retain the scanner's existing interprocedural limits.
+    For backtick operands, a direct call with fully literal argv and keyword
+    values cannot receive the transformed Python string through those arguments.
     """
     if len(content) > MAX_PYTHON_AST_SOURCE_CHARS:
         return False
@@ -1390,7 +1393,7 @@ def python_string_value_bounds_allowed(
         return attribute in path_calls and isinstance(parent, ast.Call) and parent.func is node
 
     def safe_subprocess_call(node: ast.AST) -> bool:
-        if module_names_shell:
+        if module_names_shell and not allow_literal_subprocess_argv:
             return False  # Indirect argv may refer to an explicit local shell literal.
         parent = parents.get(node)
         if not isinstance(parent, ast.Call) or parent.func is not node:
@@ -1409,6 +1412,21 @@ def python_string_value_bounds_allowed(
             if parent.args
             else next((keyword.value for keyword in parent.keywords if keyword.arg == "args"), None)
         )
+        if (
+            allow_literal_subprocess_argv
+            and isinstance(argv, (ast.List, ast.Tuple))
+            and argv.elts
+            and all(
+                isinstance(item, ast.Constant) and isinstance(item.value, str) for item in argv.elts
+            )
+            and all(
+                keyword.arg == "args" or isinstance(keyword.value, ast.Constant)
+                for keyword in parent.keywords
+            )
+        ):
+            return True
+        if module_names_shell:
+            return False
         if not allow_dynamic_subprocess and not (
             isinstance(argv, (ast.List, ast.Tuple))
             and argv.elts
@@ -1437,6 +1455,8 @@ def python_string_value_bounds_allowed(
 
     def safe_attribute(module: str, attribute: str, node: ast.AST) -> bool:
         if module == "os":
+            if allow_literal_subprocess_argv and attribute == "environ":
+                return False
             if attribute == "path":
                 parent = parents.get(node)
                 # os.path is a module, not an inert value: only audited terminal
