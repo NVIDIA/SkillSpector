@@ -1010,6 +1010,17 @@ def test_fenced_python_string_in_a_list_item_ends_at_its_closing_quote(
     assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown") is None
 
 
+@pytest.mark.parametrize("indent", ["", "  "], ids=["top-level", "nested"])
+def test_fenced_python_string_after_a_shell_shebang_keeps_the_whole_source_boundary(
+    indent: str,
+) -> None:
+    fence = textwrap.indent(f"```python\n#!/bin/sh\n{_PYTHON_ERROR_RESPONSE}```\n", indent)
+    source = ("- item\n\n" if indent else "") + fence + _LONG_PROSE
+    diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown")
+    assert diagnostic is not None
+    assert diagnostic.check is ParserCheck.COMMAND_WORD_BOUNDARY
+
+
 @pytest.mark.parametrize(
     ("helper", "outcome"),
     [

@@ -8241,6 +8241,9 @@ class _PythonFenceStrings:
         start, end = self._fences[index]
         section = self._document[start:end]
         if section.lstrip("\r\n")[:1] in {" ", "\t"}:
+            if section.lstrip().startswith("#!"):
+                # The header would hide a shebang from the polyglot check.
+                return None
             # A fence nested in a list keeps its container indentation. A block
             # header makes it valid Python and shifts every offset equally.
             section = _PYTHON_FENCE_BLOCK_HEADER + section
