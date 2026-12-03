@@ -1170,8 +1170,9 @@ def test_unknown_sibling_bytes_do_not_remove_an_independent_path_ownership_proof
 
 @pytest.mark.parametrize("source_mode", [False, True, None])
 @pytest.mark.parametrize("destination_mode", [False, True, None])
-def test_producer_plain_copy_retains_existing_destination_mode(
-    source_mode: bool | None, destination_mode: bool | None
+@pytest.mark.parametrize("producer", [True, False], ids=["producer", "store"])
+def test_plain_copy_retains_existing_destination_mode(
+    source_mode: bool | None, destination_mode: bool | None, producer: bool
 ) -> None:
     store = ShellArtifactStore(lambda: None)
     assert store.create_empty_directory("/tmp/copies")
@@ -1181,9 +1182,12 @@ def test_producer_plain_copy_retains_existing_destination_mode(
         "/tmp/copies/destination",
         ShellArtifact(_program("printf old\n").value, executable=destination_mode),
     )
-    assert ShellArtifactEffects(store, lambda: None).copy_file(
-        ("cp", "/tmp/copies/source", "/tmp/copies/destination")
-    )
+    if producer:
+        assert ShellArtifactEffects(store, lambda: None).copy_file(
+            ("cp", "/tmp/copies/source", "/tmp/copies/destination")
+        )
+    else:
+        assert store.copy("/tmp/copies/source", "/tmp/copies/destination")
     result = store.read("/tmp/copies/destination")
     assert result is not None and result.value == source.value
     assert result.executable is destination_mode
@@ -1208,6 +1212,32 @@ def test_producer_plain_copy_inherits_mode_only_for_proven_new_destination(
     assert result.executable is (source_mode if known_new else None)
     assert store.copy("/tmp/copies/source", "/tmp/copies/generic")
     assert store.read("/tmp/copies/generic") == source
+
+
+@pytest.mark.parametrize(
+    ("invocation", "expected"),
+    [
+        ("printf '100%% ready'", "100% ready"),
+        ("printf '%%%%'", "%%"),
+        ("printf '%%%s' ready", "%ready"),
+        ("printf '%s' '%%'", "%%"),
+        ("printf '%%n'", "%n"),
+        (r"printf '\\'", "\\"),
+        ("printf 'trailing%'", None),
+        ("printf '%q' ready", None),
+        ("printf '%n' name >/dev/null", None),
+        ("printf '%b' ready >/dev/null", None),
+        (r"printf '\a' >/dev/null", None),
+    ],
+)
+def test_helper_output_validates_complete_printf_format_tokens(
+    invocation: str, expected: str | None
+) -> None:
+    output = reconstruct_helper_output(
+        invocation + "\n", (), {}, frozenset(), tm._next_shell_invocation_word, lambda: None
+    )
+
+    assert output == (((ShellHelperOutput(text=expected),),) if expected is not None else None)
 
 
 @pytest.mark.parametrize("initial_cwd", [None, ".", "/tmp/work"])

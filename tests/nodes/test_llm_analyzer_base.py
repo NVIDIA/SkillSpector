@@ -4209,10 +4209,10 @@ class TestBoundedBatchAdmission:
         )
         assert len(result.successful) == 1
 
-    @patch(MOCK_PATCH_TARGET, _mock_get_chat_model)
     async def test_unstarted_batches_keep_terminal_runtime_outcomes_and_findings(
         self, monkeypatch
     ) -> None:
+        monkeypatch.setattr(MOCK_PATCH_TARGET, _mock_get_chat_model)
         monkeypatch.setenv("SKILLSPECTOR_MAX_LLM_CONCURRENCY", "1")
         remaining = [60.0]
         analyzer = LLMAnalyzerBase(
