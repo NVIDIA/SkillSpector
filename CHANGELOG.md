@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* feat(input): allow raising the aggregate workflow byte budget with `SKILLSPECTOR_MAX_WORKFLOW_BYTES` (64 MiB default unchanged); when set, the same value also raises the CLI `--transitive` traversal budget (10 MiB default unchanged), so large-but-benign targets fail with an explicit byte-budget limitation instead of being permanently unscannable (#1175)
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)
