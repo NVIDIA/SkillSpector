@@ -238,6 +238,69 @@ def _run_batch_cli(monkeypatch: pytest.MonkeyPatch, root: Path, format: str, *ar
     batch_scan._main_impl()
 
 
+@pytest.mark.parametrize(
+    ("mode", "destination"),
+    [
+        (None, "stdout"),
+        ("auto", "extra"),
+        ("en", "stdout"),
+        ("zh", "extra"),
+        ("ja", "output"),
+        ("ko", "same-format"),
+    ],
+)
+def test_batch_cli_json_reports_language_selection_method(
+    batch_cli, monkeypatch: pytest.MonkeyPatch, capsys, tmp_path: Path, mode, destination
+) -> None:
+    root, entry = batch_cli
+    expected_language = "zh" if mode in (None, "auto") else mode
+    expected_method = "unicode-script-ratio" if mode in (None, "auto") else "manual-override"
+    output = tmp_path / "report.json"
+
+    def scan(*args, lang, **kwargs):
+        entry["skill"]["language"] = "zh" if lang == "auto" else lang
+        return entry, None, "example"
+
+    monkeypatch.setattr(batch_scan, "_scan_skill_bounded", scan)
+    options = [] if mode is None else ["--lang", mode]
+    if destination == "output":
+        options.extend(("--output", str(output)))
+    if destination in ("extra", "same-format"):
+        options.extend(("--report", f"json={output}"))
+    primary_format = "markdown" if destination == "extra" else "json"
+
+    _run_batch_cli(monkeypatch, root, primary_format, *options)
+
+    captured = capsys.readouterr()
+    body = captured.out if destination == "stdout" else output.read_text(encoding="utf-8")
+    payload = json.loads(body)
+    enhancements = payload["batch"]["enhancements"]
+    assert enhancements["language_detection"] == expected_method
+    assert payload["skills"][0]["skill"]["language"] == expected_language
+    assert enhancements["languages_detected"] == (
+        {} if expected_language == "en" else {expected_language: 1}
+    )
+    if destination == "same-format":
+        assert json.loads(captured.out) == payload
+
+
+def test_batch_cli_preserves_forced_language_method_after_scan_failure(
+    batch_cli, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    root, entry = batch_cli
+    entry["skill"]["language"] = "zh"
+    entry["error"] = "scan failed"
+
+    with pytest.raises(SystemExit) as exc:
+        _run_batch_cli(monkeypatch, root, "json", "--lang", "zh")
+
+    assert exc.value.code == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["batch"]["enhancements"]["language_detection"] == "manual-override"
+    assert payload["batch"]["enhancements"]["languages_detected"] == {}
+    assert payload["skills"][0]["execution_successful"] is False
+
+
 @pytest.mark.parametrize("format", ["json", "markdown"])
 def test_batch_cli_stdout_contains_only_the_requested_report(
     batch_cli, monkeypatch: pytest.MonkeyPatch, capsys, format: str
