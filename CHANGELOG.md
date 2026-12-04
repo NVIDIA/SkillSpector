@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(sc2): report remote content passed to `eval`/`exec` through a nested call (`exec(requests.get(url).text)`, `eval(await (await fetch(url)).text())`) and in Ruby (`Net::HTTP.get`, and `Net::HTTP.get_response`, `URI.open` or `URI.parse` only once `.body`, `.read` or `&:read` is applied, since `eval` rejects the response and IO objects themselves) and PHP (`file_get_contents`, and `curl_exec` only in a file that sets `CURLOPT_RETURNTRANSFER` to true, since otherwise it prints the body and returns a boolean); JavaScript `eval` and `new Function` of a `fetch` result are reported only once the text is read (`(await fetch(url)).text()` or `.then(r => r.text())`), not for the Response or Promise itself
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)
