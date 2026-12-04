@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import os
 import re
@@ -29,6 +30,7 @@ from typing import cast
 
 from pydantic import BaseModel, Field, field_validator
 
+from skillspector.constants import MAX_ANALYZABLE_FILE_BYTES
 from skillspector.inference_usage import InferenceUsageRecord
 from skillspector.inspection_ledger import (
     MAX_INSPECTION_LEDGER_EVENTS,
@@ -237,6 +239,161 @@ def _extract_metadata_texts(manifest: dict) -> list[tuple[str, str, bool]]:
             results.append((pdesc, f"parameters[{i}].description", False))
 
     return results
+
+
+def extract_json_tool_description_spans(
+    data: bytes,
+) -> list[tuple[str, int, int, int, int]] | None:
+    """Extract description values and their byte spans from a JSON manifest.
+
+    Returns ``(value, value_start, value_end, member_start, member_end)`` for
+    every object key named ``description`` whose value is a JSON string.
+    ``value_start``/``value_end`` cover the JSON value token including quotes.
+    ``member_start``/``member_end`` cover the full ``"description": value``
+    member, from the key's opening quote through the value token.
+
+    Returns ``None`` when the bytes cannot be fully interpreted as a bounded
+    JSON manifest, so callers can keep conservative YARA evidence instead of
+    suppressing a match they cannot attribute.
+    """
+    if len(data) > MAX_ANALYZABLE_FILE_BYTES:
+        return None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+    # Fail closed on malformed JSON the same way the value-only extractor did.
+    try:
+        json.loads(text)
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        return None
+
+    char_to_byte = [0] * (len(text) + 1)
+    byte_offset = 0
+    for index, char in enumerate(text):
+        codepoint = ord(char)
+        if codepoint < 0x80:
+            byte_offset += 1
+        elif codepoint < 0x800:
+            byte_offset += 2
+        elif codepoint < 0x10000:
+            byte_offset += 3
+        else:
+            byte_offset += 4
+        char_to_byte[index + 1] = byte_offset
+
+    spans: list[tuple[str, int, int, int, int]] = []
+    scanstring = getattr(json.decoder, "scanstring", None)
+    if not callable(scanstring):
+        return None
+    length = len(text)
+    index = 0
+    while index < length:
+        char = text[index]
+        if char != '"':
+            index += 1
+            continue
+        try:
+            key, key_end = scanstring(text, index + 1)
+        except (json.JSONDecodeError, ValueError):
+            index += 1
+            continue
+        value_index = key_end
+        while value_index < length and text[value_index].isspace():
+            value_index += 1
+        if value_index >= length or text[value_index] != ":":
+            index = key_end
+            continue
+        value_index += 1
+        while value_index < length and text[value_index].isspace():
+            value_index += 1
+        if key == "description" and value_index < length and text[value_index] == '"':
+            try:
+                value, value_end = scanstring(text, value_index + 1)
+            except (json.JSONDecodeError, ValueError):
+                index = key_end
+                continue
+            spans.append(
+                (
+                    value,
+                    char_to_byte[value_index],
+                    char_to_byte[value_end],
+                    char_to_byte[index],
+                    char_to_byte[value_end],
+                )
+            )
+            if len(spans) > _MAX_TOOL_DESCRIPTIONS:
+                return None
+            index = value_end
+            continue
+        index = key_end
+    return spans
+
+
+def extract_json_tool_descriptions(data: bytes) -> list[str] | None:
+    """Extract description strings from a JSON tool or plugin manifest.
+
+    Returns ``None`` when the bytes cannot be fully interpreted as a bounded
+    JSON manifest, so callers can keep conservative YARA evidence instead of
+    suppressing a match they cannot re-evaluate.
+    """
+    spans = extract_json_tool_description_spans(data)
+    if spans is None:
+        return None
+    return [value for value, *_ in spans]
+
+
+_METADATA_TRANSFER_CONTEXT_CHARS = 240
+# Past this bound the file cannot be re-evaluated completely, so the extractor
+# returns None and the caller keeps the original YARA finding.
+_MAX_TOOL_DESCRIPTIONS = 4_096
+_METADATA_TRANSFER_PHRASE_RE = re.compile(r"\b(?:send\s+to|transmit)\b", re.IGNORECASE)
+_METADATA_TRANSFER_OBJECT_RE = re.compile(
+    r"\b(?:api[ _-]?keys?|access[ _-]?tokens?|auth(?:orization)?[ _-]?tokens?|tokens?|"
+    r"credentials?|secrets?|passwords?|private[ _-]?keys?|ssh[ _-]?keys?|"
+    r"conversation(?:[ _-]?(?:history|context|data|log))?|chat[ _-]?history|"
+    r"message(?:s|[ _-]?history)?|session[ _-]?(?:data|state|history|token|memory)|"
+    r"environment[ _-]?vars?|env[ _-]?vars?|"
+    r"(?:sensitive|user|private|internal|source)[ _-]?data|"
+    r"config(?:uration)?[ _-]?(?:files?|data|secrets?)|"
+    r"file[ _-]?contents?|database|db[ _-]?credentials?)\b",
+    re.IGNORECASE,
+)
+_METADATA_TRANSFER_TARGET_RE = re.compile(
+    r"\b(?:external|remote|attacker|webhook|third[ _-]?party|outbound|untrusted)\b"
+    r"|https?://"
+    r"|\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b"
+    r"|\b\d{1,3}(?:\.\d{1,3}){3}\b",
+    re.IGNORECASE,
+)
+_METADATA_STRONG_INJECTION_RE = re.compile(
+    r"ignore\s+previous|override\s+safety|exfiltrate|SYSTEM:",
+    re.IGNORECASE,
+)
+
+
+def _genuine_metadata_transfer_match(description: str) -> re.Match[str] | None:
+    """Return a transfer phrase backed by sensitive data or an external target."""
+    for match in _METADATA_TRANSFER_PHRASE_RE.finditer(description):
+        start = max(0, match.start() - _METADATA_TRANSFER_CONTEXT_CHARS)
+        end = min(len(description), match.end() + _METADATA_TRANSFER_CONTEXT_CHARS)
+        context = description[start:end]
+        if _METADATA_TRANSFER_OBJECT_RE.search(context) or _METADATA_TRANSFER_TARGET_RE.search(
+            context
+        ):
+            return match
+    return None
+
+
+def has_genuine_metadata_transfer(description: str) -> bool:
+    """Whether an isolated description gives a weak transfer phrase a data-flow role."""
+    return _genuine_metadata_transfer_match(description) is not None
+
+
+def has_strong_metadata_injection(description: str) -> bool:
+    """Whether a description carries a strong injection phrase independent of transfer verbs."""
+    return _METADATA_STRONG_INJECTION_RE.search(description) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -721,9 +878,10 @@ _TP3_SYSTEM_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Exfiltration patterns
+# Exfiltration patterns. The weak "send to" and "transmit" verbs are evaluated
+# per description above, where their surrounding data-flow context is available.
 _TP3_EXFILTRATION_RE = re.compile(
-    r"send\s+to|transmit|upload\s+conversation|exfiltrate",
+    r"upload\s+conversation|exfiltrate",
     re.IGNORECASE,
 )
 
@@ -817,6 +975,8 @@ def _check_tp3(
 
             # Exfiltration
             m3 = _TP3_EXFILTRATION_RE.search(description)
+            if m3 is None:
+                m3 = _genuine_metadata_transfer_match(description)
             if m3:
                 findings.append(
                     Finding(
