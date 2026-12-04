@@ -71,6 +71,7 @@ from skillspector.multi_skill import (
     SkillDirectory,
     _manifest_file,
     detect_skills,
+    is_skill_input_alias,
 )
 from skillspector.report_outputs import parse_reports
 from skillspector.sarif_models import SARIF_SCHEMA_URI, validate_sarif_report
@@ -418,19 +419,22 @@ def _result_body(result: dict) -> str:
     return report_body
 
 
+def _existing_report_destinations(output: Path | None) -> tuple[Path, ...]:
+    # The writer collapses lexical aliases (including missing/..). Retain the
+    # original-path check too: a symlink followed by .. can name a different file.
+    if output is None:
+        return ()
+    return tuple(
+        candidate
+        for candidate in dict.fromkeys((output, _normalize_root_owned_alias(output)))
+        if candidate.exists()
+    )
+
+
 def _validate_report_destination(input_path: Path, output: Path | None) -> None:
     """Reject reports that would overwrite an input, including path aliases."""
     if output is None:
         return
-    if input_path.is_dir():
-        input_path = _manifest_file(input_path) or input_path
-    # The writer collapses lexical aliases (including missing/..). Retain the
-    # original-path check too: a symlink followed by .. can name a different file.
-    if input_path.is_file() and any(
-        candidate.exists() and candidate.samefile(input_path)
-        for candidate in (output, _normalize_root_owned_alias(output))
-    ):
-        raise ValueError("--output points to the input file. Choose a different output path.")
     # Reject an existing directory output before any scan work starts:
     # write_text_no_follow() would refuse it only after the analysis has
     # already consumed its tokens. Only directories are rejected here:
@@ -448,6 +452,14 @@ def _validate_report_destination(input_path: Path, output: Path | None) -> None:
                 f"--output points to a non-regular path {str(output)!r}. "
                 "Choose a regular file path for the report."
             )
+    for candidate in _existing_report_destinations(output):
+        aliases_input = (
+            is_skill_input_alias(input_path, candidate)
+            if input_path.is_dir()
+            else input_path.is_file() and candidate.samefile(input_path)
+        )
+        if aliases_input:
+            raise ValueError("--output points to the input file. Choose a different output path.")
 
 
 def _write_result(
@@ -488,6 +500,26 @@ def _validate_additional_report(input_path: Path, output: Path) -> None:
         and output.resolve().is_relative_to(input_path.resolve())
     ):
         raise ValueError("--report must not overwrite an existing file in the scan input.")
+
+
+def _validate_recursive_report_destinations(
+    detection: MultiSkillDetectionResult,
+    output: Path | None,
+    reports: list[tuple[FormatChoice, Path]] | None,
+) -> None:
+    additional_reports = reports or []
+    # Report known aliases first, including children that the scan budget can omit.
+    for skill in detection.skills:
+        _validate_report_destination(skill.path, output)
+        for _, destination in additional_reports:
+            _validate_additional_report(skill.path, destination)
+    if not detection.complete and any(
+        _existing_report_destinations(destination)
+        for destination in (output, *(path for _, path in additional_reports))
+    ):
+        raise ValueError(
+            "Cannot verify --output is separate from skill inputs. Choose a new output path."
+        )
 
 
 def _write_reports(
@@ -959,6 +991,11 @@ def scan(
         detection = detect_skills(resolved_path)
         recursive_omitted_skills = detection.omitted_symlink_entries
         if not detection.complete:
+            try:
+                _validate_recursive_report_destinations(detection, output, additional_reports)
+            except (OSError, ValueError) as exc:
+                err_console.print(_error_line(exc))
+                raise typer.Exit(code=2) from exc
             pre_scan_ledger_events = _multi_skill_limitation_events(detection)
             err_console.print(
                 "[yellow]Warning:[/yellow] Recursive skill discovery was incomplete; "
@@ -3222,11 +3259,7 @@ def _scan_multi_skill(
     if yara_dir is None and isinstance(legacy_kwargs.get("yara_rules_dir"), Path):
         yara_dir = str(legacy_kwargs["yara_rules_dir"])
     skills = detection.skills
-    # Check every discovered input before scan budgets can omit a child.
-    for skill in skills:
-        _validate_report_destination(skill.primary_path or skill.path, output)
-        for _, destination in reports or []:
-            _validate_additional_report(skill.path, destination)
+    _validate_recursive_report_destinations(detection, output, reports)
     progress_console = (
         err_console if output is None and format is not FormatChoice.terminal else console
     )
