@@ -5084,6 +5084,16 @@ def _has_shell_command_word_exhaustion(
                             location_precision="enclosing_expression",
                         )
                     return value_diagnostic.enclosed(*value_source_range)
+                if (
+                    operand_diagnostic is not None
+                    and python_source is not None
+                    and content.startswith("`", start)
+                    and not python_source.allows_isolated_string_values(
+                        allow_literal_subprocess_argv=True
+                    )
+                ):
+                    # Native delimiters cannot rule out transformed backticks reaching a shell.
+                    return operand_diagnostic
                 continue
             # A native comment is prose that no shell receives, so a command
             # named in it can take operands only from the same comment, never
@@ -7627,6 +7637,7 @@ class _PythonSourceOwnership:
     ) -> None:
         self._python_import_check = python_import_check
         self._python_stdlib_check = python_stdlib_check
+        self._isolated_string_value_proofs: dict[bool, bool] = {}
         self._constant_fields: tuple[tuple[int, int, str], ...] | None = None
         self._literal_runs: dict[tuple[int, int], PythonLiteralSpans | None] = {}
         self._field_ends: dict[int, int] = {}
@@ -7681,6 +7692,23 @@ class _PythonSourceOwnership:
         start, end = _python_string_body(self._content, *owner)
         return not start <= position < end
 
+    def allows_isolated_string_values(self, *, allow_literal_subprocess_argv: bool = False) -> bool:
+        """Prove conservatively that later execution cannot extend literal values."""
+        if allow_literal_subprocess_argv and self.allows_isolated_string_values():
+            return True
+        if allow_literal_subprocess_argv not in self._isolated_string_value_proofs:
+            options = (
+                {"allow_literal_subprocess_argv": True} if allow_literal_subprocess_argv else {}
+            )
+            self._isolated_string_value_proofs[allow_literal_subprocess_argv] = (
+                python_string_value_bounds_allowed(self._content, self._check_runtime, **options)
+                and (
+                    self._python_import_check is None
+                    or self._python_import_check(self._check_runtime)
+                )
+            )
+        return self._isolated_string_value_proofs[allow_literal_subprocess_argv]
+
     def string_value(
         self,
         start: int,
@@ -7711,9 +7739,7 @@ class _PythonSourceOwnership:
             # and import guards. Refusing that proof preserves lexical handling
             # and unknown-field uncertainty from the existing parser.
             constant_fields: tuple[tuple[int, int, str], ...] = ()
-            if python_string_value_bounds_allowed(content, self._check_runtime) and (
-                self._python_import_check is None or self._python_import_check(self._check_runtime)
-            ):
+            if self.allows_isolated_string_values():
                 constant_fields = python_constant_string_fields(
                     content, self._check_runtime, stdlib_check=self._python_stdlib_check
                 )
@@ -11117,15 +11143,47 @@ def _documented_path_lookup(content: str, start: int, end: int) -> bool:
     )
 
 
+_MARKDOWN_TEXT_FORMAT_LIST = re.compile(
+    r"\*\*Text:\*\*[ \t]+`\*\*[A-Za-z]+\*\*`,[ \t]+`\*[A-Za-z]+\*`,"
+    r"[ \t]+`~~[A-Za-z]+~~`,[ \t]+",
+    re.I,
+)
+_MARKDOWN_INLINE_CODE_LABEL = re.compile(r"- `[A-Za-z][A-Za-z0-9_-]*` [A-Za-z]+ → inline code \(")
+
+
 def _markdown_syntax_example(content: str, start: int, end: int) -> bool:
-    """Identify a literal Markdown code span demonstrated inside a longer delimiter."""
+    """Identify Markdown syntax demonstrated inside a paired code span."""
     if end - start > 80 or content[start - 2 : start] != "``" or content[end : end + 2] != "``":
         return False
     body = content[start:end]
+    if re.fullmatch(r" +`{3,} +", body):
+        return True
+    if re.fullmatch(r" (`{3,})code\1 ", body):
+        # The placeholder alone can resemble a command. Require prose that
+        # explicitly describes its inline Markdown rendering.
+        return bool(
+            re.search(r"\binline[ \t]+`{2,}$", content[max(0, start - 40) : start], re.I)
+            and re.match(r"`{2,}[ \t]+on one line is not a fence\b", content[end : end + 60], re.I)
+        )
     if re.fullmatch(r" `{3,6}[A-Za-z][A-Za-z0-9_-]* ", body):
         return bool(
             re.search(r"(?:^|\n)[ \t]*[-*+] +$", content[max(0, start - 30) : start - 2])
             and re.match(r" +(?:blocks|fences) +(?:→|are|denote)\s", content[end + 2 : end + 52])
+        )
+    inline_code = body == " `inline code` "
+    if inline_code or re.fullmatch(r" `[A-Za-z][A-Za-z0-9_-]*: \.\.\.` ", body):
+        # A format list or rendering note supplies the literal display role.
+        # Require the whole line prefix, with no shell expression before it.
+        line_start = content.rfind("\n", max(0, start - 100), start - 2) + 1
+        if start - line_start > 100:
+            return False
+        prefix = content[line_start : start - 2]
+        if inline_code:
+            return bool(
+                _MARKDOWN_TEXT_FORMAT_LIST.fullmatch(prefix) and content.startswith("``, ", end)
+            )
+        return bool(
+            _MARKDOWN_INLINE_CODE_LABEL.fullmatch(prefix) and content.startswith("``) ", end)
         )
     match = re.fullmatch(r" `([A-Za-z][A-Za-z0-9_-]*)` ", body)
     if match is None:

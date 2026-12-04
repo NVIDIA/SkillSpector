@@ -1,6 +1,8 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
 * fix(ssrf1): report the cloud metadata address written in decimal, hex, octal or IPv4-mapped IPv6 form as a URL host; the address must be the whole URL host (optional port, then a path, query, fragment or end), so it is not reported as userinfo before `@` or as the start of a longer hostname
+* fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
+* fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)
 * fix(e1): report outbound uploads made with Ruby (`Net::HTTP.post`, `Net::HTTP::Post.new`, HTTParty/RestClient/Faraday `post`/`put`) and Go (`http.Post`, `http.PostForm`, `client.Post("https://...")`, `http.NewRequest` with POST/PUT/PATCH) HTTP clients as External Transmission; read-only `get` requests are not reported
 * fix(sc1): stop reporting the requirement ranges recorded inside `package-lock.json` and `npm-shrinkwrap.json` as unpinned dependencies; the lockfile pins every install, and `package.json` ranges are still reported (#1104)

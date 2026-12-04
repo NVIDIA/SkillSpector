@@ -149,17 +149,7 @@ class ShellArtifactEffects:
         ):
             self.store.invalidate(None)
             return False
-        source, destination = arguments
-        artifact = self.store.read(source)
-        if artifact is None:
-            self.store.invalidate(destination)
-            return False
-        previous = self.store.read(destination)
-        if previous is not None:
-            artifact = replace(artifact, executable=previous.executable)
-        elif self.store.exists(destination) is not False:
-            artifact = replace(artifact, executable=None)
-        return self.store.write(destination, artifact)
+        return self.store.copy(*arguments)
 
     def redirect_stdout(
         self, destination: str, variants: tuple[ShellArtifact, ...], *, append: bool = False
