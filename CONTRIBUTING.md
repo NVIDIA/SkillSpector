@@ -58,16 +58,45 @@ hash. An alert on another file or revision needs its own investigation.
 
 ## Publishing releases
 
-A release PR must come from a branch in `NVIDIA/SkillSpector` and be merged
-into `main` with the `release:publish` label. Update the version in
-`pyproject.toml` and add its notes under `docs/release/` in the release PR.
-The [release workflow](.github/workflows/release.yml) builds and checks the
-wheel and source distribution from the merge commit. It verifies the metadata
-and bundled YARA rules and provider registries before attaching both artifacts
-to the GitHub release and passing them to the package index job.
+Merge fixes and enhancements into `main` through their own pull requests.
+Cut the release branch from the latest `main` and open the release PR against
+`main`. Keep the release PR current with `main`. Update the version in
+`pyproject.toml` and `uv.lock`, add notes under `docs/release/`, and apply the
+`release:publish` label while the PR is open.
+
+Review the `release-evidence-*` artifact linked from the PR check.
+It records the published control, candidate wheel, and candidate installation
+built from the sdist for each case. It includes package checksums, per-case
+logs, dependency versions, and any open reporter fixtures. A repository peer
+other than the PR author must approve the current head. Update the PR and
+get a fresh approval if its contents change.
+
+After merge, the [release workflow](.github/workflows/release.yml) checks that
+the merged and approved source trees match. It builds both distributions,
+verifies their metadata and bundled assets, and repeats the installed-package
+gate. It creates the `vX.Y.Z` tag at the release PR's exact merge commit on
+`main`. GitHub and the package index receive the same validated files.
+Protect stable release tags with a repository tag ruleset that restricts
+updates and deletions. Run the gate locally on Linux or macOS with Python
+3.12, uv, and already built distributions.
+
+```bash
+uv export --locked --no-default-groups --no-emit-project --no-hashes > runtime-constraints.txt
+python scripts/release/public/check_release_regressions.py \
+  --wheel dist/*.whl --sdist dist/*.tar.gz \
+  --constraints runtime-constraints.txt --output release-evidence
+```
+
+The output directory must be new. Each required case must pass on its
+checksum-pinned published control and both candidate formats. The workflow
+uses the same locked dependency constraints for those installations. The report
+labels the historical internal copy-store check as diagnostic. The JSON
+evidence and process logs remain available when a case fails or times out.
+When a reporter supplies an open fixture, add a minimal offline case with a
+published control that demonstrates the expected behavior.
 
 Before enabling uploads, configure these GitHub Actions environments with
-`main` as the deployment branch and release maintainers as required reviewers:
+`main` as the deployment branch and release maintainers as required reviewers.
 
 | Index | GitHub environment | Repository variable `SKILLSPECTOR_PUBLISH_INDEX` |
 | --- | --- | --- |
@@ -93,8 +122,9 @@ version if the distributions need correction.
 To upload an existing GitHub release, set the variable to the intended index
 and run **Publish GitHub Release** manually from `main`. Supply the published
 release tag, the index, and the SHA-256 values of the approved wheel and source
-distribution. The workflow checks those values against the release metadata
-and the downloaded files before uploading the existing distributions.
+distribution. The workflow verifies the original release PR approval and
+merge on `main`, validates the download against the published checksums, and
+runs the installed-package gate before uploading the existing files.
 
 ## Coding Standards
 
