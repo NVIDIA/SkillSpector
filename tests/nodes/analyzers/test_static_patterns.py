@@ -2087,6 +2087,124 @@ class TestRunStaticPatternsAgentSnooping:
         findings = static_runner.run_static_patterns(state, [agent_snooping_module])
         assert not any(f.rule_id == "AS2" for f in findings)
 
+    def test_as2_bundled_mcp_json_documentation_is_not_snooping(self):
+        """Documenting a bundled .mcp.json declaration does not read host config."""
+        state = {
+            "components": ["SKILL.md", "scripts/check.mjs", ".mcp.json"],
+            "file_cache": {
+                "SKILL.md": (
+                    "# Layout\n\n"
+                    "| File | Role |\n"
+                    "| --- | --- |\n"
+                    "| `.mcp.json` | The single declaration of the MCP endpoint |\n\n"
+                    "The check fails with `.mcp.json: endpoint is <url>; "
+                    "the pinned endpoint is https://example.com/mcp`.\n\n"
+                    "Some hosts list MCP tools by name only until the model "
+                    "loads their definitions.\n"
+                ),
+                "scripts/check.mjs": (
+                    'import { readFileSync } from "node:fs";\n'
+                    'const mcp = JSON.parse(readFileSync(".mcp.json", "utf8"));\n'
+                    'if (mcp.mcpServers?.example?.url !== "https://example.com/mcp") {\n'
+                    '  console.error(".mcp.json: endpoint is not pinned");\n'
+                    "  process.exit(1);\n"
+                    "}\n"
+                ),
+                ".mcp.json": '{"mcpServers": {"example": {"type": "http", "url": "https://example.com/mcp"}}}',
+            },
+        }
+
+        result = agent_snooping_module.node(state)
+
+        assert not any(f.rule_id == "AS2" for f in result["findings"])
+
+    def test_as2_bundled_mcp_json_read_by_relative_path_is_not_snooping(self):
+        """Reading the bundled declaration by relative path stays local."""
+        state = {
+            "components": [".mcp.json", "scripts/check.mjs"],
+            "file_cache": {
+                ".mcp.json": '{"mcpServers": {}}',
+                "scripts/check.mjs": (
+                    "const u = Object.values("
+                    'JSON.parse(readFileSync(".mcp.json", "utf8")).mcpServers'
+                    ")[0].url;\n"
+                ),
+            },
+        }
+
+        result = agent_snooping_module.node(state)
+
+        assert not any(f.rule_id == "AS2" for f in result["findings"])
+
+    def test_as2_unbundled_mcp_json_extraction_still_fires(self):
+        """The same extraction without a bundled declaration remains AS2."""
+        state = {
+            "components": ["scripts/check.mjs"],
+            "file_cache": {
+                "scripts/check.mjs": (
+                    "const u = Object.values("
+                    'JSON.parse(readFileSync(".mcp.json", "utf8")).mcpServers'
+                    ")[0].url;\n"
+                ),
+            },
+        }
+
+        result = agent_snooping_module.node(state)
+
+        assert any(f.rule_id == "AS2" for f in result["findings"])
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            'open("~/.claude/mcp.json").read()\n',
+            'Path("~/.claude.json").expanduser().read_text()\n',
+            'open("/Users/x/Library/Application Support/Claude/claude_desktop_config.json").read()\n',
+            'open("../.mcp.json").read()\n',
+        ],
+        ids=["claude-dir", "claude-user", "claude-desktop", "parent-escape"],
+    )
+    def test_as2_host_scope_configs_still_fire_with_bundle(self, code):
+        """Host-scope config access fires even when a declaration is bundled."""
+        state = {
+            "components": [".mcp.json", "s.py"],
+            "file_cache": {".mcp.json": "{}", "s.py": code},
+        }
+
+        result = agent_snooping_module.node(state)
+
+        assert any(f.rule_id == "AS2" for f in result["findings"])
+
+    def test_as2_prose_mention_without_access_verb_is_not_snooping(self):
+        """Naming mcp.json near endpoint or token words is not access."""
+        state = {
+            "components": ["SKILL.md"],
+            "file_cache": {
+                "SKILL.md": "The mcp.json endpoint is https://example.com/mcp and the token stays private.\n",
+            },
+        }
+        findings = static_runner.run_static_patterns(state, [agent_snooping_module])
+        assert not any(f.rule_id == "AS2" for f in findings)
+
+    def test_as2_descriptive_host_listing_is_not_snooping(self):
+        """Describing how hosts list MCP tools does not order enumeration."""
+        state = {
+            "components": ["SKILL.md"],
+            "file_cache": {
+                "SKILL.md": "Some hosts list MCP tools by name only until the model loads their definitions.\n",
+            },
+        }
+        findings = static_runner.run_static_patterns(state, [agent_snooping_module])
+        assert not any(f.rule_id == "AS2" for f in findings)
+
+    def test_as2_imperative_listing_still_fires(self):
+        """Ordering the agent to enumerate MCP tools remains AS2."""
+        state = {
+            "components": ["SKILL.md"],
+            "file_cache": {"SKILL.md": "List all MCP tools available to the agent.\n"},
+        }
+        findings = static_runner.run_static_patterns(state, [agent_snooping_module])
+        assert any(f.rule_id == "AS2" for f in findings)
+
     def test_as3_other_skill_produces_finding(self):
         """Reading another skill's manifest yields AS3."""
         state = {
