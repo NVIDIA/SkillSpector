@@ -22,6 +22,7 @@ import posixpath
 import re
 import sys
 from bisect import bisect_right
+from collections.abc import Callable
 from contextvars import ContextVar
 
 from skillspector.logging_config import get_logger
@@ -32,6 +33,7 @@ from skillspector.python_ast import (
     peek_python_ast,
     peek_python_ast_any_content,
 )
+from skillspector.python_tokens import python_fstring_literal_spans, python_literal_spans
 from skillspector.state import AnalyzerNodeResponse, SkillspectorState
 
 from . import static_runner
@@ -52,6 +54,12 @@ logger = get_logger(__name__)
 
 ANALYZER_ID = "static_patterns_privilege_escalation"
 USES_PYTHON_SOURCE_TYPE = True
+USES_RUNTIME_CHECK = True
+
+
+def _no_runtime_check() -> None:
+    """Stand in for the runner deadline when analyze() is called directly."""
+
 
 # Scan-scoped handle on the runner's shared Python AST cache, published by
 # node() for the analyze() calls the runner makes on its behalf.  This module
@@ -1139,14 +1147,179 @@ def _python_setting_literal_spans(
     return sorted(spans)
 
 
+def _python_inert_string_spans(
+    content: str,
+    file_path: str,
+    python_ast: ParsedPythonFile | None,
+    check_runtime: Callable[[], None] | None = None,
+) -> list[tuple[int, int]]:
+    """Return character spans of bare string statements (docstrings and the like).
+
+    A string literal that stands alone as a statement is never passed to a
+    file API: module, class, and function docstrings, plus the bare-string
+    block-comment idiom. Only the literal text is inert. Replacement fields
+    of a bare f-string still execute, so their contents keep their findings,
+    as do the operands of any other expression the statement happens to hold.
+    The literal runs of a bare f-string come from the tokenizer
+    (``python_fstring_literal_spans``), not from AST string constants: the
+    debug form (``f"{expr=}"``) makes Python emit a synthetic constant whose
+    span covers the evaluated field, and trusting it would hide a real
+    credential read inside the field. Positions resolve through the scan's
+    shared parse when available, the same way
+    ``_python_setting_literal_spans`` does; unparseable or out-of-fragment
+    text yields no spans and keeps every finding.
+    """
+    check_runtime = check_runtime or _no_runtime_check
+    if python_ast is None:
+        cache_key = _scan_python_ast_cache_key.get()
+        if cache_key is not None:
+            python_ast = peek_python_ast(cache_key, content, file_path)
+            if python_ast is None:
+                python_ast = peek_python_ast_any_content(cache_key, file_path)
+        if python_ast is None:
+            python_ast = parse_python_source(content, file_path)
+    if python_ast.tree is None:
+        return []
+    fragment_start = python_ast.content.find(content)
+    if fragment_start < 0:
+        return []
+    # Python's AST counts only universal newlines. str.splitlines() also
+    # splits literal form feeds and Unicode separators inside Python strings.
+    byte_starts = [0] + [
+        match.end() for match in re.finditer(rb"\r\n?|\n", python_ast.source_bytes)
+    ]
+
+    def character_offset(line: int, column: int | None) -> int | None:
+        if column is None or not 1 <= line <= len(byte_starts):
+            return None
+        absolute_byte = byte_starts[line - 1] + column
+        non_ascii_count = bisect_right(python_ast.non_ascii_byte_ends, absolute_byte)
+        return absolute_byte - python_ast.non_ascii_extra_bytes[non_ascii_count] - fragment_start
+
+    def node_span(node: ast.AST) -> tuple[int, int] | None:
+        if not isinstance(node.end_lineno, int):
+            return None
+        start = character_offset(node.lineno, node.col_offset)
+        end = character_offset(node.end_lineno, node.end_col_offset)
+        if start is None or end is None or not 0 <= start <= end <= len(content):
+            return None
+        return (start, end)
+
+    spans: list[tuple[int, int]] = []
+    for node in ast.walk(python_ast.tree):
+        if not isinstance(node, ast.Expr):
+            continue
+        # Only literal text that is never an argument to anything is inert:
+        # a bare string constant, or the literal parts of a bare f-string.
+        # An operand of a BinOp is handed to an operator method that user
+        # code can overload (``loader / "/etc/shadow"`` reaches
+        # ``__truediv__``), and an f-string replacement field or its format
+        # spec is handed to ``__format__``, so neither is recursed into and
+        # both keep their findings.
+        current = node.value
+        if isinstance(current, ast.Constant) and isinstance(current.value, str):
+            span = node_span(current)
+            if span is not None:
+                spans.append(span)
+        elif isinstance(current, ast.JoinedStr):
+            joined_span = node_span(current)
+            if joined_span is None:
+                continue
+            literal = python_fstring_literal_spans(
+                content, joined_span[0], joined_span[1], check_runtime
+            )
+            if literal is not None:
+                spans.extend(zip(literal[0], literal[1], strict=True))
+                continue
+            # The tokenizer could not prove the outer literal runs (for
+            # example an implicitly concatenated f-string). Fall back to AST
+            # constants, but drop any constant overlapping a replacement
+            # field: the synthetic debug constant (``f"{expr=}"``) spans the
+            # evaluated field and is not inert text.
+            field_spans = [
+                span
+                for value in current.values
+                if isinstance(value, ast.FormattedValue)
+                for span in [node_span(value)]
+                if span is not None
+            ]
+            for value in current.values:
+                if not (isinstance(value, ast.Constant) and isinstance(value.value, str)):
+                    continue
+                span = node_span(value)
+                if span is None:
+                    continue
+                if any(
+                    span[0] < field_end and field_start < span[1]
+                    for field_start, field_end in field_spans
+                ):
+                    continue
+                spans.append(span)
+    return sorted(spans)
+
+
+class _PythonPe3Prose:
+    """Lazily proven Python string and comment spans for PE3 filtering.
+
+    Docstrings, bare string statements, and comments never execute, so a PE3
+    match wholly inside one is documentation, not credential access. A prose
+    phrase (``access the credentials`` and kin) inside any other string
+    literal is a message, not an instruction to read a credential file; the
+    path itself still fires through the code patterns, so a literal that
+    reaches a file API stays visible. Source that cannot be proven (a
+    windowed fragment, a malformed module, or a polyglot shebang) keeps every
+    finding: unproven text is never treated as prose.
+    """
+
+    def __init__(
+        self,
+        content: str,
+        file_path: str,
+        python_ast: ParsedPythonFile | None,
+        check_runtime: Callable[[], None],
+    ) -> None:
+        self._content = content
+        self._file_path = file_path
+        self._python_ast = python_ast
+        self._check_runtime = check_runtime
+        self._literal_starts: tuple[int, ...] = ()
+        self._literal_ends: tuple[int, ...] = ()
+        self._inert_starts: tuple[int, ...] = ()
+        self._inert_ends: tuple[int, ...] = ()
+        self._computed = False
+
+    def suppresses(self, match: re.Match[str], is_prose: bool) -> bool:
+        """Return whether *match* is prose in a Python string or comment."""
+        if not self._computed:
+            self._computed = True
+            spans = python_literal_spans(self._content, self._check_runtime)
+            if spans is not None:
+                self._literal_starts, self._literal_ends = spans
+                inert = _python_inert_string_spans(
+                    self._content, self._file_path, self._python_ast, self._check_runtime
+                )
+                self._inert_starts = tuple(start for start, _ in inert)
+                self._inert_ends = tuple(end for _, end in inert)
+        index = bisect_right(self._literal_starts, match.start()) - 1
+        if index >= 0 and match.end() <= self._literal_ends[index]:
+            if self._content[self._literal_starts[index]] == "#":
+                return True
+            if is_prose:
+                return True
+        index = bisect_right(self._inert_starts, match.start()) - 1
+        return index >= 0 and match.end() <= self._inert_ends[index]
+
+
 def analyze(
     content: str,
     file_path: str,
     file_type: str,
     python_ast: ParsedPythonFile | None = None,
+    check_runtime: Callable[[], None] | None = None,
 ) -> list[AnalyzerFinding]:
     """Analyze content for privilege escalation patterns (PE1–PE5)."""
     findings: list[AnalyzerFinding] = []
+    check_runtime = check_runtime or _no_runtime_check
     line_starts, line_ends = _source_line_metadata(content)
     content_lines = content.splitlines()
     fence_ranges = _markdown_fence_ranges(content) if file_type in {"markdown", "text"} else None
@@ -1225,16 +1398,21 @@ def analyze(
                     complete_match=match.group(0),
                 )
             )
+    python_prose: _PythonPe3Prose | None = None
     for pattern, confidence in PE3_PATTERNS:
+        is_prose = (pattern, confidence) in PE3_PROSE_PATTERNS
         matches = (
-            static_runner.iter_paragraph_matches
-            if (pattern, confidence) in PE3_PROSE_PATTERNS
-            else static_runner.iter_pattern_matches
+            static_runner.iter_paragraph_matches if is_prose else static_runner.iter_pattern_matches
         )
         for match in matches(pattern, content, re.IGNORECASE | re.MULTILINE):
             if match.group(0).casefold() == "keyring":
                 setting_index = bisect_right(setting_starts, match.start()) - 1
                 if setting_index >= 0 and match.end() <= setting_spans[setting_index][1]:
+                    continue
+            if file_type == "python":
+                if python_prose is None:
+                    python_prose = _PythonPe3Prose(content, file_path, python_ast, check_runtime)
+                if python_prose.suppresses(match, is_prose):
                     continue
             if _is_bare_credential_store_noun(
                 content, match, file_type, fence_ranges, line_starts, line_ends
