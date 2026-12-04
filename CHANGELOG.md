@@ -1,6 +1,8 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
 * fix(sc2): report PowerShell download cradles (`IEX (New-Object Net.WebClient).DownloadString(...)`, `irm ... | iex`, `iex (irm ...)`, `[scriptblock]::Create((irm ...))`, and fetches piped to `pwsh`/`powershell`) as External Script Fetching; trusted installer hosts keep the existing LOW downgrade; the fetch must be the command given to `iex` (not a value passed to `-ErrorVariable`, `-OutVariable` and the other common parameters), and the scan deadline reaches the nested host-program parse and stdin walk
+* fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
+* fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)
 * fix(e1): report outbound uploads made with Ruby (`Net::HTTP.post`, `Net::HTTP::Post.new`, HTTParty/RestClient/Faraday `post`/`put`) and Go (`http.Post`, `http.PostForm`, `client.Post("https://...")`, `http.NewRequest` with POST/PUT/PATCH) HTTP clients as External Transmission; read-only `get` requests are not reported
 * fix(sc1): stop reporting the requirement ranges recorded inside `package-lock.json` and `npm-shrinkwrap.json` as unpinned dependencies; the lockfile pins every install, and `package.json` ranges are still reported (#1104)

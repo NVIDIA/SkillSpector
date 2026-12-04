@@ -71,6 +71,7 @@ from skillspector.inspection_ledger import (
 from skillspector.llm_provenance import capture_llm_provenance, capture_static_llm_provenance
 from skillspector.logging_config import get_logger
 from skillspector.nested_artifacts import (
+    PYTHON_ZIPAPP_SUFFIXES,
     expected_container_type,
     has_binary_executable_magic,
     inspect_nested_artifacts,
@@ -1112,6 +1113,15 @@ def _mark_unanalyzed_executables(
 
         raw = raw_file_cache.get(path)
         disposition = artifact["disposition"]
+        if (
+            disposition is ArtifactDisposition.ANALYZED
+            and component.get("type") == "zip"
+            and raw is not None
+            and f"{path}!/__main__.py" in artifact.get("inspected_members", ())
+            and (raw.startswith(b"#!") or Path(path).suffix.lower() in PYTHON_ZIPAPP_SUFFIXES)
+        ):
+            # The executable wrapper has coverage through its inspected Python entry point.
+            continue
         content_kind = artifact["content_kind"]
         incomplete_bytes = raw is None or (
             disposition is ArtifactDisposition.PARTIAL
@@ -3586,7 +3596,15 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
         content = local_file_cache.get(path)
         raw_content = raw_file_cache.get(path)
         source_classification = source_classifications.get(path)
-        if source_classification is None:
+        if (
+            path in nested.recognized_zip_paths
+            and raw_content is not None
+            and raw_content.startswith(b"#!")
+        ):
+            # The shebang launches the ZIP; the wrapper bytes are not Python source.
+            source_classification = PythonSourceClassification.NON_PYTHON
+            source_classifications[path] = source_classification
+        elif source_classification is None:
             source_classification = classify_python_source(
                 path,
                 raw_content if raw_content is not None else content,

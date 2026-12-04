@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import posixpath
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from skillspector.shell_sources import ShellSourceValue
 
@@ -363,10 +363,17 @@ class ShellArtifactStore:
         return True
 
     def copy(self, source: str, destination: str) -> bool:
+        """Copy known bytes, retaining destination permissions when it exists."""
         artifact = self.read(source)
         if artifact is None:
             self.invalidate(destination)
             return False
+        previous = self.read(destination)
+        if previous is not None:
+            artifact = replace(artifact, executable=previous.executable)
+        elif self.exists(destination) is not False:
+            # The destination could already exist with a different mode.
+            artifact = replace(artifact, executable=None)
         return self.write(destination, artifact)
 
     def archive(self, root: str, destination: str, *, member_prefix: str = "") -> bool:
