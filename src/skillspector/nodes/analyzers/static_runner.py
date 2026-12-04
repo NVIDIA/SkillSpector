@@ -650,13 +650,13 @@ _LINEAR_COMMAND_PATTERNS = frozenset(
         r"--set\b[^\n]*privileged\s*=\s*true",
         r"curl\s+[^|]*(?:-d|--data|--data-raw|--data-binary)\s+",
         r"wget\s+[^|]*--post-(?:data|file)",
-        r"curl\s+[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh",
-        r"wget\s+[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh",
-        r"curl\s+[^|]*\|\s*(?:sudo\s+)?(?:python|python3|node|ruby|perl)",
-        r"wget\s+[^|]*\|\s*(?:sudo\s+)?(?:python|python3|node|ruby|perl)",
-        r"(?:&&|;)\s*(?:curl|wget)\s+[^|]*\|\s*(?:ba)?sh",
-        r"curl\s+[^&]*-o\s+\S+\s*&&\s*(?:sudo\s+)?(?:ba)?sh",
-        r"wget\s+[^&]*-O\s+\S+\s*&&\s*(?:sudo\s+)?(?:ba)?sh",
+        r"curl\s+[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b",
+        r"wget\s+[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b",
+        r"curl\s+[^|]*\|\s*(?:sudo\s+)?(?:python|python3|node|ruby|perl)\b",
+        r"wget\s+[^|]*\|\s*(?:sudo\s+)?(?:python|python3|node|ruby|perl)\b",
+        r"(?:&&|;)\s*(?:curl|wget)\s+[^|]*\|\s*(?:ba)?sh\b",
+        r"curl\s+[^&]*-o\s+\S+\s*&&\s*(?:sudo\s+)?(?:ba)?sh\b",
+        r"wget\s+[^&]*-O\s+\S+\s*&&\s*(?:sudo\s+)?(?:ba)?sh\b",
     }
 )
 
