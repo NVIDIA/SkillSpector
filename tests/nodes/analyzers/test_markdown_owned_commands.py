@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import textwrap
 
 import pytest
 
@@ -943,3 +944,104 @@ def test_cancellation_during_native_property_argument_read_propagates(monkeypatc
     monkeypatch.setattr(tm, "_parse_shell_command_word", parse)
     with pytest.raises(TimeoutError, match="native argument deadline"):
         tm.bounded_parse_diagnostic(_PATH_VALUE_DOCUMENT, expired, file_type="markdown")
+
+
+_LONG_PROSE = "\nPlain prose line.\n" * 300
+_PYTHON_ERROR_RESPONSE = 'def create():\n    return {"error": "username required"}, 400\n'
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("language", ["python", "py"])
+def test_word_inside_a_fenced_python_string_ends_at_its_closing_quote(
+    language: str, newline: str
+) -> None:
+    # "required" can start a disguised command word. The quote after it closes
+    # the Python string; it does not open a shell quote up to the end of file.
+    source = f"# 比較 🧪\n\n```{language}\n{_PYTHON_ERROR_RESPONSE}```\n{_LONG_PROSE}"
+    source = source.replace("\n", newline)
+    path = "REFERENCE.md"
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": [path], "file_cache": {path: source}, "local_file_cache": {path: source}},
+        [tm],
+    )
+    assert [row["outcome"] for row in result["inspection_ledger"]] == [LedgerOutcome.COMPLETED]
+
+
+@pytest.mark.parametrize(
+    "fence",
+    [
+        pytest.param(f"```\n{_PYTHON_ERROR_RESPONSE}```\n", id="unlabelled"),
+        pytest.param(f"```python\n{_PYTHON_ERROR_RESPONSE}", id="unclosed"),
+        pytest.param(f"```python\nif (:\n{_PYTHON_ERROR_RESPONSE}```\n", id="invalid-python"),
+        pytest.param(
+            f'```python\nimport os\nos.system("echo hi")\n{_PYTHON_ERROR_RESPONSE}```\n',
+            id="shell-call",
+        ),
+    ],
+)
+def test_unproven_python_fences_keep_the_whole_source_boundary(fence: str) -> None:
+    diagnostic = tm.bounded_parse_diagnostic(
+        fence + _LONG_PROSE, lambda: None, file_type="markdown"
+    )
+    assert diagnostic is not None
+    assert diagnostic.check is ParserCheck.COMMAND_WORD_BOUNDARY
+    assert diagnostic.start == fence.index("required")
+
+
+def test_fenced_python_string_does_not_hide_a_later_command() -> None:
+    command = 'sh -c "$PAYLOAD"'
+    source = f"```python\n{_PYTHON_ERROR_RESPONSE}```\n{_LONG_PROSE}\nRun `{command}` now.\n"
+    diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown")
+    assert diagnostic is not None
+    assert diagnostic.check is ParserCheck.COMMAND_STRING_RUNTIME
+    assert diagnostic.start >= source.index(command)
+
+
+@pytest.mark.parametrize(
+    ("opening", "indent"),
+    [("- item\n\n", "  "), ("1. item\n\n", "   ")],
+    ids=["bullet", "ordered"],
+)
+def test_fenced_python_string_in_a_list_item_ends_at_its_closing_quote(
+    opening: str, indent: str
+) -> None:
+    fence = textwrap.indent(f"```python\n{_PYTHON_ERROR_RESPONSE}```\n", indent)
+    source = opening + fence + _LONG_PROSE
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown") is None
+
+
+@pytest.mark.parametrize("indent", ["", "  "], ids=["top-level", "nested"])
+def test_fenced_python_string_after_a_shell_shebang_keeps_the_whole_source_boundary(
+    indent: str,
+) -> None:
+    fence = textwrap.indent(f"```python\n#!/bin/sh\n{_PYTHON_ERROR_RESPONSE}```\n", indent)
+    source = ("- item\n\n" if indent else "") + fence + _LONG_PROSE
+    diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown")
+    assert diagnostic is not None
+    assert diagnostic.check is ParserCheck.COMMAND_WORD_BOUNDARY
+
+
+@pytest.mark.parametrize(
+    ("helper", "outcome"),
+    [
+        pytest.param(
+            "import os\ndef go(value):\n    os.system(value)\n", LedgerOutcome.PARTIAL, id="shell"
+        ),
+        pytest.param("def go(value):\n    return value\n", LedgerOutcome.COMPLETED, id="inert"),
+        pytest.param(None, LedgerOutcome.COMPLETED, id="external"),
+    ],
+)
+@pytest.mark.parametrize("indent", ["", "  "], ids=["top-level", "nested"])
+def test_fenced_python_string_requires_the_bundled_import_proof(
+    indent: str, helper: str | None, outcome: LedgerOutcome
+) -> None:
+    code = 'from helper import go\ntail = input()\ngo("".join(["username required", tail]))\n'
+    fence = textwrap.indent(f"```python\n{code}```\n", indent)
+    files = {"REFERENCE.md": ("- item\n\n" if indent else "") + fence + _LONG_PROSE}
+    if helper is not None:
+        files["helper.py"] = helper
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": list(files), "file_cache": files, "local_file_cache": files}, [tm]
+    )
+    outcomes = {row["path"]: row["outcome"] for row in result["inspection_ledger"]}
+    assert outcomes["REFERENCE.md"] == outcome
