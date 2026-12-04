@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(ra2): report Windows persistence through `schtasks /create`, `Register-ScheduledTask`, `New-Service` and logon `Run` registry values; `/create` must be an argument of the `schtasks` command itself (not a later command on the line or another operation such as `/query`), and a Run-key write needs a registry path (`HKCU:`, `HKEY_...`, `Registry::`) in the same command, so `Set-ItemProperty -Path C:\Work\CurrentVersion\Run` is not reported
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)
