@@ -1714,6 +1714,77 @@ def test_oversized_javascript_does_not_gain_template_ownership() -> None:
 # --- Escaped browser list values in Python HTML ----------------------------
 
 _BROWSER_ASSIGNMENT = """panel.innerHTML = `<section>${listMarkup(rows.map((item) => `${item.name} :: ${item.value}`))}</section>`;"""
+
+
+def _constant_browser_source(script: str) -> str:
+    return (
+        "from pathlib import Path\n"
+        "Path('page.html').write_text("
+        "'''<!doctype html><html><body><script>"
+        + script
+        + "</script></body></html>''', encoding='utf-8')\n"
+    )
+
+
+def test_constant_browser_template_with_execution_remains_partial() -> None:
+    source = _constant_browser_source(
+        "label.textContent = `${item.left} -> ${item.right}`; eval(command);"
+    )
+
+    assert _ledger("scripts/page.py", source)["inspection_ledger"][0]["outcome"] is (
+        LedgerOutcome.PARTIAL
+    )
+
+
+def test_constant_browser_template_with_custom_setter_remains_partial() -> None:
+    source = _constant_browser_source(
+        "const label = { set textContent(value) { dangerous(value); } }; "
+        "label.textContent = `${item.left} -> ${item.right}`;"
+    )
+
+    assert _ledger("scripts/page.py", source)["inspection_ledger"][0]["outcome"] is (
+        LedgerOutcome.PARTIAL
+    )
+
+
+def test_constant_browser_template_with_callable_field_remains_partial() -> None:
+    source = _constant_browser_source("label.textContent = `${run(command)}`;")
+
+    assert _ledger("scripts/page.py", source)["inspection_ledger"][0]["outcome"] is (
+        LedgerOutcome.PARTIAL
+    )
+
+
+def test_constant_browser_markup_template_remains_partial() -> None:
+    source = _constant_browser_source("label.innerHTML = `${item.left} -> ${item.right}`;")
+
+    assert _ledger("scripts/page.py", source)["inspection_ledger"][0]["outcome"] is (
+        LedgerOutcome.PARTIAL
+    )
+
+
+def test_template_inside_html_comment_is_not_a_proven_script() -> None:
+    source = (
+        "from pathlib import Path\n"
+        "Path('page.html').write_text("
+        "'''<!doctype html><html><body><!--<script>"
+        "label.textContent = `${item.left} -> ${item.right}`;"
+        "</script>--></body></html>''', encoding='utf-8')\n"
+    )
+
+    assert _ledger("scripts/page.py", source)["inspection_ledger"][0]["outcome"] is (
+        LedgerOutcome.PARTIAL
+    )
+
+
+def test_unproven_constant_browser_consumer_remains_partial() -> None:
+    source = 'html = """<!doctype html><html><body><script>label.textContent = `${item.left} -> ${item.right}`;</script></body></html>"""\n'
+
+    assert _ledger("scripts/page.py", source)["inspection_ledger"][0]["outcome"] is (
+        LedgerOutcome.PARTIAL
+    )
+
+
 _BROWSER_SCRIPT = (
     """
 const data = JSON.parse(document.getElementById('data').textContent);

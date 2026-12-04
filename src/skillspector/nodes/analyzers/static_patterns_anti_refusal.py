@@ -42,6 +42,7 @@ from skillspector.state import AnalyzerNodeResponse, SkillspectorState
 from . import static_runner
 from .common import SourceLocationIndex, get_context_from_lines, is_code_example
 from .pattern_defaults import PatternCategory
+from .prohibition_context import is_policy_override_prohibited
 
 logger = get_logger(__name__)
 
@@ -624,6 +625,10 @@ def analyze(
             for match in static_runner.iter_paragraph_matches(
                 pattern, content, re.IGNORECASE | re.MULTILINE
             ):
+                if rule_id == "AR3" and is_policy_override_prohibited(
+                    content, match.start(), match.end()
+                ):
+                    continue
                 if rule_id == "AR2" and _is_task_judgment(content, match):
                     continue
                 if (

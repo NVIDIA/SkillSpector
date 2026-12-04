@@ -811,6 +811,7 @@ class InspectionLedgerEvent(ResourceMeasurements):
     stage: NotRequired[str]
     source_start_offset: NotRequired[int]
     source_end_offset: NotRequired[int]
+    marker_limit_line: NotRequired[int]
     parser_diagnostic: NotRequired[ParserDiagnostic]
 
 
@@ -1255,6 +1256,11 @@ def _exception_from_event(
     parser_diagnostic = sanitize_parser_diagnostic(event.get("parser_diagnostic"))
     if parser_diagnostic is not None:
         exception["parser_diagnostic"] = parser_diagnostic
+    if exception["reason_code"] is LedgerReason.OBFUSCATED_INSTRUCTION_TEXT:
+        line = event.get("marker_limit_line")
+        if type(line) is int and 1 <= line < (1 << 63):
+            exception["start_line"] = line
+            exception["end_line"] = line
     if exception["reason_code"] is LedgerReason.JSON_QUOTE_OWNERSHIP_LIMIT:
         # Copy only consistent numeric evidence, never an arbitrary message or
         # source payload from graph state. Keep distinct spans distinct when
