@@ -698,11 +698,8 @@ def _compute_risk_score(
     to [0, 1]). Findings with confidence <= 0 are skipped entirely — they do not
     contribute to the score but remain in the reported findings list.
 
-    Within each rule_id bucket, findings are processed in severity-descending,
-    then confidence-descending order, so that the highest-severity and, among
-    those, most confident occurrence always receives the full weight. A
-    low-confidence finding therefore never takes the full-weight slot from a
-    more confident one of the same rule and severity.
+    Within each rule_id bucket, findings are processed in severity-descending
+    order so that the highest-severity occurrence always receives the full weight.
 
     Base points per severity: CRITICAL=50, HIGH=25, MEDIUM=10, LOW=5.
     1.3x multiplier applied only to findings from executable script files;
@@ -712,11 +709,7 @@ def _compute_risk_score(
     severity_rank = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
     sorted_findings = sorted(
         findings,
-        key=lambda f: (
-            f.rule_id or "UNKNOWN",
-            severity_rank.get((f.severity or "LOW").upper(), 4),
-            -max(0.0, min(1.0, f.confidence)),
-        ),
+        key=lambda f: (f.rule_id or "UNKNOWN", severity_rank.get((f.severity or "LOW").upper(), 4)),
     )
 
     def component_source_scope(component: Mapping[str, object]) -> str:
