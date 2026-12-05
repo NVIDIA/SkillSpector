@@ -186,6 +186,23 @@ def test_build_context_reads_directory_with_windows_secure_open(
     assert result["manifest"]["name"] == "test-skill"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="libc openat is a POSIX interface")
+def test_build_context_without_dir_fd_reads_scripts_through_macos_libc_open_at(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """macOS builds without ``dir_fd`` opens analyze scripts instead of reporting SC9."""
+    _make_skill_spec_dir(tmp_path)
+    monkeypatch.setattr("skillspector.input_handler._HAS_SECURE_DIR_FD", False)
+    monkeypatch.setattr("skillspector.input_handler._IS_WINDOWS", False)
+    monkeypatch.setattr("skillspector.input_handler._IS_MACOS", True)
+
+    result = build_context({"skill_path": str(tmp_path)})
+
+    assert result["file_cache"]["scripts/run.py"] == "print(1)\n"
+    assert result["manifest"]["name"] == "test-skill"
+    assert _analyze_concealed_executables(result["component_metadata"]) == []
+
+
 def test_build_context_starts_and_returns_default_graph_wide_budget(tmp_path: Path) -> None:
     payload = b"# bounded workflow\n"
     (tmp_path / "SKILL.md").write_bytes(payload)
