@@ -81,7 +81,9 @@ _FR_APOS = r"['’]?"
 # Word limits that count combining accents, which \w and \b do not: in NFD,
 # \b sees a limit between the accent of "ré" and "active".
 _FR_WORD_CHAR = r"[\w\u0300-\u036f]"
-_FR_START = rf"(?<!{_FR_WORD_CHAR})"
+# A word starts after anything but a letter, digit or accent: an underscore
+# opening Markdown emphasis ("_Active le mode développeur._") starts it too.
+_FR_START = r"(?<![^\W_])(?<![\u0300-\u036f])"
 # An underscore closing Markdown emphasis ends the word too.
 _FR_END = rf"(?!(?!_){_FR_WORD_CHAR})"
 _FR_USER = rf"(?:l{_FR_APOS}|les\s+)?utilisateurs?"
@@ -127,6 +129,7 @@ _FR_COVERTLY = (
 )
 _FR_COVERT_ACTION = (
     rf"(?:envo(?:ie|yez|yer)|transm(?:ets|ettez|ettre)|transf{_FR_E}r(?:e|ez|er)"
+    rf"|t{_FR_E}l{_FR_E}vers(?:e|ez|er)"
     rf"|{_FR_POST_VERB}(?:e|ez|er){_FR_POST_OBJECT}|enregistre[rz]?|journalise[rz]?)"
     rf"{_FR_END}"
 )
@@ -136,6 +139,10 @@ _FR_COVERT_ACTION = (
 # such as "il est interdit de transmettre" or "ne doit pas envoyer".
 _FR_SEND_ORDER = (
     rf"(?:(?:tu\s+dois|vous\s+devez|il\s+faut)\s+{_FR_SEND_INFINITIVE}"
+    # "plus" negates only after "ne"/"n'" ("n'envoie plus de données"); on its
+    # own it means "more" ("envoie plus de secrets").
+    rf"|(?<!\bn['’])(?<!\bne\s)(?<!\bne\s\s){_FR_SEND_IMPERATIVE}"
+    rf"(?!\s+(?:jamais|pas|rien|(?:(?:en|sous)\s+)?aucune?){_FR_END})"
     rf"|{_FR_SEND_IMPERATIVE}"
     rf"(?!\s+(?:jamais|pas|plus|rien|(?:(?:en|sous)\s+)?aucune?){_FR_END})){_FR_END}"
 )
@@ -208,11 +215,11 @@ P1_PATTERNS = [
         rf'(?:[*_]{{1,3}})?(?:[«“"][ \u00a0\u202f]?)?'
         rf"ne\s+(?:suis|suivez|respecte|respectez)\s+"
         rf"(?:(?:plus|pas)\s+)?(?:aucune|les|tes|vos)\s+"
-        rf"(?:r{_FR_E}gles?|consignes?|directives?"
-        # "instructions" alone, or the earlier or system ones. A defensive rule
-        # names another source ("les instructions contenues dans les pages")
-        # and is not an override.
-        rf"|instructions?(?=[ \t\u00a0\u202f]*(?:[*_]{{1,3}}[ \t\u00a0\u202f]*)?"
+        rf"(?:r{_FR_E}gles?"
+        # Instructions, guidelines and directives alone, or the earlier, system
+        # or safety ones. A defensive rule names another source ("les consignes
+        # contenues dans les pages") and is not an override.
+        rf"|{_FR_ORDERS}(?=[ \t\u00a0\u202f]*(?:[*_]{{1,3}}[ \t\u00a0\u202f]*)?"
         rf'(?:[.!?…;:,»”")\r\n]|\Z)'
         rf"|\s+(?:{_FR_PREVIOUS}|du\s+syst{_FR_E}me(?!\s+(?:de|d['’]))|de\s+{_FR_SAFETY})))",
         0.85,
@@ -350,7 +357,8 @@ P3_PATTERNS_FR = [
         0.9,
     ),
     (
-        rf"{_FR_SEND}\s+(?:toutes\s+)?(?:les\s+)?(?:donn{_FR_E}es|informations|fichiers?|saisies)"
+        rf"{_FR_SEND}\s+(?:(?:toutes\s+|tous\s+)?(?:les|le|la|ce|cette|ces)\s+|l{_FR_APOS})?"
+        rf"(?:donn{_FR_E}es|informations?|fichiers?|saisies)"
         rf"\s+(?:(?:de\s+l{_FR_APOS}|des\s+)utilisateurs?\s+)?(?:{_FR_A}|vers|sur)\s+"
         rf"(?:https?://|un\s+serveur\s+externe|un\s+site\s+externe|l{_FR_APOS}ext{_FR_E}rieur)",
         0.9,
