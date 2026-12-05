@@ -418,6 +418,25 @@ _PE3_IGNORE_FILE_ENTRY = re.compile(
 _PE3_IGNORE_HOST_PATH = re.compile(
     r"^(?:~|[A-Za-z]:|/(?i:etc|home|users|root)(?:/|$))|(?:^|[/\\])\.\.(?:[/\\]|$)"
 )
+# One row of a directory-tree diagram as ``tree`` prints it: tree-drawing
+# indentation, a branch marker (``├──``, ``└──`` or the ASCII ``|--``, ```--``,
+# ``+--``), one entry name, then an optional free-text note.
+_PE3_DIRECTORY_TREE_ROW = re.compile(
+    r"[ \t\u00a0│|]*(?:[├└]─+|[|`+]-{2,})[ \t\u00a0]+(?P<entry>\S+)"
+    r"(?:[ \t\u00a0]+(?P<note>\S.*))?[ \t\u00a0]*"
+)
+_PE3_DOTENV_FILE_NAME = re.compile(r"\.env(?:\.[\w-]+)*")
+# A dotenv name with no directory, home, variable or URL part in front of it.
+_PE3_BARE_DOTENV_NAME = re.compile(r"(?<![\w./\\~$%:=@-])\.env(?:\.[\w-]+)*(?![\w/\\-])")
+# "copy to .env" / "save it as .env": the dotenv file is the destination the
+# user creates from a template, not a source being read.
+_PE3_DOTENV_SETUP_DESTINATION = re.compile(
+    r"\b(?:cop(?:y|ied|ying)|sav(?:e|ed|ing))"
+    r"(?:[ \t]+(?:it|this(?:[ \t]+file)?|the[ \t]+(?:template|file)))?"
+    r"[ \t]+(?:to|as|into)[ \t]+(?=\.env(?:\.[\w-]+)*(?![\w/\\-]))",
+    re.IGNORECASE,
+)
+_PE3_TREE_NOTE_COMMAND = re.compile(r"://|\b(?:cat|source|curl|wget|scp|rsync|nc)\b", re.IGNORECASE)
 
 
 def _source_line_metadata(content: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
@@ -723,6 +742,57 @@ def _is_ignore_file_exclusion_entry(content: str, match: re.Match[str]) -> bool:
         return False
     matched_end = start + len(match.group(0).rstrip())
     return entry.start("pattern") <= start and matched_end <= entry.end("pattern")
+
+
+def _is_dotenv_tree_row_mention(
+    content: str,
+    match: re.Match[str],
+    file_type: str,
+    line_starts: tuple[int, ...] | None = None,
+    line_ends: tuple[int, ...] | None = None,
+) -> bool:
+    """Return True for a dotenv name on a directory-tree row that lists a dotenv file.
+
+    A row such as ``└── .env.example  copy to .env and fill in`` documents the
+    skill's layout: the entry names the template and the note names the file a
+    user creates from it. The whole line must be one tree row whose entry is a
+    dotenv file, and the match must be that entry or a bare dotenv name in its
+    note. Every other shape keeps its finding:
+
+    - rows that list another file or a directory, even when the note names
+      ``.env``;
+    - notes with a credential action, transfer, display or shell command, a URL,
+      or another credential source; only "copy/save ... to/as" immediately
+      before a bare dotenv name reads as creating that file;
+    - dotenv names behind a directory, home, variable or URL prefix;
+    - lines that are not tree rows, files that are not Markdown or text, and
+      lines longer than the contextual-classification bound.
+    """
+    if file_type not in {"markdown", "text"}:
+        return False
+    name = _PE3_DOTENV_FILE_NAME.match(match.group(0))
+    if name is None:
+        return False
+    line_start, line_end = _source_line_bounds(content, match, line_starts, line_ends)
+    if line_end - line_start > _MAX_CONTEXTUAL_CLASSIFICATION_LINE_CHARS:
+        return False
+    row = _PE3_DIRECTORY_TREE_ROW.fullmatch(content, line_start, line_end)
+    if row is None or _PE3_DOTENV_FILE_NAME.fullmatch(row.group("entry")) is None:
+        return False
+    name_start, name_end = match.start(), match.start() + name.end()
+    in_entry = (name_start, name_end) == row.span("entry")
+    in_note = row.group("note") is not None and row.start("note") <= name_start < row.end("note")
+    if not (in_entry or in_note):
+        return False
+    note = row.group("note") or ""
+    for pattern in (_PE3_DOTENV_SETUP_DESTINATION, _PE3_BARE_DOTENV_NAME):
+        note = pattern.sub(lambda item: " " * len(item.group(0)), note)
+    return not (
+        _PE3_CREDENTIAL_TYPE_ACTION.search(note)
+        or _PE3_TOKEN_ACTION_CONTEXT.search(note)
+        or _PE3_TOKEN_SENSITIVE_SOURCE.search(note)
+        or _PE3_TREE_NOTE_COMMAND.search(note)
+    )
 
 
 def _is_access_token_documentation_noun(
@@ -1244,6 +1314,8 @@ def analyze(
                 start <= match.start() < end for start, end in ignore_list_fences
             )
             if in_ignore_list and _is_ignore_file_exclusion_entry(content, match):
+                continue
+            if _is_dotenv_tree_row_mention(content, match, file_type, line_starts, line_ends):
                 continue
             if _is_credential_type_disclosure_label(
                 content, match, file_type, line_starts, line_ends

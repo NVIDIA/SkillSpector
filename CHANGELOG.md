@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(pe3): stop reporting a dotenv file's own directory-tree row in Markdown or text (`└── .env.example  copy to .env and fill in`) as credential access; rows for other files, and notes that read, send, display or source `.env`, name a URL or another credential source, or put a path in front of `.env`, are still reported (#1284)
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)
