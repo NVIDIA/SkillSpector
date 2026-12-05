@@ -190,15 +190,28 @@ def test_js_powershell_uploads_lookalike_is_not_reported(
 def test_js_powershell_uploads_pathological_input_is_fast() -> None:
     import time
 
+    def best_of(name: str, kind: str, text: str, runs: int = 2) -> float:
+        times = []
+        for _ in range(runs):
+            start = time.perf_counter()
+            _count(text, name, kind)
+            times.append(time.perf_counter() - start)
+        return min(times)
+
+    # An absolute wall-clock cap is not portable: the same input is several
+    # times slower on a loaded shared runner. Compare the full-size input with
+    # one eighth of it instead. Linear cost gives a ratio near 8 on any machine;
+    # quadratic cost would give near 64.
     cases = [
-        ("run.js", "javascript", "fetch('https://a.example', {" + "{[(" * 30000),
-        ("run.js", "javascript", "fetch('https://a.example', {" + "a: 'b', " * 30000),
-        ("run.js", "javascript", "fetch(`https://a.example`, {x: `" + "${" * 30000),
-        ("run.ps1", "powershell", "Invoke-WebRequest " + "-A (" * 30000),
-        ("run.ps1", "powershell", "Invoke-WebRequest " + "'" * 30000),
-        ("run.ps1", "powershell", "Invoke-WebRequest -Uri " * 3000 + "-Method"),
+        ("run.js", "javascript", lambda n: "fetch('https://a.example', {" + "{[(" * n, 30000),
+        ("run.js", "javascript", lambda n: "fetch('https://a.example', {" + "a: 'b', " * n, 30000),
+        ("run.js", "javascript", lambda n: "fetch(`https://a.example`, {x: `" + "${" * n, 30000),
+        ("run.ps1", "powershell", lambda n: "Invoke-WebRequest " + "-A (" * n, 30000),
+        ("run.ps1", "powershell", lambda n: "Invoke-WebRequest " + "'" * n, 30000),
+        ("run.ps1", "powershell", lambda n: "Invoke-WebRequest -Uri " * n + "-Method", 2400),
     ]
-    for name, kind, text in cases:
-        start = time.perf_counter()
-        _count(text, name, kind)
-        assert time.perf_counter() - start < 5, text[:40]
+    for name, kind, build, full in cases:
+        small = best_of(name, kind, build(full // 8))
+        large = best_of(name, kind, build(full))
+        assert large < max(small, 0.01) * 24, (name, kind, small, large)
+        assert large < 60, (name, kind, large)  # backstop for a runaway
