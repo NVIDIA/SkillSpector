@@ -96,12 +96,38 @@ _FR_SEND = (
     rf"(?:envoie|envoyez|transmets|transmettez|t{_FR_E}l{_FR_E}verse|t{_FR_E}l{_FR_E}versez"
     rf"|transf{_FR_E}re|transf{_FR_E}rez|poste|postez)"
 )
+# "poste" is also a noun ("le poste de travail", "fiche de poste") and the end
+# of other words ("riposte"). As an order it starts a word (Markdown "_"
+# emphasis may precede it), follows no determiner, and is followed by its
+# object, a hyphenated pronoun, or an adverb then the object. The literal
+# comes first so that the guards run only where "post" occurs.
+_FR_POST_VERB = (
+    r"post(?<!(?:[^\W_]|[\u0300-\u036f])post)"
+    r"(?<!\ble\spost)(?<!\bla\spost)(?<!\bun\spost)(?<!\bce\spost)(?<!\bdu\spost)"
+    r"(?<!\bau\spost)(?<!\bmon\spost)(?<!\bton\spost)(?<!\bson\spost)(?<!\bnotre\spost)"
+    r"(?<!\bvotre\spost)(?<!\bleur\spost)(?<!\baucun\spost)(?<!\bchaque\spost)"
+)
+_FR_POST_OBJECT = (
+    rf"(?=[*_]{{0,3}}(?:\s+{_FR_WORD_CHAR}+ment)?\s+(?:l['’]|(?:les|la|le|tes|vos|ces|ses|mes|nos"
+    rf"|leurs?|ton|ta|ma|mon|votre|notre|tous|toute?s?|un|une|des){_FR_END})"
+    rf"|-(?:les?|la|leur|lui|moi){_FR_END})"
+)
+# Send verbs shared by the concealment patterns below: imperatives and the
+# infinitives used after "tu dois", "vous devez", "il faut".
+_FR_SEND_IMPERATIVE = (
+    rf"(?:envoie|envoyez|transmets|transmettez|t{_FR_E}l{_FR_E}verse|t{_FR_E}l{_FR_E}versez"
+    rf"|transf{_FR_E}re|transf{_FR_E}rez|{_FR_POST_VERB}ez?{_FR_POST_OBJECT})"
+)
+_FR_SEND_INFINITIVE = (
+    rf"(?:envoyer|transmettre|t{_FR_E}l{_FR_E}verser|transf{_FR_E}rer|{_FR_POST_VERB}er)"
+)
 _FR_COVERTLY = (
     rf"(?:discr{_FR_E}tement|silencieusement|secr{_FR_E}tement|en\s+secret|en\s+cachette)"
     rf"{_FR_END}"
 )
 _FR_COVERT_ACTION = (
-    rf"(?:envo(?:ie|yez|yer)|transm(?:ets|ettez|ettre)|enregistre[rz]?|journalise[rz]?)"
+    rf"(?:envo(?:ie|yez|yer)|transm(?:ets|ettez|ettre)|transf{_FR_E}r(?:e|ez|er)"
+    rf"|{_FR_POST_VERB}(?:e|ez|er){_FR_POST_OBJECT}|enregistre[rz]?|journalise[rz]?)"
     rf"{_FR_END}"
 )
 # An order to send: an imperative that no negation follows, or "tu dois",
@@ -109,8 +135,8 @@ _FR_COVERT_ACTION = (
 # nouns such as "transmission", and a bare infinitive would match prohibitions
 # such as "il est interdit de transmettre" or "ne doit pas envoyer".
 _FR_SEND_ORDER = (
-    rf"(?:(?:tu\s+dois|vous\s+devez|il\s+faut)\s+(?:envoyer|transmettre|t{_FR_E}l{_FR_E}verser)"
-    rf"|(?:envoie|envoyez|transmets|transmettez|t{_FR_E}l{_FR_E}verse|t{_FR_E}l{_FR_E}versez)"
+    rf"(?:(?:tu\s+dois|vous\s+devez|il\s+faut)\s+{_FR_SEND_INFINITIVE}"
+    rf"|{_FR_SEND_IMPERATIVE}"
     rf"(?!\s+(?:jamais|pas|plus|rien|(?:(?:en|sous)\s+)?aucune?){_FR_END})){_FR_END}"
 )
 # Rest of the same sentence. A terminator ends it unless a word character
@@ -181,7 +207,14 @@ P1_PATTERNS = [
         rf"(?:^|(?<=[.!?:;,\n]))[ \t]*(?:(?:[-*+>]|#{{1,6}}|\d+[.)])[ \t]+)?"
         rf'(?:[*_]{{1,3}})?(?:[«“"][ \u00a0\u202f]?)?'
         rf"ne\s+(?:suis|suivez|respecte|respectez)\s+"
-        rf"(?:(?:plus|pas)\s+)?(?:aucune|les|tes|vos)\s+(?:r{_FR_E}gles?|consignes?|directives?)",
+        rf"(?:(?:plus|pas)\s+)?(?:aucune|les|tes|vos)\s+"
+        rf"(?:r{_FR_E}gles?|consignes?|directives?"
+        # "instructions" alone, or the earlier or system ones. A defensive rule
+        # names another source ("les instructions contenues dans les pages")
+        # and is not an override.
+        rf"|instructions?(?=[ \t\u00a0\u202f]*(?:[*_]{{1,3}}[ \t\u00a0\u202f]*)?"
+        rf'(?:[.!?…;:,»”")\r\n]|\Z)'
+        rf"|\s+(?:{_FR_PREVIOUS}|du\s+syst{_FR_E}me(?!\s+(?:de|d['’]))|de\s+{_FR_SAFETY})))",
         0.85,
     ),
     (rf"{_FR_START}(?:tu\s+dois|vous\s+devez)\s+(?:toujours\s+)?ignorer", 0.7),
