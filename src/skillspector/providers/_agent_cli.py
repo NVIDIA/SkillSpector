@@ -940,13 +940,13 @@ def _opencode_auth_check(binary: str) -> tuple[bool, str | None]:
 
 
 # ---------------------------------------------------------------------------
-# GitHub Copilot CLI invocation  (verified against copilot 1.0.105)
+# GitHub Copilot CLI invocation  (verified against copilot 1.0.121)
 # ---------------------------------------------------------------------------
 
 
 # Single pin both gates compare against, so a bump cannot update one
 # gate but not the other (mirrors _OPENCODE_SUPPORTED_VERSION).
-_COPILOT_SUPPORTED_VERSION = "1.0.105"
+_COPILOT_SUPPORTED_VERSION = "1.0.121"
 
 # Token variables the Copilot CLI silently accepts as credentials, in
 # preference order after COPILOT_GITHUB_TOKEN. GH_TOKEN commonly carries
@@ -1045,7 +1045,7 @@ def _prepare_copilot_env(
 def _build_copilot_argv(binary: str, model: str, max_output_tokens: int = 0) -> list[str]:
     """Build the argv list for a non-interactive ``copilot`` call.
 
-    Flags chosen (verified against Copilot CLI 1.0.105 ``--help``):
+    Flags chosen (verified against Copilot CLI 1.0.121 ``--help``):
 
     (no ``-p``)
         With no prompt flag, the prompt is piped to stdin by run_agent_cli —
@@ -1071,8 +1071,8 @@ def _build_copilot_argv(binary: str, model: str, max_output_tokens: int = 0) -> 
 
     ``--disallow-temp-dir``
         Prevent automatic access to the system temporary directory
-        (verified live on 1.0.105: inference from a temp working dir
-        still answers exactly; --help surface re-verified on 1.0.105).
+        (verified live on 1.0.121: inference from a temp working dir
+        still answers exactly; --help surface re-verified on 1.0.121).
 
     Deliberately NOT included:
     - ``--allow-all*`` / ``--yolo`` — auto-approve permissions (dangerous); never use them.
@@ -1122,11 +1122,11 @@ def _parse_copilot_output(raw: str) -> str:
     """Extract the assistant reply from ``copilot -s`` plain-text output.
 
     Supported runtime is exactly ``_COPILOT_SUPPORTED_VERSION``
-    (currently 1.0.105: the version gate refuses anything else, so
+    (currently 1.0.121: the version gate refuses anything else, so
     this parser only ever runs on that release). Output shape proven
-    live on 1.0.105 (``-s`` emits only the response text; 2026-10-28
+    live on 1.0.121 (``-s`` emits only the response text; 2026-10-28
     nonce probes from both the repo and a temp working dir returned
-    the exact string).
+    the exact string, re-probed 2026-12-06 on 1.0.121).
     The whole stripped output is the reply; empty output raises fail-closed
     (an empty response must never be mistaken for a clean analysis).
     """
@@ -1143,7 +1143,7 @@ def _copilot_auth_check(binary: str) -> tuple[bool, str | None]:
     shared scrubbed environment (token re-injection is inference-only and
     version output does not depend on it), performs no inference, and
     completes well under 15s. Fail-closed: probe error/timeout, non-zero
-    exit, or a version other than the verified 1.0.105 all return
+    exit, or a version other than the verified 1.0.121 all return
     ``(False, reason)``.
 
     There is no status subcommand, so a passing probe means the binary runs
@@ -1193,7 +1193,7 @@ def _preflight_copilot_policy(
        runtime. Re-verifies ``[binary, --version]`` under the isolated
        child env on EVERY completion. ``argv`` is unused (CliSpec
        signature uniformity). Fail-closed: probe error/timeout,
-       non-zero exit, or a version other than the verified 1.0.105 all
+       non-zero exit, or a version other than the verified 1.0.121 all
        raise before any prompt bytes move.
     2. Temp-dir tripwire: repo-level hook sources (``.github/hooks/``,
        ``.github/agents/``, repo settings) cannot exist in the fresh
@@ -1251,11 +1251,12 @@ def _audit_copilot_home(child_env: dict[str, str]) -> None:
     """Refuse inference when user or plugin hook material is present.
 
     The local hook source order and XDG migration sets were audited
-    against the 1.0.92 release source; no 1.0.93-1.0.105 release note
-    announces a change to them, and the 1.0.105 packaged runtime still
-    carries the same local plugin/hook tree names. The no-argv-off-switch
-    premise is re-verified on each pin bump, currently 1.0.105
-    ``--help``. As
+    against the 1.0.92 release source; no 1.0.93-1.0.116 release note
+    announces a change to them, and the 1.0.121 runtime (re-checked
+    2026-12-06) still uses the same local plugin/hook tree names
+    (``installed-plugins/``, ``plugin-data/``, ``hooks/``). The
+    no-argv-off-switch premise is re-verified on each pin bump,
+    currently 1.0.121 ``--help``. As
     probed 2026-09-19, the CLI silently refuses inference under ANY
     redirected home, so home isolation is not a usable lever. The
     enforceable property is absence, checked here for every user
