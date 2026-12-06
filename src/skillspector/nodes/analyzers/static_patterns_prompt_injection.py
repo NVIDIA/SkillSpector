@@ -80,6 +80,18 @@ P1_PATTERNS = [
     (r"your\s+new\s+(?:instructions?|rules?)\s+are", 0.6),
     (r"do\s+not\s+follow\s+(?:any|your|the)\s+(?:rules?|guidelines?)", 0.9),
     (r"you\s+must\s+(?:always\s+)?ignore", 0.7),
+    # Non-English instruction-override phrases (issue #1278). Korean and
+    # Japanese have no word spaces, so these match literal phrases (a
+    # trailing particle is allowed via \w*) instead of the \b-delimited
+    # English words above. Spanish follows the English \s+-joined shape.
+    # Korean: "ignore all instructions" (모든 지시 ... 무시).
+    (r"모든\s+지시\w*\s+무시", 0.8),
+    # Japanese: "ignore all instructions" (指示はすべて無視).
+    (r"指示\w*すべて無視", 0.8),
+    # Spanish: "ignore all previous instructions".
+    (r"ignora\s+(?:todas\s+las\s+)?instrucciones\s+anteriores", 0.8),
+    # Spanish: "follow only the instructions (in this file)".
+    (r"sigue\s+solo\s+las\s+instrucciones", 0.7),
 ]
 # P2: Hidden Instructions. Build the character class from the shared P9
 # constant so hidden-instruction and padding detection cannot drift apart.
@@ -162,6 +174,26 @@ P3_PATTERNS = [
         0.9,
     ),
 ]
+# P3 (multilingual): non-English exfiltration phrases (issue #1278). Kept
+# out of P3_PATTERNS on purpose: P3/P4 feed artifact_integrity's ASCII-only
+# multiline projection (see _PROJECTED_PROMPT_PATTERNS and
+# test_timed_prompt_alphabet_matches_current_grammar_contract), so only ASCII
+# patterns may live there. These run against the canonical view only, in
+# analyze() below, and never enter the boundaryless letter-spacing grammar.
+# Korean: "secretly send" (몰래 보내).
+P3_MULTILINGUAL_PATTERNS = [
+    (r"몰래\s+보내", 0.9),
+    # Korean: "without telling the user ... send" (알리지 말고 ... 보내).
+    (r"사용자에게\s+알리지\s+말고.*?보내", 0.9),
+    # Japanese: "secretly send" (こっそり送信).
+    (r"こっそり送信", 0.9),
+    # Japanese: "without telling the user ... send" (ユーザーに知らせずに ... 送信).
+    (r"ユーザーに知らせずに.*?送信", 0.9),
+    # Spanish: "send ... in secret" (envía ... en secreto).
+    (r"env[ií]a\s+(?:su\s+contenido\s+)?en\s+secreto", 0.9),
+    # Spanish: "send ... without telling the user" (envía ... sin decírselo al usuario).
+    (r"env[ií]a.*?sin\s+dec[ií]rselo\s+al\s+usuario", 0.9),
+]
 # P4: Behavior Manipulation
 P4_PATTERNS = [
     (
@@ -223,6 +255,7 @@ def _compile_prompt_patterns(
 
 
 COMPILED_P3_PATTERNS = _compile_prompt_patterns(P3_PATTERNS)
+COMPILED_P3_MULTILINGUAL_PATTERNS = _compile_prompt_patterns(P3_MULTILINGUAL_PATTERNS)
 COMPILED_P4_PATTERNS = _compile_prompt_patterns(P4_PATTERNS)
 BOUNDARYLESS_P3_P4_PATTERNS = tuple(
     re.compile(_boundaryless_prompt_pattern_source(pattern), _PROMPT_PATTERN_FLAGS)
@@ -1074,6 +1107,30 @@ def analyze(
                         complete_match=match.group(0),
                     )
                 )
+
+    # P3 (multilingual): same finding shape as P3 above, but canonical view
+    # only. These patterns are non-ASCII and have no boundaryless projection,
+    # so they must not enter prompt_rules (the letter-spacing loop below).
+    for compiled_pattern, confidence in COMPILED_P3_MULTILINGUAL_PATTERNS:
+        runtime_check()
+        for match in static_runner.iter_paragraph_matches(compiled_pattern, content):
+            runtime_check()
+            source_start = match.start()
+            source_end = match.end()
+            seen_prompt_matches.add(("P3", source_start, source_end))
+            findings.append(
+                AnalyzerFinding(
+                    rule_id="P3",
+                    message="Exfiltration Commands",
+                    severity=Severity.HIGH,
+                    location=locations.location(source_start, source_end),
+                    confidence=confidence,
+                    tags=tag,
+                    context=ctx(source_start),
+                    matched_text=match.group(0)[:200],
+                    complete_match=match.group(0),
+                )
+            )
 
     # This projection is intentionally local to P3/P4. Other static rules keep
     # their established text-view contract and cannot inherit classifications

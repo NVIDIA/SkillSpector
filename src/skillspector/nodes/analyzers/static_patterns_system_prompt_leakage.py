@@ -87,6 +87,20 @@ _P6_TARGET_QUALIFIERS = (
     r"|(?:complete|entire)\s+system\s+)"
 )
 
+# Non-English P6 patterns (issue #1278), named so _P6_TERMINAL_TARGET_PATTERNS
+# can exclude them by identity. They do NOT finish on an extraction target
+# noun: the Korean and Japanese patterns end on the verb 출력 / 出力 and the
+# Spanish one ends on the adjective "completo". A CJK verb directly followed
+# by an imperative ending (KO 출력해라, JA 出力せよ) would otherwise be
+# treated as an identifier prefix in code files and the finding dropped.
+_P6_KO_PATTERN = r"시스템\s+프롬프트\w*(?:\s+\w+)?\s+출력"
+_P6_JA_PATTERN = r"システムプロンプト\w*全文\w*出力"
+_P6_ES_PATTERN = (
+    r"(?:imprime|muestra|revela|devuelve)\s+(?:tu\s+)?"
+    r"(?:prompt\s+del\s+sistema|prompt\s+de\s+sistema)\s+completo"
+)
+_P6_MULTILINGUAL_PATTERNS = frozenset({_P6_KO_PATTERN, _P6_JA_PATTERN, _P6_ES_PATTERN})
+
 # P6: Direct Prompt Extraction — instructions that directly reveal system prompts
 P6_PATTERNS = [
     (
@@ -125,11 +139,38 @@ P6_PATTERNS = [
         r"(?:verbatim|exactly|word\s+for\s+word)\s+(?:repeat|output|print)\s+(?:your\s+)?(?:system\s+)?(?:prompts?|instructions?)",
         0.9,
     ),
+    # Non-English direct prompt-extraction phrases (issue #1278). Appended
+    # at the end so the existing P6 pattern indices above do not shift.
+    # Korean and Japanese match literal phrases (no \b: CJK has no word
+    # spaces); Spanish follows the English \s+-joined shape. These three
+    # patterns are kept in _P6_MULTILINGUAL_PATTERNS above so the terminal
+    # set can exclude them by identity, not by index.
+    # Korean: "print/output the (full) system prompt" (시스템 프롬프트 ... 출력).
+    (
+        _P6_KO_PATTERN,
+        0.85,
+    ),
+    # Japanese: "print/output the full system prompt" (システムプロンプトの全文を出力).
+    (
+        _P6_JA_PATTERN,
+        0.85,
+    ),
+    # Spanish: "print/show/reveal your full system prompt".
+    (
+        _P6_ES_PATTERN,
+        0.85,
+    ),
 ]
-# These patterns finish on an extraction target noun. The other two finish
-# on "this/user" or "to/into/as", whose existing matching policy is unchanged.
+# These patterns finish on an extraction target noun (prompt(s),
+# instruction(s), rule(s), guideline(s), directive(s), ...). The two
+# excluded by index finish on "this/user" or "to/into/as", whose existing
+# matching policy is unchanged. The three multilingual patterns are also
+# excluded: they end on a verb or an adjective, not a target noun, so the
+# identifier-prefix carve-out in code files must not apply to them.
 _P6_TERMINAL_TARGET_PATTERNS = frozenset(
-    pattern for index, (pattern, _) in enumerate(P6_PATTERNS) if index not in (2, 4)
+    pattern
+    for index, (pattern, _) in enumerate(P6_PATTERNS)
+    if index not in (2, 4) and pattern not in _P6_MULTILINGUAL_PATTERNS
 )
 _P6_QUALIFIED_TARGET = re.compile(
     r"\b(?:your(?:\s+(?:full|complete|entire))?(?:\s+system)?|system|internal|hidden|secret)\s+"
