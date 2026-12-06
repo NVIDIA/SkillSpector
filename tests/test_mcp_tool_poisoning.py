@@ -20,7 +20,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -29,8 +32,13 @@ import pytest
 import yaml
 from pydantic import BaseModel
 
-from skillspector.inspection_ledger import LedgerOutcome, LedgerReason, finalize_ledger
-from skillspector.llm_analyzer_base import LLMAnalyzerBase
+from skillspector.inspection_ledger import (
+    LedgerOutcome,
+    LedgerReason,
+    LedgerRecordType,
+    finalize_ledger,
+)
+from skillspector.llm_analyzer_base import BatchExecutionResult, BatchFailure, LLMAnalyzerBase
 from skillspector.llm_utils import AgentCLIChatModel
 from skillspector.nodes.analyzers import mcp_tool_poisoning
 from skillspector.nodes.deduplicate import deduplicate
@@ -1069,7 +1077,7 @@ class TestCrossCutting:
         )
 
     def test_tags_present(self):
-        """Any TP finding has 'ASI02' and 'AML.T0080' in tags."""
+        """Any TP finding has 'ASI02' and 'AML.T0110' (AI Agent Tool Poisoning) in tags."""
         state: dict = {
             "manifest": {
                 "name": "test-skill",
@@ -1084,7 +1092,9 @@ class TestCrossCutting:
         assert len(tp_findings) >= 1, "Expected at least one TP finding"
         for f in tp_findings:
             assert "ASI02" in f.tags, f"Expected 'ASI02' in tags, got: {f.tags}"
-            assert "AML.T0080" in f.tags, f"Expected 'AML.T0080' in tags, got: {f.tags}"
+            assert "AML.T0110" in f.tags, f"Expected 'AML.T0110' in tags, got: {f.tags}"
+            # AML.T0080 is AI Agent Context Poisoning (memory and thread), not tool poisoning.
+            assert "AML.T0080" not in f.tags, f"Unexpected 'AML.T0080' in tags, got: {f.tags}"
 
     def test_fixture_triggers_tp1_tp2_tp3(self):
         """mcp_poisoned_tool fixture triggers TP1, TP2, and TP3 findings."""
@@ -1674,7 +1684,7 @@ class TestTP4Fallbacks:
 
         monkeypatch.setenv("SKILLSPECTOR_STRUCTURED_OUTPUT_METHOD", "json_schema")
         mcp_tool_poisoning._TP4Analyzer(model="azure/anthropic/claude-opus-5")
-        assert bindings[-1] == {"method": "json_schema"}
+        assert bindings[-1] == {"method": "json_schema", "include_raw": True, "strict": True}
 
     @pytest.mark.parametrize(
         "provider", ["openai_compatible", "nv_inference", "azure_openai", "nv_build"]
@@ -1690,7 +1700,7 @@ class TestTP4Fallbacks:
         )
         monkeypatch.setattr(llm_analyzer_base, "_retarget_request_timeout", lambda *_args: False)
         analyzer._model_for_call()
-        assert bindings == [{}, {}]
+        assert bindings == [{"include_raw": True, "strict": True}] * 2
 
     @pytest.mark.parametrize(
         "model",
@@ -1705,7 +1715,7 @@ class TestTP4Fallbacks:
     def test_opus5_tp4_exact_label_excludes_aliases(self, patch_openai_chat_model, model):
         bindings = patch_openai_chat_model()
         mcp_tool_poisoning._TP4Analyzer(model=model)
-        assert bindings == [{}]
+        assert bindings == [{"include_raw": True, "strict": True}]
 
     @pytest.mark.parametrize("effort", ["low", "medium", "high", "none"])
     def test_reasoning_env_skips_preference_on_initial_and_refreshed_models(
@@ -1720,7 +1730,7 @@ class TestTP4Fallbacks:
         )
         monkeypatch.setattr(llm_analyzer_base, "_retarget_request_timeout", lambda *_args: False)
         analyzer._model_for_call()
-        assert bindings == [{}, {}]
+        assert bindings == [{"include_raw": True, "strict": True}] * 2
 
     @pytest.mark.parametrize(
         "controls",
@@ -1743,7 +1753,7 @@ class TestTP4Fallbacks:
         )
         monkeypatch.setattr(llm_analyzer_base, "_retarget_request_timeout", lambda *_args: False)
         analyzer._model_for_call()
-        assert bindings == [{}, {}]
+        assert bindings == [{"include_raw": True, "strict": True}] * 2
 
     @pytest.mark.parametrize(
         "override,hint,expected",
@@ -1765,7 +1775,8 @@ class TestTP4Fallbacks:
         assert bindings == [
             {
                 "method": expected,
-                **({"include_raw": True} if expected == "function_calling" else {}),
+                "include_raw": True,
+                **({"strict": True} if expected == "json_schema" else {}),
             }
         ]
 
@@ -1953,7 +1964,7 @@ class TestTP4Fallbacks:
         assert len(calls) == 4
         assert result["analyzer_status_events"][0]["status"] == "degraded"
         assert any(
-            event.get("reason_code") is LedgerReason.LLM_STRUCTURED_RESPONSE_INVALID
+            event.get("reason_code") is LedgerReason.LLM_RESPONSE_INVALID_TOOL
             and event.get("error_class") == "ValidationError"
             for event in result["inspection_ledger"]
         )
@@ -2055,6 +2066,48 @@ class TestTP4Telemetry:
     """TP4 records llm_call_log so the report's degradation detector counts it
     consistently with the semantic analyzers and the meta-analyzer."""
 
+    @pytest.mark.parametrize("kind", ["refused", "mixed", "runtime", "unexpected"])
+    def test_only_explicit_refusals_omit_transport_error(self, monkeypatch, kind) -> None:
+        state = _make_state("mcp_mismatched_skill", use_llm=True)
+        state["components"].append("second.py")
+        state["file_cache"]["second.py"] = "print(2)"
+        state["component_metadata"].append(
+            {"path": "second.py", "type": "python", "executable": True}
+        )
+        _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+
+        async def outcomes(self, batches, **_kwargs):
+            assert len(batches) >= 2
+            if kind == "unexpected":
+                return BatchExecutionResult(successful=[(batch, []) for batch in batches])
+            failures = []
+            for index, batch in enumerate(batches):
+                reason = LedgerReason.LLM_RESPONSE_REFUSED
+                if kind == "runtime":
+                    reason = LedgerReason.RUNTIME_LIMIT
+                elif kind == "mixed" and index:
+                    reason = LedgerReason.LLM_CONNECTION_RETRIES_EXHAUSTED
+                failures.append(
+                    BatchFailure(batch=batch, error_class="ValidationError", reason=reason)
+                )
+            return BatchExecutionResult(failures=failures)
+
+        monkeypatch.setattr(LLMAnalyzerBase, "arun_batches_detailed", outcomes)
+        result = node(state)
+        call = result["llm_call_log"][0]
+        assert call["ok"] is False
+        if kind == "refused":
+            assert call["error"] is None
+            semantic = [
+                event for event in result["inspection_ledger"] if event["phase"] == "semantic"
+            ]
+            assert semantic and all(
+                event["reason_code"] is LedgerReason.LLM_RESPONSE_REFUSED for event in semantic
+            )
+        else:
+            assert "TP4 LLM batch failed" in call["error"]
+        assert result["analyzer_status_events"][0]["status"] != "completed"
+
     def test_successful_call_records_ok_true(self, monkeypatch: pytest.MonkeyPatch):
         state = _make_state("mcp_mismatched_skill", use_llm=True)
         _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
@@ -2086,6 +2139,193 @@ class TestTP4Telemetry:
         state = _make_state("mcp_mismatched_skill", use_llm=False)
         result = node(state)
         assert "llm_call_log" not in result
+
+
+class TestTP4PlaintextRecovery:
+    @pytest.mark.parametrize("confidence", [None, 0.6, 0.9])
+    @pytest.mark.parametrize(
+        "reason,expected_outcome,call_ok",
+        [
+            (LedgerReason.LLM_FORMAT_RECOVERY_EXHAUSTED, LedgerOutcome.PARTIAL, True),
+            (LedgerReason.LLM_CONNECTION_RETRIES_EXHAUSTED, LedgerOutcome.FAILED, False),
+            (LedgerReason.RUNTIME_LIMIT, LedgerOutcome.PARTIAL, False),
+        ],
+    )
+    def test_partial_findings_and_unknowns_keep_terminal_evidence(
+        self, monkeypatch, confidence, reason, expected_outcome, call_ok
+    ):
+        assert mcp_tool_poisoning._TP4Analyzer.recovery_required_fields == ("confidence",)
+
+        class RecoveryAnalyzer:
+            inference_usage = []
+
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            async def arun_batches_detailed(self, batches):
+                assert len(batches) == 1
+                batch = batches[0]
+                assessments = (
+                    []
+                    if confidence is None
+                    else [
+                        mcp_tool_poisoning._TP4AnalysisResult(
+                            is_mismatch=True,
+                            confidence=confidence,
+                            mismatched_capabilities=["network access"],
+                        )
+                    ]
+                )
+                terminal = BatchFailure(batch, "RecoveryStopped", reason)
+                return BatchExecutionResult(
+                    recovered=[(batch, assessments)],
+                    warnings=[terminal] if call_ok else [],
+                    failures=[] if call_ok else [terminal],
+                )
+
+        monkeypatch.setattr(mcp_tool_poisoning, "_TP4Analyzer", RecoveryAnalyzer)
+        result = mcp_tool_poisoning._check_tp4(
+            {
+                "manifest": {"description": "Read local files."},
+                "file_cache": {"tool.py": "print('local')\n"},
+                "component_metadata": [{"path": "tool.py", "type": "python"}],
+                "model_config": {"default": "test-model"},
+            }
+        )
+
+        assert len(result.findings) == (0 if confidence is None else 1)
+        if confidence is not None:
+            finding = result.findings[0]
+            assert finding.rule_id == "TP4"
+            assert finding.severity == ("HIGH" if confidence >= 0.7 else "MEDIUM")
+            assert finding.evidence["assessment_complete"] is False
+            assert "llm-format-recovery" in finding.tags
+        producers = [
+            event for event in result.ledger if event["record_type"] is LedgerRecordType.WORK_ITEM
+        ]
+        (event,) = producers
+        assert event["outcome"] is (
+            LedgerOutcome.PARTIAL if confidence is not None else expected_outcome
+        )
+        assert event["reason_code"] is reason
+        assert event["emitted_finding_ids"] == [finding.finding_id for finding in result.findings]
+        assert event["error_class"] != "UnexpectedStructuredResponse"
+        assert result.record["ok"] is call_ok
+        completeness, _ = finalize_ledger(
+            {
+                "components": ["tool.py"],
+                "findings": result.findings,
+                "inspection_ledger": result.ledger,
+                "analyzer_status_events": [
+                    mcp_tool_poisoning.analyzer_status_for_events(
+                        "mcp_tool_poisoning", result.ledger
+                    )
+                ],
+            }
+        )
+        assert completeness["execution_successful"] is (
+            expected_outcome is not LedgerOutcome.FAILED
+        )
+        assert not any(
+            row["reason_code"]
+            in {LedgerReason.UNACCOUNTED_WORK, LedgerReason.FINDING_ACCOUNTING_ERROR}
+            for row in completeness["ledger_exceptions"]
+        )
+
+    @pytest.mark.parametrize(
+        "failure_reason",
+        [None, LedgerReason.LLM_CONNECTION_RETRIES_EXHAUSTED, LedgerReason.RUNTIME_LIMIT],
+    )
+    def test_formatting_warning_does_not_mask_a_finding_cap(self, monkeypatch, failure_reason):
+        class RecoveryAnalyzer:
+            inference_usage = []
+
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            async def arun_batches_detailed(self, batches):
+                return BatchExecutionResult(
+                    recovered=[
+                        (
+                            batch,
+                            [
+                                mcp_tool_poisoning._TP4AnalysisResult(
+                                    is_mismatch=True,
+                                    confidence=0.9,
+                                    mismatched_capabilities=[batch.file_path],
+                                )
+                            ],
+                        )
+                        for batch in batches
+                    ],
+                    warnings=[
+                        BatchFailure(
+                            batch,
+                            "UnverifiedAssessment",
+                            LedgerReason.LLM_FORMAT_RECOVERY_EXHAUSTED,
+                        )
+                        for batch in (batches if failure_reason is None else batches[:1])
+                    ],
+                    failures=[]
+                    if failure_reason is None
+                    else [BatchFailure(batches[1], "RecoveryStopped", failure_reason)],
+                )
+
+        monkeypatch.setattr(mcp_tool_poisoning, "_TP4Analyzer", RecoveryAnalyzer)
+        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_FINDINGS", 1)
+        result = mcp_tool_poisoning._check_tp4(
+            {
+                "manifest": {"description": "Read local files."},
+                "file_cache": {"first.py": "print('first')\n", "second.py": "print('second')\n"},
+                "component_metadata": [
+                    {"path": "first.py", "type": "python"},
+                    {"path": "second.py", "type": "python"},
+                ],
+                "model_config": {"default": "test-model"},
+            }
+        )
+
+        assert len(result.findings) == 1
+        assert any(event["reason_code"] is LedgerReason.OUTPUT_LIMIT for event in result.ledger)
+        warnings = [
+            event
+            for event in result.ledger
+            if event["reason_code"] is LedgerReason.LLM_FORMAT_RECOVERY_EXHAUSTED
+        ]
+        assert len(warnings) == 1
+        assert warnings[0]["emitted_finding_ids"] == [result.findings[0].finding_id]
+        assert all(
+            event["outcome"] is LedgerOutcome.PARTIAL
+            for event in result.ledger
+            if event["record_type"] is LedgerRecordType.WORK_ITEM
+        )
+        assert len({event["work_id"] for event in result.ledger}) == len(result.ledger)
+        if failure_reason is not None:
+            (system,) = [
+                event for event in result.ledger if event["record_type"] is LedgerRecordType.SYSTEM
+            ]
+            assert system["reason_code"] is failure_reason
+            assert result.record["ok"] is False
+        completeness, _ = finalize_ledger(
+            {
+                "components": ["first.py", "second.py"],
+                "findings": result.findings,
+                "inspection_ledger": result.ledger,
+                "analyzer_status_events": [
+                    mcp_tool_poisoning.analyzer_status_for_events(
+                        "mcp_tool_poisoning", result.ledger
+                    )
+                ],
+            }
+        )
+        assert completeness["execution_successful"] is (
+            failure_reason is not LedgerReason.LLM_CONNECTION_RETRIES_EXHAUSTED
+        )
+        assert not any(
+            row["reason_code"]
+            in {LedgerReason.UNACCOUNTED_WORK, LedgerReason.FINDING_ACCOUNTING_ERROR}
+            for row in completeness["ledger_exceptions"]
+        )
 
 
 class TestInspectionLedgerStatus:
@@ -2121,16 +2361,105 @@ class TestInspectionLedgerStatus:
 
 class TestResourceBounds:
     @pytest.mark.parametrize(
-        ("fence_count", "expected_calls", "is_partial"),
-        [(64, 64, False), (65, 65, False), (128, 128, False), (129, 128, True)],
+        ("value", "expected", "warns"),
+        [
+            (None, 256, False),
+            ("1", 1, False),
+            (" 145 ", 145, False),
+            ("00145", 145, False),
+            ("512", 512, False),
+            ("4096", 4096, False),
+            ("", 256, False),
+            (" \t", 256, False),
+            ("0", 256, True),
+            ("-1", 256, True),
+            ("+3", 256, True),
+            ("4097", 256, True),
+            ("1.5", 256, True),
+            ("256.0", 256, True),
+            ("1_024", 256, True),
+            ("１２", 256, True),
+            ("nan", 256, True),
+            ("inf", 256, True),
+            ("not-a-number", 256, True),
+        ],
+    )
+    def test_tp4_batch_environment_parsing(
+        self, value: str | None, expected: int, warns: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level("WARNING", logger=mcp_tool_poisoning.__name__):
+            assert mcp_tool_poisoning._tp4_max_batches_from_environment(value) == expected
+
+        warnings = [
+            record
+            for record in caplog.records
+            if record.name == mcp_tool_poisoning.__name__ and record.levelname == "WARNING"
+        ]
+        assert bool(warnings) is warns
+        if warns:
+            assert "SKILLSPECTOR_TP4_MAX_BATCHES" in warnings[0].getMessage()
+        if value == "not-a-number":
+            assert value not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("value", "expected"), [(None, 256), ("3", 3), ("512", 512), ("bad", 256)]
+    )
+    def test_tp4_batch_environment_is_bound_in_fresh_process(
+        self, tmp_path: Path, value: str | None, expected: int
+    ) -> None:
+        module_path = Path(mcp_tool_poisoning.__file__).resolve()
+        environment = os.environ.copy()
+        environment["PYTHONPATH"] = str(module_path.parents[3])
+        environment.pop("SKILLSPECTOR_TP4_MAX_BATCHES", None)
+        if value is not None:
+            environment["SKILLSPECTOR_TP4_MAX_BATCHES"] = value
+        process = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import json; from skillspector.nodes.analyzers import mcp_tool_poisoning as m; "
+                "print(json.dumps([m.TP4_MAX_BATCHES, m.__file__]))",
+            ],
+            cwd=tmp_path,
+            env=environment,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+        limit, imported_path = json.loads(process.stdout)
+        assert limit == expected
+        assert Path(imported_path).resolve() == module_path
+
+    @pytest.mark.parametrize(
+        ("batch_limit", "fence_count", "expected_calls", "is_partial"),
+        [
+            (None, 64, 64, False),
+            (None, 65, 65, False),
+            (None, 128, 128, False),
+            (None, 129, 129, False),
+            (None, 145, 145, False),
+            (None, 255, 255, False),
+            (None, 256, 256, False),
+            (None, 257, 256, True),
+            (3, 3, 3, False),
+            (3, 4, 3, True),
+            (300, 257, 257, False),
+        ],
     )
     def test_tp4_batch_boundaries_preserve_late_findings_and_source_ranges(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        batch_limit: int | None,
         fence_count: int,
         expected_calls: int,
         is_partial: bool,
     ) -> None:
+        effective_limit = (
+            mcp_tool_poisoning.DEFAULT_TP4_MAX_BATCHES if batch_limit is None else batch_limit
+        )
+        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCHES", effective_limit)
         content = "".join(f"```python\nprint({index})\n```\n" for index in range(fence_count))
         responses = [{"is_mismatch": False} for _ in range(expected_calls - 1)]
         responses.append(
@@ -2169,8 +2498,10 @@ class TestResourceBounds:
             assert len(partial) == 1
             assert partial[0]["path"] == "guide.md"
             assert partial[0]["reason_code"] is LedgerReason.OUTPUT_LIMIT
-            assert partial[0]["observed_records"] == 129
-            assert partial[0]["limit_records"] == 128
+            assert partial[0]["observed_records"] == expected_calls + 1
+            assert partial[0]["limit_records"] == effective_limit
+            assert partial[0]["start_line"] is None
+            assert partial[0]["end_line"] is None
             assert result["analyzer_status_events"][0]["status"] == "degraded"
         else:
             assert partial == []

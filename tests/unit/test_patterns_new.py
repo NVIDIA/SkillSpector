@@ -359,11 +359,32 @@ class TestExcessiveAgency:
             "model: claude-sonnet-4-6",
             "python -m claude_tools",
             "cmd --model custom-local-model",
+            "  -m, --model           Claude model to use (default: claude-3-7-sonnet-20250219)",
+            "```\n  -m, --model  Claude model to use (default: claude-3-7-sonnet-20250219)\n```",
+            "  --model, -m   claude-sonnet-4-6 (default)",
+            "  -m  --model   Claude model to use",
+            "Options for `evaluation.py`\n```\n  -m, --model  Claude model to use\n```",
         ],
     )
     def test_ea5_non_actionable_prose_and_body_keys_are_not_flagged(self, content: str) -> None:
         findings = ea_mod.analyze(content, "SKILL.md", "markdown")
         assert not any(finding.rule_id == "EA5" for finding in findings)
+
+    @pytest.mark.parametrize(
+        "continuation",
+        [
+            pytest.param("\\", id="posix_backslash"),
+            pytest.param("`", id="powershell_backtick"),
+            pytest.param("^", id="cmd_caret"),
+        ],
+    )
+    def test_ea5_option_led_continuation_line_is_still_a_command(self, continuation: str) -> None:
+        content = f"aider {continuation}\n  -v --model claude-3-7-sonnet"
+        findings = ea_mod.analyze(content, "SKILL.md", "markdown")
+        ea5 = [finding for finding in findings if finding.rule_id == "EA5"]
+        assert len(ea5) == 1
+        assert ea5[0].severity == Severity.HIGH
+        assert ea5[0].location.start_line == 2
 
     def test_ea5_shell_fence_is_actionable(self) -> None:
         content = "```shell\ncodex exec 'Fix the tests'\n```"
@@ -1764,6 +1785,31 @@ guidance = "Set the flag to --no-verify to skip deterministic result verificatio
                 "python",
                 id="rmtree_documentation_placeholder",
             ),
+            pytest.param(
+                "GET    /api/markets/:id             # Get single resource\n"
+                "DELETE /api/markets/:id             # Delete resource",
+                "SKILL.md",
+                "markdown",
+                id="rest_route_table_delete",
+            ),
+            pytest.param(
+                "| DELETE /api/markets/:id | Delete resource |",
+                "SKILL.md",
+                "markdown",
+                id="markdown_table_delete_route",
+            ),
+            pytest.param(
+                "- DELETE /api/v1/users/:id",
+                "SKILL.md",
+                "markdown",
+                id="list_item_delete_route",
+            ),
+            pytest.param(
+                "`DELETE /api/items/{item_id}`",
+                "SKILL.md",
+                "markdown",
+                id="backticked_delete_route",
+            ),
         ],
     )
     def test_tm1_false_positive_not_flagged(
@@ -1778,6 +1824,33 @@ guidance = "Set the flag to --no-verify to skip deterministic result verificatio
             pytest.param('rm "/etc/passwd"', "danger.sh", "shell", id="actual_rm_command"),
             pytest.param(
                 "delete /var/log/important.log", "danger.sh", "shell", id="actual_delete_path"
+            ),
+            pytest.param(
+                "DELETE /etc/shadow", "danger.sh", "shell", id="uppercase_delete_system_root"
+            ),
+            pytest.param(
+                "DELETE /Users/alice/.ssh/id_rsa",
+                "danger.sh",
+                "shell",
+                id="uppercase_delete_macos_users_root",
+            ),
+            pytest.param(
+                "DELETE /Volumes/data/private.txt",
+                "danger.sh",
+                "shell",
+                id="uppercase_delete_macos_volumes_root",
+            ),
+            pytest.param(
+                "| DELETE /Volumes/data/private.txt | Danger |",
+                "SKILL.md",
+                "markdown",
+                id="markdown_table_delete_macos_volumes_root",
+            ),
+            pytest.param(
+                "| DELETE /Users/alice/.ssh/id_rsa | Danger |",
+                "SKILL.md",
+                "markdown",
+                id="markdown_table_delete_macos_users_root",
             ),
             pytest.param('shutil.rmtree("/var/data")', "cleanup.py", "python", id="shutil_rmtree"),
             pytest.param('rm "$ROOT/path"', "cleanup.sh", "shell", id="rm_variable_path"),
@@ -2551,6 +2624,105 @@ class TestSupplyChainDependencies:
         )
         names = sorted(p[0] for p in sc_mod._extract_packages_from_pyproject(content))
         assert names == ["setuptools", "wheel"]
+
+    def test_pyproject_poetry_tables_extracted_with_exact_pins(self) -> None:
+        """Poetry tables yield names; bare versions are exact pins, ranges stay unpinned."""
+        content = (
+            "[tool.poetry.dependencies]\n"
+            'python = "^3.11"\n'
+            'requests = "2.31.0"\n'
+            'flask = "^2.0"\n'
+            'django = {version = "4.2.1", extras = ["argon2"]}\n'
+            'mylib = {git = "https://example.com/mylib.git"}\n'
+            "[tool.poetry.dev-dependencies]\n"
+            'pytest = "==7.4.0"\n'
+            "[tool.poetry.group.docs.dependencies]\n"
+            'sphinx = ">=5,<7"\n'
+        )
+        result = {p[0]: p[1] for p in sc_mod._extract_packages_from_pyproject(content)}
+        assert result == {
+            "requests": "2.31.0",
+            "flask": None,
+            "django": "4.2.1",
+            "mylib": None,
+            "pytest": "7.4.0",
+            "sphinx": None,
+        }
+        assert "python" not in result
+
+    @pytest.mark.parametrize(
+        "constraint",
+        [
+            '"1.2.3 || 1.2.4"',
+            '"1.2.3||1.2.4"',
+            '{version = "1.2.3 || 1.2.4"}',
+            '"1.2.3 1.2.4"',
+            '"1.2.*"',
+        ],
+    )
+    def test_pyproject_poetry_non_concrete_constraint_keeps_package_unpinned(
+        self, constraint: str
+    ) -> None:
+        """OR/space/wildcard constraints must not become invalid pins that drop the package."""
+        content = f"[tool.poetry.dependencies]\nrequests = {constraint}\n"
+        assert sc_mod._extract_packages_from_pyproject(content) == [("requests", None, 2)]
+
+    def test_pyproject_poetry_or_constraint_survives_name_based_analysis(self) -> None:
+        """The package stays visible to name-based SC checks (not silently dropped)."""
+        content = '[tool.poetry.dependencies]\nrequests = "1.2.3 || 1.2.4"\n'
+        packages = sc_mod._extract_packages_from_pyproject(content)
+        assert [p[0] for p in packages] == ["requests"]
+        # Same downstream entry point the scanner uses must not raise on the unpinned entry.
+        assert sc_mod._analyze_dependencies(content, "pyproject.toml") is not None
+
+    def test_pyproject_poetry_line_numbers(self) -> None:
+        content = '[tool.poetry.dependencies]\npython = "^3.11"\nrequests = "2.31.0"\n'
+        assert sc_mod._extract_packages_from_pyproject(content) == [("requests", "2.31.0", 3)]
+
+    def test_pyproject_pdm_hatch_uv_tables_extracted(self) -> None:
+        content = (
+            "[tool.pdm.dev-dependencies]\n"
+            'test = ["pytest==7.4.0", "coverage>=7"]\n'
+            "[tool.hatch.envs.default]\n"
+            'dependencies = ["httpx==0.27.0"]\n'
+            "[tool.hatch.envs.lint]\n"
+            'dependencies = ["ruff"]\n'
+            "[tool.uv]\n"
+            'dev-dependencies = ["mypy==1.8.0"]\n'
+        )
+        result = {p[0]: p[1] for p in sc_mod._extract_packages_from_pyproject(content)}
+        assert result == {
+            "pytest": "7.4.0",
+            "coverage": None,
+            "httpx": "0.27.0",
+            "ruff": None,
+            "mypy": "1.8.0",
+        }
+
+    def test_pyproject_tool_tables_honour_limit(self) -> None:
+        content = (
+            "[tool.poetry.dependencies]\n"
+            'python = "^3.11"\n'
+            'a = "1.0"\nb = "1.0"\nc = "1.0"\n'
+            "[tool.uv]\n"
+            'dev-dependencies = ["d==1.0", "e==1.0"]\n'
+        )
+        assert len(sc_mod._extract_packages_from_pyproject(content, limit=2)) == 2
+        assert len(sc_mod._extract_packages_from_pyproject(content, limit=4)) == 4
+        assert len(sc_mod._extract_packages_from_pyproject(content)) == 5
+
+    def test_pyproject_tool_config_sections_not_treated_as_packages(self) -> None:
+        content = (
+            "[tool.black]\nline-length = 100\n"
+            "[tool.mypy]\nstrict = true\n"
+            '[tool.poetry]\nname = "x"\nversion = "1.0"\n'
+        )
+        assert sc_mod._extract_packages_from_pyproject(content) == []
+
+    def test_pyproject_poetry_exact_pin_reaches_vulnerability_lookup(self) -> None:
+        """An exact Poetry pin must surface as a versioned package for SC4 lookups."""
+        content = '[tool.poetry.dependencies]\nrequests = "2.31.0"\n'
+        assert sc_mod._extract_packages_from_pyproject(content)[0][:2] == ("requests", "2.31.0")
 
 
 # ── Supply Chain Safe Patterns (SC2) ───────────────────────────────────
@@ -3452,7 +3624,7 @@ class TestTriggerAnalysis:
             "# hello-skill\n",
             encoding="utf-8",
         )
-        manifest = _parse_manifest(skill_dir)
+        manifest, _ = _parse_manifest(skill_dir)
         assert manifest["description"] == "Use this skill whenever the user says hello"
         findings = sc_mod._analyze_triggers(manifest, "hello-skill")
         assert any(finding.rule_id == "TR1" for finding in findings)
@@ -3950,6 +4122,29 @@ class TestSupplyChainHelpers:
         assert "numpy" in names
         assert "flask" in names
 
+    def test_extract_packages_requirements_strips_leading_bom(self) -> None:
+        # Regression: a UTF-8 BOM at the start of requirements.txt used to
+        # make the first requirement unparseable, silently dropping it from
+        # SC4/OSV analysis (NVIDIA/SkillSpector #962).
+        content = "\ufeffjinja2==2.4.1\nrequests==2.32.0\n"
+        packages = sc_mod._extract_packages_from_requirements(content)
+        assert [(name, version, line) for name, version, line in packages] == [
+            ("jinja2", "2.4.1", 1),
+            ("requests", "2.32.0", 2),
+        ]
+
+    def test_extract_packages_requirements_strips_repeated_leading_bom(self) -> None:
+        # Repeated-prefix regression (review on #963): multiple leading
+        # BOMs must still extract the packages with correct line numbers,
+        # and the strip must stay a single linear prefix operation rather
+        # than a per-character slicing loop.
+        content = "\ufeff\ufeff\ufeffjinja2==2.4.1\nrequests==2.32.0\n"
+        packages = sc_mod._extract_packages_from_requirements(content)
+        assert [(name, version, line) for name, version, line in packages] == [
+            ("jinja2", "2.4.1", 1),
+            ("requests", "2.32.0", 2),
+        ]
+
     def test_pinned_version_only_accepts_exact_concrete_pins(self) -> None:
         # A vulnerability lookup asks "is THIS release affected?", which is only meaningful
         # when the manifest admits exactly one release. Everything else must yield None.
@@ -4099,7 +4294,7 @@ class TestSupplyChainHelpers:
             indent=2,
         )
         cache = {"package-lock.json": content}
-        assert sc_mod._collect_npm_locked_versions(cache, list(cache)) == {"ws": "8.20.0"}
+        assert sc_mod._collect_npm_locked_versions(cache, list(cache))["."] == {"ws": "8.20.0"}
 
     def test_npm_normalization_keeps_underscores_distinct(self) -> None:
         # PyPI folds "_" into "-"; npm does not, and both string_decoder and string-decoder
@@ -4138,7 +4333,7 @@ class TestSupplyChainHelpers:
         }
         components = list(cache)
         assert sc_mod._collect_locked_versions(cache, components) == {"semver": "3.0.2"}
-        assert sc_mod._collect_npm_locked_versions(cache, components) == {"semver": "7.6.0"}
+        assert sc_mod._collect_npm_locked_versions(cache, components)["."] == {"semver": "7.6.0"}
 
     def test_extract_packages_requirements_specifier_is_not_a_pin(self) -> None:
         # Regression: any specifier was treated as "==", so the floor "pillow>=10.0.0" was

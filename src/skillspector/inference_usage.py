@@ -329,6 +329,7 @@ def provider_name(provider: object) -> str:
         "CopilotCLIProvider": "copilot_cli",
         "GeminiCLIProvider": "gemini_cli",
         "GeminiProvider": "gemini",
+        "MiniMaxProvider": "minimax",
         "NvBuildProvider": "nv_build",
         "NvInferenceProvider": "nv_inference",
         "OllamaProvider": "ollama",
