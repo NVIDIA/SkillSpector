@@ -1065,7 +1065,8 @@ _TP4_PROMPT_SUFFIX = """
 Flag a mismatch when code performs an undeclared capability, has a materially
 different primary purpose, accesses inconsistent resources, or has unrelated
 triggers. Do not flag supporting implementation details or over-declared
-permissions. Return the assessment using the structured output schema.
+permissions. Missing optional fields alone are not behavioral mismatches.
+Return the assessment using the structured output schema.
 """
 
 
@@ -1261,13 +1262,23 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
         model_input_tokens = get_max_input_tokens(model)
 
         description = description_value[:TP4_MAX_DECLARATION_CHARS]
-        triggers_text = str(manifest.get("triggers") or [])[:TP4_MAX_DECLARATION_CHARS]
-        permissions_text = str(manifest.get("permissions"))[:TP4_MAX_DECLARATION_CHARS]
+        triggers_declaration = (
+            str(manifest["triggers"])
+            if manifest.get("triggers") is not None
+            else "Not specified (optional; use the description for activation)"
+        )
+        permissions_declaration = (
+            str(manifest["permissions"])
+            if manifest.get("permissions") is not None
+            else "Not specified (optional; no authorization implied)"
+        )
+        triggers_text = triggers_declaration[:TP4_MAX_DECLARATION_CHARS]
+        permissions_text = permissions_declaration[:TP4_MAX_DECLARATION_CHARS]
         declaration_truncated = any(
             (
                 len(description_value) > len(description),
-                len(str(manifest.get("triggers") or [])) > len(triggers_text),
-                len(str(manifest.get("permissions"))) > len(permissions_text),
+                len(triggers_declaration) > len(triggers_text),
+                len(permissions_declaration) > len(permissions_text),
             )
         )
         prefix = _TP4_PROMPT_PREFIX.format(
