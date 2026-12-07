@@ -176,10 +176,18 @@ _DESERIALIZATION_SINKS = frozenset(
         "cPickle.loads",
         "_pickle.load",
         "_pickle.loads",
+        "cloudpickle.load",
+        "cloudpickle.loads",
+        # Constructing an Unpickler only serves to call its ``load()``. A
+        # subclass that restricts ``find_class`` names it as a base, not a call.
+        "pickle.Unpickler",
+        "cPickle.Unpickler",
+        "_pickle.Unpickler",
         "marshal.load",
         "marshal.loads",
         "dill.load",
         "dill.loads",
+        "dill.Unpickler",
         "jsonpickle.decode",
         "pandas.read_pickle",
         "joblib.load",

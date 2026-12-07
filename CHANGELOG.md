@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(ast10, tt6): report `pickle.Unpickler(...)`, `_pickle.Unpickler`, `cPickle.Unpickler` and `dill.Unpickler` construction and `cloudpickle.load`/`cloudpickle.loads` as insecure deserialization, like `pickle.load`; a restricting subclass that only names `pickle.Unpickler` as its base is not reported
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)
