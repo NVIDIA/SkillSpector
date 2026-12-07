@@ -337,3 +337,36 @@ def test_provider_outage_cli_writes_incomplete_report_and_exits_two(
     assert payload["analysis_completeness"]["is_complete"] is False
     assert payload["risk_assessment"]["score"] == 0
     assert payload["risk_assessment"]["recommendation"] == "CAUTION"
+
+
+def test_missing_llm_credentials_cli_writes_static_report(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A default scan without provider credentials still reports its static findings."""
+    from typer.testing import CliRunner
+
+    from skillspector.cli import app
+
+    for name in ("SKILLSPECTOR_PROVIDER", "NVIDIA_INFERENCE_KEY", "OPENAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text(
+        "---\nname: demo\ndescription: lists files\n---\n# Demo\n", encoding="utf-8"
+    )
+    (skill / "run.py").write_text("import os\nos.system('ls')\n", encoding="utf-8")
+    output = tmp_path / "report.json"
+
+    invocation = CliRunner().invoke(
+        app, ["scan", str(skill), "--format", "json", "--output", str(output)]
+    )
+
+    assert invocation.exit_code == 2
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    outcomes = {
+        issue["id"]: issue["evidence"].get("llm_review_outcome") for issue in payload["issues"]
+    }
+    assert outcomes.get("AST5") == "failed"
+    assert payload["metadata"]["llm_available"] is False
+    assert payload["metadata"]["llm_degraded"] is True
+    assert payload["execution_successful"] is False
