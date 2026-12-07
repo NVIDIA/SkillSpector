@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(ssrf1): report the AWS container credential endpoints, the ECS task role endpoint `169.254.170.2` and the EKS Pod Identity agent `169.254.170.23` / `[fd00:ec2::23]`, as Cloud Metadata Access; each returns temporary IAM credentials like the instance metadata service (#1299)
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)
