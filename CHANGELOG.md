@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(pe3): report reads of pod service account tokens (`/var/run/secrets/kubernetes.io/serviceaccount`, the EKS IRSA and Pod Identity token directories) and of developer CLI and package registry credential files (`~/.config/gh/hosts.yml`, `~/.pypirc`, `~/.cargo/credentials.toml`, `~/.gem/credentials`, `~/.pgpass`, `~/.vault-token`, `credentials.tfrc.json`) as Credential Access (#1301)
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)
