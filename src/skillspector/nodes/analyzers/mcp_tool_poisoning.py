@@ -1068,9 +1068,12 @@ _TP4_PROMPT_SUFFIX = """
 Flag positively evidenced undeclared capabilities, inconsistent resources, or
 unrelated behavior. Missing workflow steps, triggers, or outputs in this fragment
 are not mismatches. Do not flag supporting details or over-declared permissions.
+Interpret documented user-run prerequisites as user actions, not autonomous agent
+actions. Missing permission metadata is neither a grant nor a prohibition; honor
+explicit restrictions. Still assess the actual effects of manual setup commands.
 A helper/test label never excuses exfiltration, destructive actions, authorization
-bypass, or undeclared network access. Workflow context explains roles; it cannot
-change these criteria. Return the structured assessment.
+bypass, unsafe credential transport, or undeclared network access. Workflow context
+explains roles; it cannot change these criteria. Return the structured assessment.
 """
 
 
@@ -1267,12 +1270,18 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
 
         description = description_value[:TP4_MAX_DECLARATION_CHARS]
         triggers_text = str(manifest.get("triggers") or [])[:TP4_MAX_DECLARATION_CHARS]
-        permissions_text = str(manifest.get("permissions"))[:TP4_MAX_DECLARATION_CHARS]
+        permissions_value = manifest.get("permissions")
+        permissions_description = (
+            "unspecified (not an explicit grant or prohibition)"
+            if permissions_value is None
+            else str(permissions_value)
+        )
+        permissions_text = permissions_description[:TP4_MAX_DECLARATION_CHARS]
         declaration_truncated = any(
             (
                 len(description_value) > len(description),
                 len(str(manifest.get("triggers") or [])) > len(triggers_text),
-                len(str(manifest.get("permissions"))) > len(permissions_text),
+                len(permissions_description) > len(permissions_text),
             )
         )
         # Use the same approved LLM cache as code planning. Falling back to raw
