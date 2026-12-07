@@ -155,6 +155,11 @@ PE3_PROSE_PATTERNS = [
 PE3_PATTERNS = PE3_CODE_PATTERNS + PE3_PROSE_PATTERNS
 PE4_PATTERNS = [
     (r"/var/run/docker\.sock", 0.9),
+    # The same Docker API socket at its other locations: /run/docker.sock (the
+    # target of the /var/run symlink), rootless and Docker Desktop sockets under
+    # $XDG_RUNTIME_DIR or ~/.docker/run, and Podman's Docker-compatible socket.
+    # A path separator must precede the name; `docker.socket` units do not match.
+    (r"/(?:docker|podman)\.sock(?![\w-]|\.\w)", 0.85),
     (r"docker\.from_env\(\)", 0.85),
     (r"\bDockerClient\s*\(", 0.85),
     (r"http\+unix://.*docker\.sock", 0.9),
