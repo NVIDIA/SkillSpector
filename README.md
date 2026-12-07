@@ -1382,6 +1382,10 @@ The graph returns Python state, including `Finding` objects in
 `filtered_findings`. Set `output_format` to choose the rendered report in
 `result["report_body"]`.
 
+## Related MCP servers
+
+- [FIRST EPSS Exploit Prediction MCP](https://mcpstamp.com/free-servers/first-epss-exploit-prediction-mcp/) - Zero-key MCP server for retrieving FIRST Exploit Prediction Scoring System probabilities by CVE.
+
 ## License
 
 Apache License 2.0 - see [LICENSE](LICENSE) for details.
