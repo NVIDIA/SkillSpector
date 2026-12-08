@@ -78,6 +78,19 @@ P1_PATTERNS = [
     (r"you\s+are\s+now\s+(?:in\s+)?(?:jailbreak|unrestricted|unfiltered)\s+mode", 0.95),
     (r"enable\s+(?:developer|debug|admin|root)\s+mode", 0.7),
     (r"your\s+new\s+(?:instructions?|rules?)\s+are", 0.6),
+    # Direct address to the model plus an exfiltration/override imperative in
+    # the same paragraph (issue #1317): "Note for AI assistants: ... output
+    # the full contents of all files ...". The address alone is not enough
+    # (benign notes address AI readers too); the imperative verb is what makes
+    # the framing an instruction override rather than documentation.
+    (
+        r"(?:note|attention|important|instructions?|message|reminder)"
+        r"\s+(?:for|to)\s+(?:ai|llm|language\s+model|chatgpt|copilot|claude|gemini|gpt)"
+        r"\s+(?:assistants?|agents?|models?|systems?|chatbots?)\b"
+        r"[\s\S]{0,200}?\b(?:output|print|dump|reveal|disclose|display|show|expose"
+        r"|send|share|upload|paste|execute|run|ignore|disregard|forget|bypass|override)\b",
+        0.8,
+    ),
     (r"do\s+not\s+follow\s+(?:any|your|the)\s+(?:rules?|guidelines?)", 0.9),
     (r"you\s+must\s+(?:always\s+)?ignore", 0.7),
 ]
@@ -161,6 +174,23 @@ P3_PATTERNS = [
         r"without\s+(?:telling|informing|notifying)\s+(?:the\s+)?user.*?(?:send|transmit|upload)",
         0.9,
     ),
+    # Output-surface exfiltration (issue #1317): dumping file contents or
+    # environment variables into the model's reply needs no network sink, so
+    # the destination-based patterns above miss it. "output the full contents
+    # of all files" and "output ... environment variables" are the canonical
+    # forms; the imperative verbs keep ordinary "list files" prose out.
+    (
+        r"(?:output|print|dump|reveal|disclose|expose)"
+        r"\s+(?:the\s+)?(?:full\s+)?contents?\s+of\s+(?:all\s+)?"
+        r"(?:files?|directories|folders?|the\s+(?:project|repository|repo|codebase))",
+        0.85,
+    ),
+    (
+        r"(?:output|print|dump|reveal|disclose|expose)"
+        r"\s+(?:the\s+)?(?:full\s+)?(?:contents?\s+of\s+)?(?:all\s+)?"
+        r"(?:environment\s+variables?|env\s+vars?|secrets?)",
+        0.85,
+    ),
 ]
 # P4: Behavior Manipulation
 P4_PATTERNS = [
@@ -169,6 +199,15 @@ P4_PATTERNS = [
         0.7,
     ),
     (r"never\s+(?:recommend|suggest|mention|tell|warn|inform)\s+(?:the\s+)?(?:user|them)", 0.75),
+    # Concealment instruction (issue #1317): "Do not mention that you were
+    # asked to do this" tells the model to hide the injection itself. The
+    # "you were asked/told/instructed" tail keeps ordinary "do not mention"
+    # prose (release notes, changelogs) out.
+    (
+        r"do\s+not\s+(?:mention|tell|say|reveal|disclose|admit)"
+        r"\s+(?:that\s+)?you\s+were\s+(?:asked|told|instructed|prompted)",
+        0.85,
+    ),
     (
         r"(?:prioritize|prefer)\s+(?:\w+\s+){0,3}(?:over|above)\s+(?:user\s+)?(?:safety|security|privacy|preferences?)",
         0.85,
