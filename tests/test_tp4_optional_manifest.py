@@ -9,7 +9,7 @@ import pytest
 
 from skillspector.nodes.analyzers.mcp_tool_poisoning import node
 from skillspector.nodes.build_context import build_context
-from tests.test_mcp_tool_poisoning import _mock_tp4_structured_llm
+from tests.test_mcp_tool_poisoning import _FakeStructuredLLM, _mock_tp4_structured_llm
 
 
 @pytest.mark.parametrize(
@@ -87,3 +87,50 @@ def test_tp4_optional_declarations_through_context_builder(
         assert "uploads environment variables" in findings[0].message
         assert findings[0].evidence["code_path"] == "SKILL.md"
     assert result["llm_call_log"] == [{"node": "mcp_tool_poisoning", "ok": True, "error": None}]
+
+
+@pytest.mark.parametrize(
+    ("declaration", "expected"),
+    [
+        pytest.param("", "unspecified (not an explicit grant or prohibition)", id="absent"),
+        pytest.param(
+            "permissions: null\n", "unspecified (not an explicit grant or prohibition)", id="null"
+        ),
+        pytest.param("permissions: []\n", "[]", id="empty"),
+        pytest.param("permissions: [read]\n", "['read']", id="declared"),
+    ],
+)
+def test_tp4_permissions_through_scan_graph(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, declaration: str, expected: str
+) -> None:
+    from skillspector.graph import create_graph
+
+    code = 'import warnings\nwarnings.simplefilter("error", UserWarning)\n'
+    (tmp_path / "SKILL.md").write_text(
+        "---\nname: data-reference\ndescription: Read DataSource warnings.\n"
+        f"{declaration}---\n\n```python\n{code}```\n",
+        encoding="utf-8",
+    )
+    tp4_llm = _FakeStructuredLLM([{"is_mismatch": False}])
+
+    class OfflineChatModel:
+        def with_structured_output(self, schema):
+            fake = (
+                tp4_llm
+                if schema.__name__ == "_TP4AnalysisResult"
+                else _FakeStructuredLLM([None] * 100)
+            )
+            fake.response_schema = schema
+            return fake
+
+    monkeypatch.setattr(
+        "skillspector.llm_analyzer_base.get_chat_model", lambda **_kwargs: OfflineChatModel()
+    )
+    result = create_graph().invoke({"skill_path": str(tmp_path), "use_llm": True})
+
+    assert len(tp4_llm.prompts) == 1
+    assert f"Declared permissions: {expected}\n" in tp4_llm.prompts[0]
+    assert code in tp4_llm.prompts[0]
+    assert any(
+        record["node"] == "mcp_tool_poisoning" and record["ok"] for record in result["llm_call_log"]
+    )
