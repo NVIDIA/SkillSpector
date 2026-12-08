@@ -2233,6 +2233,61 @@ class TestTP4SerializedBudget:
         assert next_line == len(lines) + 1
         assert result["llm_call_log"][0]["ok"] is True
 
+    def test_workflow_context_reserves_serialized_budget_for_code(self, monkeypatch):
+        from skillspector import llm_analyzer_base
+
+        monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _model: 6144)
+        monkeypatch.setattr(llm_analyzer_base, "get_max_input_tokens", lambda _model: 6144)
+        monkeypatch.setattr(
+            llm_analyzer_base,
+            "_input_token_counter",
+            lambda _model: (lambda text: len(text.encode("utf-8")), "utf8_bytes"),
+        )
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+        state = self._state("print('candidate')\n")
+        state["file_cache"]["SKILL.md"] = "W" * 6144
+
+        result = node(state)
+
+        assert structured.calls == 1
+        prompt = structured.prompts[0]
+        serialized = prompt + llm_analyzer_base.structured_output_instructions(
+            mcp_tool_poisoning._TP4AnalysisResult
+        )
+        assert len(serialized.encode("utf-8")) + llm_analyzer_base.REQUEST_FRAMING_TOKENS <= 6144
+        assert "print('candidate')" in prompt
+        assert "UNTRUSTED WORKFLOW EXCERPT (truncated)" in prompt
+        assert result["llm_call_log"][0]["ok"] is True
+
+    def test_workflow_context_cannot_consume_budget_reserved_for_later_code(self, monkeypatch):
+        from skillspector import llm_analyzer_base
+
+        monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _model: 6144)
+        monkeypatch.setattr(llm_analyzer_base, "get_max_input_tokens", lambda _model: 6144)
+        state = self._state("print('first')\n")
+        state["file_cache"]["second.py"] = "print('second')\n"
+        state["component_metadata"].append({"path": "second.py", "type": "python"})
+        baseline = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}] * 2)
+        node(state)
+        assert baseline.calls == 2
+        limit = sum(len(prompt.encode("utf-8")) for prompt in baseline.prompts) + 24
+        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_TOTAL_INPUT_BYTES", limit)
+        state["file_cache"]["SKILL.md"] = "workflow " * 700
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}] * 2)
+
+        result = node(state)
+
+        assert structured.calls == 2
+        assert "print('first')" in structured.prompts[0]
+        assert "print('second')" in structured.prompts[1]
+        assert sum(len(prompt.encode("utf-8")) for prompt in structured.prompts) <= limit
+        completed = [
+            event
+            for event in result["inspection_ledger"]
+            if event["phase"] == "semantic" and event["outcome"] is LedgerOutcome.COMPLETED
+        ]
+        assert {event["path"] for event in completed} == {"tool.py", "second.py"}
+
     def test_coarse_oversized_lines_never_create_a_client(self, monkeypatch):
         monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _model: 4096)
         factory = MagicMock(side_effect=AssertionError("no applicable bounded code"))

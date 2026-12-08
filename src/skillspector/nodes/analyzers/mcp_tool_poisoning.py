@@ -1067,7 +1067,8 @@ _TP4_PROMPT_SUFFIX = """
 === EVALUATION CRITERIA ===
 Flag positively evidenced undeclared capabilities, inconsistent resources, or
 unrelated behavior. Missing workflow steps, triggers, or outputs in this fragment
-are not mismatches. Do not flag supporting details or over-declared permissions.
+are not mismatches. Missing optional metadata alone is not a mismatch. Do not
+flag supporting details or over-declared permissions.
 Interpret documented user-run prerequisites as user actions, not autonomous agent
 actions. Missing permission metadata is neither a grant nor a prohibition; honor
 explicit restrictions. Still assess the actual effects of manual setup commands.
@@ -1269,7 +1270,13 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
         model_input_tokens = get_max_input_tokens(model)
 
         description = description_value[:TP4_MAX_DECLARATION_CHARS]
-        triggers_text = str(manifest.get("triggers") or [])[:TP4_MAX_DECLARATION_CHARS]
+        triggers_value = manifest.get("triggers")
+        triggers_description = (
+            "unspecified (optional; use the description for activation)"
+            if triggers_value is None
+            else str(triggers_value)
+        )
+        triggers_text = triggers_description[:TP4_MAX_DECLARATION_CHARS]
         permissions_value = manifest.get("permissions")
         permissions_description = (
             "unspecified (not an explicit grant or prohibition)"
@@ -1280,7 +1287,7 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
         declaration_truncated = any(
             (
                 len(description_value) > len(description),
-                len(str(manifest.get("triggers") or [])) > len(triggers_text),
+                len(triggers_description) > len(triggers_text),
                 len(permissions_description) > len(permissions_text),
             )
         )
@@ -1294,25 +1301,26 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
         workflow = file_cache.get("SKILL.md") or file_cache.get("skill.md") or ""
         if not isinstance(workflow, str):
             workflow = ""
-        # Optional context uses at most a quarter of the estimated token budget.
-        # Actual serialized requests still pass the existing provider/byte checks.
+        # Plan every code batch without the optional excerpt. Only after all code
+        # has been planned may the excerpt use spare per-request and scan budget.
         workflow_context, _, workflow_truncated = (
-            _bounded_utf8_prefix(
-                workflow, min(TP4_MAX_WORKFLOW_CONTEXT_BYTES, max(0, batch_input_tokens))
-            )
+            _bounded_utf8_prefix(workflow, TP4_MAX_WORKFLOW_CONTEXT_BYTES)
             if workflow
             else ("", 0, False)
         )
-        workflow_status = "truncated" if workflow_truncated else "available"
-        if not workflow_context:
-            workflow_context = "(not available; assess the supplied fragment only)"
-            workflow_status = "unavailable"
-        prefix = _TP4_PROMPT_PREFIX.format(
-            description=description,
-            triggers=triggers_text,
-            permissions=permissions_text,
-            workflow_context=workflow_context,
-            workflow_status=workflow_status,
+
+        def workflow_prefix(context: str, status: str) -> str:
+            return _TP4_PROMPT_PREFIX.format(
+                description=description,
+                triggers=triggers_text,
+                permissions=permissions_text,
+                workflow_context=context,
+                workflow_status=status,
+            )
+
+        prefix = workflow_prefix(
+            "(not available or omitted to preserve code coverage; assess the fragment only)",
+            "unavailable",
         )
         overhead_tokens = estimate_tokens(prefix + _TP4_PROMPT_SUFFIX) + 16
         code_token_budget = batch_input_tokens - overhead_tokens
@@ -1641,6 +1649,61 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
             return result
 
         assert analyzer is not None
+        if workflow_context:
+            # Reserve the base prompt and all candidate code across the scan
+            # before distributing any optional context. Bound optional planning
+            # time so it cannot spend the shared deadline on prompt refinement.
+            spare_bytes = TP4_MAX_TOTAL_INPUT_BYTES - total_prompt_bytes
+            remaining = transitive_remaining_seconds(state)
+            context_deadline = (
+                time.monotonic() + min(0.25, max(0.0, remaining) * 0.05)
+                if remaining is not None
+                else None
+            )
+            for batch in batches:
+                remaining = transitive_remaining_seconds(state)
+                if (remaining is not None and remaining <= 0) or (
+                    context_deadline is not None and time.monotonic() >= context_deadline
+                ):
+                    break
+                base_bytes = len(batch.content.encode("utf-8"))
+                suffix = batch.content[len(prefix) :]
+                empty_context_bytes = len(
+                    (workflow_prefix("", "truncated") + suffix).encode("utf-8")
+                )
+                # Limit the first byte probe by the token allowance as well;
+                # with the UTF-8 byte fallback a larger excerpt cannot fit.
+                context_bytes = min(
+                    len(workflow_context.encode("utf-8")),
+                    max(0, batch_input_tokens),
+                    max(0, spare_bytes + base_bytes - empty_context_bytes),
+                )
+                # At most two serialized checks per batch. A smaller excerpt
+                # is optional; never spend time searching for the maximal one.
+                for byte_limit in (context_bytes, context_bytes // 4):
+                    remaining = transitive_remaining_seconds(state)
+                    if (remaining is not None and remaining <= 0) or (
+                        context_deadline is not None and time.monotonic() >= context_deadline
+                    ):
+                        break
+                    excerpt, _, truncated = _bounded_utf8_prefix(workflow_context, byte_limit)
+                    if not excerpt:
+                        continue
+                    status = "truncated" if workflow_truncated or truncated else "available"
+                    candidate_prompt = workflow_prefix(excerpt, status) + suffix
+                    extra_bytes = len(candidate_prompt.encode("utf-8")) - base_bytes
+                    if (
+                        extra_bytes <= spare_bytes
+                        and estimate_tokens(candidate_prompt) <= batch_input_tokens
+                        and analyzer._prompt_fits_budget(
+                            analyzer.build_prompt(
+                                Batch(file_path=batch.file_path, content=candidate_prompt)
+                            )
+                        )
+                    ):
+                        spare_bytes -= extra_bytes
+                        batch.content = candidate_prompt
+                        break
         attempted = True
         # Fan out like the semantic analyzers do. The shared limiter still honours
         # SKILLSPECTOR_MAX_LLM_CONCURRENCY, and results keep the batch order.
