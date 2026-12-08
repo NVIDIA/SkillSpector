@@ -45,6 +45,8 @@ Do not rely on the numeric score alone. A low score can miss semantic risk, and 
 
 2. Run the static scan.
 
+   Use a new report path outside the scan target for each invocation.
+
    On POSIX systems:
 
    ```bash
@@ -73,15 +75,20 @@ Do not rely on the numeric score alone. A low score can miss semantic risk, and 
    exit $exitCode
    ```
 
-   Capture `$LASTEXITCODE` immediately after the scan and exit with it:
-   a successful file write would otherwise mask a failing scan with exit
-   code 0, since `WriteAllText` itself succeeds even when the scanner
-   exits non-zero. Conversely, exit 2 if the write itself fails, so a
-   failed write after a successful scan does not exit 0 either. The string written is the same one the single-line
-   form passed to `WriteAllText` (stdout lines joined with "`n"), so
-   the report stays BOM-free.
+   Capture `$LASTEXITCODE` immediately after the scan and exit with it.
+   A successful file write can otherwise mask the scanner's status.
+   If the write fails, exit 2. Joining the stdout lines with a newline
+   before calling `WriteAllText` keeps the JSON file BOM-free.
 
-   If the command exits non-zero, inspect any partial report and continue manually. Record that the static line was incomplete. On Windows, a non-zero exit from a command using `--output` is a platform refusal, not a scan failure: no partial report exists, so do not look for one or retry the same command.
+   Read the scan exit status alongside the JSON report. Exit 1 can accompany
+   a complete scan with findings that exceed the risk threshold. For exit 0
+   or 1, describe static coverage as complete only when both
+   `execution_successful` and `analysis_completeness.is_complete` are `true`.
+   If either field is false, record the incomplete coverage and any
+   limitations listed in the report. If the report is unavailable or
+   unreadable, record that coverage could not be verified. For exit 2,
+   record the scan or report-write failure and inspect any report or
+   diagnostics from this invocation. Continue with manual source review.
 
    When only a subset of the resolved artefact will be installed, scan that subset as its own target (`$TARGET` is the subset directory) and grep its bodies for directives to run project-local files (`./*.sh`, "NEVER SKIP", "always run"): a whole-repo pass can miss an instruction that only the installed subset carries.
 
