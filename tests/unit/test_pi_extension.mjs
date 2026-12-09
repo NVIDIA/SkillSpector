@@ -244,8 +244,12 @@ test("Windows input and report aliases are never resolved before consent", async
     const promptCount = ctx.prompts.length;
     approve = async () => true;
     await ctx.scan({ yaraRulesDir: alias });
-    assert.deepEqual(ctx.prompts.slice(promptCount).map(p => p.message.includes(external)), [false, true]);
-    assert.equal(ctx.calls.at(-1).args.at(-1), external);
+    const canonical = native(alias);
+    const [lexicalPrompt, canonicalPrompt] = ctx.prompts.slice(promptCount);
+    assert.equal(ctx.prompts.length, promptCount + 2);
+    assert.ok(lexicalPrompt.message.includes(JSON.stringify(alias)));
+    assert.ok(canonicalPrompt.message.includes(JSON.stringify(canonical)));
+    assert.equal(ctx.calls.at(-1).args.at(-1), canonical);
     assert.ok(resolutions.includes(alias));
     if (platform.value === "win32") {
       const nested = join(ctx.workspace, "Nested");
@@ -258,9 +262,13 @@ test("Windows input and report aliases are never resolved before consent", async
     // A known ordinary input can become an alias while another input awaits approval.
     const ordinary = join(ctx.workspace, "ordinary");
     mkdirSync(ordinary);
+    let swapped = false;
     approve = async () => {
-      renameSync(ordinary, join(ctx.workspace, "old"));
-      symlinkSync(external, ordinary, "junction");
+      if (!swapped) {
+        renameSync(ordinary, join(ctx.workspace, "old"));
+        symlinkSync(external, ordinary, "junction");
+        swapped = true;
+      }
       return true;
     };
     let changedTargetResolutions = 0;
