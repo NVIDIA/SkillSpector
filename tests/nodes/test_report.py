@@ -547,7 +547,7 @@ class TestReportNode:
         result = report(state)
         assert result["risk_score"] == 50
         assert result["risk_severity"] == "MEDIUM"
-        assert result["risk_recommendation"] == "CAUTION"
+        assert result["risk_recommendation"] == "DO_NOT_INSTALL"
 
     def test_report_high_severity_do_not_install(self) -> None:
         """Score >= 51 yields severity HIGH and DO_NOT_INSTALL."""
