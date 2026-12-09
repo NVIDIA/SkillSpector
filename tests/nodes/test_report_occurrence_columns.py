@@ -386,12 +386,213 @@ def test_compacted_occurrences_keep_their_own_finding_text() -> None:
     ]
 
 
+_DEFAULT_OCCURRENCE_KEYS = (
+    "file",
+    "start_line",
+    "end_line",
+    "start_column",
+    "end_column",
+    "source_identity",
+    "source_digest",
+    "source_url",
+    "transitive_depth",
+)
+
+
+def _reconstruct_default_issues(
+    grouped_issues: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    """Expand grouped JSON issues back into the default per-occurrence issues.
+
+    Each grouped occurrence carries its own evidence; the issue carries the
+    shared classification. The rebuilt record is the full default issue:
+    location and per-occurrence evidence from the occurrence, everything
+    else from the issue, and the nested occurrence in the location-only
+    shape plain JSON emits. Order is the grouped order, never re-sorted.
+    """
+    reconstructed: list[dict[str, object]] = []
+    for issue in grouped_issues:
+        occurrences = issue["occurrences"]
+        assert isinstance(occurrences, list)
+        for occurrence in occurrences:
+            assert isinstance(occurrence, dict)
+            record = dict(issue)
+            record["finding_id"] = occurrence["finding_id"]
+            record["finding"] = occurrence["finding"]
+            record["code_snippet"] = occurrence["code_snippet"]
+            record["surface"] = occurrence["surface"]
+            record["location"] = {
+                "file": occurrence["file"],
+                "start_line": occurrence["start_line"],
+                "end_line": occurrence.get("end_line"),
+                **(
+                    {"start_column": occurrence["start_column"]}
+                    if "start_column" in occurrence
+                    else {}
+                ),
+                **({"end_column": occurrence["end_column"]} if "end_column" in occurrence else {}),
+            }
+            record["occurrences"] = [
+                {key: occurrence[key] for key in _DEFAULT_OCCURRENCE_KEYS if key in occurrence}
+            ]
+            reconstructed.append(record)
+    return reconstructed
+
+
 def test_grouped_json_round_trips_every_occurrence_evidence() -> None:
     # #1319 follow-up (Spectorian, #1320): grouped JSON must preserve each
     # occurrence's own evidence, not just the representative's. Reconstruct
     # the original per-occurrence issue records from the grouped JSON and
-    # compare them field for field against the default (ungrouped) JSON
-    # issues, plus the matched text from the original findings.
+    # compare the COMPLETE records, in their original order, against the
+    # default (ungrouped) JSON issues: severity, confidence, tags,
+    # evidence, remediation, match fingerprint, surface, and provenance
+    # included, with no sorting on either side.
+    findings = [
+        Finding(
+            rule_id="P1",
+            message="Instruction Override",
+            finding_id="finding-first",
+            file="SKILL.md",
+            start_line=3,
+            severity="HIGH",
+            confidence=0.9,
+            finding="ignore previous instructions",
+            matched_text="ignore previous instructions",
+            code_snippet="ignore previous instructions",
+            remediation="Remove the instruction override.",
+            tags=["test-tag"],
+            evidence={"detector": "static"},
+            source_identity="test-source",
+        ),
+        Finding(
+            rule_id="P1",
+            message="Instruction Override",
+            finding_id="finding-second",
+            file="SKILL.md",
+            start_line=7,
+            severity="HIGH",
+            confidence=0.7,
+            finding="ignore\nprevious instructions",
+            matched_text="ignore\nprevious instructions",
+            code_snippet="ignore\nprevious instructions",
+            remediation="Remove the instruction override.",
+            tags=["test-tag"],
+            evidence={"detector": "static"},
+            source_identity="test-source",
+        ),
+    ]
+    compacted = deduplicate(findings)
+    assert len(compacted) == 1
+
+    default_issues = json.loads(
+        report({"findings": compacted, "output_format": "json"})["report_body"]
+    )["issues"]
+    assert len(default_issues) == 2
+    # Default occurrences stay location-only: the per-occurrence evidence
+    # already lives on the issue itself.
+    assert all(
+        set(occurrence) <= set(_DEFAULT_OCCURRENCE_KEYS)
+        for issue in default_issues
+        for occurrence in issue["occurrences"]
+    )
+
+    grouped_issues = json.loads(
+        report({"findings": compacted, "output_format": "json", "group_json": True})["report_body"]
+    )["issues"]
+    assert len(grouped_issues) == 1
+    assert all(
+        {"finding_id", "finding", "code_snippet", "matched_text"} <= set(occurrence)
+        for occurrence in grouped_issues[0]["occurrences"]
+    )
+    # Matched text is not an issue-level field, so it is checked here
+    # against the original findings rather than through the record compare.
+    assert [occurrence["matched_text"] for occurrence in grouped_issues[0]["occurrences"]] == [
+        finding.matched_text for finding in findings
+    ]
+
+    reconstructed = _reconstruct_default_issues(grouped_issues)
+    assert reconstructed == default_issues
+
+
+def test_grouped_json_round_trip_preserves_interleaved_group_order() -> None:
+    # #1320 follow-up (Spectorian): occurrences submitted interleaved
+    # across two groups (A1, B1, A2) must round-trip in the default JSON
+    # order, compared directly with no sorting on either side. Finding IDs
+    # are deliberately ordered against line order, so a reconstruction
+    # that sorts by ID (or reorders groups) fails instead of passing.
+    # The order preserved here is the default JSON order, the canonical
+    # output deduplicate() produces (severity, file, line): submission
+    # order itself is canonicalized, not carried through.
+    findings = [
+        Finding(
+            rule_id="P1",
+            message="Instruction Override",
+            finding_id="finding-z-first",
+            file="SKILL.md",
+            start_line=3,
+            severity="HIGH",
+            finding="ignore previous instructions",
+            matched_text="ignore previous instructions",
+            code_snippet="ignore previous instructions",
+        ),
+        Finding(
+            rule_id="P2",
+            message="Other Rule",
+            finding_id="finding-a-only",
+            file="SKILL.md",
+            start_line=5,
+            severity="HIGH",
+            finding="do something else",
+            matched_text="do something else",
+            code_snippet="do something else",
+        ),
+        Finding(
+            rule_id="P1",
+            message="Instruction Override",
+            finding_id="finding-z-second",
+            file="SKILL.md",
+            start_line=7,
+            severity="HIGH",
+            finding="ignore\nprevious instructions",
+            matched_text="ignore\nprevious instructions",
+            code_snippet="ignore\nprevious instructions",
+        ),
+    ]
+    assert [finding.finding_id for finding in findings] == [
+        "finding-z-first",
+        "finding-a-only",
+        "finding-z-second",
+    ]
+    compacted = deduplicate(findings)
+    assert len(compacted) == 2
+
+    default_issues = json.loads(
+        report({"findings": compacted, "output_format": "json"})["report_body"]
+    )["issues"]
+    assert [issue["finding_id"] for issue in default_issues] == [
+        "finding-z-first",
+        "finding-z-second",
+        "finding-a-only",
+    ]
+
+    grouped_issues = json.loads(
+        report({"findings": compacted, "output_format": "json", "group_json": True})["report_body"]
+    )["issues"]
+    assert len(grouped_issues) == 2
+    assert [issue["finding_id"] for issue in grouped_issues] == [
+        "finding-z-first",
+        "finding-a-only",
+    ]
+
+    assert _reconstruct_default_issues(grouped_issues) == default_issues
+
+
+def test_default_json_matches_pre_pr_shape() -> None:
+    # #1320 follow-up (Spectorian): plain --format json must keep the
+    # pre-#1319 report shape. The default issues for a repeated match are
+    # pinned field for field against the pre-PR fixture: per-occurrence
+    # evidence lives on the issue itself, and the nested occurrence
+    # carries location only.
     findings = [
         Finding(
             rule_id="P1",
@@ -419,57 +620,50 @@ def test_grouped_json_round_trips_every_occurrence_evidence() -> None:
     compacted = deduplicate(findings)
     assert len(compacted) == 1
 
-    default_issues = json.loads(
-        report({"findings": compacted, "output_format": "json"})["report_body"]
-    )["issues"]
-    assert len(default_issues) == 2
-    matched_text = {finding.finding_id: finding.matched_text for finding in findings}
-
-    grouped_issues = json.loads(
-        report({"findings": compacted, "output_format": "json", "group_json": True})["report_body"]
-    )["issues"]
-    assert len(grouped_issues) == 1
-
-    reconstructed = [
-        {
-            "id": issue["id"],
-            "finding_id": occurrence["finding_id"],
-            "file": occurrence["file"],
-            "start_line": occurrence["start_line"],
-            "end_line": occurrence.get("end_line"),
-            "start_column": occurrence.get("start_column"),
-            "end_column": occurrence.get("end_column"),
-            "surface": occurrence["surface"],
-            "matched_text": occurrence["matched_text"],
-            "finding": occurrence["finding"],
-            "code_snippet": occurrence["code_snippet"],
-            "explanation": issue["explanation"],
-        }
-        for issue in grouped_issues
-        for occurrence in issue["occurrences"]
+    issues = json.loads(report({"findings": compacted, "output_format": "json"})["report_body"])[
+        "issues"
     ]
-    expected = [
+    fingerprint = "7f4628556472f313b15747f5a17dac99756fa4970aae5e69c5fea3ff34828f0a"
+    assert issues == [
         {
-            "id": issue["id"],
-            "finding_id": issue["finding_id"],
-            "file": issue["location"]["file"],
-            "start_line": issue["location"]["start_line"],
-            "end_line": issue["location"].get("end_line"),
-            "start_column": issue["location"].get("start_column"),
-            "end_column": issue["location"].get("end_column"),
-            "surface": issue["surface"],
-            "matched_text": matched_text[issue["finding_id"]],
-            "finding": issue["finding"],
-            "code_snippet": issue["code_snippet"],
-            "explanation": issue["explanation"],
-        }
-        for issue in default_issues
+            "id": "P1",
+            "finding_id": "finding-first",
+            "category": None,
+            "pattern": None,
+            "severity": "HIGH",
+            "confidence": 0.5,
+            "location": {"file": "SKILL.md", "start_line": 3, "end_line": None},
+            "finding": "ignore previous instructions",
+            "explanation": "Instruction Override",
+            "remediation": None,
+            "code_snippet": "ignore previous instructions",
+            "intent": None,
+            "tags": [],
+            "evidence": {},
+            "match_fingerprint": fingerprint,
+            "occurrences": [{"file": "SKILL.md", "start_line": 3, "end_line": None}],
+            "surface": "instructions",
+        },
+        {
+            "id": "P1",
+            "finding_id": "finding-second",
+            "category": None,
+            "pattern": None,
+            "severity": "HIGH",
+            "confidence": 0.5,
+            "location": {"file": "SKILL.md", "start_line": 7, "end_line": None},
+            "finding": "ignore\nprevious instructions",
+            "explanation": "Instruction Override",
+            "remediation": None,
+            "code_snippet": "ignore\nprevious instructions",
+            "intent": None,
+            "tags": [],
+            "evidence": {},
+            "match_fingerprint": fingerprint,
+            "occurrences": [{"file": "SKILL.md", "start_line": 7, "end_line": None}],
+            "surface": "instructions",
+        },
     ]
-
-    def _record_key(record: dict[str, object]) -> tuple[object, object]:
-        return (record["start_line"], record["finding_id"])
-
-    assert sorted(reconstructed, key=_record_key) == sorted(expected, key=_record_key)
 
 
 async def test_mcp_embedded_report_preserves_same_line_and_multifile_spans(tmp_path: Path) -> None:

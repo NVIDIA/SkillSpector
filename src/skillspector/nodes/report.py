@@ -1683,8 +1683,17 @@ def _format_json(
     prepared_metadata: dict[str, object] | None = None,
     origin: dict[str, str] | None = None,
     osv_lookup: dict[str, object] | None = None,
+    group_json: bool = False,
 ) -> str:
-    """Generate JSON report string."""
+    """Generate JSON report string.
+
+    ``group_json`` folds repeated findings into one issue per finding; only
+    then do the nested occurrences carry each occurrence's own evidence
+    (finding ID, matched text, finding text, code snippet), so the grouped
+    issue round-trips back into the original per-occurrence records. Plain
+    JSON keeps one issue per occurrence and leaves those fields on the issue
+    itself, matching the pre-#1319 report shape (issue #1320 follow-up).
+    """
     suppressed = suppressed or []
     skill_name = (manifest.get("name") or "unknown") if manifest else "unknown"
     data: dict[str, object] = {
@@ -1702,9 +1711,9 @@ def _format_json(
         },
         "components": [_json_component(component) for component in component_metadata],
         "structured_summaries": structured_summaries or [],
-        "issues": [f.to_dict() for f in findings],
+        "issues": [f.to_dict(include_occurrence_evidence=group_json) for f in findings],
         "suppressed_count": len(suppressed),
-        "suppressed": [sf.to_dict() for sf in suppressed],
+        "suppressed": [sf.to_dict(include_occurrence_evidence=group_json) for sf in suppressed],
         "metadata": prepared_metadata
         if prepared_metadata is not None
         else _build_metadata(
@@ -2377,6 +2386,7 @@ def render_report(
         report_body = _format_json(
             **{**common, "findings": json_findings},
             prepared_metadata=deepcopy(data["metadata"]),
+            group_json=group_json,
         )
     elif output_format == "markdown":
         report_body = _format_markdown(
