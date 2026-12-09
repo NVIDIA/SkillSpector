@@ -419,11 +419,34 @@ def _importlib_loader_sites(tree: ast.Module) -> set[tuple[int, int]]:
                     node.ctx, (ast.Store, ast.Del)
                 ):
                     writes.add(resolve_dotted_name(node) or "")
-                for _, field in ast.iter_fields(node):
-                    if isinstance(field, list) and field and isinstance(field[0], ast.stmt):
-                        pending.append((field, facts.copy()))
+                for _, child_field in ast.iter_fields(node):
+                    if (
+                        isinstance(child_field, list)
+                        and child_field
+                        and isinstance(child_field[0], ast.stmt)
+                    ):
+                        inherited = facts.copy()
+                        # Loop, context-manager and exception targets are bound before their suites.
+                        if isinstance(node, (ast.For, ast.AsyncFor)):
+                            targets = [node.target]
+                        elif isinstance(node, (ast.With, ast.AsyncWith)):
+                            targets = [
+                                item.optional_vars for item in node.items if item.optional_vars
+                            ]
+                        else:
+                            targets = []
+                        for target in targets:
+                            for child in ast.walk(target):
+                                if isinstance(child, (ast.Name, ast.Attribute)) and isinstance(
+                                    child.ctx, ast.Store
+                                ):
+                                    bind(inherited, resolve_dotted_name(child) or "", False)
+                        if isinstance(node, ast.ExceptHandler) and node.name:
+                            bind(inherited, node.name, False)
+                            writes.add(node.name)
+                        pending.append((child_field, inherited))
                         # A branch after this point may have taken any of its writes.
-                        for inner in field:
+                        for inner in child_field:
                             for child in ast.walk(inner):
                                 if isinstance(child, (ast.Name, ast.Attribute)) and isinstance(
                                     child.ctx, (ast.Store, ast.Del)
@@ -434,10 +457,10 @@ def _importlib_loader_sites(tree: ast.Module) -> set[tuple[int, int]]:
                                         alias.asname or alias.name.split(".")[0]
                                         for alias in child.names
                                     )
-                    elif isinstance(field, ast.AST):
-                        todo.append(field)
-                    elif isinstance(field, list):
-                        todo.extend(item for item in field if isinstance(item, ast.AST))
+                    elif isinstance(child_field, ast.AST):
+                        todo.append(child_field)
+                    elif isinstance(child_field, list):
+                        todo.extend(item for item in child_field if isinstance(item, ast.AST))
             for name in writes:
                 bind(facts, name, False)
             if assigned and isinstance(stmt, (ast.Assign, ast.AnnAssign)):

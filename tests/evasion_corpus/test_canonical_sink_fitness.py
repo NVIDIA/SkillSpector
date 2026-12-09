@@ -72,6 +72,9 @@ def _canonical_for(code: str) -> str | None:
             [4],
         ),
         ("spec.loader = app.loader\nspec.loader.exec_module(input())", []),
+        ("for spec in apps:\n    spec.loader.exec_module(input())", []),
+        ("with app() as spec:\n    spec.loader.exec_module(input())", []),
+        ("try:\n    run()\nexcept Exception as spec:\n    spec.loader.exec_module(input())", []),
         (
             "def first():\n    local = spec.loader\n    local.exec_module(input())\ndef other(local):\n    local.exec_module(input())",
             [5],
