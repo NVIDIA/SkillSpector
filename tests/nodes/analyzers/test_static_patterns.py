@@ -2821,6 +2821,20 @@ class TestRunStaticPatternsSSRF:
         findings = static_runner.run_static_patterns(state, [ssrf_module])
         assert not any(f.rule_id == "SSRF1" for f in findings)
 
+    @pytest.mark.parametrize(
+        "line",
+        [
+            'print("Never fetch 169.254.169.254"); requests.get("http://169.254.169.254")',
+            'requests.get("http://169.254.169.254")  # Never fetch metadata',
+            'log("Never fetch metadata", requests.get("http://169.254.169.254"))',
+        ],
+    )
+    def test_ssrf1_request_keeps_its_own_finding(self, line):
+        findings = ssrf_module.analyze("# Example\n" + line, "example.py", "python")
+        assert [(f.location.start_line, f.severity.value) for f in findings if f.rule_id == "SSRF1"] == [
+            (2, "HIGH")
+        ]
+
     def test_ssrf1_direct_fetch_instruction_stays_detected(self):
         state = {
             "components": ["SKILL.md"],
