@@ -1618,7 +1618,7 @@ def _retain_transitive_findings(
             )
         return (
             suppressed,
-            severity.get(item.severity.upper(), 4),
+            severity.get((item.severity or "LOW").upper(), 4),
             -item.confidence,
             item.source_identity or "",
             item.file,

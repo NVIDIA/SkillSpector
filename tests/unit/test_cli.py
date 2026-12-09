@@ -7597,7 +7597,7 @@ def test_transitive_finding_cap_prioritizes_active_severity_and_stable_ties(monk
 
     rows = [
         Finding(rule_id=rule, severity=level, message=rule, finding_id=rule)
-        for rule, level in [("Z", "LOW"), ("C", "HIGH"), ("B", "HIGH"), ("A", "CRITICAL")]
+        for rule, level in [("Z", None), ("C", "HIGH"), ("B", "HIGH"), ("A", "CRITICAL")]
     ]
     baseline = baseline_from_dict({"version": 1, "rules": [{"id": "A", "reason": "accepted"}]})
     for order in (rows, rows[::-1]):
