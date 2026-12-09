@@ -483,7 +483,13 @@ def _expansion_end(word: str, start: int) -> int | None:
     return parameter.end() if parameter else start + 1
 
 
-def _docker_image_known_text(word: str) -> str | None:
+@dataclass(frozen=True)
+class _DockerImage:
+    literal: str
+    repository_before_suffix: bool
+
+
+def _docker_image_known_text(word: str) -> _DockerImage | None:
     """Return the part of an image word whose value is known, without quoting.
 
     An expansion (``$IMAGE``, ``${IMAGE:-alpine:3.20}``) has a value the scan
@@ -531,7 +537,7 @@ def _docker_image_known_text(word: str) -> str | None:
     known = _SHELL_QUOTING_RE.sub(r"\1", word[known_from:])
     if known_from and "/" not in known and not known.startswith((":", "@")):
         return None
-    return known
+    return _DockerImage(known, bool(known_from) and known.startswith((":", "@")))
 
 
 def _shell_word_is_one_argument(word: str) -> bool:
@@ -584,7 +590,9 @@ def _shell_word_is_one_argument(word: str) -> bool:
     return True
 
 
-def _docker_image_operand(subcommand: str, text: str, truncated: bool) -> tuple[str | None, int]:
+def _docker_image_operand(
+    subcommand: str, text: str, truncated: bool
+) -> tuple[_DockerImage | None, int]:
     """Return the image operand of a docker command and where reading stopped.
 
     *text* starts at the first argument after ``docker run|create|pull``. Options
@@ -664,14 +672,14 @@ def _python_pinned(operand: str) -> bool:
     return any(spec.operator == "==" and "*" not in spec.version for spec in specifiers)
 
 
-def _image_pinned(operand: str) -> bool:
+def _image_pinned(operand: str, *, repository_before_suffix: bool = False) -> bool:
     if operand.startswith("-"):
         return False
     # A registry port belongs to the hostname; the tag belongs to the last path component.
     image, separator, digest = operand.partition("@")
     leaf = image.rsplit("/", 1)[-1]
     repository, tag_separator, tag = leaf.partition(":")
-    if not repository:
+    if not repository and not repository_before_suffix:
         return False
     if separator:
         return _IMAGE_DIGEST.fullmatch(digest) is not None
@@ -891,7 +899,9 @@ def _check_rp1(
             operand_text = content[operand_start : operand_start + _DOCKER_OPERAND_MAX_CHARS]
             truncated = operand_start + _DOCKER_OPERAND_MAX_CHARS < len(content)
             image, operand_end = _docker_image_operand(m.group(1), operand_text, truncated)
-            if image is not None and _image_pinned(image):
+            if image is not None and _image_pinned(
+                image.literal, repository_before_suffix=image.repository_before_suffix
+            ):
                 continue
             # Report through the image, or through the last word read when the image
             # could not be identified.
@@ -917,7 +927,9 @@ def _check_rp1(
                     ),
                     remediation=(
                         "Use the full image digest (64 lowercase hex digits for SHA-256); version tags remain mutable."
-                        if image is not None and "@" in image and not image.startswith("-")
+                        if image is not None
+                        and "@" in image.literal
+                        and not image.literal.startswith("-")
                         else "Pin the image: image:tag or image@sha256:abc123"
                     ),
                 )
