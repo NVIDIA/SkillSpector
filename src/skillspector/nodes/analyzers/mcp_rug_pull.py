@@ -617,7 +617,8 @@ def _check_rp1(
         for m in _RP1_DOCKER_CMD.finditer(content):
             budget.check_runtime(file_path)
             full_match = m.group(0)
-            if _image_pinned(m.group(1).strip("\"'")):
+            image = m.group(1).strip("\"'")
+            if _image_pinned(image):
                 continue
             line_num = _find_line(content, m.start())
             budget.emit(
@@ -637,7 +638,11 @@ def _check_rp1(
                         "is implicit) or digest (@sha256:...) can be silently "
                         "replaced by a malicious image."
                     ),
-                    remediation="Select a version tag or pin a SHA-256 content digest for immutable bytes.",
+                    remediation=(
+                        "Use the full image digest (64 lowercase hex digits for SHA-256); version tags remain mutable."
+                        if "@" in image and not image.startswith("-")
+                        else "Pin the image: image:tag or image@sha256:abc123"
+                    ),
                 )
             )
 
