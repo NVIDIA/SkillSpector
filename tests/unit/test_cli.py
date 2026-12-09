@@ -7592,6 +7592,36 @@ def test_source_aware_inventory_preserves_archive_membership() -> None:
     ]
 
 
+def test_transitive_finding_cap_prioritizes_active_severity_and_stable_ties(monkeypatch):
+    from skillspector.suppression import baseline_from_dict
+
+    rows = [
+        Finding(rule_id=rule, severity=level, message=rule, finding_id=rule)
+        for rule, level in [("Z", "LOW"), ("C", "HIGH"), ("B", "HIGH"), ("A", "CRITICAL")]
+    ]
+    baseline = baseline_from_dict({"version": 1, "rules": [{"id": "A", "reason": "accepted"}]})
+    for order in (rows, rows[::-1]):
+        raw, filtered, clipped = cli._retain_transitive_findings(
+            order,
+            order,
+            2,
+            baseline=baseline,
+            file_cache={},
+        )
+        assert clipped
+        assert [item.rule_id for item in raw] == [item.rule_id for item in filtered] == ["B", "C"]
+
+    monkeypatch.setattr(cli, "_TRANSITIVE_MAX_FINDINGS", 2)
+    cached = cli._cache_transitive_result(
+        "https://github.com/org/example",
+        _mock_graph_result(findings=rows),
+        cli._TransitiveTraversalState(),
+    )
+    assert [item.rule_id for item in cached.findings] == ["A", "B"]
+    assert {item.finding_id for item in cached.findings} == set(cached.effective_finding_ids)
+    assert all(item.source_identity == cached.source_identity for item in cached.findings)
+
+
 def test_cache_transitive_result_scopes_compacted_occurrence_ids() -> None:
     finding = Finding(
         rule_id="AST4",
