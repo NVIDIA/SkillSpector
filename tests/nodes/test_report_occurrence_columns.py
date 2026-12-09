@@ -147,14 +147,20 @@ def test_reports_preserve_original_source_columns(
     assert len(fingerprints) == 1
     result = report({"findings": findings, "output_format": "json"})
     issues = json.loads(result["report_body"])["issues"]
+    # JSON reports compacted findings (#1319): one issue per deduplicated
+    # finding, with every occurrence (and its original columns) in its
+    # occurrences list. Findings that differ in classification metadata
+    # stay separate issues.
+    assert len(issues) == len(deduplicate(findings))
     assert [
         (
-            row["location"]["start_line"],
-            row["location"]["start_column"],
-            row["location"]["end_line"],
-            row["location"]["end_column"],
+            row["start_line"],
+            row["start_column"],
+            row["end_line"],
+            row["end_column"],
         )
-        for row in issues
+        for issue in issues
+        for row in issue["occurrences"]
     ] == expected
     assert {row["match_fingerprint"] for row in issues} == fingerprints
     sarif_run = result["sarif_report"]["runs"][0]
@@ -213,12 +219,16 @@ def test_cross_file_occurrences_keep_their_report_identity_and_snippet() -> None
     )
     result = report({"findings": compacted, "output_format": "json"})
     issues = json.loads(result["report_body"])["issues"]
+    # JSON reports compacted findings (#1319): one issue; both files survive
+    # in its occurrences list. Per-occurrence finding ids and snippets stay
+    # in SARIF (asserted below), not in the compacted JSON issue.
+    assert len(issues) == 1
+    assert issues[0]["location"]["file"] == "first.py"
+    assert issues[0]["finding_id"] == "finding-first"
+    assert issues[0]["code_snippet"] == "first_context\nsubprocess.run(command)"
     assert [
-        (issue["location"]["file"], issue["finding_id"], issue["code_snippet"]) for issue in issues
-    ] == [
-        ("first.py", "finding-first", "first_context\nsubprocess.run(command)"),
-        ("second.py", "finding-second", "second_context\nsubprocess.run(command)"),
-    ]
+        (occurrence["file"], occurrence["start_line"]) for occurrence in issues[0]["occurrences"]
+    ] == [("first.py", 3), ("second.py", 7)]
     assert "_skillspector_report_" not in result["report_body"]
     assert "_skillspector_report_" not in json.dumps(result["sarif_report"])
     assert [
@@ -270,10 +280,12 @@ def test_compacted_occurrences_keep_their_own_finding_text() -> None:
     assert deduplicate(compacted)[0].to_dict() == compacted[0].to_dict()
     result = report({"findings": compacted, "output_format": "json"})
     issues = json.loads(result["report_body"])["issues"]
-    assert [(issue["location"]["start_line"], issue["finding"]) for issue in issues] == [
-        (3, "ignore previous instructions"),
-        (7, "ignore\nprevious instructions"),
-    ]
+    # JSON reports compacted findings (#1319): one issue carrying the
+    # representative's finding text; the second occurrence's own text is
+    # preserved in SARIF (asserted below), not in the compacted JSON issue.
+    assert len(issues) == 1
+    assert issues[0]["finding"] == "ignore previous instructions"
+    assert [(occurrence["start_line"],) for occurrence in issues[0]["occurrences"]] == [(3,), (7,)]
     assert "_skillspector_report_" not in result["report_body"]
     assert "_skillspector_report_" not in json.dumps(result["sarif_report"])
     assert [
@@ -309,19 +321,20 @@ async def test_mcp_embedded_report_preserves_same_line_and_multifile_spans(tmp_p
         for row in findings[0]["occurrences"]
     ] == expected
     embedded = json.loads(result["report"])
+    # JSON reports compacted findings (#1319): one P1 issue whose
+    # occurrences list carries all four spans.
+    p1_issues = [row for row in embedded["issues"] if row["id"] == "P1"]
+    assert len(p1_issues) == 1
     assert [
         (
-            row["location"]["file"],
-            row["location"]["start_line"],
-            row["location"]["start_column"],
-            row["location"]["end_column"],
+            row["file"],
+            row["start_line"],
+            row["start_column"],
+            row["end_column"],
         )
-        for row in embedded["issues"]
-        if row["id"] == "P1"
+        for row in p1_issues[0]["occurrences"]
     ] == expected
-    assert {row["match_fingerprint"] for row in embedded["issues"]} == {
-        findings[0]["match_fingerprint"]
-    }
+    assert {row["match_fingerprint"] for row in p1_issues} == {findings[0]["match_fingerprint"]}
     assert result["risk_score"] == 35
     assert result["recommendation"] == "CAUTION"
     assert result["llm_used"] is False

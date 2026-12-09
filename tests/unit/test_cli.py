@@ -2500,8 +2500,12 @@ def test_cli_baseline_round_trip_suppresses_every_occurrence_of_a_repeated_match
 
     plain = runner.invoke(app, ["scan", str(skill), "--no-llm", "--format", "json"])
     assert plain.exit_code == 0, plain.output
+    # JSON reports compacted findings (#1319): one AR2 issue whose
+    # occurrences list carries both files.
     reported = [
-        (issue["id"], issue["location"]["file"]) for issue in json.loads(plain.stdout)["issues"]
+        (issue["id"], row["file"])
+        for issue in json.loads(plain.stdout)["issues"]
+        for row in issue.get("occurrences") or [issue["location"]]
     ]
     assert sorted(reported) == [("AR2", "SKILL.md"), ("AR2", "references/notes.md")]
 
@@ -2515,9 +2519,11 @@ def test_cli_baseline_round_trip_suppresses_every_occurrence_of_a_repeated_match
     assert scan.exit_code == 0, scan.output
     data = json.loads(scan.stdout)
     assert data["issues"] == []
-    assert sorted((item["id"], item["location"]["file"]) for item in data["suppressed"]) == sorted(
-        reported
-    )
+    assert sorted(
+        (item["id"], row["file"])
+        for item in data["suppressed"]
+        for row in item.get("occurrences") or [item["location"]]
+    ) == sorted(reported)
 
 
 def test_cli_baseline_regeneration_excludes_in_tree_output(tmp_path: Path) -> None:
