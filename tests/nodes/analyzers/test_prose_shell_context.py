@@ -1023,7 +1023,7 @@ def test_quote_fence_at_source_limit() -> None:
     script = r"""
 from skillspector.markdown_tokens import _MAX_SOURCE_CHARS, quoted_list_spans
 
-opening = '> ```text\u005cn'
+opening = '> ```text\n'
 for closed in (True, False):
     prefix = opening + ('> ```' if closed else '> ')
     tail = ' ' if closed else '> '
