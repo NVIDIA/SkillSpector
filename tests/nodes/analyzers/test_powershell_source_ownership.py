@@ -23,6 +23,19 @@ def _ledger(content: str, path: str = "sample.ps1") -> dict:
     return result["inspection_ledger"][0]
 
 
+@pytest.mark.parametrize("ending, allowed", [("demo", True), ("Write-Host", False), ("{ echo", True)])
+def test_repeated_powershell_declarations_share_one_forward_scan(ending, allowed):
+    content = "function " * (static_runner.SECURITY_VIEW_WINDOW_CHARS // 9 - 2) + ending
+    checks = 0
+
+    def check_runtime():
+        nonlocal checks
+        checks += 1
+
+    assert tm._powershell_messages_allowed(content, check_runtime) is allowed
+    assert 1 < checks <= len(content) // 8 + 3
+
+
 @pytest.mark.parametrize(
     "statement",
     [

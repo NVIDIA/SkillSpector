@@ -242,13 +242,14 @@ _POWERSHELL_STATEMENT_END_RE = re.compile(r"[ \t]*+(?:[\r\n;)}#]|\Z)")
 # Source that can rebind a command name, load code that may rebind one, or run
 # a runtime-built command makes argument ownership unprovable. Matching is on
 # the raw text, so a spelling inside a string also disables message ownership.
-_POWERSHELL_COMMAND_REBINDING_RE = re.compile(
-    r"alias|function:|\b(?:function|filter|workflow)\b[^\r\n{(]*\b(?:write|echo)\b"
-    r"|\b(?:sal|nal|ipal|ipmo|ipsn|iex|icm|invoke-expression|invoke-command)\b"
+_POWERSHELL_BINDING_TOKENS = re.compile(
+    r"alias|function:|\b(?:sal|nal|ipal|ipmo|ipsn|iex|icm|invoke-expression|invoke-command)\b"
     r"|import-module|import-pssession|\busing[ \t]+module\b|#requires"
     r"|scriptblock|psdefaultparametervalues|executioncontext|commandlookupaction"
     r"|commandnotfoundaction|system\.management\.automation"
-    r"|&[ \t]*[$(@{'\"\u2018-\u201e]|(?:^|[\s;|&({])\.[ \t]+[^\s]",
+    r"|&[ \t]*[$(@{'\"\u2018-\u201e]|(?:^|[\s;|&({])\.[ \t]+[^\s]"
+    r"|(?P<declaration>\b(?:function|filter|workflow)\b)"
+    r"|(?P<name>\b(?:write|echo)\b)|(?P<end>[\r\n{(])",
     re.IGNORECASE | re.MULTILINE,
 )
 # Perl's ``eval BLOCK`` runs already-compiled statements and traps exceptions.
@@ -7422,12 +7423,28 @@ class _PowerShellProjection:
         raise _PowerShellOwnershipUnprovenError
 
 
+def _powershell_messages_allowed(content: str, check_runtime: Callable[[], None]) -> bool:
+    """Check declaration names once, even with repeated declaration words on one line."""
+    declaration = False
+    check_runtime()
+    for match in _POWERSHELL_BINDING_TOKENS.finditer(content):
+        check_runtime()
+        if match.lastgroup == "declaration":
+            declaration = True
+        elif match.lastgroup == "end":
+            declaration = False
+        elif match.lastgroup != "name" or declaration:
+            return False
+    check_runtime()
+    return True
+
+
 def _powershell_shell_text(
     content: str,
     check_runtime: Callable[[], None],
     *,
     continuations: list[int] | None = None,
-    allow_messages: bool = True,
+    allow_messages: bool | None = None,
 ) -> str:
     """Mask PowerShell comments and display-only messages, preserving offsets.
 
@@ -7457,7 +7474,9 @@ def _powershell_shell_text(
         output[position] = "\\"
         if continuations is not None:
             continuations.append(position)
-    if allow_messages and _POWERSHELL_COMMAND_REBINDING_RE.search(content) is None:
+    if allow_messages is None:
+        allow_messages = _powershell_messages_allowed(content, check_runtime)
+    if allow_messages:
         for segment in projection.segments:
             check_runtime()
             if not segment.owns_messages():
@@ -14625,7 +14644,7 @@ def _markdown_owned_commands_diagnostic(
                 re.IGNORECASE | re.MULTILINE,
             )
             is None
-            and _POWERSHELL_COMMAND_REBINDING_RE.search(content) is None
+            and _powershell_messages_allowed(content, check_runtime)
         )
         check_runtime()
     property_arguments: dict[int, tuple[tuple[int, int], ...]] = {}
@@ -15493,7 +15512,7 @@ def _has_bounded_parse_exhaustion(
         if powershell_blocks:
             projected = list(content)
             # Separate code fences do not establish separate runtime scopes.
-            allow_messages = _POWERSHELL_COMMAND_REBINDING_RE.search(content) is None
+            allow_messages = _powershell_messages_allowed(content, check_runtime)
             for start, end in powershell_blocks:
                 check_runtime()
                 block_continuations: list[int] = []
