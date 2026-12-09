@@ -211,7 +211,9 @@ def requests(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
         ("cn_zh", "https://proxy.example/v1", "https://proxy.example/v1"),
     ],
 )
-@pytest.mark.parametrize("model", [None, "MiniMax-M4", "MiniMax-M3", "MiniMax-M2.7", "custom-model"])
+@pytest.mark.parametrize(
+    "model", [None, "MiniMax-M4", "MiniMax-M3", "MiniMax-M2.7", "custom-model"]
+)
 def test_scanner_serializes_default_and_explicit_models(
     monkeypatch: pytest.MonkeyPatch,
     requests: list[httpx.Request],
