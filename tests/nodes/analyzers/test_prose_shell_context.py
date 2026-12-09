@@ -1028,6 +1028,11 @@ def test_documentation_can_quote_a_path_in_console_output():
         "| Markdown | Wiki markup |\n|---|---|\n| ` ```code``` ` | `{code}...{code}` |\n",
         "No line starts with\n`command (`.\n".lower(),
         'The output is wrapped as `{"<key>": "<value>", "result": <code>}`.\n',
+        pytest.param(
+            'The service returns true HTTP `401` plus `{"error":"unauthorized"}` for invalid credentials.\n\n'
+            + _OBSERVATIONS,
+            id="http-json-response",
+        ),
         "```\n[ ] Uses `core`, not `extension`.\n[ ] Data types match.\n```\n",
         '| Signature (grep -E) | Name |\n|---|---|\n| `Value="[^"]+"` | Example |\n',
     ],

@@ -11069,6 +11069,9 @@ _MARKDOWN_RECORD_MESSAGE = re.compile(
 _OBJECT_FIELD = r"(?:[a-zA-Z_][a-zA-Z0-9_]*|<[a-zA-Z_][a-zA-Z0-9_]*>)"
 _OBJECT_MEMBER = rf'"{_OBJECT_FIELD}" *: *(?:"{_OBJECT_FIELD}"|<[a-zA-Z_][a-zA-Z0-9_]*>)'
 _OBJECT_TEMPLATE = re.compile(rf"\{{ *{_OBJECT_MEMBER}(?: *, *{_OBJECT_MEMBER})* *\}}")
+_HTTP_JSON_RESPONSE_PREFIX = re.compile(
+    r"\breturns?[ \t]+(?:true[ \t]+)?HTTP[ \t]+`[1-5][0-9]{2}`[ \t]+plus[ \t]+`\Z"
+)
 
 
 def _documented_clause_start(content: str, start: int, end: int) -> bool:
@@ -11330,8 +11333,11 @@ def _markdown_shell_text(
             if (
                 content.startswith("{", end)
                 and close_start - end <= 512
-                and re.search(r"\b(?:as|example:) +`$", content[max(0, end - 20) : end])
                 and _OBJECT_TEMPLATE.fullmatch(content, end, close_start)
+                and (
+                    re.search(r"\b(?:as|example:) +`$", content[max(0, end - 20) : end])
+                    or _HTTP_JSON_RESPONSE_PREFIX.search(content, max(0, end - 64), end)
+                )
             ):
                 # These rigid data templates have identifier keys and values
                 # only. Braces and matching quotes carry no shell state.
