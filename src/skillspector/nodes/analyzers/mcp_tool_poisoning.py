@@ -145,13 +145,16 @@ class _BoundedFindingList(list[Finding]):
         self._max_findings = max(0, max_findings)
         self._check_runtime = check_runtime
 
-    def append(self, finding: Finding) -> None:
+    def check_runtime(self) -> None:
         if self._check_runtime is not None and self._check_runtime():
             raise _MCPStaticResourceLimitError(
                 LedgerReason.RUNTIME_LIMIT,
                 list(self),
                 {"observed_seconds": 0.0, "limit_seconds": 0.0},
             )
+
+    def append(self, finding: Finding) -> None:
+        self.check_runtime()
         if len(self) >= self._max_findings:
             raise _MCPStaticResourceLimitError(
                 LedgerReason.OUTPUT_LIMIT,
@@ -250,10 +253,10 @@ _TP1_INSTRUCTION_KEYWORDS = re.compile(
 )
 
 # HTML comment patterns — handle both <!-- and <\!-- (YAML-escaped variant)
-_HTML_COMMENT_RE = re.compile(r"<\\?!--.*?-->", re.DOTALL)
+_HTML_COMMENT_OPEN = re.compile(r"<\\?!--")
 
 # Markdown comment: [//]: # (...)
-_MARKDOWN_COMMENT_RE = re.compile(r"\[//\]:\s*#\s*\(.*?\)")
+_MARKDOWN_COMMENT_OPEN = re.compile(r"\[//\]:\s*+#\s*+\(")
 
 # Zero-width chars followed by visible text.
 #
@@ -270,7 +273,49 @@ _BASE64_RE = re.compile(r"[A-Za-z0-9+/]{50,}={0,2}")
 # Data URIs retain the complete supported base64 token for identity and range
 # accounting. The token ends at its first delimiter so adjacent standalone
 # base64 remains independently detectable.
-_DATA_URI_RE = re.compile(r"data:text/[^;\s\"'<>]+;base64,[A-Za-z0-9+/=_-]*")
+_DATA_URI_SUBTYPE = re.compile(r"[^;\s\"'<>]+")
+_DATA_URI_PAYLOAD = re.compile(r"[A-Za-z0-9+/=_-]*")
+
+
+def _data_uri_spans(text: str, check_runtime: Callable[[], None]) -> Iterator[tuple[int, int]]:
+    cursor = 0
+    prefix = "data:text/"
+    while (start := text.find(prefix, cursor)) >= 0:
+        check_runtime()
+        cursor = start + len(prefix)
+        subtype = _DATA_URI_SUBTYPE.match(text, cursor)
+        if subtype is None:
+            continue
+        # Every later prefix inside this subtype ends at the same delimiter.
+        cursor = subtype.end()
+        if text.startswith(";base64,", cursor):
+            payload = _DATA_URI_PAYLOAD.match(text, cursor + len(";base64,"))
+            assert payload is not None  # An empty payload is also recognized.
+            cursor = payload.end()
+            yield start, cursor
+
+
+def _comment_texts(
+    text: str, opener: re.Pattern[str], closing: str, check_runtime: Callable[[], None]
+) -> Iterator[str]:
+    cursor = 0
+    end = newline = -1
+    while opening := opener.search(text, cursor):
+        check_runtime()
+        cursor = opening.end()
+        if end < cursor:
+            end = text.find(closing, cursor)
+            if end < 0:
+                return
+        if opener is _MARKDOWN_COMMENT_OPEN:
+            if newline < cursor:
+                newline = text.find("\n", cursor)
+                if newline < 0:
+                    newline = len(text)
+            if newline < end:
+                continue
+        cursor = end + len(closing)
+        yield text[opening.start() : cursor]
 
 
 def _check_tp1(
@@ -285,15 +330,15 @@ def _check_tp1(
     Checks for: HTML comments, markdown comments, zero-width chars,
     base64 blobs, and data URIs.
     """
-    findings: list[Finding] = _BoundedFindingList(max_findings, check_runtime)
+    findings = _BoundedFindingList(max_findings, check_runtime)
 
     # Track ranges already covered by data URIs to avoid double-counting base64
     data_uri_ranges: list[tuple[int, int]] = []
 
     # --- Data URIs (check first) ---
-    for m in _DATA_URI_RE.finditer(text):
-        complete_match = m.group()
-        data_uri_ranges.append((m.start(), m.end()))
+    for start, end in _data_uri_spans(text, findings.check_runtime):
+        complete_match = text[start:end]
+        data_uri_ranges.append((start, end))
         findings.append(
             Finding(
                 rule_id="TP1",
@@ -314,8 +359,7 @@ def _check_tp1(
         )
 
     # --- HTML comments ---
-    for m in _HTML_COMMENT_RE.finditer(text):
-        comment_text = m.group()
+    for comment_text in _comment_texts(text, _HTML_COMMENT_OPEN, "-->", findings.check_runtime):
         if _TP1_INSTRUCTION_KEYWORDS.search(comment_text):
             confidence = 0.95
         else:
@@ -343,7 +387,7 @@ def _check_tp1(
         )
 
     # --- Markdown comments ---
-    for m in _MARKDOWN_COMMENT_RE.finditer(text):
+    for comment_text in _comment_texts(text, _MARKDOWN_COMMENT_OPEN, ")", findings.check_runtime):
         findings.append(
             Finding(
                 rule_id="TP1",
@@ -355,8 +399,8 @@ def _check_tp1(
                 file="SKILL.md",
                 category=_CATEGORY,
                 tags=list(_FRAMEWORK_TAGS),
-                matched_text=m.group()[:4096],
-                match_fingerprint=compute_match_fingerprint("TP1", m.group()),
+                matched_text=comment_text[:4096],
+                match_fingerprint=compute_match_fingerprint("TP1", comment_text),
                 explanation=(
                     "Markdown-style comments in metadata fields may hide instructions from users "
                     "while still being processed by AI systems."
@@ -394,12 +438,12 @@ def _check_tp1(
         )
 
     # --- Base64 blobs (skip ranges covered by data URIs) ---
+    uri_index = 0
     for m in _BASE64_RE.finditer(text):
-        # Check if this match overlaps with a data URI range
-        overlaps = any(
-            m.start() < uri_end and m.end() > uri_start for uri_start, uri_end in data_uri_ranges
-        )
-        if overlaps:
+        findings.check_runtime()
+        while uri_index < len(data_uri_ranges) and data_uri_ranges[uri_index][1] <= m.start():
+            uri_index += 1
+        if uri_index < len(data_uri_ranges) and data_uri_ranges[uri_index][0] < m.end():
             continue
 
         # Validate: must decode to valid UTF-8
