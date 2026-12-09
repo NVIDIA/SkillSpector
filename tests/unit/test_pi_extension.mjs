@@ -213,6 +213,29 @@ test("requires approval before exposing external targets or YARA rules to the CL
   assert.ok(ctx.prompts[5].message.includes(JSON.stringify(rules)));
 });
 
+test("shows directional controls as visible escapes and scans the approved original paths", async (t) => {
+  const ctx = await setup(t, undefined, async () => true);
+  const controls = "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069";
+  const name = "ملف-" + controls;
+  const target = join(ctx.root, name);
+  const rules = join(ctx.root, "בדיקה-" + controls);
+  writeFileSync(target, "sample");
+  mkdirSync(rules);
+  symlinkSync(rules, join(ctx.workspace, "rules"));
+  await ctx.scan({ target, yaraRulesDir: "rules" });
+  const remote = "https://example.test/" + name;
+  await ctx.scan({ target: remote });
+  assert.equal(ctx.calls[0].args[1], target);
+  assert.equal(ctx.calls[0].args.at(-1), rules);
+  assert.equal(ctx.calls[1].args[1], remote);
+  assert.match(ctx.prompts[0].message, /Read external YARA rules:.*בדיקה-/);
+  for (const {message} of ctx.prompts) {
+    assert.match(message, /ملف-/);
+    assert.doesNotMatch(message, /\p{Bidi_Control}/u);
+    for (const ch of controls) assert.ok(message.includes("\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0")));
+  }
+});
+
 test("approves canonical external scope and preserves the CLI target symlink policy", async (t) => {
   const ctx = await setup(t, undefined, async () => true);
   writeFileSync(join(ctx.root, "private.md"), "synthetic private content");
