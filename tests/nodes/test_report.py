@@ -1061,8 +1061,14 @@ class TestReportNode:
             f"sha256:{'d' * 64}",
         }
 
-    def test_report_dedup_affects_score_only_not_report_output(self) -> None:
-        """Deduplication reduces score but all affected files appear in the report."""
+    def test_report_dedup_folds_repeats_into_one_json_issue(self) -> None:
+        """Deduplication reduces score and folds repeats into one JSON issue.
+
+        Four classification-equivalent TM1 findings in four files compact into
+        a single JSON issue whose occurrences list every file (issue #1319).
+        The score still uses the pre-compaction findings with diminishing
+        returns, so it stays below four full-weight findings.
+        """
         duplicated = [
             Finding(
                 rule_id="TM1",
@@ -1085,10 +1091,64 @@ class TestReportNode:
         }
         result = report(state)
         body = json.loads(result["report_body"])
-        reported_files = {issue["location"]["file"] for issue in body["issues"]}
-        assert reported_files == {"step0.py", "step1.py", "step2.py", "step3.py"}
-        assert len(body["issues"]) == 4
+        assert len(body["issues"]) == 1
+        assert {occurrence["file"] for occurrence in body["issues"][0]["occurrences"]} == {
+            "step0.py",
+            "step1.py",
+            "step2.py",
+            "step3.py",
+        }
         assert result["risk_score"] < 4 * 25
+
+    def test_report_json_folds_repeated_pe3_matches_across_surfaces(self) -> None:
+        """JSON folds repeated credential matches into one issue (issue #1319).
+
+        Three classification-equivalent PE3 matches for the same string in one
+        file, on code, comments, and docs surfaces, compact into a single JSON
+        issue whose occurrences list every location with its own surface. The
+        terminal report keeps the expanded per-location display.
+        """
+        repeated = [
+            Finding(
+                rule_id="PE3",
+                message="Credential Access",
+                severity="HIGH",
+                confidence=0.9,
+                file="checks/_content.py",
+                start_line=line,
+                matched_text="~/.ssh/id_rsa",
+                surface=surface,
+            )
+            for line, surface in (
+                (10, "code"),
+                (20, "comments"),
+                (30, "docs"),
+            )
+        ]
+        state: SkillspectorState = {
+            "filtered_findings": repeated,
+            "component_metadata": [],
+            "has_executable_scripts": False,
+            "manifest": {"name": "repeated-pe3"},
+            "skill_path": "/tmp/skill",
+            "output_format": "json",
+        }
+        result = report(state)
+        body = json.loads(result["report_body"])
+        assert len(body["issues"]) == 1
+        issue = body["issues"][0]
+        assert issue["id"] == "PE3"
+        assert {occurrence["start_line"] for occurrence in issue["occurrences"]} == {10, 20, 30}
+        assert {occurrence["surface"] for occurrence in issue["occurrences"]} == {
+            "code",
+            "comments",
+            "docs",
+        }
+
+        terminal_state: SkillspectorState = {**state, "output_format": "terminal"}
+        terminal_result = report(terminal_state)
+        terminal_body = str(terminal_result["report_body"])
+        assert terminal_body.count("checks/_content.py") >= 3
 
     @pytest.mark.parametrize("output_format", ["json", "sarif"])
     def test_report_keeps_occurrence_local_pe3_classification(

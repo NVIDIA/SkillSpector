@@ -2335,6 +2335,14 @@ def render_report(prepared: PreparedReport, output_format: str) -> dict[str, obj
     }
     # Formatting helpers receive disposable copies, never the objects used for
     # the returned canonical projection (or the immutable source snapshot).
+    # JSON reports the compacted findings (issue #1319): deduplicate() already
+    # folds exact same-rule, same-match repeats into one finding with a full
+    # occurrences list, but rendering JSON from the expanded display findings
+    # split every compacted finding back into one issue per occurrence. The
+    # JSON issues array therefore counted occurrences, not findings, and a
+    # heavily repeated match produced thousands of single-occurrence issues.
+    # Terminal and Markdown keep the expanded per-location display; SARIF is
+    # already built from the compacted findings.
     common = deepcopy(common)
     if output_format == "terminal":
         report_body = _format_terminal(
@@ -2343,7 +2351,10 @@ def render_report(prepared: PreparedReport, output_format: str) -> dict[str, obj
             show_suppressed=data["show_suppressed"],
         )
     elif output_format == "json":
-        report_body = _format_json(**common, prepared_metadata=deepcopy(data["metadata"]))
+        report_body = _format_json(
+            **{**common, "findings": [Finding(**row) for row in data["filtered_findings"]]},
+            prepared_metadata=deepcopy(data["metadata"]),
+        )
     elif output_format == "markdown":
         report_body = _format_markdown(
             **common,
