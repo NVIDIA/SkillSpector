@@ -5,17 +5,25 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-    from skillspector.models import Finding
 
 # Risk score threshold above which a scan is treated as unsafe.
 RISK_THRESHOLD = 50
 
 
-def has_active_critical(findings: Iterable[Finding]) -> bool:
+def has_active_critical(findings: Iterable[object]) -> bool:
     """Apply the severity gate to findings after filtering and suppression."""
-    return any((finding.severity or "LOW").upper() == "CRITICAL" for finding in findings)
+    for finding in findings:
+        severity = (
+            finding.get("severity")
+            if isinstance(finding, Mapping)
+            else getattr(finding, "severity", None)
+        )
+        if isinstance(severity, str) and severity.upper() == "CRITICAL":
+            return True
+    return False

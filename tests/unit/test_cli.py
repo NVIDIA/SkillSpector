@@ -1440,7 +1440,7 @@ def test_cli_active_severity_gate_at_score_threshold(monkeypatch, tmp_path, seve
         lambda **_: {
             "report_body": "{}",
             "risk_score": 50,
-            "filtered_findings": [finding],
+            "filtered_findings": [finding.to_dict()],
             "analysis_completeness": {"is_complete": True},
         },
     )
