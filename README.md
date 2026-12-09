@@ -883,6 +883,8 @@ to make an installation decision.
 | 51-80 | HIGH | DO NOT INSTALL |
 | 81-100 | CRITICAL | DO NOT INSTALL |
 
+Any active CRITICAL finding changes the installation recommendation to DO NOT INSTALL, even at an aggregate score of 50 or lower. Baseline-suppressed findings do not trigger this rule. The CLI exits 1 and MCP returns `safe_to_install=false`. A low score without an active CRITICAL still requires the existing execution, coverage, and requested-analysis checks to pass before MCP permits installation.
+
 An incomplete or degraded scan can change a base recommendation of SAFE
 to CAUTION while keeping the score and severity.
 
@@ -1016,8 +1018,8 @@ SkillSpector is built to be driven by other tools (CI pipelines, install gates, 
 
 | Code | Meaning |
 |------|---------|
-| `0` | Scan completed, `risk_score` ≤ 50 (recommendation `SAFE` or `CAUTION`), and no enabled strict gate fired |
-| `1` | Scan completed and either `risk_score` > 50, `--fail-on-findings` found an active finding, `--fail-on-incomplete` found partial/incomplete analysis, or `--min-coverage` found coverage below its threshold |
+| `0` | Scan completed, `risk_score` ≤ 50 (recommendation `SAFE` or `CAUTION`), with no active CRITICAL finding, and no enabled strict gate fired |
+| `1` | Scan completed and either an active CRITICAL finding, `risk_score` > 50, `--fail-on-findings` found an active finding, `--fail-on-incomplete` found partial/incomplete analysis, or `--min-coverage` found coverage below its threshold |
 | `2` | Error (bad input, unreadable source, internal failure) |
 
 > By default, the exit code collapses `SAFE` and `CAUTION` into `0`. Use `--fail-on-findings` to gate on any active finding, `--fail-on-incomplete` to gate on incomplete coverage, `--min-coverage PERCENT` to gate on a coverage floor, or read the JSON `recommendation` field for custom policy.

@@ -85,6 +85,7 @@ from skillspector.sarif_models import (
     SarifTool,
     validate_sarif_report,
 )
+from skillspector.scan_policy import has_active_critical
 from skillspector.semantic_runtime import (
     all_llm_calls_failed_with_structured_output_rejection,
     has_semantic_runtime_event,
@@ -784,6 +785,8 @@ def _compute_risk_score(
     final_score = min(100, max(score_floor, int(score)))
 
     severity_band, recommendation = risk_severity_and_recommendation(final_score)
+    if has_active_critical(findings):
+        recommendation = "DO_NOT_INSTALL"
     return final_score, severity_band, recommendation
 
 

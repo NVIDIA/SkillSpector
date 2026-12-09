@@ -428,6 +428,10 @@ class TestComputeRiskScoreBands:
         assert band == "MEDIUM"
         assert rec == "CAUTION"
 
+    def test_single_active_critical_blocks_at_score_50(self) -> None:
+        finding = _finding("R1", "CRITICAL", confidence=1.0)
+        assert _compute_risk_score([finding], False) == (50, "MEDIUM", "DO_NOT_INSTALL")
+
     def test_score_51_to_80_is_high(self) -> None:
         findings = [
             _finding("R1", "CRITICAL", confidence=1.0),
