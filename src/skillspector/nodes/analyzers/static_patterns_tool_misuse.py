@@ -3832,10 +3832,12 @@ _PRINTF_CARRY = re.compile(r"""[ \t]*(?P<name>[A-Za-z_][A-Za-z_0-9]*)\+?="(?P<rh
 # Prove that display output stays on the ordinary output stream. A command
 # substitution, a redirected group or an earlier exec redirect can capture a
 # printf even when the printf line itself contains no redirection.
-_PRINTF_DISPLAY_PARAMETER = r"\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*(?:\[(?:[0-9]+|[@*])\])?\})"
+# An unbraced parameter owns its entire name, including letters that would
+# also be valid literal text in the enclosing double-quoted word.
+_PRINTF_DISPLAY_PARAMETER = r"\$(?:[A-Za-z_]\w*+|\{[A-Za-z_]\w*+(?:\[(?:[0-9]++|[@*])\])?\})"
 _PRINTF_DISPLAY_WORD = (
     r"""(?:[A-Za-z0-9_./:%+,-]++|'[A-Za-z0-9_ ./:%+,\\-]*'|"""
-    rf""""(?:[A-Za-z0-9_ ./:%+,@*-]|\\[nrt]|{_PRINTF_DISPLAY_PARAMETER})*")"""
+    rf""""(?:[A-Za-z0-9_ ./:%+,@*-]++|\\[nrt]|{_PRINTF_DISPLAY_PARAMETER})*+")"""
 )
 _PRINTF_NAME_OPERATION = r"(?:export|unset)(?:[ \t]+[A-Za-z_][A-Za-z0-9_]*)+"
 _PRINTF_DISPLAY_RECORD = re.compile(
