@@ -404,10 +404,10 @@ def _build_gemini_argv(binary: str, model: str, max_output_tokens: int = 0) -> l
     """Refuse inference until all model tool execution can be disabled.
 
     ``--approval-mode plan`` was the only capability control on this
-    invocation. It is an approval setting that a session can change, so it does
-    not establish that an untrusted prompt reaches a model without tools. A
-    deny-all policy must be verified against a pinned CLI version, before the
-    prompt is sent, for this provider to run again.
+    invocation. It is an approval setting, not a removal of the model's tools,
+    so it does not establish that an untrusted prompt reaches a model without
+    tools. A deny-all policy must be verified against a pinned CLI version,
+    before the prompt is sent, for this provider to run again.
     """
     raise AgentCLIError(_GEMINI_DISABLED_REASON)
 
@@ -959,15 +959,17 @@ def _build_agy_argv(binary: str, model: str, max_output_tokens: int = 0) -> list
     )
 
 
+_AGY_DISABLED_REASON = (
+    "antigravity_cli (agy) is registered but disabled: its print mode renders "
+    "to a TTY and emits nothing on a pipe, so it cannot be captured "
+    "programmatically. Its backend is Gemini — use the gemini API provider "
+    "instead."
+)
+
+
 def _agy_auth_check(binary: str) -> tuple[bool, str | None]:
     """Report antigravity as unavailable: verified incompatible (fail-closed)."""
-    return (
-        False,
-        "antigravity_cli (agy) is registered but disabled: its print mode renders "
-        "to a TTY and emits nothing on a pipe, so it cannot be captured "
-        "programmatically. Its backend is Gemini — use the gemini API provider "
-        "instead.",
-    )
+    return False, _AGY_DISABLED_REASON
 
 
 # ---------------------------------------------------------------------------
@@ -1038,12 +1040,16 @@ def get_spec(name: str) -> CliSpec:
 _DISABLED_REASONS: dict[str, str] = {
     "codex": _CODEX_DISABLED_REASON,
     "gemini": _GEMINI_DISABLED_REASON,
+    "agy": _AGY_DISABLED_REASON,
 }
 
 
 def disabled_reason(binary_name: str) -> str | None:
-    """Return why *binary_name* refuses inference, or ``None`` when it can run."""
-    return _DISABLED_REASONS.get(get_spec(binary_name).binary)
+    """Return why *binary_name* refuses inference, or ``None`` if it is not disabled.
+
+    Never raises: a name that is not registered is simply not in the list.
+    """
+    return _DISABLED_REASONS.get(binary_name)
 
 
 def is_available(binary_name: str) -> tuple[bool, str | None]:
@@ -1224,7 +1230,7 @@ def run_agent_cli(
 
     Args:
         binary_name: A registered agent CLI name (see ``_REGISTRY``), e.g.
-                     ``"claude"``, ``"codex"``, or ``"gemini"``.
+                     ``"claude"`` or ``"opencode"``.
         prompt:       The complete prompt string. Delivered to the CLI via
                       stdin only — never placed in argv.
         model:        Model label (e.g. ``"claude-sonnet-4-6"``).

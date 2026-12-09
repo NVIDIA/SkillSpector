@@ -737,26 +737,32 @@ class TestCliRegistry:
         assert ok is False
         assert "not found" in (reason or "")
 
-    @pytest.mark.parametrize("name", ["codex", "gemini"])
-    def test_disabled_cli_reports_reason_without_path_lookup(self, name: str) -> None:
+    @pytest.mark.parametrize(
+        ("name", "marker"),
+        [
+            ("codex", "codex_cli is disabled"),
+            ("gemini", "gemini_cli is disabled"),
+            ("agy", "antigravity_cli (agy) is registered but disabled"),
+        ],
+    )
+    def test_disabled_cli_reports_reason_without_path_lookup(self, name: str, marker: str) -> None:
         def no_lookup(_name: str) -> str:
             raise AssertionError("a disabled CLI must not be looked up on PATH")
 
         with patch("skillspector.providers._agent_cli.find_binary", side_effect=no_lookup):
             ok, reason = _agent_cli.is_available(name)
-            with pytest.raises(AgentCLIError, match=f"{name}_cli is disabled"):
+            with pytest.raises(AgentCLIError) as raised:
                 run_agent_cli(name, INJECTION_PAYLOAD, model="")
         assert ok is False
         assert reason == _agent_cli.disabled_reason(name)
-        assert f"{name}_cli is disabled" in (reason or "")
+        assert marker in (reason or "")
+        assert marker in str(raised.value)
 
-    @pytest.mark.parametrize("name", ["claude", "opencode", "agy"])
-    def test_disabled_reason_is_none_for_other_clis(self, name: str) -> None:
+    @pytest.mark.parametrize("name", ["claude", "opencode", "nope"])
+    def test_disabled_reason_is_none_for_usable_or_unknown_clis(self, name: str) -> None:
+        # Never raises: a provider subclass with its own binary name must still
+        # be able to ask.
         assert _agent_cli.disabled_reason(name) is None
-
-    def test_disabled_reason_unknown_cli_raises(self) -> None:
-        with pytest.raises(AgentCLIError, match="unsupported agent CLI"):
-            _agent_cli.disabled_reason("nope")
 
     def test_gemini_cli_provider_selects(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("SKILLSPECTOR_PROVIDER", "gemini_cli")
