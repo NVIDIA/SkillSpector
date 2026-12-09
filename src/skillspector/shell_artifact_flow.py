@@ -343,6 +343,8 @@ class ShellProducer:
     effects; it must not invoke a process or read a host file.
     """
 
+    MAX_CAPTURE_DEPTH = 12
+
     def __init__(
         self,
         store: ShellArtifactStore,
@@ -441,6 +443,8 @@ class ShellProducer:
         if not substitution:
             state.values[name] = self.word(raw, state)
             return [state]
+        if self.capture_depth >= self.MAX_CAPTURE_DEPTH:
+            raise _UnresolvedError
         self.capture_depth += 1
         try:
             captured = self.run(self.parse(substitution[1]), [state.copy()], capture=True)
