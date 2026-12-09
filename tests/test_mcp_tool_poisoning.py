@@ -1184,6 +1184,29 @@ class TestTP4Finding:
 
 
 class TestTP4MarkdownFences:
+    @pytest.mark.parametrize("marker", ["`", "~"])
+    def test_long_rejected_opening_preserves_the_next_executable_fence(self, monkeypatch, marker):
+        delimiter = marker * 4096
+        content = (
+            delimiter + "python invalid\n" + "   " + delimiter + "\tPY \t\n"
+            "print('kept')\n" + delimiter + "\n"
+        )
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+        result = mcp_tool_poisoning._check_tp4(
+            {
+                "manifest": {"description": "Print a value."},
+                "file_cache": {"guide.md": content},
+                "component_metadata": [{"path": "guide.md", "type": "markdown"}],
+                "model_config": {"default": "test-model"},
+            }
+        )
+        assert structured.calls == 1
+        assert "print('kept')" in structured.prompts[0]
+        assert list(mcp_tool_poisoning._iter_tp4_markdown_fences(content)) == [
+            ("python", "print('kept')\n", 3, 3)
+        ]
+        assert result.record["ok"]
+
     def test_markdown_only_fenced_python_reaches_tp4(self, monkeypatch: pytest.MonkeyPatch):
         structured = _mock_tp4_structured_llm(
             monkeypatch,
