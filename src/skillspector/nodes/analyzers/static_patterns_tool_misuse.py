@@ -2546,9 +2546,12 @@ def _is_powershell_replace_value_context(
         statement = statement[prefix.end() :].strip()
         if statement.endswith("."):
             statement = statement[:-1].rstrip()
-    inline = re.fullmatch(r"(?P<ticks>`+)(?P<body>.*)(?P=ticks)", statement)
-    if inline is not None:
-        statement = inline.group("body").strip()
+    if statement.startswith("`"):
+        body_and_close = statement.lstrip("`")
+        body = body_and_close.rstrip("`")
+        if len(statement) - len(body_and_close) != len(body_and_close) - len(body):
+            return False
+        statement = body.strip()
 
     value = f'"{placeholder}"'
     shapes = (
