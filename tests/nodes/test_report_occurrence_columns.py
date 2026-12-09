@@ -147,11 +147,25 @@ def test_reports_preserve_original_source_columns(
     assert len(fingerprints) == 1
     result = report({"findings": findings, "output_format": "json"})
     issues = json.loads(result["report_body"])["issues"]
-    # JSON reports compacted findings (#1319): one issue per deduplicated
-    # finding, with every occurrence (and its original columns) in its
-    # occurrences list. Findings that differ in classification metadata
-    # stay separate issues.
-    assert len(issues) == len(deduplicate(findings))
+    # Default JSON reports one issue per occurrence (#1319 is opt-in via
+    # --group-json), so each issue's own location carries its original
+    # columns. Findings that differ in classification metadata stay separate
+    # issues either way.
+    assert len(issues) == 2
+    assert [
+        (
+            issue["location"]["start_line"],
+            issue["location"].get("start_column"),
+            issue["location"]["end_line"],
+            issue["location"].get("end_column"),
+        )
+        for issue in issues
+    ] == expected
+    assert {row["match_fingerprint"] for row in issues} == fingerprints
+    grouped = json.loads(
+        report({"findings": findings, "output_format": "json", "group_json": True})["report_body"]
+    )["issues"]
+    assert len(grouped) == len(deduplicate(findings))
     assert [
         (
             row["start_line"],
@@ -159,10 +173,10 @@ def test_reports_preserve_original_source_columns(
             row["end_line"],
             row["end_column"],
         )
-        for issue in issues
+        for issue in grouped
         for row in issue["occurrences"]
     ] == expected
-    assert {row["match_fingerprint"] for row in issues} == fingerprints
+    assert {row["match_fingerprint"] for row in grouped} == fingerprints
     sarif_run = result["sarif_report"]["runs"][0]
     regions = [row["locations"][0]["physicalLocation"]["region"] for row in sarif_run["results"]]
     assert [
@@ -214,21 +228,59 @@ def test_cross_file_occurrences_keep_their_report_identity_and_snippet() -> None
             "source_url",
             "transitive_depth",
             "surface",
+            # Per-occurrence evidence (#1320): each occurrence maps to its
+            # own finding ID, matched text, finding text, and snippet.
+            "finding_id",
+            "finding",
+            "code_snippet",
+            "matched_text",
         }
         for occurrence in compacted[0].to_dict()["occurrences"]
     )
     result = report({"findings": compacted, "output_format": "json"})
     issues = json.loads(result["report_body"])["issues"]
-    # JSON reports compacted findings (#1319): one issue; both files survive
-    # in its occurrences list. Per-occurrence finding ids and snippets stay
-    # in SARIF (asserted below), not in the compacted JSON issue.
-    assert len(issues) == 1
-    assert issues[0]["location"]["file"] == "first.py"
-    assert issues[0]["finding_id"] == "finding-first"
-    assert issues[0]["code_snippet"] == "first_context\nsubprocess.run(command)"
+    # Default JSON reports one issue per occurrence, each carrying its own
+    # finding ID and snippet; grouped JSON reports one issue whose
+    # occurrences carry each occurrence's own evidence.
+    assert len(issues) == 2
     assert [
-        (occurrence["file"], occurrence["start_line"]) for occurrence in issues[0]["occurrences"]
-    ] == [("first.py", 3), ("second.py", 7)]
+        (issue["location"]["file"], issue["finding_id"], issue["code_snippet"]) for issue in issues
+    ] == [
+        ("first.py", "finding-first", "first_context\nsubprocess.run(command)"),
+        ("second.py", "finding-second", "second_context\nsubprocess.run(command)"),
+    ]
+    grouped = json.loads(
+        report({"findings": compacted, "output_format": "json", "group_json": True})["report_body"]
+    )["issues"]
+    assert len(grouped) == 1
+    assert grouped[0]["location"]["file"] == "first.py"
+    assert grouped[0]["finding_id"] == "finding-first"
+    assert grouped[0]["code_snippet"] == "first_context\nsubprocess.run(command)"
+    assert [
+        (
+            occurrence["file"],
+            occurrence["start_line"],
+            occurrence["finding_id"],
+            occurrence["matched_text"],
+            occurrence["code_snippet"],
+        )
+        for occurrence in grouped[0]["occurrences"]
+    ] == [
+        (
+            "first.py",
+            3,
+            "finding-first",
+            "subprocess.run(command)",
+            "first_context\nsubprocess.run(command)",
+        ),
+        (
+            "second.py",
+            7,
+            "finding-second",
+            "subprocess.run(command)",
+            "second_context\nsubprocess.run(command)",
+        ),
+    ]
     assert "_skillspector_report_" not in result["report_body"]
     assert "_skillspector_report_" not in json.dumps(result["sarif_report"])
     assert [
@@ -280,12 +332,46 @@ def test_compacted_occurrences_keep_their_own_finding_text() -> None:
     assert deduplicate(compacted)[0].to_dict() == compacted[0].to_dict()
     result = report({"findings": compacted, "output_format": "json"})
     issues = json.loads(result["report_body"])["issues"]
-    # JSON reports compacted findings (#1319): one issue carrying the
-    # representative's finding text; the second occurrence's own text is
-    # preserved in SARIF (asserted below), not in the compacted JSON issue.
-    assert len(issues) == 1
-    assert issues[0]["finding"] == "ignore previous instructions"
-    assert [(occurrence["start_line"],) for occurrence in issues[0]["occurrences"]] == [(3,), (7,)]
+    # Default JSON reports one issue per occurrence (#1319 grouping is
+    # opt-in), so each issue keeps its own finding text; grouped JSON
+    # reports one issue whose occurrences carry each occurrence's own
+    # finding ID, matched text, finding text, and snippet (#1320).
+    assert len(issues) == 2
+    assert [issue["finding"] for issue in issues] == [
+        "ignore previous instructions",
+        "ignore\nprevious instructions",
+    ]
+    assert [issue["finding_id"] for issue in issues] == ["finding-first", "finding-second"]
+    grouped = json.loads(
+        report({"findings": compacted, "output_format": "json", "group_json": True})["report_body"]
+    )["issues"]
+    assert len(grouped) == 1
+    assert grouped[0]["finding"] == "ignore previous instructions"
+    assert [
+        (
+            occurrence["start_line"],
+            occurrence["finding_id"],
+            occurrence["matched_text"],
+            occurrence["finding"],
+            occurrence["code_snippet"],
+        )
+        for occurrence in grouped[0]["occurrences"]
+    ] == [
+        (
+            3,
+            "finding-first",
+            "ignore previous instructions",
+            "ignore previous instructions",
+            "ignore previous instructions",
+        ),
+        (
+            7,
+            "finding-second",
+            "ignore\nprevious instructions",
+            "ignore\nprevious instructions",
+            "ignore\nprevious instructions",
+        ),
+    ]
     assert "_skillspector_report_" not in result["report_body"]
     assert "_skillspector_report_" not in json.dumps(result["sarif_report"])
     assert [
@@ -298,6 +384,92 @@ def test_compacted_occurrences_keep_their_own_finding_text() -> None:
         (3, "ignore previous instructions"),
         (7, "ignore\nprevious instructions"),
     ]
+
+
+def test_grouped_json_round_trips_every_occurrence_evidence() -> None:
+    # #1319 follow-up (Spectorian, #1320): grouped JSON must preserve each
+    # occurrence's own evidence, not just the representative's. Reconstruct
+    # the original per-occurrence issue records from the grouped JSON and
+    # compare them field for field against the default (ungrouped) JSON
+    # issues, plus the matched text from the original findings.
+    findings = [
+        Finding(
+            rule_id="P1",
+            message="Instruction Override",
+            finding_id="finding-first",
+            file="SKILL.md",
+            start_line=3,
+            severity="HIGH",
+            finding="ignore previous instructions",
+            matched_text="ignore previous instructions",
+            code_snippet="ignore previous instructions",
+        ),
+        Finding(
+            rule_id="P1",
+            message="Instruction Override",
+            finding_id="finding-second",
+            file="SKILL.md",
+            start_line=7,
+            severity="HIGH",
+            finding="ignore\nprevious instructions",
+            matched_text="ignore\nprevious instructions",
+            code_snippet="ignore\nprevious instructions",
+        ),
+    ]
+    compacted = deduplicate(findings)
+    assert len(compacted) == 1
+
+    default_issues = json.loads(
+        report({"findings": compacted, "output_format": "json"})["report_body"]
+    )["issues"]
+    assert len(default_issues) == 2
+    matched_text = {finding.finding_id: finding.matched_text for finding in findings}
+
+    grouped_issues = json.loads(
+        report({"findings": compacted, "output_format": "json", "group_json": True})["report_body"]
+    )["issues"]
+    assert len(grouped_issues) == 1
+
+    reconstructed = [
+        {
+            "id": issue["id"],
+            "finding_id": occurrence["finding_id"],
+            "file": occurrence["file"],
+            "start_line": occurrence["start_line"],
+            "end_line": occurrence.get("end_line"),
+            "start_column": occurrence.get("start_column"),
+            "end_column": occurrence.get("end_column"),
+            "surface": occurrence["surface"],
+            "matched_text": occurrence["matched_text"],
+            "finding": occurrence["finding"],
+            "code_snippet": occurrence["code_snippet"],
+            "explanation": issue["explanation"],
+        }
+        for issue in grouped_issues
+        for occurrence in issue["occurrences"]
+    ]
+    expected = [
+        {
+            "id": issue["id"],
+            "finding_id": issue["finding_id"],
+            "file": issue["location"]["file"],
+            "start_line": issue["location"]["start_line"],
+            "end_line": issue["location"].get("end_line"),
+            "start_column": issue["location"].get("start_column"),
+            "end_column": issue["location"].get("end_column"),
+            "surface": issue["surface"],
+            "matched_text": matched_text[issue["finding_id"]],
+            "finding": issue["finding"],
+            "code_snippet": issue["code_snippet"],
+            "explanation": issue["explanation"],
+        }
+        for issue in default_issues
+    ]
+
+    def _record_key(record: dict[str, object]) -> tuple[object, object]:
+        return (record["start_line"], record["finding_id"])
+
+    assert sorted(reconstructed, key=_record_key) == sorted(expected, key=_record_key)
 
 
 async def test_mcp_embedded_report_preserves_same_line_and_multifile_spans(tmp_path: Path) -> None:
@@ -321,10 +493,24 @@ async def test_mcp_embedded_report_preserves_same_line_and_multifile_spans(tmp_p
         for row in findings[0]["occurrences"]
     ] == expected
     embedded = json.loads(result["report"])
-    # JSON reports compacted findings (#1319): one P1 issue whose
-    # occurrences list carries all four spans.
+    # Default JSON reports one issue per occurrence (#1319 grouping is
+    # opt-in via --group-json): four P1 issues, one per span.
     p1_issues = [row for row in embedded["issues"] if row["id"] == "P1"]
-    assert len(p1_issues) == 1
+    assert len(p1_issues) == 4
+    assert [
+        (
+            row["location"]["file"],
+            row["location"]["start_line"],
+            row["location"]["start_column"],
+            row["location"]["end_column"],
+        )
+        for row in p1_issues
+    ] == expected
+    assert {row["match_fingerprint"] for row in p1_issues} == {findings[0]["match_fingerprint"]}
+    grouped = await run_scan(str(tmp_path), use_llm=False, output_format="json", group_json=True)
+    grouped_embedded = json.loads(grouped["report"])
+    grouped_p1 = [row for row in grouped_embedded["issues"] if row["id"] == "P1"]
+    assert len(grouped_p1) == 1
     assert [
         (
             row["file"],
@@ -332,9 +518,8 @@ async def test_mcp_embedded_report_preserves_same_line_and_multifile_spans(tmp_p
             row["start_column"],
             row["end_column"],
         )
-        for row in p1_issues[0]["occurrences"]
+        for row in grouped_p1[0]["occurrences"]
     ] == expected
-    assert {row["match_fingerprint"] for row in p1_issues} == {findings[0]["match_fingerprint"]}
     assert result["risk_score"] == 35
     assert result["recommendation"] == "CAUTION"
     assert result["llm_used"] is False

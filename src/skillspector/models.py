@@ -157,8 +157,14 @@ def _new_finding_id() -> str:
 OCCURRENCE_FINDING_ID_KEY = "_skillspector_report_finding_id"
 OCCURRENCE_CODE_SNIPPET_KEY = "_skillspector_report_code_snippet"
 OCCURRENCE_FINDING_TEXT_KEY = "_skillspector_report_finding_text"
+OCCURRENCE_MATCHED_TEXT_KEY = "_skillspector_report_matched_text"
 _PRIVATE_OCCURRENCE_KEYS = frozenset(
-    {OCCURRENCE_FINDING_ID_KEY, OCCURRENCE_CODE_SNIPPET_KEY, OCCURRENCE_FINDING_TEXT_KEY}
+    {
+        OCCURRENCE_FINDING_ID_KEY,
+        OCCURRENCE_CODE_SNIPPET_KEY,
+        OCCURRENCE_FINDING_TEXT_KEY,
+        OCCURRENCE_MATCHED_TEXT_KEY,
+    }
 )
 
 
@@ -253,7 +259,14 @@ class Finding:
         return f"{source_prefix}{sha256(canonical.encode()).hexdigest()}"
 
     def _serialized_occurrences(self) -> list[dict[str, object]]:
-        """Return locations with the finding's immutable provenance attached."""
+        """Return locations with the finding's immutable provenance attached.
+
+        Each occurrence also carries its own evidence (finding ID, matched
+        text, finding text, code snippet) so a grouped JSON issue can be
+        expanded back into the original per-occurrence records. Shared
+        classification fields (message, explanation, remediation) stay on the
+        issue itself: deduplicate() only folds findings that agree on them.
+        """
         occurrences = list(self.occurrences) or [
             {
                 "file": self.file,
@@ -261,6 +274,10 @@ class Finding:
                 "end_line": self.end_line,
                 **({"start_column": self.start_column} if self.start_column is not None else {}),
                 **({"end_column": self.end_column} if self.end_column is not None else {}),
+                OCCURRENCE_FINDING_ID_KEY: self.finding_id,
+                OCCURRENCE_FINDING_TEXT_KEY: self.finding,
+                OCCURRENCE_CODE_SNIPPET_KEY: self.code_snippet or self.context,
+                OCCURRENCE_MATCHED_TEXT_KEY: self.matched_text,
             }
         ]
         serialized: list[dict[str, object]] = []
@@ -268,6 +285,18 @@ class Finding:
             occurrence = {
                 key: value for key, value in raw.items() if key not in _PRIVATE_OCCURRENCE_KEYS
             }
+            finding_id = raw.get(OCCURRENCE_FINDING_ID_KEY)
+            if isinstance(finding_id, str) and finding_id:
+                occurrence["finding_id"] = finding_id
+            finding_text = raw.get(OCCURRENCE_FINDING_TEXT_KEY)
+            if isinstance(finding_text, str):
+                occurrence["finding"] = finding_text
+            snippet = raw.get(OCCURRENCE_CODE_SNIPPET_KEY)
+            if isinstance(snippet, str):
+                occurrence["code_snippet"] = snippet
+            matched_text = raw.get(OCCURRENCE_MATCHED_TEXT_KEY)
+            if isinstance(matched_text, str):
+                occurrence["matched_text"] = matched_text
             if self.source_identity:
                 occurrence.setdefault("source_identity", self.source_identity)
             if self.source_digest:

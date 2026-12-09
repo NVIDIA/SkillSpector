@@ -508,12 +508,12 @@ def test_list_prose_preserves_unicode_offsets_and_later_findings(
         assert not any(issue["id"] == "AE1" for issue in report["issues"])
         tm1_issues = [issue for issue in report["issues"] if issue["id"] == "TM1"]
         # Compaction retains one match identity while reports preserve each
-        # occurrence's original location and surface. JSON reports the
-        # compacted finding (#1319): one issue, two occurrences.
-        assert len(tm1_issues) == 1
-        assert tm1_issues[0]["match_fingerprint"]
-        assert len(tm1_issues[0]["occurrences"]) == 2
-        assert len({issue["finding_id"] for issue in tm1_issues}) == 1
+        # occurrence's original identifier and source-specific snippet.
+        assert len(tm1_issues) == 2
+        assert all(issue["match_fingerprint"] for issue in tm1_issues)
+        assert len({issue["match_fingerprint"] for issue in tm1_issues}) == 1
+        assert len({issue["finding_id"] for issue in tm1_issues}) == 2
+        assert len({issue["code_snippet"] for issue in tm1_issues}) == 2
         locations = {
             (location["file"], location["start_line"])
             for issue in report["issues"]

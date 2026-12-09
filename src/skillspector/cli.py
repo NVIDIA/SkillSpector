@@ -368,11 +368,13 @@ def _scan_state(
     source_local_only: bool = False,
     exclude_patterns: list[str] | None = None,
     use_shipped_baseline: bool = False,
+    group_json: bool = False,
 ) -> dict[str, object]:
     """Build initial graph state from scan CLI args."""
     state: dict[str, object] = {
         "input_path": input_path,
         "output_format": format.value,
+        "group_json": group_json,
         "use_llm": not no_llm,
         "llm_requested": not no_llm,
         "source_local_only": source_local_only,
@@ -656,6 +658,15 @@ def scan(
             case_sensitive=False,
         ),
     ] = FormatChoice.terminal,
+    group_json: Annotated[
+        bool,
+        typer.Option(
+            "--group-json",
+            help="Group repeated findings into one JSON issue per finding, "
+            "with every occurrence in its occurrences list. Only applies to "
+            "--format json; without it, JSON reports one issue per occurrence.",
+        ),
+    ] = False,
     output: Annotated[
         Path | None,
         typer.Option(
@@ -1060,6 +1071,7 @@ def scan(
                     fail_on_findings=fail_on_findings,
                     max_skills=max_skills,
                     min_coverage=min_coverage,
+                    group_json=group_json,
                 )
             except typer.Exit:
                 raise
@@ -1142,6 +1154,7 @@ def scan(
             transitive_allow_prefix=transitive_allow_prefix,
             transitive_deny_prefix=transitive_deny_prefix,
             pre_scan_ledger_events=pre_scan_ledger_events,
+            group_json=group_json,
         )
         _write_reports(result, format, output, additional_reports)
 
@@ -1922,6 +1935,7 @@ def _run_graph_scan(
     inspect_dependencies: bool = False,
     use_shipped_baseline: bool = False,
     allow_git_credentials: bool = True,
+    group_json: bool = False,
 ) -> dict[str, object]:
     state = _scan_state(
         input_path=input_path,
@@ -1933,6 +1947,7 @@ def _run_graph_scan(
         source_local_only=source_local_only,
         exclude_patterns=exclude_patterns,
         use_shipped_baseline=use_shipped_baseline,
+        group_json=group_json,
     )
     state["allow_git_credentials"] = allow_git_credentials
     if inspect_dependencies:
@@ -2048,6 +2063,7 @@ def _run_graph_scan_for_source(
     inspect_dependencies: bool = False,
     use_shipped_baseline: bool = False,
     allow_git_credentials: bool = True,
+    group_json: bool = False,
 ) -> dict[str, object]:
     """Invoke a scan without widening the legacy call contract for public sources."""
     run_graph_scan = (
@@ -2061,6 +2077,8 @@ def _run_graph_scan_for_source(
         run_graph_scan = partial(run_graph_scan, inspect_dependencies=True)
     if use_shipped_baseline:
         run_graph_scan = partial(run_graph_scan, use_shipped_baseline=True)
+    if group_json:
+        run_graph_scan = partial(run_graph_scan, group_json=True)
     if initial_inspection_ledger is not None:
         if source_local_only:
             return run_graph_scan(
@@ -2963,6 +2981,7 @@ def _scan_skill(
     exclude_patterns: list[str] | None = None,
     inspect_dependencies: bool = False,
     use_shipped_baseline: bool = False,
+    group_json: bool = False,
 ) -> dict[str, object]:
     yara_dir = str(yara_rules_dir.resolve()) if yara_rules_dir else None
     active_visited: set[str] = set()
@@ -2998,6 +3017,7 @@ def _scan_skill(
             initial_inspection_ledger=pre_scan_ledger_events,
             source_local_only=source_local_only,
             stream_progress=stream_progress,
+            group_json=group_json,
         )
     else:
         result = run_for_source(
@@ -3010,6 +3030,7 @@ def _scan_skill(
             transitive_traversal=transitive_traversal,
             source_local_only=source_local_only,
             stream_progress=stream_progress,
+            group_json=group_json,
         )
     if use_shipped_baseline:
         try:
@@ -3393,6 +3414,7 @@ def _scan_multi_skill(
     max_skills: int | None = None,
     inspect_dependencies: bool = False,
     reports: list[tuple[FormatChoice, Path]] | None = None,
+    group_json: bool = False,
     **legacy_kwargs: object,
 ) -> None:
     """Scan each detected sub-skill independently and produce a combined report."""
@@ -3496,6 +3518,7 @@ def _scan_multi_skill(
                 transitive_cache=shared_transitive_cache,
                 transitive_traversal=shared_transitive_traversal,
                 source_local_only=skill.local_only,
+                group_json=group_json,
             )
             child_failed = result.get("execution_successful") is False
             if not child_failed and _coverage_below_threshold(result, min_coverage):
