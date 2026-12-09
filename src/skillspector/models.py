@@ -258,14 +258,19 @@ class Finding:
         canonical = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
         return f"{source_prefix}{sha256(canonical.encode()).hexdigest()}"
 
-    def _serialized_occurrences(self) -> list[dict[str, object]]:
+    def _serialized_occurrences(self, *, include_evidence: bool = False) -> list[dict[str, object]]:
         """Return locations with the finding's immutable provenance attached.
 
-        Each occurrence also carries its own evidence (finding ID, matched
-        text, finding text, code snippet) so a grouped JSON issue can be
-        expanded back into the original per-occurrence records. Shared
-        classification fields (message, explanation, remediation) stay on the
-        issue itself: deduplicate() only folds findings that agree on them.
+        ``include_evidence`` also attaches each occurrence's own evidence
+        (finding ID, matched text, finding text, code snippet) so a grouped
+        JSON issue can be expanded back into the original per-occurrence
+        records. It stays off by default: plain ``--format json`` already
+        carries that evidence on the issue itself, so repeating it inside
+        every nested occurrence only grows the report (issue #1320
+        follow-up: the saved clawseccheck report grew 1,954,143 to
+        2,644,351 characters with the duplication). Shared classification
+        fields (message, explanation, remediation) stay on the issue itself:
+        deduplicate() only folds findings that agree on them.
         """
         occurrences = list(self.occurrences) or [
             {
@@ -274,10 +279,16 @@ class Finding:
                 "end_line": self.end_line,
                 **({"start_column": self.start_column} if self.start_column is not None else {}),
                 **({"end_column": self.end_column} if self.end_column is not None else {}),
-                OCCURRENCE_FINDING_ID_KEY: self.finding_id,
-                OCCURRENCE_FINDING_TEXT_KEY: self.finding,
-                OCCURRENCE_CODE_SNIPPET_KEY: self.code_snippet or self.context,
-                OCCURRENCE_MATCHED_TEXT_KEY: self.matched_text,
+                **(
+                    {
+                        OCCURRENCE_FINDING_ID_KEY: self.finding_id,
+                        OCCURRENCE_FINDING_TEXT_KEY: self.finding,
+                        OCCURRENCE_CODE_SNIPPET_KEY: self.code_snippet or self.context,
+                        OCCURRENCE_MATCHED_TEXT_KEY: self.matched_text,
+                    }
+                    if include_evidence
+                    else {}
+                ),
             }
         ]
         serialized: list[dict[str, object]] = []
@@ -285,18 +296,19 @@ class Finding:
             occurrence = {
                 key: value for key, value in raw.items() if key not in _PRIVATE_OCCURRENCE_KEYS
             }
-            finding_id = raw.get(OCCURRENCE_FINDING_ID_KEY)
-            if isinstance(finding_id, str) and finding_id:
-                occurrence["finding_id"] = finding_id
-            finding_text = raw.get(OCCURRENCE_FINDING_TEXT_KEY)
-            if isinstance(finding_text, str):
-                occurrence["finding"] = finding_text
-            snippet = raw.get(OCCURRENCE_CODE_SNIPPET_KEY)
-            if isinstance(snippet, str):
-                occurrence["code_snippet"] = snippet
-            matched_text = raw.get(OCCURRENCE_MATCHED_TEXT_KEY)
-            if isinstance(matched_text, str):
-                occurrence["matched_text"] = matched_text
+            if include_evidence:
+                finding_id = raw.get(OCCURRENCE_FINDING_ID_KEY)
+                if isinstance(finding_id, str) and finding_id:
+                    occurrence["finding_id"] = finding_id
+                finding_text = raw.get(OCCURRENCE_FINDING_TEXT_KEY)
+                if isinstance(finding_text, str):
+                    occurrence["finding"] = finding_text
+                snippet = raw.get(OCCURRENCE_CODE_SNIPPET_KEY)
+                if isinstance(snippet, str):
+                    occurrence["code_snippet"] = snippet
+                matched_text = raw.get(OCCURRENCE_MATCHED_TEXT_KEY)
+                if isinstance(matched_text, str):
+                    occurrence["matched_text"] = matched_text
             if self.source_identity:
                 occurrence.setdefault("source_identity", self.source_identity)
             if self.source_digest:
@@ -308,7 +320,7 @@ class Finding:
             serialized.append(occurrence)
         return serialized
 
-    def to_dict(self) -> dict[str, object]:
+    def to_dict(self, *, include_occurrence_evidence: bool = False) -> dict[str, object]:
         """Return a JSON-serializable dict representation (full finding shape)."""
         data: dict[str, object] = {
             "id": self.rule_id,
@@ -334,7 +346,9 @@ class Finding:
             "tags": list(self.tags),
             "evidence": dict(self.evidence),
             "match_fingerprint": self.fingerprint(),
-            "occurrences": self._serialized_occurrences(),
+            "occurrences": self._serialized_occurrences(
+                include_evidence=include_occurrence_evidence
+            ),
             # Exposed, never filtered on: consumers decide what a surface is
             # worth, so the scanner does not hide a finding on their behalf.
             "surface": self.surface or infer_surface(self.file),
