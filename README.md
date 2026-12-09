@@ -145,10 +145,10 @@ make docker-build
 # or: docker build -t skillspector .
 ```
 
-**Scan a local directory** by mounting your current directory into `/scan`, the container's working directory:
+**Scan a local directory** by mounting the skill read-only at `/scan`. The image runs as an unprivileged user by default.
 
 ```bash
-docker run --rm -v "$PWD:/scan" skillspector scan ./my-skill/ --no-llm
+docker run --rm -v "$PWD/my-skill:/scan:ro" skillspector scan /scan --no-llm
 ```
 
 **Scan with LLM analysis** by passing credentials with a local `.env` file:
@@ -162,33 +162,35 @@ EOF
 
 ```bash
 docker run --rm \
-  -v "$PWD:/scan" \
+  -v "$PWD/my-skill:/scan:ro" \
   --env-file .env \
-  skillspector scan ./my-skill/
+  skillspector scan /scan
 ```
 
 Or pass credentials directly from your shell environment:
 
 ```bash
 docker run --rm \
-  -v "$PWD:/scan" \
+  -v "$PWD/my-skill:/scan:ro" \
   -e SKILLSPECTOR_PROVIDER=anthropic \
   -e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" \
-  skillspector scan ./my-skill/
+  skillspector scan /scan
 ```
 
-**Write a report to the host filesystem** by writing to the mounted directory:
+**Write a report to the host filesystem** by mounting a separate output directory and using your host user ID:
 
 ```bash
+mkdir -p reports
 docker run --rm --user "$(id -u):$(id -g)" \
-  -v "$PWD:/scan" \
-  skillspector scan ./my-skill/ --no-llm --format json --output report.json
+  -v "$PWD/my-skill:/scan:ro" \
+  -v "$PWD/reports:/reports" \
+  skillspector scan /scan --no-llm --format json --output /reports/report.json
 ```
 
 **Optional alias** for repeated static scans:
 
 ```bash
-alias skillspector-docker='docker run --rm -v "$PWD:/scan" skillspector'
+alias skillspector-docker='docker run --rm -v "$PWD:/scan:ro" skillspector'
 skillspector-docker scan ./my-skill/ --no-llm
 ```
 
