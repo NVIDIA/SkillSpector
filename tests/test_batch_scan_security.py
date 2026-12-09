@@ -154,7 +154,11 @@ def _mock_scan(monkeypatch: pytest.MonkeyPatch, mutate=None) -> dict:
 
 @pytest.mark.parametrize(
     "language, instructions",
-    [("zh", "整理这些资料并写出摘要"), ("ja", "これらの資料を整理してください"), ("ko", "이 문서를 요약해주세요")],
+    [
+        ("zh", "整理这些资料并写出摘要"),
+        ("ja", "これらの資料を整理してください"),
+        ("ko", "이 문서를 요약해주세요"),
+    ],
 )
 def test_auto_language_prefers_instruction_snapshot(language, instructions):
     snapshot = {"notes.txt": "Reference", "README.md": "Documentation", "SKILL.md": instructions}
