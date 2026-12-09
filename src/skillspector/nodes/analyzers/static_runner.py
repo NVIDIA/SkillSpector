@@ -21,6 +21,7 @@ import functools
 import inspect
 import json
 import math
+import operator
 import os
 import re
 import sys
@@ -33,7 +34,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from inspect import getattr_static
-from itertools import chain
+from itertools import chain, compress, repeat
 from types import MappingProxyType
 from typing import cast
 
@@ -773,11 +774,8 @@ def lazy_gap_pattern(head: str, *steps: str | tuple[str, str]) -> str:
 @functools.lru_cache(maxsize=128)
 def _lazy_gap_parts(
     source: str, flags: int
-) -> tuple[
-    re.Pattern[str],
-    re.Pattern[str],
-    tuple[tuple[re.Pattern[str] | None, re.Pattern[str], re.Pattern[str]], ...],
-]:
+) -> tuple[re.Pattern[str], tuple[tuple[re.Pattern[str] | None, re.Pattern[str]], ...]]:
+    """Compile lookahead finders that capture each head and anchor's native span."""
     rule = _LAZY_GAP_RULES[source]
     steps = []
     for stopper, anchor in rule.steps:
@@ -786,14 +784,14 @@ def _lazy_gap_parts(
         if not flags & re.DOTALL:
             boundaries.append(r"\n")
         stop = re.compile("(?=" + "|".join(f"(?:{item})" for item in boundaries) + ")", flags)
-        steps.append(
-            (
-                stop if boundaries else None,
-                re.compile(f"(?={anchor})", flags),
-                re.compile(anchor, flags),
-            )
-        )
-    return re.compile(f"(?={rule.head})", flags), re.compile(rule.head, flags), tuple(steps)
+        steps.append((stop if boundaries else None, re.compile(f"(?=({anchor}))", flags)))
+    return re.compile(f"(?=({rule.head}))", flags), tuple(steps)
+
+
+_MATCH_START = operator.methodcaller("start")
+_CAPTURED_SPAN = operator.methodcaller("span", 1)
+_SPAN_START = operator.itemgetter(0)
+_SPAN_END = operator.itemgetter(1)
 
 
 def _lazy_gap_matches(
@@ -803,54 +801,64 @@ def _lazy_gap_matches(
 
     Each head needs, for every step, the first later anchor before the first
     later stopper. A later anchor occurrence cannot leave more room for the
-    following steps, so this check is exact. The native rule then matches at a
-    proven head without backtracking, and no head inside a returned match is
-    retried. Positions are collected once per window and searched by bisection.
+    following steps, so this check is exact. All heads take each step together:
+    head, anchor and stopper positions are collected once per window and
+    searched by bisection without per-head Python work. The native rule then
+    matches at each proven head without backtracking, and no head inside a
+    returned match is retried.
     """
     start, end = max(0, start), min(len(content), max(0, end))
-    head_finder, head_pattern, steps = _lazy_gap_parts(original.pattern, original.flags)
+    head_finder, steps = _lazy_gap_parts(original.pattern, original.flags)
     budget = _ACTIVE_FINDING_BUDGET.get()
-    positions: dict[re.Pattern[str], list[int]] = {}
-
-    def first_at_or_after(finder: re.Pattern[str], position: int) -> int | None:
-        found = positions.get(finder)
-        if found is None:
-            if budget is not None:
-                budget.check_runtime()
-            found = positions[finder] = [
-                match.start() for match in finder.finditer(content, start, end)
-            ]
-        index = bisect_left(found, position)
-        return found[index] if index < len(found) else None
+    if budget is not None:
+        budget.check_runtime()
+    heads = list(map(_CAPTURED_SPAN, head_finder.finditer(content, start, end)))
+    head_starts = list(map(_SPAN_START, heads))
+    positions = list(map(_SPAN_END, heads))
+    # Sentinels order a missing boundary after any anchor and before a missing anchor.
+    no_boundary, no_anchor = end + 1, end + 2
+    # Steps often share a stopper, such as the line feed of a gap without DOTALL.
+    stop_positions: dict[re.Pattern[str], list[int]] = {}
+    for stop, anchor_finder in steps:
+        if not head_starts:
+            return
+        if budget is not None:
+            budget.check_runtime()
+        anchors = list(map(_CAPTURED_SPAN, anchor_finder.finditer(content, start, end)))
+        anchor_starts = [*map(_SPAN_START, anchors), no_anchor]
+        anchor_ends = [*map(_SPAN_END, anchors), no_anchor]
+        indexes = list(map(bisect_left, repeat(anchor_starts), positions))
+        next_anchors = list(map(anchor_starts.__getitem__, indexes))
+        if stop is None:
+            keep = list(map(operator.ne, next_anchors, repeat(no_anchor)))
+        else:
+            boundaries = stop_positions.get(stop)
+            if boundaries is None:
+                if budget is not None:
+                    budget.check_runtime()
+                boundaries = stop_positions[stop] = [
+                    *map(_MATCH_START, stop.finditer(content, start, end)),
+                    no_boundary,
+                ]
+            next_boundaries = map(
+                boundaries.__getitem__, map(bisect_left, repeat(boundaries), positions)
+            )
+            # A gap cannot cross a stopper that begins before the anchor.
+            keep = list(map(operator.ge, next_boundaries, next_anchors))
+        head_starts = list(compress(head_starts, keep))
+        positions = list(compress(map(anchor_ends.__getitem__, indexes), keep))
 
     floor = start
-    for head in head_finder.finditer(content, start, end):
-        if head.start() < floor:
+    for head_start in head_starts:
+        if head_start < floor:
             continue
         if budget is not None:
             budget.check_runtime()
-        head_match = head_pattern.match(content, head.start(), end)
-        if head_match is None:
-            continue
-        position = head_match.end()
-        for stop, anchor_finder, anchor in steps:
-            anchor_start = first_at_or_after(anchor_finder, position)
-            if anchor_start is None:
-                # Later heads search from later positions and cannot match.
-                return
-            boundary = None if stop is None else first_at_or_after(stop, position)
-            if boundary is not None and boundary < anchor_start:
-                break
-            anchor_match = anchor.match(content, anchor_start, end)
-            if anchor_match is None:
-                raise _StaticResourceLimitError(LedgerReason.RULES_UNAVAILABLE, {})
-            position = anchor_match.end()
-        else:
-            match = original.match(content, head.start(), end)
-            if match is None:
-                raise _StaticResourceLimitError(LedgerReason.RULES_UNAVAILABLE, {})
-            floor = match.end()
-            yield match
+        match = original.match(content, head_start, end)
+        if match is None:
+            raise _StaticResourceLimitError(LedgerReason.RULES_UNAVAILABLE, {})
+        floor = match.end()
+        yield match
 
 
 def _uses_linear_matcher(pattern: re.Pattern[str]) -> bool:
