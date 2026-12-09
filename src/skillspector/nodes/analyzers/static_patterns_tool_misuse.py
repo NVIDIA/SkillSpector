@@ -10575,10 +10575,12 @@ def _option_command_matches(
             continue
         host_index = bisect_right(host_starts, prefix.start()) - 1
         if host_index >= 0 and prefix.start() < host_ranges[host_index][1]:
-            match = host_compiled.match(content, prefix.start(), host_ranges[host_index][1])
-            if match is not None:
-                covered_until = match.end()
-                yield match
+            # The host rule's linear matcher owns all candidates in this range,
+            # including a later command after a pipe when the first has no option.
+            covered_until = host_ranges[host_index][1]
+            yield from static_runner.iter_pattern_matches(
+                host_compiled, content, start=prefix.start(), end=covered_until
+            )
             continue
         fence_index = bisect_right(markdown_fences, prefix.start())
         limit = markdown_fences[fence_index] if fence_index < len(markdown_fences) else len(content)
