@@ -2037,6 +2037,7 @@ def _npm_lock_line_index(content: str) -> dict[str, int]:
 def _npm_lock_entries(
     content: str,
     *,
+    limit: int | None = None,
     on_parse_error: Callable[[str], None] | None = None,
 ) -> list[tuple[str, str, int, int]]:
     """Extract (name, version, line, depth) for every install recorded in an npm lockfile.
@@ -2053,6 +2054,8 @@ def _npm_lock_entries(
     entry per name would drop the others silently, and the dropped copy is as installed — and as
     exploitable — as the one that happened to be seen first.
     """
+    if limit is not None and limit <= 0:
+        return []
     content = _strip_leading_bom(content)
     try:
         data = json.loads(content)
@@ -2092,17 +2095,26 @@ def _npm_lock_entries(
             if not isinstance(name, str) or not name.strip():
                 name = path.split("node_modules/")[-1]
             add(name, entry.get("version"), path, path.count("node_modules/") - 1)
+            if limit is not None and len(entries) >= limit:
+                return entries
 
-    def walk(tree: object, depth: int) -> None:
-        if not isinstance(tree, dict):
-            return
-        for name, entry in tree.items():
-            if not isinstance(entry, dict):
-                continue
-            add(name, entry.get("version"), name, depth)
-            walk(entry.get("dependencies"), depth + 1)
-
-    walk(data.get("dependencies"), 0)
+    # Keep one iterator per level so deep legacy locks retain depth-first installation order.
+    tree = data.get("dependencies")
+    frames = [iter(tree.items())] if isinstance(tree, dict) else []
+    while frames:
+        item = next(frames[-1], None)
+        if item is None:
+            frames.pop()
+            continue
+        name, entry = item
+        if not isinstance(entry, dict):
+            continue
+        add(name, entry.get("version"), name, len(frames) - 1)
+        if limit is not None and len(entries) >= limit:
+            break
+        children = entry.get("dependencies")
+        if isinstance(children, dict) and children:
+            frames.append(iter(children.items()))
     return entries
 
 
@@ -2113,13 +2125,12 @@ def _extract_packages_from_npm_lock(
     on_parse_error: Callable[[str], None] | None = None,
 ) -> list[tuple[str, str | None, int]]:
     """Extract exact package versions from an npm lockfile."""
-    if limit is not None and limit <= 0:
-        return []
-    found: list[tuple[str, str | None, int]] = [
+    return [
         (name, version, line)
-        for name, version, line, _depth in _npm_lock_entries(content, on_parse_error=on_parse_error)
+        for name, version, line, _depth in _npm_lock_entries(
+            content, limit=limit, on_parse_error=on_parse_error
+        )
     ]
-    return found if limit is None else found[:limit]
 
 
 def _extract_packages_from_toml_lock(
