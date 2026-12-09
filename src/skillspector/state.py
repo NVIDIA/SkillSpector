@@ -378,6 +378,10 @@ class SkillspectorState(TypedDict, total=False):
 
     # Output: report node writes formatted string here
     output_format: str
+    # JSON grouping opt-in (issue #1319, `--group-json`): one JSON issue per
+    # deduplicated finding with every occurrence in its occurrences list.
+    # Default False keeps one JSON issue per occurrence.
+    group_json: bool
     report_body: str
     prepared_report: PreparedReport
 

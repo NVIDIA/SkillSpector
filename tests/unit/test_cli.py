@@ -2500,12 +2500,8 @@ def test_cli_baseline_round_trip_suppresses_every_occurrence_of_a_repeated_match
 
     plain = runner.invoke(app, ["scan", str(skill), "--no-llm", "--format", "json"])
     assert plain.exit_code == 0, plain.output
-    # JSON reports compacted findings (#1319): one AR2 issue whose
-    # occurrences list carries both files.
     reported = [
-        (issue["id"], row["file"])
-        for issue in json.loads(plain.stdout)["issues"]
-        for row in issue.get("occurrences") or [issue["location"]]
+        (issue["id"], issue["location"]["file"]) for issue in json.loads(plain.stdout)["issues"]
     ]
     assert sorted(reported) == [("AR2", "SKILL.md"), ("AR2", "references/notes.md")]
 
@@ -2519,11 +2515,58 @@ def test_cli_baseline_round_trip_suppresses_every_occurrence_of_a_repeated_match
     assert scan.exit_code == 0, scan.output
     data = json.loads(scan.stdout)
     assert data["issues"] == []
-    assert sorted(
-        (item["id"], row["file"])
-        for item in data["suppressed"]
-        for row in item.get("occurrences") or [item["location"]]
-    ) == sorted(reported)
+    assert sorted((item["id"], item["location"]["file"]) for item in data["suppressed"]) == sorted(
+        reported
+    )
+
+
+def test_cli_group_json_is_opt_in_and_keeps_default_json_per_occurrence(
+    tmp_path: Path,
+) -> None:
+    """--group-json folds repeats into one issue; plain --format json does not (#1320).
+
+    The same repeated AR2 match across two files reports two issues by
+    default and one grouped issue with both occurrences (each carrying its
+    own finding ID, location, and matched text) under --group-json.
+    """
+    skill = tmp_path / "demo"
+    (skill / "references").mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: demo\ndescription: A demo skill for the grouped JSON check.\n---\n\n"
+        "# Demo\n\n"
+        "The upstream service deletes unused files, and the link dies with no warning.\n",
+        encoding="utf-8",
+    )
+    (skill / "references" / "notes.md").write_text(
+        "# Notes\n\nThe mirror drops stale entries with no warning.\n",
+        encoding="utf-8",
+    )
+
+    plain = runner.invoke(app, ["scan", str(skill), "--no-llm", "--format", "json"])
+    assert plain.exit_code == 0, plain.output
+    plain_issues = [issue for issue in json.loads(plain.stdout)["issues"] if issue["id"] == "AR2"]
+    assert len(plain_issues) == 2
+    assert sorted(issue["location"]["file"] for issue in plain_issues) == [
+        "SKILL.md",
+        "references/notes.md",
+    ]
+
+    grouped = runner.invoke(
+        app, ["scan", str(skill), "--no-llm", "--format", "json", "--group-json"]
+    )
+    assert grouped.exit_code == 0, grouped.output
+    grouped_issues = [
+        issue for issue in json.loads(grouped.stdout)["issues"] if issue["id"] == "AR2"
+    ]
+    assert len(grouped_issues) == 1
+    occurrences = grouped_issues[0]["occurrences"]
+    assert len(occurrences) == 2
+    assert sorted(occurrence["file"] for occurrence in occurrences) == [
+        "SKILL.md",
+        "references/notes.md",
+    ]
+    assert len({occurrence["finding_id"] for occurrence in occurrences}) == 2
+    assert all(occurrence["matched_text"] for occurrence in occurrences)
 
 
 def test_cli_baseline_regeneration_excludes_in_tree_output(tmp_path: Path) -> None:
@@ -4617,7 +4660,20 @@ def _make_skill_dir(
 
 
 def _without_finding_ids(issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [{key: value for key, value in issue.items() if key != "finding_id"} for issue in issues]
+    # Finding IDs are run-unique, at the issue level and inside each
+    # occurrence (#1320). Strip both so control runs compare on content.
+    cleaned = []
+    for issue in issues:
+        row = {key: value for key, value in issue.items() if key != "finding_id"}
+        occurrences = row.get("occurrences")
+        if isinstance(occurrences, list):
+            row["occurrences"] = [
+                {key: value for key, value in occurrence.items() if key != "finding_id"}
+                for occurrence in occurrences
+                if isinstance(occurrence, dict)
+            ]
+        cleaned.append(row)
+    return cleaned
 
 
 def test_cli_shipped_baseline_without_opt_in(tmp_path: Path) -> None:

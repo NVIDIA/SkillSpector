@@ -226,14 +226,6 @@ async def _assert_rules_across_public_surfaces(
             observed = {
                 issue["location"]["file"] for issue in parsed["issues"] if issue["id"] == rule_id
             }
-            # Compacted JSON issues list every location in occurrences, not
-            # as separate per-location issues (issue #1319).
-            observed.update(
-                occurrence["file"]
-                for issue in parsed["issues"]
-                if issue["id"] == rule_id
-                for occurrence in issue.get("occurrences", [])
-            )
             assert paths <= observed
         assert parsed["risk_assessment"]["score"] == expected_score
         assert parsed["risk_assessment"]["recommendation"] == expected_recommendation

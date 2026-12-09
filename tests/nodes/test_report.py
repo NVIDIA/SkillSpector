@@ -1062,12 +1062,14 @@ class TestReportNode:
         }
 
     def test_report_dedup_folds_repeats_into_one_json_issue(self) -> None:
-        """Deduplication reduces score and folds repeats into one JSON issue.
+        """Deduplication reduces score; grouped JSON folds repeats into one issue.
 
         Four classification-equivalent TM1 findings in four files compact into
-        a single JSON issue whose occurrences list every file (issue #1319).
-        The score still uses the pre-compaction findings with diminishing
-        returns, so it stays below four full-weight findings.
+        a single grouped JSON issue whose occurrences list every file (issue
+        #1319, opt-in via ``group_json``). Default JSON keeps one issue per
+        occurrence for consumers that expect that shape. The score still uses
+        the pre-compaction findings with diminishing returns, so it stays
+        below four full-weight findings.
         """
         duplicated = [
             Finding(
@@ -1091,8 +1093,8 @@ class TestReportNode:
         }
         result = report(state)
         body = json.loads(result["report_body"])
-        assert len(body["issues"]) == 1
-        assert {occurrence["file"] for occurrence in body["issues"][0]["occurrences"]} == {
+        assert len(body["issues"]) == 4
+        assert {issue["location"]["file"] for issue in body["issues"]} == {
             "step0.py",
             "step1.py",
             "step2.py",
@@ -1100,13 +1102,25 @@ class TestReportNode:
         }
         assert result["risk_score"] < 4 * 25
 
+        grouped_result = report({**state, "group_json": True})
+        grouped_body = json.loads(grouped_result["report_body"])
+        assert len(grouped_body["issues"]) == 1
+        assert {occurrence["file"] for occurrence in grouped_body["issues"][0]["occurrences"]} == {
+            "step0.py",
+            "step1.py",
+            "step2.py",
+            "step3.py",
+        }
+        assert grouped_result["risk_score"] == result["risk_score"]
+
     def test_report_json_folds_repeated_pe3_matches_across_surfaces(self) -> None:
-        """JSON folds repeated credential matches into one issue (issue #1319).
+        """Grouped JSON folds repeated credential matches into one issue (#1319).
 
         Three classification-equivalent PE3 matches for the same string in one
-        file, on code, comments, and docs surfaces, compact into a single JSON
-        issue whose occurrences list every location with its own surface. The
-        terminal report keeps the expanded per-location display.
+        file, on code, comments, and docs surfaces, compact into a single
+        grouped JSON issue whose occurrences list every location with its own
+        surface. Default JSON keeps one issue per occurrence. The terminal
+        report keeps the expanded per-location display.
         """
         repeated = [
             Finding(
@@ -1135,14 +1149,23 @@ class TestReportNode:
         }
         result = report(state)
         body = json.loads(result["report_body"])
-        assert len(body["issues"]) == 1
-        issue = body["issues"][0]
+        assert len(body["issues"]) == 3
+        assert {issue["location"]["start_line"] for issue in body["issues"]} == {10, 20, 30}
+        assert {issue["surface"] for issue in body["issues"]} == {"code", "comments", "docs"}
+
+        grouped_result = report({**state, "group_json": True})
+        grouped_body = json.loads(grouped_result["report_body"])
+        assert len(grouped_body["issues"]) == 1
+        issue = grouped_body["issues"][0]
         assert issue["id"] == "PE3"
         assert {occurrence["start_line"] for occurrence in issue["occurrences"]} == {10, 20, 30}
         assert {occurrence["surface"] for occurrence in issue["occurrences"]} == {
             "code",
             "comments",
             "docs",
+        }
+        assert {occurrence["matched_text"] for occurrence in issue["occurrences"]} == {
+            "~/.ssh/id_rsa"
         }
 
         terminal_state: SkillspectorState = {**state, "output_format": "terminal"}

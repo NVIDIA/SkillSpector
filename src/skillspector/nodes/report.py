@@ -62,6 +62,7 @@ from skillspector.models import (
     OCCURRENCE_CODE_SNIPPET_KEY,
     OCCURRENCE_FINDING_ID_KEY,
     OCCURRENCE_FINDING_TEXT_KEY,
+    OCCURRENCE_MATCHED_TEXT_KEY,
     Finding,
 )
 from skillspector.nodes.analyzers import ANALYZER_MODULES
@@ -268,6 +269,9 @@ def _sanitize_finding(finding: Finding) -> Finding:
         report_finding_text = occurrence.get(OCCURRENCE_FINDING_TEXT_KEY)
         if isinstance(report_finding_text, str):
             occurrence[OCCURRENCE_FINDING_TEXT_KEY] = clean(report_finding_text)
+        report_matched_text = occurrence.get(OCCURRENCE_MATCHED_TEXT_KEY)
+        if isinstance(report_matched_text, str):
+            occurrence[OCCURRENCE_MATCHED_TEXT_KEY] = clean(report_matched_text)
         occurrences.append(occurrence)
     return replace(
         finding,
@@ -294,13 +298,19 @@ def _finding_for_occurrence(finding: Finding, occurrence: Mapping[str, object]) 
     if OCCURRENCE_FINDING_TEXT_KEY in occurrence:
         text = occurrence.get(OCCURRENCE_FINDING_TEXT_KEY)
         finding_text = text if isinstance(text, str) else None
+    matched_text = occurrence.get(OCCURRENCE_MATCHED_TEXT_KEY)
+    if not isinstance(matched_text, str):
+        matched_text = finding.matched_text
     if OCCURRENCE_CODE_SNIPPET_KEY not in occurrence:
-        return replace(finding, finding_id=finding_id, finding=finding_text)
+        return replace(
+            finding, finding_id=finding_id, finding=finding_text, matched_text=matched_text
+        )
     return replace(
         finding,
         finding_id=finding_id,
         finding=finding_text,
         code_snippet=snippet if isinstance(snippet, str) else None,
+        matched_text=matched_text,
         context=None,
     )
 
@@ -2296,6 +2306,7 @@ def prepare_report(state: SkillspectorState) -> PreparedReport:
         "degraded_notice": degraded_notice,
         "structured_summaries": structured_summaries,
         "show_suppressed": show_suppressed,
+        "group_json": state.get("group_json", False),
         "analysis_completeness": dict(analysis_completeness),
         "execution_successful": execution_successful,
         "metadata": metadata,
@@ -2308,9 +2319,19 @@ def prepare_report(state: SkillspectorState) -> PreparedReport:
     return PreparedReport(json.dumps(snapshot).encode("utf-8"))
 
 
-def render_report(prepared: PreparedReport, output_format: str) -> dict[str, object]:
-    """Format isolated finalized data without reassessing the completed scan."""
+def render_report(
+    prepared: PreparedReport, output_format: str, *, group_json: bool | None = None
+) -> dict[str, object]:
+    """Format isolated finalized data without reassessing the completed scan.
+
+    ``group_json`` folds repeated findings into one JSON issue per finding
+    (issue #1319); it defaults to the value recorded in the prepared snapshot
+    and is off unless requested, so plain ``--format json`` keeps one issue
+    per occurrence for consumers that expect that shape.
+    """
     data = json.loads(prepared.payload)
+    if group_json is None:
+        group_json = bool(data.get("group_json", False))
     findings = [Finding(**row) for row in data["display_findings"]]
     suppressed = [
         SuppressedFinding(Finding(**row["finding"]), row["reason"])
@@ -2335,14 +2356,13 @@ def render_report(prepared: PreparedReport, output_format: str) -> dict[str, obj
     }
     # Formatting helpers receive disposable copies, never the objects used for
     # the returned canonical projection (or the immutable source snapshot).
-    # JSON reports the compacted findings (issue #1319): deduplicate() already
-    # folds exact same-rule, same-match repeats into one finding with a full
-    # occurrences list, but rendering JSON from the expanded display findings
-    # split every compacted finding back into one issue per occurrence. The
-    # JSON issues array therefore counted occurrences, not findings, and a
-    # heavily repeated match produced thousands of single-occurrence issues.
-    # Terminal and Markdown keep the expanded per-location display; SARIF is
-    # already built from the compacted findings.
+    # JSON groups repeated findings only when requested (issue #1319, opt-in
+    # via --group-json): deduplicate() already folds exact same-rule,
+    # same-match repeats into one finding with a full occurrences list, but
+    # the default JSON output keeps one issue per occurrence for consumers
+    # that expect that shape. Terminal and Markdown keep the expanded
+    # per-location display; SARIF is already built from the compacted
+    # findings.
     common = deepcopy(common)
     if output_format == "terminal":
         report_body = _format_terminal(
@@ -2351,8 +2371,11 @@ def render_report(prepared: PreparedReport, output_format: str) -> dict[str, obj
             show_suppressed=data["show_suppressed"],
         )
     elif output_format == "json":
+        json_findings = common["findings"]
+        if group_json:
+            json_findings = [Finding(**row) for row in data["filtered_findings"]]
         report_body = _format_json(
-            **{**common, "findings": [Finding(**row) for row in data["filtered_findings"]]},
+            **{**common, "findings": json_findings},
             prepared_metadata=deepcopy(data["metadata"]),
         )
     elif output_format == "markdown":
@@ -2396,4 +2419,8 @@ def report(state: SkillspectorState) -> dict[str, object]:
     scan, even when the root graph already produced a report snapshot. Additional
     formats must call render_report, not this workflow node.
     """
-    return render_report(prepare_report(state), state.get("output_format") or "sarif")
+    return render_report(
+        prepare_report(state),
+        state.get("output_format") or "sarif",
+        group_json=state.get("group_json", False),
+    )

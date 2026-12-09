@@ -142,17 +142,14 @@ async def test_stdio_mcp_preserves_compact_verdicts_and_ignores_shipped_baseline
                             document = json.loads(report)
                             assert document["risk_assessment"]["score"] == risky["risk_score"]
                             assert document["suppressed_count"] == 0
-                            # JSON reports compacted findings (#1319): 3 issues
-                            # carrying the 6 occurrences in their occurrences lists.
-                            assert len(document["issues"]) == 3
+                            assert len(document["issues"]) == 6
                             assert {
                                 (
                                     issue["id"],
-                                    row["file"],
-                                    row["start_line"],
+                                    issue["location"]["file"],
+                                    issue["location"]["start_line"],
                                 )
                                 for issue in document["issues"]
-                                for row in issue.get("occurrences") or [issue["location"]]
                             } == _EXPECTED_LOCATIONS
                         elif output_format == "sarif":
                             document = json.loads(report)
@@ -182,5 +179,5 @@ async def test_stdio_mcp_preserves_compact_verdicts_and_ignores_shipped_baseline
                     assert restored["risk_score"] == risky["risk_score"]
                     assert restored["safe_to_install"] is False
                     report = json.loads(restored["report"])
-                    assert len(report["issues"]) == 3
+                    assert len(report["issues"]) == 6
                     assert report["suppressed_count"] == 0
