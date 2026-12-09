@@ -1025,6 +1025,7 @@ def test_documentation_can_quote_a_path_in_console_output():
     "content",
     [
         "- `` ```chart `` blocks → native charts.\n",
+        "| Markdown | Wiki markup |\n|---|---|\n| ` ```code``` ` | `{code}...{code}` |\n",
         "No line starts with\n`command (`.\n".lower(),
         'The output is wrapped as `{"<key>": "<value>", "result": <code>}`.\n',
         "```\n[ ] Uses `core`, not `extension`.\n[ ] Data types match.\n```\n",
