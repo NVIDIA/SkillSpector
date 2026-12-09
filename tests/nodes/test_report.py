@@ -530,6 +530,15 @@ class TestReportNode:
         assert "report_body" in result
         assert "sarif_report" in result
 
+    @pytest.mark.parametrize("output_format", ["json", "sarif", "markdown", "terminal"])
+    def test_legacy_null_severity_report(self, output_format):
+        finding = _finding("R1", None, confidence=1.0)
+        result = report({"findings": [finding], "output_format": output_format})
+        assert result["risk_score"] == 5
+        assert result["risk_recommendation"] == "SAFE"
+        assert result["filtered_findings"][0].severity == "LOW"
+        assert finding.severity is None
+
     def test_report_critical_finding_medium_band(self) -> None:
         """One CRITICAL finding at confidence 1.0 yields score 50, MEDIUM band."""
         state: SkillspectorState = {

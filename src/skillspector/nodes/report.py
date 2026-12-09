@@ -2196,6 +2196,11 @@ def prepare_report(state: SkillspectorState) -> PreparedReport:
         file_cache=file_cache,
         scanner_version=skillspector_version,
     )
+    # Match exact suppressions against the original evidence before applying the
+    # established LOW default to legacy findings used in reports and installation gates.
+    for index, finding in enumerate(active_findings):
+        if not finding.severity:
+            active_findings[index] = replace(finding, severity="LOW")
     risk_score, risk_severity, risk_recommendation = _compute_risk_score(
         active_findings, has_executable_scripts, component_metadata
     )
