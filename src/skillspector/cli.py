@@ -52,6 +52,7 @@ from skillspector.cli_entry import main as main
 from skillspector.cli_entry import version_callback as version_callback
 from skillspector.file_output import (
     copy_report_no_follow,
+    require_secure_baseline_output,
     require_secure_file_output,
     write_text_no_follow,
 )
@@ -4047,7 +4048,7 @@ def baseline(
     try:
         to_stdout = str(output) == "-"
         if not to_stdout:
-            require_secure_file_output()
+            require_secure_baseline_output()
             _validate_report_destination(Path(input_path), output)
         if verbose:
             set_level("DEBUG")

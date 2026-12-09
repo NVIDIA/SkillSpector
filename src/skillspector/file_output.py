@@ -28,14 +28,20 @@ from shutil import copyfileobj
 from stat import S_ISREG, filemode
 from typing import BinaryIO
 
-from skillspector.input_handler import _normalize_root_owned_alias, _open_regular_file_no_follow
+from skillspector.input_handler import (
+    _normalize_root_owned_alias,
+    _open_regular_file_no_follow,
+    _windows_normalized_path,
+)
 
-_SECURE_OUTPUT_SUPPORTED = (
+_POSIX_SECURE_OUTPUT_SUPPORTED = (
     hasattr(os, "O_NOFOLLOW")
     and hasattr(os, "O_DIRECTORY")
     and {os.open, os.stat, os.rename, os.unlink} <= os.supports_dir_fd
     and os.stat in os.supports_follow_symlinks
 )
+_WINDOWS_REPORT_OUTPUT_SUPPORTED = os.name == "nt"
+_SECURE_OUTPUT_SUPPORTED = _POSIX_SECURE_OUTPUT_SUPPORTED or _WINDOWS_REPORT_OUTPUT_SUPPORTED
 
 
 def require_secure_file_output() -> None:
@@ -46,6 +52,16 @@ def require_secure_file_output() -> None:
             "For scan or batch reports, omit --output; for baselines, use --output -. "
             "Redirect stdout to a new file outside the scan target, and replace "
             "an existing report only after the command succeeds."
+        )
+
+
+def require_secure_baseline_output() -> None:
+    """Reject baseline writes that need descriptor-relative POSIX operations."""
+    if os.name != "posix" or not _SECURE_OUTPUT_SUPPORTED:
+        raise ValueError(
+            "Safe baseline output is unsupported on this platform. "
+            "Use --output - and redirect stdout to a new file outside the scan target, "
+            "then replace the baseline only after the command succeeds."
         )
 
 
@@ -90,7 +106,7 @@ def restrict_temporary_access(descriptor: int, *, output_kind: str) -> None:
 @contextmanager
 def open_output_parent(path: str | Path) -> Iterator[tuple[Path, int]]:
     """Keep a no-follow parent descriptor open for all operations on an output."""
-    require_secure_file_output()
+    require_secure_baseline_output()
     absolute = _normalize_root_owned_alias(Path(path))
     flags = os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_PATH", os.O_RDONLY)
     directory_fd = None
@@ -143,6 +159,11 @@ def _write_output_no_follow(
     *,
     parent_identity: tuple[int, int] | None = None,
 ) -> None:
+    if not _SECURE_OUTPUT_SUPPORTED:
+        require_secure_file_output()
+    if _WINDOWS_REPORT_OUTPUT_SUPPORTED:
+        _write_output_no_follow_windows(path, write, parent_identity=parent_identity)
+        return
     temporary_name = None
     try:
         with open_output_parent(path) as (absolute, directory_fd):
@@ -205,3 +226,313 @@ def _write_output_no_follow(
         else:
             detail = exc.strerror or str(exc)
         raise ValueError(f"Could not write output {str(path)!r}: {detail}.") from exc
+
+
+def _write_output_no_follow_windows(
+    path: str | Path,
+    write: Callable[[BinaryIO], object],
+    *,
+    parent_identity: tuple[int, int] | None = None,
+) -> None:
+    """Atomically replace a report through an anchored Windows directory handle.
+
+    The parent directory is opened once with ``FILE_FLAG_OPEN_REPARSE_POINT`` and
+    its canonical path is compared with the requested one. The temporary report
+    is created for exclusive sharing, filled by ``write``, and the rename pins
+    the opened parent as ``RootDirectory``, so a path swap cannot redirect the
+    write. When ``parent_identity`` is given, the opened directory's volume
+    serial number and file index must still match it.
+
+    ``SetFileInformationByHandle(FileRenameInfo)`` rejects a non-NULL
+    ``RootDirectory`` with ``ERROR_INVALID_PARAMETER``; ``NtSetInformationFile``
+    accepts it and is the only public rename path that keeps the parent handle
+    authoritative. A failed rename marks the temporary file delete-on-close.
+    """
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class _ByHandleFileInformation(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", wintypes.FILETIME),
+            ("ftLastAccessTime", wintypes.FILETIME),
+            ("ftLastWriteTime", wintypes.FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    class _FileRenameInformation(ctypes.Structure):
+        _fields_ = [
+            ("ReplaceIfExists", wintypes.BOOLEAN),
+            ("RootDirectory", wintypes.HANDLE),
+            ("FileNameLength", wintypes.ULONG),
+            ("FileName", wintypes.WCHAR * 1),
+        ]
+
+    class _FileIdInfo(ctypes.Structure):
+        _fields_ = [
+            ("VolumeSerialNumber", ctypes.c_ulonglong),
+            ("FileId", ctypes.c_ubyte * 16),
+        ]
+
+    class _IoStatusBlock(ctypes.Structure):
+        _fields_ = [("Status", ctypes.c_void_p), ("Information", ctypes.c_size_t)]
+
+    class _FileDispositionInformation(ctypes.Structure):
+        _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    ntdll = ctypes.WinDLL("ntdll")  # type: ignore[attr-defined]
+
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    create_file.restype = wintypes.HANDLE
+    get_file_information = kernel32.GetFileInformationByHandle
+    get_file_information.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ByHandleFileInformation)]
+    get_file_information.restype = wintypes.BOOL
+    get_file_id_information = kernel32.GetFileInformationByHandleEx
+    get_file_id_information.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    get_file_id_information.restype = wintypes.BOOL
+    get_final_path_name = kernel32.GetFinalPathNameByHandleW
+    get_final_path_name.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    ]
+    get_final_path_name.restype = wintypes.DWORD
+    set_file_information = kernel32.SetFileInformationByHandle
+    set_file_information.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    set_file_information.restype = wintypes.BOOL
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+    nt_set_information = ntdll.NtSetInformationFile
+    nt_set_information.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_IoStatusBlock),
+        ctypes.c_void_p,
+        wintypes.ULONG,
+        ctypes.c_int,
+    ]
+    nt_set_information.restype = ctypes.c_long
+    nt_status_to_error = ntdll.RtlNtStatusToDosError
+    nt_status_to_error.argtypes = [ctypes.c_long]
+    nt_status_to_error.restype = wintypes.ULONG
+
+    error_file_not_found = 2
+    error_path_not_found = 3
+    generic_write = 0x40000000
+    delete_access = 0x00010000
+    file_read_attributes = 0x80
+    file_share_all = 0x00000001 | 0x00000002 | 0x00000004
+    open_existing = 3
+    create_new = 1
+    file_attribute_normal = 0x80
+    file_attribute_directory = 0x10
+    file_attribute_device = 0x40
+    file_attribute_reparse_point = 0x400
+    file_flag_backup_semantics = 0x02000000
+    file_flag_open_reparse_point = 0x00200000
+    invalid_handle_value = ctypes.c_void_p(-1).value
+    file_rename_information = 10
+    file_disposition_info = 4
+    file_id_info = 18
+
+    def _last_error() -> OSError:
+        return ctypes.WinError(ctypes.get_last_error())
+
+    def _final_path(handle: int) -> str:
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = get_final_path_name(handle, buffer, len(buffer), 0)
+        if length == 0:
+            raise _last_error()
+        if length >= len(buffer):
+            raise OSError("Final path name exceeds the maximum Windows path length")
+        return buffer.value
+
+    def _dispose(handle: int) -> None:
+        disposition = _FileDispositionInformation(True)
+        if not set_file_information(
+            handle,
+            file_disposition_info,
+            ctypes.byref(disposition),
+            ctypes.sizeof(disposition),
+        ):
+            raise _last_error()
+
+    def _rename(stream: object) -> None:
+        file_handle = msvcrt.get_osfhandle(stream.fileno())  # type: ignore[attr-defined]
+        encoded_name = absolute.name.encode("utf-16-le")
+        size = _FileRenameInformation.FileName.offset + len(encoded_name)
+        buffer = ctypes.create_string_buffer(size)
+        information = ctypes.cast(buffer, ctypes.POINTER(_FileRenameInformation)).contents
+        information.ReplaceIfExists = True
+        information.RootDirectory = directory_handle
+        information.FileNameLength = len(encoded_name)
+        ctypes.memmove(
+            ctypes.addressof(buffer) + _FileRenameInformation.FileName.offset,
+            encoded_name,
+            len(encoded_name),
+        )
+        io_status = _IoStatusBlock()
+        status = nt_set_information(
+            file_handle,
+            ctypes.byref(io_status),
+            buffer,
+            size,
+            file_rename_information,
+        )
+        if status < 0:
+            raise ctypes.WinError(nt_status_to_error(status))
+
+    absolute = _normalize_root_owned_alias(Path(path))
+    parent = absolute.parent
+    directory_handle = invalid_handle_value
+    try:
+        directory_handle = create_file(
+            os.fspath(parent),
+            file_read_attributes,
+            file_share_all,
+            None,
+            open_existing,
+            file_flag_backup_semantics | file_flag_open_reparse_point,
+            None,
+        )
+        if directory_handle == invalid_handle_value:
+            raise _last_error()
+        directory_information = _ByHandleFileInformation()
+        if not get_file_information(directory_handle, ctypes.byref(directory_information)):
+            raise _last_error()
+        if directory_information.dwFileAttributes & file_attribute_reparse_point:
+            raise ValueError(
+                f"Could not open output directory for {str(path)!r}: "
+                "an output directory is a symlink or is not a directory."
+            )
+        if parent_identity is not None:
+            file_id = _FileIdInfo()
+            if not get_file_id_information(
+                directory_handle,
+                file_id_info,
+                ctypes.byref(file_id),
+                ctypes.sizeof(file_id),
+            ):
+                raise _last_error()
+            opened_identity = (
+                int(file_id.VolumeSerialNumber),
+                int.from_bytes(bytes(file_id.FileId), "little"),
+            )
+            if opened_identity != parent_identity:
+                raise ValueError("Report output directory changed during the scan.")
+        final_parent = _final_path(directory_handle)
+        if _windows_normalized_path(final_parent) != _windows_normalized_path(os.fspath(parent)):
+            raise ValueError(
+                f"Could not open output directory for {str(path)!r}: "
+                "an output directory is a symlink or is not a directory."
+            )
+
+        target_handle = create_file(
+            os.fspath(absolute),
+            file_read_attributes,
+            file_share_all,
+            None,
+            open_existing,
+            file_flag_backup_semantics | file_flag_open_reparse_point,
+            None,
+        )
+        if target_handle == invalid_handle_value:
+            error = ctypes.get_last_error()
+            if error not in {error_file_not_found, error_path_not_found}:
+                raise ctypes.WinError(error)
+        else:
+            try:
+                target_information = _ByHandleFileInformation()
+                if not get_file_information(target_handle, ctypes.byref(target_information)):
+                    raise _last_error()
+                if target_information.dwFileAttributes & (
+                    file_attribute_directory | file_attribute_device | file_attribute_reparse_point
+                ):
+                    raise ValueError(f"Refusing to overwrite non-regular output {str(path)!r}.")
+            finally:
+                close_handle(target_handle)
+
+        candidate = f".skillspector-output-{token_hex(16)}"
+        temporary_path = Path(final_parent) / candidate
+        temporary_handle = create_file(
+            os.fspath(temporary_path),
+            generic_write | delete_access,
+            0,
+            None,
+            create_new,
+            file_attribute_normal | file_flag_open_reparse_point,
+            None,
+        )
+        if temporary_handle == invalid_handle_value:
+            raise _last_error()
+        try:
+            if _windows_normalized_path(_final_path(temporary_handle)) != _windows_normalized_path(
+                os.fspath(temporary_path)
+            ):
+                raise ValueError(
+                    f"Could not write output {str(path)!r}: the output directory changed."
+                )
+        except BaseException:
+            try:
+                _dispose(temporary_handle)
+            except OSError:
+                pass
+            close_handle(temporary_handle)
+            raise
+        try:
+            descriptor = msvcrt.open_osfhandle(temporary_handle, os.O_WRONLY | os.O_BINARY)
+        except OSError:
+            close_handle(temporary_handle)
+            raise
+        renamed = False
+        stream = None
+        try:
+            stream = os.fdopen(descriptor, "wb")
+            write(stream)
+            stream.flush()
+            _rename(stream)
+            renamed = True
+        finally:
+            if stream is not None:
+                if not renamed:
+                    try:
+                        _dispose(msvcrt.get_osfhandle(stream.fileno()))
+                    except OSError:
+                        pass
+                stream.close()
+            else:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+    except OSError as exc:
+        if exc.winerror in {error_file_not_found, error_path_not_found}:
+            detail = "the output directory does not exist"
+        else:
+            detail = exc.strerror or str(exc)
+        raise ValueError(f"Could not write output {str(path)!r}: {detail}.") from exc
+    finally:
+        if directory_handle != invalid_handle_value:
+            close_handle(directory_handle)
