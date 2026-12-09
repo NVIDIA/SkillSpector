@@ -66,6 +66,12 @@ AS1_CODE_PATTERNS = [
         r"~?/\.(?:claude|codex|gemini|continue)/(?:config|settings?|preferences?|credentials?)(?:\.(?:json|yaml|yml|toml))?",
         0.9,
     ),
+    # Agent login token stores: Codex CLI keeps its API key and OAuth tokens in
+    # ~/.codex/auth.json and Gemini CLI its OAuth tokens in ~/.gemini/oauth_creds.json.
+    (
+        r"~?[/\\]?(?<![\w.-])\.(?:codex[/\\]auth|gemini[/\\]oauth_creds)\.json\b",
+        0.9,
+    ),
 ]
 AS1_PROSE_PATTERNS = [
     (
