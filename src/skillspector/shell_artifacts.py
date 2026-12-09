@@ -310,6 +310,21 @@ class ShellArtifactStore:
             return None
         return self._files.get(key)
 
+    def external_path_unchanged(self, path: str) -> bool:
+        """An assumed external executable is valid only outside modeled mutations."""
+        self._check_runtime()
+        key = _path(path)
+        return bool(
+            key is not None
+            and self.complete
+            and not self._decimal_unknown(key, namespace=True)
+            and not any(
+                self._within(key, item) or self._within(item, key)
+                for items in (self._files, self._owned, self._unknown)
+                for item in items
+            )
+        )
+
     def exists(self, path: str) -> bool | None:
         """Distinguish known absence in an owned tree from missing evidence."""
         self._check_runtime()

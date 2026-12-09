@@ -261,6 +261,21 @@ def test_path_lookup_distinguishes_generated_helper_from_native_command() -> Non
     assert audit.steps == 0
 
 
+@pytest.mark.parametrize("path", ["/bin/cat", "/usr/bin/cat"])
+def test_modeled_writes_invalidate_absolute_native_command(path):
+    audit = _audit()
+    command = _command((path,), identity_only=True)
+    assert audit(command).native_identity
+    assert audit.store.write(path, ShellArtifact(ShellSourceValue("echo replaced"), executable=True))
+    assert audit(command).script_path == path
+    audit.store.invalidate(path)
+    assert audit(command) is None
+    assert audit(_command((path, "scripts/setup.sh"))) is None
+    assert audit(_command(("cat", "scripts/setup.sh"))) is None
+    assert audit.identity(command, "printf") == (True, None)
+    assert audit.identity(command, "/bin/head") == (True, None)
+
+
 def test_unknown_or_unexecutable_path_entry_never_proves_native_identity() -> None:
     audit = _audit()
     command = replace(
