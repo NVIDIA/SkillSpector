@@ -130,6 +130,7 @@ MAX_MANIFEST_PARSE_SECONDS = 1.0
 MAX_MANIFEST_OUTPUT_RECORDS = 1_024
 MAX_MANIFEST_OUTPUT_CHARACTERS = 256 * 1024
 _EXECUTABLE_PROBE_BYTES = 1024
+_PRINTABLE_CONTAINER_PREFIXES = ("GIF87a", "GIF89a", "%PDF-")
 
 
 def _is_allowed_inactive_git_hook_template(path: str, probe: bytes) -> bool:
@@ -3745,11 +3746,23 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
         ):
             continue
         _, projection_truncated = binary_instruction_view(local_file_cache.get(path, ""))
-        partial = bool(artifact.get("referenced"))
-        reason = LedgerReason.SIZE_LIMIT if projection_truncated else LedgerReason.OPAQUE_CONTENT
+        reason = None
+        if artifact.get("referenced"):
+            reason = (
+                LedgerReason.SIZE_LIMIT if projection_truncated else LedgerReason.OPAQUE_CONTENT
+            )
         if artifact["disposition"] == ArtifactDisposition.ANALYZED:
+            # Printable GIF/PDF prefixes are also valid instruction text, so text
+            # beyond the projection limit is uninspected rather than out of scope.
+            if (
+                reason is None
+                and projection_truncated
+                and local_file_cache.get(path, "").startswith(_PRINTABLE_CONTAINER_PREFIXES)
+            ):
+                reason = LedgerReason.BINARY_TEXT_PROJECTION_LIMIT
+                artifact.setdefault("reason", reason.value)
             artifact["disposition"] = (
-                ArtifactDisposition.PARTIAL if partial else ArtifactDisposition.OUT_OF_SCOPE
+                ArtifactDisposition.PARTIAL if reason else ArtifactDisposition.OUT_OF_SCOPE
             )
         content_interpretation_events.append(
             ledger_event(
@@ -3760,7 +3773,7 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
                 reason=LedgerReason.BINARY_TEXT_PROJECTION,
             )
         )
-        if partial:
+        if reason is not None:
             content_interpretation_events.append(
                 ledger_event(
                     outcome=LedgerOutcome.PARTIAL,

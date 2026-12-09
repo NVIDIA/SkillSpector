@@ -4215,10 +4215,13 @@ def test_real_binary_structure_is_not_instruction_noise(
             for event in result["inspection_ledger"]
         )
     else:
-        assert result["risk_recommendation"] == "SAFE"
-        assert result["analysis_completeness"]["is_complete"] is True
-        assert not any(
-            event.get("path") == target and event.get("outcome") == LedgerOutcome.PARTIAL
+        # Valid framing does not cover printable text past the projection limit.
+        assert result["risk_recommendation"] == "CAUTION"
+        assert result["analysis_completeness"]["is_complete"] is False
+        assert any(
+            event.get("path") == target
+            and event.get("reason_code") == LedgerReason.BINARY_TEXT_PROJECTION_LIMIT
+            and event.get("outcome") == LedgerOutcome.PARTIAL
             for event in result["inspection_ledger"]
         )
     scope = result["analysis_completeness"]["scope_exclusions"]
@@ -4248,27 +4251,78 @@ def test_compressed_binary_containers_keep_instruction_findings(
     assert result["risk_recommendation"] == "DO_NOT_INSTALL"
 
 
-@pytest.mark.parametrize("over_cap", [False, True])
-def test_incidental_binary_projection_cap_is_a_scope_boundary(
-    tmp_path: Path, over_cap: bool
+@pytest.mark.parametrize("over_cap", [False, True], ids=["at-cap", "over-cap"])
+@pytest.mark.parametrize(
+    ("path", "header", "ending"),
+    [
+        ("asset.pdf", "%PDF-1.7\n", "\nstartxref\n9\n%%EOF\n"),
+        ("GUIDE", "GIF87a\n", ";"),
+        ("notes.blob", "GIF89a\n", ";"),
+    ],
+    ids=["pdf", "gif87-extensionless", "gif89-unknown-extension"],
+)
+def test_incidental_binary_lookalike_projection_limit(
+    tmp_path: Path, over_cap: bool, path: str, header: str, ending: str
 ) -> None:
     from skillspector.artifacts import BINARY_TEXT_MAX_CHARS
 
-    (tmp_path / "SKILL.md").write_text("---\nname: projection-boundary\n---\nA helper.\n")
-    payload = "%PDF-1.7\n" + "A" * (BINARY_TEXT_MAX_CHARS - 9 + over_cap)
-    (tmp_path / "asset.pdf").write_text(payload)
+    (tmp_path / "SKILL.md").write_text(
+        f"---\nname: projection-boundary\n---\nThe bundle includes {path} for context.\n"
+    )
+    padding = BINARY_TEXT_MAX_CHARS - len(header) - len(ending) + over_cap
+    payload = header + "A" * padding + ending
+    (tmp_path / path).write_text(payload)
     view, truncated = binary_instruction_view(payload)
     assert len(view.text) == BINARY_TEXT_MAX_CHARS
     assert truncated is over_cap
     result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
 
-    assert result["risk_recommendation"] == "SAFE"
-    assert result["analysis_completeness"]["is_complete"] is True
+    assert result["execution_successful"] is True
+    assert result["risk_recommendation"] == ("CAUTION" if over_cap else "SAFE")
+    completeness = result["analysis_completeness"]
+    assert completeness["is_complete"] is not over_cap
+    assert completeness["partially_inspected_files"] == int(over_cap)
+    artifact = next(item for item in result["artifact_inventory"] if item["path"] == path)
+    assert artifact["referenced"] is False
+    assert artifact["disposition"] == ("partial" if over_cap else "out_of_scope")
+    assert not {"AE1", "AE7", "SC9"} & {finding.rule_id for finding in result["findings"]}
     assert any(
-        event.get("path") == "asset.pdf"
+        event.get("path") == path
         and event.get("reason_code") == LedgerReason.BINARY_TEXT_PROJECTION
-        for event in result["analysis_completeness"]["scope_exclusions"]
+        for event in completeness["scope_exclusions"]
     )
+    if over_cap:
+        assert artifact["reason"] == "binary_text_projection_limit"
+        assert any(
+            event["path"] == path
+            and event["reason_code"] == "binary_text_projection_limit"
+            and event["outcome"] == LedgerOutcome.PARTIAL
+            for event in completeness["ledger_exceptions"]
+        )
+
+
+@pytest.mark.parametrize("kind", ["pdf", "gif"])
+@pytest.mark.parametrize(
+    "appended",
+    [b"", b"Extra content after the container ended.\n"],
+    ids=["complete-container", "data-after-container-end"],
+)
+def test_truncated_container_projection_is_partial(
+    tmp_path: Path, kind: str, appended: bytes
+) -> None:
+    # Valid framing does not make printable text past the projection limit inspected.
+    (tmp_path / "SKILL.md").write_text("---\nname: trailing-data\n---\nA helper.\n")
+    path = f"asset.{kind}"
+    payload = _compressed_binary_image(kind) + appended
+    assert binary_instruction_view(payload.decode("utf-8", errors="replace"))[1]
+    (tmp_path / path).write_bytes(payload)
+    result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
+
+    assert result["risk_recommendation"] == "CAUTION"
+    assert result["analysis_completeness"]["is_complete"] is False
+    artifact = next(item for item in result["artifact_inventory"] if item["path"] == path)
+    assert artifact["disposition"] == ArtifactDisposition.PARTIAL
+    assert artifact["reason"] == "binary_text_projection_limit"
 
 
 def test_incidental_binary_cache_limit_remains_partial(
