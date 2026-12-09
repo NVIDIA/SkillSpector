@@ -432,6 +432,10 @@ class TestComputeRiskScoreBands:
         finding = _finding("R1", "CRITICAL", confidence=1.0)
         assert _compute_risk_score([finding], False) == (50, "MEDIUM", "DO_NOT_INSTALL")
 
+    def test_missing_severity_keeps_the_default_low_band(self) -> None:
+        finding = _finding("R1", None, confidence=1.0)
+        assert _compute_risk_score([finding], False) == (5, "LOW", "SAFE")
+
     def test_score_51_to_80_is_high(self) -> None:
         findings = [
             _finding("R1", "CRITICAL", confidence=1.0),

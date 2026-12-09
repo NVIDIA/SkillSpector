@@ -18,4 +18,4 @@ RISK_THRESHOLD = 50
 
 def has_active_critical(findings: Iterable[Finding]) -> bool:
     """Apply the severity gate to findings after filtering and suppression."""
-    return any(finding.severity.upper() == "CRITICAL" for finding in findings)
+    return any((finding.severity or "LOW").upper() == "CRITICAL" for finding in findings)
