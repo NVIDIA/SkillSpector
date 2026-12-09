@@ -26,8 +26,9 @@ which enforces:
   adversarial skill content) is written to the process stdin, never
   injected into argv.
 - **Capability stripping** (per-binary): tools disabled, MCP disabled,
-  no extra directories, deny permission mode (claude). Codex is disabled
-  until a complete no-tools policy is verified.  ``--dangerously-skip-permissions`` is NEVER used.
+  no extra directories, deny permission mode (claude). Codex and Gemini are
+  disabled until a complete no-tools policy is verified for each.
+  ``--dangerously-skip-permissions`` is NEVER used.
 - **Environment scrubbing**: API keys, SSH keys, cloud credentials, and
   other secrets are stripped from the child environment.
 - **Timeout enforcement**: the call raises ``TimeoutError`` rather than
@@ -41,8 +42,9 @@ which enforces:
   of capability removal).
 
 The JSON output envelope (``claude -p --output-format json``) is parsed
-and the assistant text is returned. The Codex JSONL parser is retained for
-compatibility, but Codex inference is disabled before a subprocess is started.
+and the assistant text is returned. The Codex and Gemini parsers are retained
+for compatibility, but inference through either CLI is disabled before a
+subprocess is started.
 """
 
 from __future__ import annotations
@@ -384,45 +386,30 @@ def _parse_codex_output(raw: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Gemini CLI invocation  (verified against gemini 0.46.0)
+# Gemini CLI invocation
 # ---------------------------------------------------------------------------
 
 
+# Registered but disabled. Re-enabling requires a pinned CLI version and a
+# verified policy preflight that denies every model-driven tool, as OpenCode has.
+_GEMINI_DISABLED_REASON = (
+    "gemini_cli is disabled: plan mode is an approval setting, not a removal of "
+    "the model's tools, and SkillSpector has no verified deny-all-tools policy "
+    "for the Gemini CLI. Use the `gemini` API provider, another HTTP API "
+    "provider, or another supported CLI provider instead."
+)
+
+
 def _build_gemini_argv(binary: str, model: str, max_output_tokens: int = 0) -> list[str]:
-    """Build a capability-stripped, non-interactive Gemini CLI argv.
+    """Refuse inference until all model tool execution can be disabled.
 
-    Flags chosen (verified end-to-end against ``gemini`` 0.46.0):
-
-    ``-p ""``
-        Headless (non-interactive) mode. The ``-p`` value is appended to stdin
-        input, so with an empty value the effective prompt is exactly what the
-        runner pipes to stdin — untrusted content never reaches argv.
-
-    ``-m <label>`` / ``-o json``
-        Model (validated) and structured JSON output we can parse.
-
-    ``--approval-mode plan``
-        Read-only mode: the model cannot execute tools — the primary capability
-        removal. ``-y`` / ``--yolo`` (auto-approve) and ``--raw-output`` (which
-        disables output sanitisation) are deliberately NEVER used.
+    ``--approval-mode plan`` was the only capability control on this
+    invocation. It is an approval setting that a session can change, so it does
+    not establish that an untrusted prompt reaches a model without tools. A
+    deny-all policy must be verified against a pinned CLI version, before the
+    prompt is sent, for this provider to run again.
     """
-    # -m omitted by default -> gemini uses the user's own configured model
-    # (forwarded only when SKILLSPECTOR_MODEL is set).
-    model_arg = ["-m", _validate_model_label(model)] if model else []
-    return [
-        binary,
-        "-p",
-        "",  # headless; the real prompt is piped to stdin by run_agent_cli
-        *model_arg,
-        "-o",
-        "json",
-        "--approval-mode",
-        "plan",  # read-only: no tool execution
-        # We run in an isolated empty temp dir; without trust gemini silently
-        # downgrades --approval-mode to "default". Safe: the temp dir is empty,
-        # and "plan" keeps the session read-only (no tool execution).
-        "--skip-trust",
-    ]
+    raise AgentCLIError(_GEMINI_DISABLED_REASON)
 
 
 def _parse_gemini_output(raw: str) -> str:
@@ -871,13 +858,8 @@ def _codex_auth_check(binary: str) -> tuple[bool, str | None]:
 
 
 def _gemini_auth_check(binary: str) -> tuple[bool, str | None]:
-    """Gemini availability probe.
-
-    The Gemini CLI (0.46.0) has no cheap non-interactive auth-status command, so
-    we treat binary-on-PATH as available and let the first real call fail closed
-    if auth is missing.
-    """
-    return True, None
+    """Report Gemini unavailable without starting a process (fail closed)."""
+    return False, _GEMINI_DISABLED_REASON
 
 
 def _opencode_auth_check(binary: str) -> tuple[bool, str | None]:
@@ -952,12 +934,13 @@ def _opencode_auth_check(binary: str) -> tuple[bool, str | None]:
 #     stdin->stdout filter like claude/codex/gemini ``-p``.)
 #   * It also takes the prompt as an argv VALUE, not stdin — at odds with our
 #     "untrusted content via stdin, never argv" rule and bounded by OS argv size.
-#   * Its backend is Gemini (Google Cloud Code Assist), so it adds no capability
-#     over the working ``gemini_cli`` provider, which returns JSON over stdin.
+#   * Its backend is Gemini (Google Cloud Code Assist), which the ``gemini``
+#     API provider already reaches.
 # It stays in the registry (and fails closed) so the limitation is documented in
 # one place. To enable later: if agy gains a headless/structured stdout mode
 # (e.g. ``--output-format json`` written to a pipe), wire _build_agy_argv to it
-# and replace _agy_auth_check with a real probe — exactly as was done for gemini.
+# and replace _agy_auth_check with a real probe. It would also need a verified
+# deny-all-tools policy, which ``gemini_cli`` is disabled for lacking.
 # ---------------------------------------------------------------------------
 
 
@@ -971,7 +954,8 @@ def _build_agy_argv(binary: str, model: str, max_output_tokens: int = 0) -> list
     raise AgentCLIError(
         "antigravity_cli (agy) cannot be driven programmatically: its print mode "
         "renders to a TTY and returns empty stdout on a pipe; refusing to run. "
-        "Its backend is Gemini — use SKILLSPECTOR_PROVIDER=gemini_cli instead."
+        "Its backend is Gemini — use SKILLSPECTOR_PROVIDER=gemini (the API "
+        "provider) instead."
     )
 
 
@@ -981,7 +965,8 @@ def _agy_auth_check(binary: str) -> tuple[bool, str | None]:
         False,
         "antigravity_cli (agy) is registered but disabled: its print mode renders "
         "to a TTY and emits nothing on a pipe, so it cannot be captured "
-        "programmatically. Its backend is Gemini — use gemini_cli instead.",
+        "programmatically. Its backend is Gemini — use the gemini API provider "
+        "instead.",
     )
 
 
@@ -1047,9 +1032,30 @@ def get_spec(name: str) -> CliSpec:
     return spec
 
 
+# CLIs that are registered but refuse inference, with the reason shown to the
+# user. Checked before the PATH lookup, so a disabled provider never asks the
+# user to install a binary that would then be refused.
+_DISABLED_REASONS: dict[str, str] = {
+    "codex": _CODEX_DISABLED_REASON,
+    "gemini": _GEMINI_DISABLED_REASON,
+}
+
+
+def disabled_reason(binary_name: str) -> str | None:
+    """Return why *binary_name* refuses inference, or ``None`` when it can run."""
+    return _DISABLED_REASONS.get(get_spec(binary_name).binary)
+
+
 def is_available(binary_name: str) -> tuple[bool, str | None]:
-    """Return ``(available, reason)``: the binary is on PATH AND authenticated."""
+    """Return ``(available, reason)``: the binary is on PATH AND authenticated.
+
+    A disabled CLI is reported unavailable with its reason, without a PATH
+    lookup or a probe.
+    """
     spec = get_spec(binary_name)
+    reason = disabled_reason(binary_name)
+    if reason is not None:
+        return False, reason
     binary = find_binary(spec.binary)
     if binary is None:
         return False, f"{spec.binary!r} binary not found on PATH"
@@ -1203,6 +1209,7 @@ def run_agent_cli(
     This is the single security-hardened entry point.  All security
     invariants are enforced here:
 
+    - A disabled CLI raises its reason before anything else happens.
     - Binary is located via ``shutil.which``; missing binary raises.
     - Untrusted ``prompt`` is delivered via stdin, **never** in argv.
     - ``shell=False`` throughout — no shell interpolation.
@@ -1232,6 +1239,9 @@ def run_agent_cli(
             timeout, empty / malformed output).
     """
     spec = get_spec(binary_name)
+    reason = disabled_reason(binary_name)
+    if reason is not None:
+        raise AgentCLIError(reason)
     binary = find_binary(spec.binary)
     if binary is None:
         raise AgentCLIError(

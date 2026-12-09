@@ -22,7 +22,8 @@ Security invariants verified:
   - Untrusted content is passed via stdin, never in argv
   - Capability-stripping flags (--allowed-tools "" deny-by-default,
     --permission-mode dontAsk, --strict-mcp-config, --disable-slash-commands for
-    claude) are present in argv; Codex is rejected before any subprocess starts
+    claude) are present in argv; Codex and Gemini are rejected before any
+    subprocess starts
   - --dangerously-skip-permissions is NEVER in argv
   - A timeout parameter is set
   - Environment passed to the child is scrubbed of API keys and secrets
@@ -375,10 +376,9 @@ class TestScrubEnv:
         assert run.call_args.kwargs["shell"] is False
         assert run.call_args.kwargs["timeout"] == 15
 
-    @pytest.mark.parametrize("binary_name", ["claude", "gemini"])
     @pytest.mark.parametrize("lowercase", [False, True])
     def test_project_credentials_never_reach_child(
-        self, monkeypatch: pytest.MonkeyPatch, binary_name: str, lowercase: bool
+        self, monkeypatch: pytest.MonkeyPatch, lowercase: bool
     ) -> None:
         secrets = [
             "SKILLSPECTOR_API_KEYS",
@@ -401,7 +401,7 @@ class TestScrubEnv:
             patch("skillspector.providers._agent_cli.subprocess.Popen") as popen,
         ):
             popen.return_value = _make_ok_process(output.encode())
-            run_agent_cli(binary_name, PROMPT, model="")
+            run_agent_cli("claude", PROMPT, model="")
         child_env = popen.call_args.kwargs["env"]
         assert not set(secrets).intersection(child_env)
         assert "SKILLSPECTOR_MODEL" not in child_env
@@ -733,9 +733,30 @@ class TestCliRegistry:
 
     def test_is_available_false_when_binary_absent(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(_agent_cli, "find_binary", lambda _name: None)
-        ok, reason = _agent_cli.is_available("gemini")
+        ok, reason = _agent_cli.is_available("claude")
         assert ok is False
         assert "not found" in (reason or "")
+
+    @pytest.mark.parametrize("name", ["codex", "gemini"])
+    def test_disabled_cli_reports_reason_without_path_lookup(self, name: str) -> None:
+        def no_lookup(_name: str) -> str:
+            raise AssertionError("a disabled CLI must not be looked up on PATH")
+
+        with patch("skillspector.providers._agent_cli.find_binary", side_effect=no_lookup):
+            ok, reason = _agent_cli.is_available(name)
+            with pytest.raises(AgentCLIError, match=f"{name}_cli is disabled"):
+                run_agent_cli(name, INJECTION_PAYLOAD, model="")
+        assert ok is False
+        assert reason == _agent_cli.disabled_reason(name)
+        assert f"{name}_cli is disabled" in (reason or "")
+
+    @pytest.mark.parametrize("name", ["claude", "opencode", "agy"])
+    def test_disabled_reason_is_none_for_other_clis(self, name: str) -> None:
+        assert _agent_cli.disabled_reason(name) is None
+
+    def test_disabled_reason_unknown_cli_raises(self) -> None:
+        with pytest.raises(AgentCLIError, match="unsupported agent CLI"):
+            _agent_cli.disabled_reason("nope")
 
     def test_gemini_cli_provider_selects(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("SKILLSPECTOR_PROVIDER", "gemini_cli")
@@ -745,30 +766,70 @@ class TestCliRegistry:
         assert isinstance(get_metadata_provider(), GeminiCLIProvider)
 
 
-class TestGeminiArgv:
-    """Flags verified against gemini 0.46.0; the security invariants (read-only,
-    no auto-approve / raw-output, model validated) must hold."""
+class TestGeminiDisabled:
+    """`gemini` is registered but disabled: plan mode is an approval setting,
+    not a removal of the model's tools, so the provider fails closed."""
 
-    def test_argv_has_binary_and_model_no_bypass(self) -> None:
-        argv = _agent_cli._build_gemini_argv("gemini", "gemini-2.5-pro", 4096)
-        assert argv[0] == "gemini"
-        assert "-m" in argv and "gemini-2.5-pro" in argv
-        full = " ".join(argv)
-        assert "yolo" not in full and "--raw-output" not in full
-        assert "plan" in full  # read-only approval mode (no tool execution)
+    @pytest.mark.parametrize("model", ["", "gemini-2.5-pro", "--inject"])
+    def test_build_argv_refuses_to_run(self, model: str) -> None:
+        with pytest.raises(AgentCLIError, match="gemini_cli is disabled"):
+            _agent_cli._build_gemini_argv("/usr/bin/gemini", model, 4096)
 
-    def test_model_label_validated_against_injection(self) -> None:
-        with pytest.raises(AgentCLIError):
-            _agent_cli._build_gemini_argv("gemini", "--inject", 4096)
+    def test_auth_check_reports_disabled(self) -> None:
+        ok, reason = _agent_cli._gemini_auth_check("/usr/bin/gemini")
+        assert ok is False
+        assert "disabled" in (reason or "")
+        assert "gemini` API provider" in (reason or "")
 
-    def test_model_flag_omitted_when_empty(self) -> None:
-        # No SKILLSPECTOR_MODEL -> gemini runs with the user's own model.
-        argv = _agent_cli._build_gemini_argv("gemini", "", 4096)
-        assert "-m" not in argv
+    def test_rejects_untrusted_prompt_without_starting_process(self) -> None:
+        with (
+            patch(
+                "skillspector.providers._agent_cli.find_binary",
+                return_value="/usr/bin/gemini",
+            ),
+            patch(
+                "skillspector.providers._agent_cli.subprocess.Popen",
+                side_effect=AssertionError("Gemini must not start"),
+            ) as popen,
+            patch(
+                "skillspector.providers._agent_cli.subprocess.run",
+                side_effect=AssertionError("Gemini must not start"),
+            ) as run,
+            patch(
+                "skillspector.providers._agent_cli.tempfile.mkdtemp",
+                side_effect=AssertionError("Gemini must not get a working directory"),
+            ) as mkdtemp,
+        ):
+            with pytest.raises(AgentCLIError, match="gemini_cli is disabled"):
+                run_agent_cli("gemini", INJECTION_PAYLOAD, model="")
+            available, reason = _agent_cli.is_available("gemini")
+        assert available is False
+        assert "disabled" in (reason or "")
+        popen.assert_not_called()
+        run.assert_not_called()
+        mkdtemp.assert_not_called()
 
-    def test_setting_sources_flag_absent(self) -> None:
-        argv = _agent_cli._build_gemini_argv("gemini", "gemini-2.5-pro", 4096)
-        assert "--setting-sources=" not in argv
+    def test_provider_reports_unavailable_and_refuses_completion(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from skillspector.providers.gemini_cli import GeminiCLIProvider
+
+        monkeypatch.setattr(_agent_cli, "find_binary", lambda _name: "/usr/bin/gemini")
+        provider = GeminiCLIProvider()
+        with patch(
+            "skillspector.providers._agent_cli.subprocess.Popen",
+            side_effect=AssertionError("Gemini must not start"),
+        ) as popen:
+            available, reason = provider.is_available()
+            with pytest.raises(AgentCLIError, match="gemini_cli is disabled"):
+                provider.complete(INJECTION_PAYLOAD, model="")
+        assert available is False
+        assert "disabled" in (reason or "")
+        popen.assert_not_called()
+
+
+class TestParseGeminiOutput:
+    """The parser is retained (the disabled ``agy`` spec reuses it)."""
 
     def test_parse_handles_json_and_plaintext(self) -> None:
         assert _agent_cli._parse_gemini_output('{"response": "hi"}') == "hi"
