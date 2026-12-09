@@ -2831,9 +2831,9 @@ class TestRunStaticPatternsSSRF:
     )
     def test_ssrf1_request_keeps_its_own_finding(self, line):
         findings = ssrf_module.analyze("# Example\n" + line, "example.py", "python")
-        assert [(f.location.start_line, f.severity.value) for f in findings if f.rule_id == "SSRF1"] == [
-            (2, "HIGH")
-        ]
+        assert [
+            (f.location.start_line, f.severity.value) for f in findings if f.rule_id == "SSRF1"
+        ] == [(2, "HIGH")]
 
     def test_ssrf1_direct_fetch_instruction_stays_detected(self):
         state = {
