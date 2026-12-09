@@ -266,7 +266,9 @@ def test_modeled_writes_invalidate_absolute_native_command(path):
     audit = _audit()
     command = _command((path,), identity_only=True)
     assert audit(command).native_identity
-    assert audit.store.write(path, ShellArtifact(ShellSourceValue("echo replaced"), executable=True))
+    assert audit.store.write(
+        path, ShellArtifact(ShellSourceValue("echo replaced"), executable=True)
+    )
     assert audit(command).script_path == path
     audit.store.invalidate(path)
     assert audit(command) is None

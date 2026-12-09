@@ -157,10 +157,10 @@ class ShellArtifactAudit:
             return True, None
         if "/" in name:
             basename = posixpath.basename(name)
-            if (
-                name in {"/bin/" + basename, "/usr/bin/" + basename}
-                and self.store.external_path_unchanged(name)
-            ):
+            if name in {
+                "/bin/" + basename,
+                "/usr/bin/" + basename,
+            } and self.store.external_path_unchanged(name):
                 return True, None
             path = self.path(name, command.cwd)
             artifact = self.store.read(path) if path is not None else None
