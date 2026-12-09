@@ -50,10 +50,11 @@ SSRF1_PROSE_PATTERNS = [
 ]
 SSRF1_PATTERNS = SSRF1_ENDPOINT_PATTERNS + SSRF1_PROSE_PATTERNS
 
-# SSRF2: Requests to loopback / link-local / private (internal) hosts.
+# SSRF2: Requests to loopback / link-local / private (internal) hosts. The URL
+# may be a Python (f-)string or a JavaScript string or template literal.
 SSRF2_PATTERNS = [
     (
-        rf"(?:{_REQ})\s*\(\s*f?['\"]https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|10\.\d|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)",
+        rf"(?:{_REQ})\s*\(\s*(?:f?['\"]|`)https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|10\.\d|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)",
         0.7,
     ),
 ]
@@ -64,7 +65,8 @@ SSRF3_PATTERNS = [
         rf"(?:{_REQ})\s*\(\s*f['\"]https?://\{{",
         0.6,
     ),
-    (r"fetch\s*\(\s*`https?://\$\{", 0.6),
+    # JavaScript template literal host for any request issuer (fetch, axios, ...).
+    (rf"(?:{_REQ})\s*\(\s*`https?://\$\{{", 0.6),
 ]
 
 _SSRF_DEFENSE_CONTEXT_RE = re.compile(
