@@ -670,6 +670,7 @@ def test_rp1_version_pin_attached_to_package_no_finding():
 @pytest.mark.parametrize(
     "command, expected",
     [
+        ("docker run --publish=8080:80 server", True),
         ("docker pull registry.example:5000/team/server", True),
         ("docker pull registry.example:5000/team/server:1.2.3", False),
         ("docker pull server:latest", True),

@@ -396,6 +396,8 @@ def _python_pinned(operand: str) -> bool:
 
 
 def _image_pinned(operand: str) -> bool:
+    if operand.startswith("-"):
+        return False
     # A registry port belongs to the hostname; the tag belongs to the last path component.
     image, separator, digest = operand.partition("@")
     leaf = image.rsplit("/", 1)[-1]
