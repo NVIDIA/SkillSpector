@@ -1431,6 +1431,37 @@ def test_cli_fail_on_incomplete_rejects_missing_semantic_telemetry(
     )
 
 
+@pytest.mark.parametrize(
+    ("reasons", "flags", "code"),
+    [
+        (["output_limit"], [], 1),
+        (["runtime_limit"], [], 1),
+        (["runtime_limit", "parse_error"], [], 1),
+        (["parse_error"], [], 0),
+        (["runtime_limit"], ["--allow-budget-limits"], 0),
+        (["runtime_limit"], ["--allow-budget-limits", "--fail-on-incomplete"], 1),
+        (["runtime_limit"], ["--allow-budget-limits", "--min-coverage", "100"], 1),
+    ],
+)
+def test_cli_inspection_budget_gate(tmp_path, monkeypatch, reasons, flags, code):
+    (tmp_path / "SKILL.md").write_text("# Example")
+    completeness = {
+        "is_complete": False,
+        "coverage_percent": 75,
+        "ledger_exceptions": [{"outcome": "partial", "reason_code": reason} for reason in reasons],
+    }
+    monkeypatch.setattr(
+        "skillspector.cli._scan_skill",
+        lambda **_: {
+            "report_body": "{}",
+            "analysis_completeness": completeness,
+            "risk_score": 0,
+        },
+    )
+    result = runner.invoke(app, ["scan", str(tmp_path), "-f", "json", "--no-llm", *flags])
+    assert result.exit_code == code
+
+
 def test_cli_fail_on_findings_exits_one_below_risk_threshold(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

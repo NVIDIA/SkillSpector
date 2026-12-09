@@ -552,6 +552,21 @@ def _validate_min_coverage(value: float | None) -> float | None:
     return value
 
 
+def _has_inspection_budget_gap(result: dict[str, object]) -> bool:
+    """Identify partial inspection caused by scanner runtime or output limits."""
+    completeness = result.get("analysis_completeness")
+    if not isinstance(completeness, dict) or completeness.get("is_complete") is not False:
+        return False
+    return any(
+        isinstance(event, dict)
+        and event.get("outcome") != LedgerOutcome.COMPLETED
+        and event.get("reason_code") in (LedgerReason.RUNTIME_LIMIT, LedgerReason.OUTPUT_LIMIT)
+        for events in (completeness.get("ledger_exceptions"), result.get("inspection_ledger"))
+        if isinstance(events, list)
+        for event in events
+    )
+
+
 def _coverage_below_threshold(result: dict[str, object], threshold: float | None) -> bool:
     """Compare finalized canonical coverage with the requested threshold."""
     if threshold is None:
@@ -762,6 +777,13 @@ def scan(
             help=("Skip transitive targets matching any canonical prefix. Repeatable."),
         ),
     ] = None,
+    allow_budget_limits: Annotated[
+        bool,
+        typer.Option(
+            "--allow-budget-limits",
+            help="Allow scanner runtime or output limits to pass the default CLI gate. Explicit coverage gates still apply.",
+        ),
+    ] = False,
     fail_on_incomplete: Annotated[
         bool,
         typer.Option(
@@ -1023,6 +1045,8 @@ def scan(
                     if inspect_dependencies
                     else _scan_multi_skill
                 )
+                if allow_budget_limits:
+                    scan_multi_skill = partial(scan_multi_skill, allow_budget_limits=True)
                 if additional_reports:
                     scan_multi_skill = partial(scan_multi_skill, reports=additional_reports)
                 scan_multi_skill(
@@ -1135,6 +1159,8 @@ def scan(
             if isinstance(completeness_value, dict)
             else True
         )
+        if not allow_budget_limits and _has_inspection_budget_gap(result):
+            raise typer.Exit(code=1)
         if fail_on_incomplete and not is_complete:
             raise typer.Exit(code=1)
         if fail_on_findings and effective_findings(result):
@@ -3245,6 +3271,7 @@ def _scan_multi_skill(
     yara_dir: str | None = None,
     verbose: bool = False,
     fail_on_incomplete: bool = False,
+    allow_budget_limits: bool = False,
     min_coverage: float | None = None,
     fail_on_findings: bool = False,
     max_skills: int | None = None,
@@ -3354,7 +3381,10 @@ def _scan_multi_skill(
                 source_local_only=skill.local_only,
             )
             child_failed = result.get("execution_successful") is False
-            if not child_failed and _coverage_below_threshold(result, min_coverage):
+            if not child_failed and (
+                _coverage_below_threshold(result, min_coverage)
+                or (not allow_budget_limits and _has_inspection_budget_gap(result))
+            ):
                 coverage_failed = True
             completeness_value = result.get("analysis_completeness")
             child_partial = (
