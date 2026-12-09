@@ -754,7 +754,8 @@ _HOST_SYSTEM_ROOTS: frozenset[str] = frozenset(
 )
 
 _REST_ROUTE_LINE_RE = re.compile(
-    r"^[ \t]*(?:[-*#|>~`]+\s*)*`?DELETE\b",
+    # Whitespace beyond indentation is allowed only after the first decoration.
+    r"^[ \t]*+(?:[-*#|>~`][-*#|>~`\s]*+)?DELETE\b",
 )
 
 
