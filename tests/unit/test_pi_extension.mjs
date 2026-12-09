@@ -399,6 +399,19 @@ test("rechecks a report parent changed during the scan and cleans private output
   assert.equal(ctx.publications.length, 0);
 });
 
+test("rejects a report parent replaced by another in-workspace directory during the scan", async (t) => {
+  const ctx = await setup(t, ({ workspace }) => {
+    renameSync(join(workspace, "reports"), join(workspace, "original-reports"));
+    mkdirSync(join(workspace, "reports"));
+  });
+  mkdirSync(join(ctx.workspace, "reports"));
+  await assert.rejects(ctx.scan({ output: "reports/result.txt" }), /Report output directory changed during the scan/);
+  assert.equal(ctx.publications.length, 0);
+  assert.deepEqual(readdirSync(join(ctx.workspace, "reports")), []);
+  assert.deepEqual(readdirSync(join(ctx.workspace, "original-reports")), []);
+  assert.equal(existsSync(dirname(ctx.calls[0].output)), false);
+});
+
 test("does not fall back to a pathname-based write if safe publication fails", async (t) => {
   const ctx = await setup(t, undefined, undefined, () => ({
     code: 2,

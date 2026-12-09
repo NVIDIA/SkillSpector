@@ -163,7 +163,13 @@ function reportOutput(cwd: string, value?: string) {
   if (existing && !existing.isFile()) {
     throw new Error("Report output must be a regular file, not a symlink or directory.");
   }
-  return { path: destination, device: directory.dev, inode: directory.ino };
+  // Node reports bigint stats as signed 64-bit values; Python reports them
+  // unsigned. Pass the unsigned form so the CLI compares the same identity.
+  return {
+    path: destination,
+    device: BigInt.asUintN(64, directory.dev),
+    inode: BigInt.asUintN(64, directory.ino),
+  };
 }
 
 function buildScanArgs(params: SkillSpectorScanParams, output?: string): string[] {
