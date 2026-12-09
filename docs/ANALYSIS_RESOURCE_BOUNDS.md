@@ -499,6 +499,17 @@ harmful-content substance names, and deserialization DS1–DS4) and helper-speci
 searches remain outside it. The anti-refusal schema-field helper uses a linear
 whitespace prefix so its benign-context check cannot backtrack quadratically.
 
+Three rules combine a head with several lazy gaps: P2 hidden HTML comments, the
+P5 recipe rule and the TM1 SQL-construction rule. Natively they backtrack in cubic
+or worse time, so a few kilobytes of repeated heads and anchors exhausted the
+matching limit and left the analyzer partial. They are registered as lazy-gap
+rules. For each head, the runner finds the first later occurrence of every anchor
+and checks that no gap stopper (a comment closer or line feed) comes first. It
+then runs the native rule only at heads that can match, so spans, groups and
+findings are unchanged. Matching is linear in the window: a full 256,000-character
+crafted window takes tens of milliseconds and completes within the 0.25-second
+limit.
+
 Audited command/option patterns use a linear, command-segment search that preserves
 unbounded command spans and the original greedy matches. The SC3 shell-decoder
 rules keep their native matcher: their literals, stages and options already have
