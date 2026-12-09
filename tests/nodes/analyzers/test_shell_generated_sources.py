@@ -56,6 +56,30 @@ def _value_resolver(caller: str, *, inherited=None) -> ShellSourceResolver:
     )
 
 
+@pytest.mark.parametrize(
+    ("operand", "separator", "expected"),
+    [
+        ('"$(dirname "${BASH_SOURCE[0]}")"', "\t&&\tpwd", "scripts"),
+        ('"$(dirname "${BASH_SOURCE[0]}")/a && b"', "&&pwd", "scripts/a && b"),
+        ('"$(dirname "${BASH_SOURCE[0]}")"', " " * 64_000 + "&& pwd", "scripts"),
+        ('"$(dirname "${BASH_SOURCE[0]}")"', " " * 64_000 + "&& pw", None),
+        ('"$(dirname "${BASH_SOURCE[0]}")"', " another && pwd", None),
+        ('"$(dirname "${BASH_SOURCE[0]}")"', "\n&& pwd", None),
+        ('"$unknown"', " && pwd", None),
+    ],
+    ids=["tabs", "quoted-separator", "near-limit", "missing-pwd", "extra-arg", "newline", "unknown"],
+)
+def test_directory_substitution_checks_one_operand(operand, separator, expected) -> None:
+    source = f'set -e\nroot="$(cd {operand}{separator})"\n'
+    resolver = _value_resolver(source)
+    start = source.index('cd ')
+    end = source.rindex(')')
+    result = resolver._substitution(start, end, 0)
+    assert (result.text if result is not None else None) == expected
+    if result is not None:
+        assert result.kind == "bundle_path"
+
+
 def _expanded_values(resolver: ShellSourceResolver, name: str):
     token = '"$' + name + '"'
     start = 0
