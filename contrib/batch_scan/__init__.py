@@ -33,17 +33,6 @@ Public API
 
 from __future__ import annotations
 
-# -- .env MUST load before any skillspector import.  Python imports
-#    this __init__.py before executing the batch_scan module body;
-#    without this early load, constants.py resolves the provider
-#    with stale env vars.
-try:
-    import dotenv as _dotenv
-except ImportError:
-    pass
-else:
-    _dotenv.load_dotenv(_dotenv.find_dotenv(usecwd=True), override=True)
-
 from .annotation import annotate_findings, is_language_compatible
 from .api_pool import ApiKey, ApiKeyPool, PooledChatModel, create_api_key_pool_from_env
 from .detection import detect_language, detect_skill_language

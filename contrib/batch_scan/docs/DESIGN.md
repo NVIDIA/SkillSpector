@@ -198,7 +198,7 @@ HTTP-level timeouts (Patch 6) prevent most hangs from reaching the 90s ceiling.
 
 ```
 contrib/batch_scan/
-├── __init__.py          # package init + dotenv preload
+├── __init__.py          # package imports and public exports
 ├── batch_scan.py        # CLI + supervised scan processes
 ├── runner.py            # graph wrapper + setup_deepseek_compat()
 ├── discovery.py         # SKILL.md finder
