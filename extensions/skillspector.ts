@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { redact } from "../.opencode/tools/skillspector_scan_lib.ts";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
 import { chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdtempSync, realpathSync, renameSync, rmSync } from "node:fs";
@@ -28,7 +29,7 @@ const scanSchema = Type.Object({
 type SkillSpectorScanParams = Static<typeof scanSchema>;
 
 function redactSecrets(value: string): string {
-  return value
+  return redact(value, process.env, ["MINIMAX_API_KEY"])
     .replace(/(sk-ant-[A-Za-z0-9_-]{12,})/g, "[REDACTED_ANTHROPIC_KEY]")
     .replace(/(sk-[A-Za-z0-9_-]{20,})/g, "[REDACTED_OPENAI_KEY]")
     // Start only at a word boundary; retrying at every character is quadratic.
@@ -214,7 +215,7 @@ export default function (pi: ExtensionAPI) {
         if (params.provider) env.SKILLSPECTOR_PROVIDER = params.provider;
         if (params.model) env.SKILLSPECTOR_MODEL = params.model;
 
-        onUpdate?.({ content: [{ type: "text", text: `Running ${bin} ${args.slice(0, 2).join(" ")} ...` }] });
+        onUpdate?.({ content: [{ type: "text", text: redactSecrets(`Running ${bin} ${args.slice(0, 2).join(" ")} ...`) }] });
 
         const result = await pi.exec(bin, args, {
           cwd: ctx.cwd,
@@ -222,6 +223,10 @@ export default function (pi: ExtensionAPI) {
           signal,
           // Match the CLI's 600s workflow budget plus startup/report headroom.
           timeout: (params.noLlm ?? true) ? 120000 : 630000,
+        }).catch((error: unknown) => {
+          signal?.throwIfAborted();
+          const message = error instanceof Error ? error.message : String(error);
+          throw new Error(truncateText(redactSecrets(message), 6000).text);
         });
 
         const stdout = truncateText(redactSecrets(result.stdout ?? ""));
@@ -241,11 +246,11 @@ export default function (pi: ExtensionAPI) {
           throw new Error(`SkillSpector failed with exit code ${result.code}.\n${stderr.text}`);
         }
         const lines = [
-          `SkillSpector scan complete: ${params.target}`,
+          `SkillSpector scan complete: ${redactSecrets(params.target)}`,
           `format: ${params.format ?? "terminal"}`,
           `noLlm: ${params.noLlm ?? true}`,
         ];
-        if (outputPath) lines.push(`output: ${outputPath}`);
+        if (outputPath) lines.push(`output: ${redactSecrets(outputPath)}`);
         if (stdout.truncated) lines.push("stdout truncated: true");
         if (stderr.text.trim()) lines.push(`stderr:\n${stderr.text}`);
         if (stdout.text.trim()) lines.push(`stdout:\n${stdout.text}`);
@@ -254,9 +259,9 @@ export default function (pi: ExtensionAPI) {
           content: [{ type: "text", text: lines.join("\n") }],
           details: {
             code: result.code,
-            command: bin,
-            args,
-            outputPath,
+            command: redactSecrets(bin),
+            args: args.map(redactSecrets),
+            outputPath: outputPath && redactSecrets(outputPath),
             stdoutTruncated: stdout.truncated,
             stderrTruncated: stderr.truncated,
           },
