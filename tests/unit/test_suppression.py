@@ -337,14 +337,21 @@ def test_rule_message_glob_matches_report_finding_text() -> None:
 )
 def test_v3_detector_message(selectors: dict, matches: bool) -> None:
     baseline = baseline_from_dict({"version": 3, "rules": [{**selectors, "reason": "reviewed"}]})
-    finding = Finding(rule_id="TM1", file="run.py", message="Tool Parameter Abuse", matched_text="shell=True")
+    finding = Finding(
+        rule_id="TM1", file="run.py", message="Tool Parameter Abuse", matched_text="shell=True"
+    )
     assert bool(baseline.reason_for(finding)) is matches
 
 
 @pytest.mark.parametrize("version", [1, 2])
 def test_detector_message_requires_versioned_reader(version: int) -> None:
     with pytest.raises(ValueError, match="requires baseline version 3"):
-        baseline_from_dict({"version": version, "rules": [{"id": "TM1", "detector_message": "*abuse", "reason": "reviewed"}]})
+        baseline_from_dict(
+            {
+                "version": version,
+                "rules": [{"id": "TM1", "detector_message": "*abuse", "reason": "reviewed"}],
+            }
+        )
 
 
 def test_rule_message_glob_still_requires_other_selectors() -> None:

@@ -296,7 +296,10 @@ class SuppressionRule:
 
     def matches(self, finding: Finding) -> bool:
         """True when every field this rule specifies glob-matches *finding*."""
-        if all(value is None for value in (self.rule_id, self.path, self.message, self.detector_message)):
+        if all(
+            value is None
+            for value in (self.rule_id, self.path, self.message, self.detector_message)
+        ):
             return False  # guard: an all-wildcard rule would suppress everything
         if self.rule_id is not None and not _match_glob(finding.rule_id or "", self.rule_id):
             return False
@@ -438,7 +441,10 @@ def baseline_from_dict(data: dict[str, Any]) -> Baseline:
             detector_message=raw.get("detector_message"),
             reason=reason.strip() if isinstance(reason, str) else "",
         )
-        if all(value is None for value in (rule.rule_id, rule.path, rule.message, rule.detector_message)):
+        if all(
+            value is None
+            for value in (rule.rule_id, rule.path, rule.message, rule.detector_message)
+        ):
             raise ValueError(
                 "a baseline rule must set at least one of: id, path, message, detector_message "
                 f"(offending rule: {raw!r})"
