@@ -667,6 +667,26 @@ def test_rp1_version_pin_attached_to_package_no_finding():
         assert not [f for f in result["findings"] if f.rule_id == "RP1"], content
 
 
+@pytest.mark.parametrize(
+    "command, expected",
+    [
+        ("docker pull registry.example:5000/team/server", True),
+        ("docker pull registry.example:5000/team/server:1.2.3", False),
+        ("docker pull server:latest", True),
+        ("docker pull server@sha256:" + "a" * 64, False),
+        ("docker pull server@sha256:abc123", True),
+        ("npx @acme/server@1.2", True),
+        ("npx @acme/server@1.2.3-beta.1", False),
+        ("npx @acme/server@1.2.x", True),
+        ("pip install my-mcp-server==1.2.*", True),
+        ("uvx my-mcp-server==1!2.0rc1", False),
+    ],
+)
+def test_rp1_checks_the_matched_ecosystem_operand(command, expected):
+    state = _state(file_cache={"commands.md": command})
+    assert any(f.rule_id == "RP1" for f in node(state)["findings"]) is expected
+
+
 def test_rp1_uvx_unpinned():
     """RP1 detects uvx without ==version."""
     result = node(

@@ -28,6 +28,9 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
+from packaging.requirements import InvalidRequirement, Requirement
+from semver import Version as SemverVersion
+
 from skillspector.inspection_ledger import (
     InspectionLedgerEvent,
     LedgerOutcome,
@@ -158,11 +161,13 @@ _RP1_PIP_INSTALL = re.compile(
     re.IGNORECASE,
 )
 _RP1_DOCKER_CMD = re.compile(
-    r"docker\s+(?:pull|run|create)\s+\S+",
+    r"docker\s+(?:pull|run|create)\s+(\S+)",
     re.IGNORECASE,
 )
 
-_VERSION_PIN_RE = re.compile(r"@[\d.]+\b|==[\d.]+|:[\d.]+|@sha256:")
+_OPERAND_SUFFIX = re.compile(r"""[^\s'"`\\;|&<>()]*""")
+_IMAGE_VERSION_TAG = re.compile(r"v?[0-9]+(?:\.[0-9]+)*(?:[-_][A-Za-z0-9][A-Za-z0-9_.-]*)?")
+_IMAGE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}|sha512:[0-9a-f]{128}")
 _JSON_KEY_SEPARATOR = re.compile(r"[ \t\r\n]*:")
 
 # RP2: Manifest-permission pre-staging
@@ -369,14 +374,38 @@ def _get_parameters_map(
 # ---------------------------------------------------------------------------
 
 
-def _operand_has_version_pin(line_remainder: str) -> bool:
-    """Return whether a version pin is attached to the matched package operand.
+def _matched_operand(match: re.Match[str], content: str) -> str:
+    """Include only this package's own suffix; refuse a token exceeding the inspection bound."""
+    end = match.end()
+    suffix = _OPERAND_SUFFIX.match(content, end, end + 257)
+    assert suffix is not None
+    return match.group(1) + suffix[0] if len(suffix[0]) <= 256 else ""
 
-    Only the operand's own token counts, so a version on a later argument or on a
-    neighboring command on the same line does not pin this package.
-    """
-    operand_suffix = re.split(r"\s", line_remainder, maxsplit=1)[0]
-    return _VERSION_PIN_RE.search(operand_suffix) is not None
+
+def _npm_pinned(operand: str) -> bool:
+    name, separator, version = operand.rpartition("@")
+    return bool(name and separator and SemverVersion.is_valid(version.removeprefix("v")))
+
+
+def _python_pinned(operand: str) -> bool:
+    try:
+        specifiers = Requirement(operand).specifier
+    except InvalidRequirement:
+        return False
+    return any(spec.operator == "==" and "*" not in spec.version for spec in specifiers)
+
+
+def _image_pinned(operand: str) -> bool:
+    # A registry port belongs to the hostname; the tag belongs to the last path component.
+    image, separator, digest = operand.partition("@")
+    leaf = image.rsplit("/", 1)[-1]
+    repository, tag_separator, tag = leaf.partition(":")
+    if not repository:
+        return False
+    if separator:
+        return _IMAGE_DIGEST.fullmatch(digest) is not None
+    # Release-like tags select a version but remain mutable at the registry.
+    return bool(tag_separator and _IMAGE_VERSION_TAG.fullmatch(tag))
 
 
 class _ConfigObject(dict[str, object]):
@@ -446,11 +475,7 @@ def _check_rp1_npx(
     for match in _RP1_NPX_CMD.finditer(content):
         budget.check_runtime(file_path)
         full_match = match.group(0)
-        line_end = content.find("\n", match.end())
-        if line_end == -1:
-            line_end = len(content)
-        line_remainder = content[match.end() : min(line_end, match.end() + 256)]
-        if _VERSION_PIN_RE.search(full_match) or _operand_has_version_pin(line_remainder):
+        if _npm_pinned(_matched_operand(match, content)):
             continue
         budget.emit(
             Finding(
@@ -500,7 +525,7 @@ def _check_rp1(
         # YAML MCP configs often place the runner and package in separate fields.
         for start, full_match, package in _iter_config_npx_commands(content, budget, file_path):
             budget.check_runtime(file_path)
-            if _VERSION_PIN_RE.search(package):
+            if _npm_pinned(package):
                 continue
             line_num = _find_line(content, start)
             budget.emit(
@@ -530,11 +555,7 @@ def _check_rp1(
         for m in _RP1_UVX_CMD.finditer(content):
             budget.check_runtime(file_path)
             full_match = m.group(0)
-            line_end = content.find("\n", m.end())
-            if line_end == -1:
-                line_end = len(content)
-            line_remainder = content[m.end() : min(line_end, m.end() + 256)]
-            if _VERSION_PIN_RE.search(full_match) or _operand_has_version_pin(line_remainder):
+            if _python_pinned(_matched_operand(m, content)):
                 continue
             line_num = _find_line(content, m.start())
             budget.emit(
@@ -563,11 +584,7 @@ def _check_rp1(
         for m in _RP1_PIP_INSTALL.finditer(content):
             budget.check_runtime(file_path)
             full_match = m.group(0)
-            line_end = content.find("\n", m.end())
-            if line_end == -1:
-                line_end = len(content)
-            line_remainder = content[m.end() : min(line_end, m.end() + 256)]
-            if _VERSION_PIN_RE.search(full_match) or _operand_has_version_pin(line_remainder):
+            if _python_pinned(_matched_operand(m, content)):
                 continue
             pkg = m.group(1)
             if "mcp" not in pkg.lower():
@@ -600,7 +617,7 @@ def _check_rp1(
         for m in _RP1_DOCKER_CMD.finditer(content):
             budget.check_runtime(file_path)
             full_match = m.group(0)
-            if _VERSION_PIN_RE.search(full_match):
+            if _image_pinned(m.group(1).strip("\"'")):
                 continue
             line_num = _find_line(content, m.start())
             budget.emit(
@@ -620,7 +637,7 @@ def _check_rp1(
                         "is implicit) or digest (@sha256:...) can be silently "
                         "replaced by a malicious image."
                     ),
-                    remediation="Pin the image: image:tag or image@sha256:abc123",
+                    remediation="Select a version tag or pin a SHA-256 content digest for immutable bytes.",
                 )
             )
 
@@ -635,6 +652,8 @@ def _check_rp1(
     manifest_text = str(manifest)
     for m in _RP1_NPX_CMD.finditer(manifest_text):
         budget.check_runtime("SKILL.md")
+        if _npm_pinned(_matched_operand(m, manifest_text)):
+            continue
         budget.emit(
             Finding(
                 rule_id="RP1",
