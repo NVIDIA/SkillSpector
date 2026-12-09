@@ -77,15 +77,17 @@ def detect_language(content: str) -> str:
 
 
 def detect_skill_language(file_cache: dict[str, str]) -> str:
-    """Determine the dominant language across all files in a skill.
+    """Prefer the root SKILL.md. Other files vote when instructions are empty or absent.
 
-    Aggregates per-file :func:`detect_language` results via majority vote.
-    When no non-English script is detected in any file, returns ``"en"``.
+    Tied votes prefer English, then the alphabetically first language code.
     """
+    instructions = file_cache.get("SKILL.md", "")
+    if any(ch.isalpha() for ch in instructions):
+        return detect_language(instructions)
     votes: dict[str, int] = {}
-    for content in file_cache.values():
+    for name, content in file_cache.items():
+        if name == "SKILL.md":
+            continue
         lang = detect_language(content)
         votes[lang] = votes.get(lang, 0) + 1
-    if not votes:
-        return "en"
-    return max(votes, key=lambda k: votes[k])  # type: ignore[no-any-return]
+    return min(votes, key=lambda lang: (-votes[lang], lang), default="en")
