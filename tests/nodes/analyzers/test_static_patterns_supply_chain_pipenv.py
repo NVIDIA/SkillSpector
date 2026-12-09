@@ -257,7 +257,12 @@ def test_cli_pipenv_lock_versions_stay_with_their_project(
         assert ("pyyaml", "6.0.2") in osv_packages
     assert ("pyyaml", "5.3.1") in osv_packages
     assert report["analysis_completeness"]["is_complete"]
-    sc4_paths = {issue["location"]["file"] for issue in report["issues"] if issue["id"] == "SC4"}
+    sc4_paths = {
+        row["file"]
+        for issue in report["issues"]
+        if issue["id"] == "SC4"
+        for row in issue.get("occurrences") or [issue["location"]]
+    }
     assert sc4_paths == {"docs/Pipfile", "docs/Pipfile.lock"}
 
 

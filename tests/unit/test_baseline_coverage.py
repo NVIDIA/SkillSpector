@@ -65,10 +65,18 @@ def _scan(skill: Path, *args: str, output_format: str = "json") -> Result:
 
 
 def _locations(issues: list[dict[str, Any]]) -> set[tuple[str, str, int]]:
-    return {
-        (issue["id"], issue["location"]["file"], issue["location"]["start_line"])
-        for issue in issues
-    }
+    # JSON reports compacted findings (#1319): one issue per finding, with
+    # every occurrence in its occurrences list. Expand both.
+    locations = set()
+    for issue in issues:
+        rows = issue.get("occurrences") or [issue["location"]]
+        for row in rows:
+            locations.add((issue["id"], row["file"], row["start_line"]))
+    return locations
+
+
+def _occurrence_count(issues: list[dict[str, Any]]) -> int:
+    return sum(len(issue.get("occurrences") or [issue["location"]]) for issue in issues)
 
 
 def _generate(skill: Path, destination: Path) -> dict[str, Any]:
@@ -141,7 +149,7 @@ def test_cli_generated_baseline_covers_every_compacted_occurrence(
     assert initial.exit_code == 1, initial.stdout + initial.stderr
     initial_report = json.loads(initial.stdout)
     assert _locations(initial_report["issues"]) == _EXPECTED_LOCATIONS
-    assert len(initial_report["issues"]) == _EXPECTED_COUNT
+    assert _occurrence_count(initial_report["issues"]) == _EXPECTED_COUNT
     assert initial_report["risk_assessment"]["score"] > 0
 
     if baseline_mode == "yaml-shipped":
@@ -316,6 +324,6 @@ def test_cli_partial_scan_baseline_warns_and_does_not_clear_coverage_gaps(tmp_pa
     assert rescanned.exit_code == 1, rescanned.stdout + rescanned.stderr
     report = json.loads(rescanned.stdout)
     assert report["issues"] == []
-    assert report["suppressed_count"] == len(initial_report["issues"])
+    assert report["suppressed_count"] == _occurrence_count(initial_report["issues"])
     assert report["analysis_completeness"]["status"] == "partial"
     assert report["risk_assessment"]["recommendation"] != "SAFE"

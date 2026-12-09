@@ -206,27 +206,38 @@ def test_same_line_occurrences_survive_compaction_and_reports(
 
     # Ordinary report input remains raw findings. Incomplete-column findings
     # also retain their separate identities if a caller compacts them first.
+    # JSON reports compacted findings (#1319): one issue per deduplicated
+    # finding (evidence-distinct incomplete findings stay separate), with
+    # each occurrence in its occurrences list; SARIF keeps one result per
+    # occurrence.
     for rows in [findings, *([compacted, *variants] if incomplete else [])]:
         result = report({"findings": rows, "output_format": "json", "use_llm": False})
         assert result["risk_score"] == normal_report["risk_score"]
         issues = json.loads(result["report_body"])["issues"]
         sarif = result["sarif_report"]["runs"][0]["results"]
-        assert len(issues) == len(sarif) == 2
+        expected_compacted = deduplicate(rows)
+        assert len(issues) == len(expected_compacted)
+        assert len(sarif) == 2
         assert {issue["id"] for issue in issues} == {rule}
         assert {issue["ruleId"] for issue in sarif} == {rule}
-        for issue, sarif_issue in zip(issues, sarif, strict=True):
-            assert issue["evidence"] == sarif_issue["properties"]["evidence"]
-            location = issue["location"]
+        expanded = _expand_occurrences(expected_compacted)
+        assert len(expanded) == 2
+        flat_occurrences = [occurrence for issue in issues for occurrence in issue["occurrences"]]
+        assert len(flat_occurrences) == 2
+        for occurrence, occurrence_finding, sarif_issue in zip(
+            flat_occurrences, expanded, sarif, strict=True
+        ):
+            assert occurrence_finding.evidence == sarif_issue["properties"]["evidence"]
             region = sarif_issue["locations"][0]["physicalLocation"]["region"]
-            assert location["start_line"] == location["end_line"] == 1
+            assert occurrence["start_line"] == occurrence["end_line"] == 1
             assert region["startLine"] == region["endLine"] == 1
             for column, sarif_column, column_state in (
                 ("start_column", "startColumn", start_state),
                 ("end_column", "endColumn", end_state),
             ):
                 if column_state == "normal":
-                    assert location[column] in {getattr(finding, column) for finding in normal}
-                    assert region[sarif_column] == location[column] + 1
+                    assert occurrence[column] in {getattr(finding, column) for finding in normal}
+                    assert region[sarif_column] == occurrence[column] + 1
                 else:
-                    assert column not in location
+                    assert column not in occurrence
                     assert sarif_column not in region
