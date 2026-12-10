@@ -1,6 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
-* fix(opencode): do not save "always" approvals for report paths that contain a literal `*` or `?`, so the approval covers only the requested report instead of a wildcard rule
+* fix(opencode): do not save "always" approvals for report paths, scan targets, binary paths or remote URLs that contain a literal `*` or `?` (or, outside Windows, `\`), so the approval covers only the requested operation instead of a wildcard rule
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)
