@@ -47,12 +47,15 @@ from skillspector.providers import reset_provider, use_provider
 from skillspector.providers.openai import OpenAIProvider
 from skillspector.python_ast import ParsedPythonFile, get_python_ast
 from skillspector.state import (
+    DEFAULT_MAX_TRANSITIVE_BYTES,
+    DEFAULT_MAX_WORKFLOW_BYTES,
     DEFAULT_MAX_WORKFLOW_SECONDS,
     MAX_WORKFLOW_ARTIFACTS,
     MAX_WORKFLOW_BYTES,
     MAX_WORKFLOW_SECONDS,
     SkillspectorState,
     WorkflowResourceBudget,
+    _workflow_max_bytes_from_environment,
     _workflow_max_seconds_from_environment,
 )
 
@@ -196,7 +199,7 @@ def test_build_context_starts_and_returns_default_graph_wide_budget(tmp_path: Pa
     assert isinstance(budget, WorkflowResourceBudget)
     assert DEFAULT_MAX_WORKFLOW_SECONDS == 1080.0
     assert budget.max_seconds == MAX_WORKFLOW_SECONDS
-    assert budget.max_bytes == MAX_WORKFLOW_BYTES == 64 * 1024 * 1024
+    assert budget.max_bytes == MAX_WORKFLOW_BYTES == DEFAULT_MAX_WORKFLOW_BYTES
     assert budget.max_artifacts == MAX_WORKFLOW_ARTIFACTS == 10_000
     assert budget.started_at is not None
     assert budget.scanned_bytes == len(payload)
@@ -250,6 +253,283 @@ def test_workflow_environment_reaches_graph_and_cli_budgets(
         timeout=30,
     )
     assert json.loads(result.stdout) == [expected, expected]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, DEFAULT_MAX_WORKFLOW_BYTES),
+        ("1024", 1024),
+        (str(64 * 1024 * 1024), 64 * 1024 * 1024),
+        ("0", DEFAULT_MAX_WORKFLOW_BYTES),
+        ("-1", DEFAULT_MAX_WORKFLOW_BYTES),
+        ("", DEFAULT_MAX_WORKFLOW_BYTES),
+        ("1.5", DEFAULT_MAX_WORKFLOW_BYTES),
+        ("nan", DEFAULT_MAX_WORKFLOW_BYTES),
+        ("inf", DEFAULT_MAX_WORKFLOW_BYTES),
+        ("not-a-number", DEFAULT_MAX_WORKFLOW_BYTES),
+    ],
+)
+def test_workflow_budget_bytes_environment_parsing(value: str | None, expected: int) -> None:
+    assert _workflow_max_bytes_from_environment(value) == expected
+
+
+def test_workflow_budget_bytes_transitive_default_parsing() -> None:
+    assert (
+        _workflow_max_bytes_from_environment(None, default=DEFAULT_MAX_TRANSITIVE_BYTES)
+        == DEFAULT_MAX_TRANSITIVE_BYTES
+    )
+    assert (
+        _workflow_max_bytes_from_environment("5242880", default=DEFAULT_MAX_TRANSITIVE_BYTES)
+        == 5242880
+    )
+    assert (
+        _workflow_max_bytes_from_environment("bogus", default=DEFAULT_MAX_TRANSITIVE_BYTES)
+        == DEFAULT_MAX_TRANSITIVE_BYTES
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_workflow", "expected_transitive"),
+    [
+        (None, DEFAULT_MAX_WORKFLOW_BYTES, DEFAULT_MAX_TRANSITIVE_BYTES),
+        (str(64 * 1024 * 1024), 64 * 1024 * 1024, 64 * 1024 * 1024),
+        ("134217728", 134217728, 134217728),
+        ("bogus", DEFAULT_MAX_WORKFLOW_BYTES, DEFAULT_MAX_TRANSITIVE_BYTES),
+    ],
+)
+def test_workflow_bytes_environment_reaches_graph_and_cli_budgets(
+    value: str | None, expected_workflow: int, expected_transitive: int
+) -> None:
+    env = os.environ.copy()
+    name = "SKILLSPECTOR_MAX_WORKFLOW_BYTES"
+    env.pop(name, None)
+    if value is not None:
+        env[name] = value
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import json; from skillspector.state import WorkflowResourceBudget; "
+            "from skillspector.cli import _TransitiveBudget; "
+            "print(json.dumps([WorkflowResourceBudget().max_bytes, "
+            "_TransitiveBudget().max_bytes]))",
+        ],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    assert json.loads(result.stdout) == [expected_workflow, expected_transitive]
+
+
+# Subprocess body for the ingest-boundary regression below. It routes a real
+# local git repository through the real git-clone ingest path and drives the
+# real CLI scan entry so ``resolve_input`` supplies the traversal budget to the
+# input handler. The graph is narrowed to that first node, so the probe stays
+# on the ingest boundary and no analyzer work runs.
+_TRANSITIVE_INGEST_RUNNER = """\
+import json
+import shutil
+import sys
+from pathlib import Path
+
+import skillspector.cli as cli
+import skillspector.input_handler as input_handler
+from skillspector.nodes.resolve_input import resolve_input
+
+repo_path = Path(sys.argv[1]).resolve()
+
+_original_is_git_url = input_handler.InputHandler._is_git_url
+_original_validate_url_host = input_handler.InputHandler._validate_url_host
+
+
+def _local_git_url(self, path: str) -> bool:
+    if Path(path).resolve() == repo_path:
+        return True
+    return _original_is_git_url(self, path)
+
+
+def _local_validate_url_host(self, url: str, allowed_hosts) -> str:
+    if Path(url).resolve() == repo_path:
+        return "localhost"
+    return _original_validate_url_host(self, url, allowed_hosts)
+
+
+input_handler.InputHandler._is_git_url = _local_git_url
+input_handler.InputHandler._validate_url_host = _local_validate_url_host
+
+
+class _IngestOnlyGraph:
+    \"\"\"Invoke only the real first graph node (resolve_input).\"\"\"
+
+    def invoke(self, state, config=None):  # noqa: ARG002 - mirrors graph.invoke
+        update = resolve_input(dict(state))
+        merged = dict(state)
+        merged.update(update)
+        return merged
+
+
+cli.graph = _IngestOnlyGraph()
+
+from skillspector.cli import (  # noqa: E402 - patching must land first
+    FormatChoice,
+    _TransitiveTraversalState,
+    _run_graph_scan_for_source,
+)
+
+try:
+    result = _run_graph_scan_for_source(
+        input_path=str(repo_path),
+        format=FormatChoice.json,
+        no_llm=True,
+        transitive_traversal=_TransitiveTraversalState(cache={}),
+    )
+except BaseException as exc:  # noqa: BLE001 - report any failure shape to the parent
+    truncation = getattr(exc, "truncation", None)
+    payload = {
+        "outcome": "error",
+        "type": type(exc).__name__,
+        "code": getattr(truncation, "code", None),
+        "source_type": getattr(truncation, "source_type", None),
+        "message": str(exc)[:400],
+    }
+else:
+    temp_dir = result.get("temp_dir_for_cleanup")
+    if temp_dir:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+    budget = result.get("workflow_resource_budget")
+    payload = {
+        "outcome": "resolved",
+        "skill_path": str(result.get("skill_path", "")),
+        "budget_max_bytes": getattr(getattr(budget, "budget", budget), "max_bytes", None),
+    }
+print("RESULT_JSON=" + json.dumps(payload))
+"""
+
+
+def _make_local_git_skill_repo(root: Path, payload_bytes: int) -> Path:
+    """Create a real local git repository whose checkout carries ``payload_bytes``."""
+    repo = root / "source"
+    repo.mkdir()
+    (repo / "SKILL.md").write_text(
+        "# Sample skill\n\nBenign fixture for ingest bounds.\n", encoding="utf-8"
+    )
+    (repo / "assets").mkdir()
+    payload = repo / "assets" / "bundle.bin"
+    with payload.open("wb") as handle:
+        # Truncate a sparse file: measured via stat size, cheap on disk.
+        handle.truncate(payload_bytes)
+
+    def git(*arguments: str) -> None:
+        subprocess.run(
+            ["git", *arguments],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    git("-c", "init.defaultBranch=main", "init", "-q", str(repo))
+    git("-C", str(repo), "add", "-A")
+    git(
+        "-C",
+        str(repo),
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "fixture",
+    )
+    return repo
+
+
+@pytest.mark.parametrize(
+    ("env_value", "payload_bytes", "expected_budget_bytes", "expect_truncated"),
+    [
+        pytest.param(
+            None,
+            11 * 1024 * 1024,
+            DEFAULT_MAX_TRANSITIVE_BYTES,
+            True,
+            id="default-budget-rejects-oversize-target",
+        ),
+        pytest.param(
+            str(64 * 1024 * 1024),
+            11 * 1024 * 1024,
+            64 * 1024 * 1024,
+            False,
+            id="override-admits-oversize-target",
+        ),
+        pytest.param(
+            "2048",
+            48 * 1024,
+            2048,
+            True,
+            id="small-configured-budget-rejects-small-target",
+        ),
+        pytest.param(
+            None,
+            48 * 1024,
+            DEFAULT_MAX_TRANSITIVE_BYTES,
+            False,
+            id="default-budget-admits-benign-target",
+        ),
+    ],
+)
+def test_workflow_bytes_budget_governs_transitive_initial_ingest(
+    tmp_path: Path,
+    env_value: str | None,
+    payload_bytes: int,
+    expected_budget_bytes: int,
+    expect_truncated: bool,
+) -> None:
+    """The configured byte budget must reach the transitive initial ingest (#1175).
+
+    With ``--transitive`` the CLI traversal budget governs the first clone, so
+    an oversize target aborts with ``byte_budget_exhausted`` until the budget
+    is raised. Import-time budget assertions cannot observe the CLI -> graph
+    state -> ``resolve_input`` -> ``InputHandler`` wiring, so this regression
+    runs that real chain in a fresh interpreter per case: a real ``git clone``
+    is measured against the budget configured through
+    ``SKILLSPECTOR_MAX_WORKFLOW_BYTES``, exercising an oversize target that the
+    default rejects and the override admits, plus a small configured budget
+    that rejects a target the defaults admit.
+    """
+    repo = _make_local_git_skill_repo(tmp_path, payload_bytes)
+    runner = tmp_path / "transitive_ingest_runner.py"
+    runner.write_text(_TRANSITIVE_INGEST_RUNNER, encoding="utf-8")
+    env = os.environ.copy()
+    env.pop("SKILLSPECTOR_MAX_WORKFLOW_BYTES", None)
+    if env_value is not None:
+        env["SKILLSPECTOR_MAX_WORKFLOW_BYTES"] = env_value
+    result = subprocess.run(
+        [sys.executable, str(runner), str(repo)],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=180,
+    )
+    lines = [line for line in result.stdout.splitlines() if line.startswith("RESULT_JSON=")]
+    assert lines, (
+        "ingest runner produced no result; "
+        f"stdout tail: {result.stdout[-500:]!r}; stderr tail: {result.stderr[-500:]!r}"
+    )
+    outcome = json.loads(lines[-1].removeprefix("RESULT_JSON="))
+    if expect_truncated:
+        assert outcome["outcome"] == "error", outcome
+        assert outcome["type"] == "TransitiveIngestTruncatedError"
+        assert outcome["code"] == "byte_budget_exhausted"
+        assert outcome["source_type"] == "git"
+        return
+    assert outcome["outcome"] == "resolved", outcome
+    assert outcome["skill_path"]
+    assert outcome["budget_max_bytes"] == expected_budget_bytes
 
 
 def test_build_context_reuses_supplied_stricter_transitive_budget(tmp_path: Path) -> None:
