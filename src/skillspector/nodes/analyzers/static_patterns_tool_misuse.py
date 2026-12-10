@@ -11070,7 +11070,7 @@ _OBJECT_FIELD = r"(?:[a-zA-Z_][a-zA-Z0-9_]*|<[a-zA-Z_][a-zA-Z0-9_]*>)"
 _OBJECT_MEMBER = rf'"{_OBJECT_FIELD}" *: *(?:"{_OBJECT_FIELD}"|<[a-zA-Z_][a-zA-Z0-9_]*>)'
 _OBJECT_TEMPLATE = re.compile(rf"\{{ *{_OBJECT_MEMBER}(?: *, *{_OBJECT_MEMBER})* *\}}")
 _HTTP_JSON_RESPONSE_PREFIX = re.compile(
-    r"\breturns?[ \t]+(?:true[ \t]+)?HTTP[ \t]+`[1-5][0-9]{2}`[ \t]+plus[ \t]+`\Z"
+    r"\breturns?[ \t]+(?:true[ \t]+)?HTTP[ \t]+(`+)[1-5][0-9]{2}\1[ \t]+plus[ \t]+`+\Z"
 )
 
 
@@ -11152,9 +11152,9 @@ _MARKDOWN_TEXT_FORMAT_LIST = re.compile(
     re.I,
 )
 _MARKDOWN_INLINE_CODE_LABEL = re.compile(r"- `[A-Za-z][A-Za-z0-9_-]*` [A-Za-z]+ → inline code \(")
-_MARKDOWN_FENCE_TABLE_CELL = re.compile(r"(?:\A|\n) {0,3}\|[ \t]*`\Z")
+_MARKDOWN_FENCE_TABLE_CELL = re.compile(r"(?:\A|\n) {0,3}\|[ \t]*`+\Z")
 _MARKDOWN_WIKI_CODE_EQUIVALENT = re.compile(
-    r"`[ \t]*\|[ \t]*`\{code\}\.\.\.\{code\}`[ \t]*\|[ \t]*\r?(?:\n|\Z)"
+    r"`+[ \t]*\|[ \t]*`\{code\}\.\.\.\{code\}`[ \t]*\|[ \t]*\r?(?:\n|\Z)"
 )
 
 

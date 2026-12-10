@@ -3492,12 +3492,15 @@ def _scan_all_views_with_parser_diagnostics(
                 else PythonSourceClassification.NON_PYTHON
             )
         python_source = source_classification is not PythonSourceClassification.NON_PYTHON
-    # Only a definite execution classification can override suffix-based
-    # parser ownership. Derived OMS metadata always uses JSON grammar.
+    # Use definite Python classification for extensionless launchers. Files
+    # with a suffix retain their parser grammar, and OMS metadata uses JSON.
     parser_type_override = None
     if _oms_projected:
         parser_type_override = "json"
-    elif source_classification is PythonSourceClassification.PYTHON:
+    elif (
+        source_classification is PythonSourceClassification.PYTHON
+        and not os.path.splitext(path.replace("\\", "/"))[1]
+    ):
         parser_type_override = "python"
     parser_file_type = parser_type_override or _infer_file_type(path)
     python_ast_eligible = python_source and len(content) <= MAX_FILE_CHARS
