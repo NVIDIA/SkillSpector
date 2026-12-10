@@ -680,7 +680,7 @@ def _next_emoji_base(content: str, offset: int) -> bool:
     return i < len(content) and _is_emoji_base(content[i])
 
 
-def _zero_width_match_is_safe_emoji_zwj(content: str, offset: int) -> bool:
+def is_emoji_zwj(content: str, offset: int) -> bool:
     """Allow ZWJ only when it joins two emoji bases in an emoji sequence."""
     return (
         content[offset] == "\u200d"
@@ -837,7 +837,7 @@ def _p2_pattern_matches(
         if pattern == _ZERO_WIDTH_PATTERN and (
             # A leading U+FEFF is a byte-order mark, not hidden text.
             (candidate.start() == 0 and content[0] == "\ufeff")
-            or _zero_width_match_is_safe_emoji_zwj(content, candidate.start())
+            or is_emoji_zwj(content, candidate.start())
             or (safe_zero_width is not None and safe_zero_width(candidate.start()))
         ):
             cursor = candidate.end()

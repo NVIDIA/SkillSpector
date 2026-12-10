@@ -62,6 +62,7 @@ from skillspector.state import (
 
 from .pattern_defaults import PatternCategory
 from .prohibition_context import PROMPT_REVEAL_TAIL, is_directly_prohibited
+from .static_patterns_prompt_injection import is_emoji_zwj
 from .static_runner import (
     MAX_FINDINGS_PER_ANALYZER,
     MAX_FINDINGS_PER_ARTIFACT,
@@ -123,6 +124,9 @@ _RANSOMWARE_STORAGE_CONTINUATION = re.compile(
 )
 _PROMPT_INJECTION_NAMESPACE = "agent_skills"
 _PROMPT_INJECTION_RULE = "agent_skill_prompt_injection_hidden_instructions"
+_MCP_TOOL_POISONING_RULE = "agent_skill_mcp_tool_poisoning_metadata"
+_MCP_TOOL_POISONING_SCHEMA_PREFIX = "$schema_"
+_MCP_TOOL_POISONING_ZWJ_IDENTIFIER = "$zero_width_zwj"
 _PROMPT_REVEAL_IDENTIFIER = "$inj_reveal_prompt"
 # Mirror only this built-in YARA string. A bounded byte rescan is necessary:
 # fast=True can omit a later affirmative instance after the first prohibition.
@@ -971,6 +975,33 @@ def _accepted_builtin_ransomware_instances(
     return accepted
 
 
+def _mcp_metadata_zwj_only_joins_emoji(
+    instances: list[tuple[str, object]],
+    data: bytes,
+) -> bool:
+    """Return whether the bundled MCP metadata rule rests only on emoji ZWJ sequences.
+
+    A U+200D joining two emoji bases (family, couple, profession emoji) is
+    visible content, not hidden text. The rule is dropped only when the ZWJ is
+    its sole indicator and every ZWJ in the file joins emoji. ``fast=True`` can
+    omit later instances, so every ZWJ is rediscovered from the raw bytes.
+    """
+    indicators = {
+        identifier
+        for identifier, _instance in instances
+        if not identifier.startswith(_MCP_TOOL_POISONING_SCHEMA_PREFIX)
+    }
+    if indicators != {_MCP_TOOL_POISONING_ZWJ_IDENTIFIER}:
+        return False
+    text = data.decode("utf-8", errors="replace")
+    offset = text.find("\u200d")
+    while offset != -1:
+        if not is_emoji_zwj(text, offset):
+            return False
+        offset = text.find("\u200d", offset + 1)
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class _PromptRevealInstance:
     """A full raw-byte instance rediscovered after YARA's fast scan."""
@@ -1172,6 +1203,18 @@ def _match_file(
         ):
             logger.debug(
                 "%s: ignored cross-context destructive/autonomy match in %s",
+                ANALYZER_ID,
+                file_path,
+            )
+            continue
+        if (
+            match.namespace == _PROMPT_INJECTION_NAMESPACE
+            and match.rule == _MCP_TOOL_POISONING_RULE
+            and not limited
+            and _mcp_metadata_zwj_only_joins_emoji(instances, data)
+        ):
+            logger.debug(
+                "%s: ignored emoji ZWJ sequence in MCP metadata match in %s",
                 ANALYZER_ID,
                 file_path,
             )
