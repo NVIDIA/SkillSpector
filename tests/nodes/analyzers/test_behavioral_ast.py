@@ -498,6 +498,37 @@ class TestInsecureDeserialization:
         findings = _run('import joblib\nm = joblib.load("model.pkl")')
         assert any(f.rule_id == "AST10" for f in findings)
 
+    @pytest.mark.parametrize(
+        ("code", "sink"),
+        [
+            ("import pickle\npickle.Unpickler(f).load()", "pickle.Unpickler"),
+            ("from pickle import Unpickler\nUnpickler(f).load()", "pickle.Unpickler"),
+            ("import _pickle\n_pickle.Unpickler(f).load()", "_pickle.Unpickler"),
+            ("import dill\ndill.Unpickler(f).load()", "dill.Unpickler"),
+            ("import cloudpickle\ncloudpickle.loads(blob)", "cloudpickle.loads"),
+            ("import cloudpickle as cp\ncp.load(f)", "cloudpickle.load"),
+        ],
+    )
+    def test_unpickler_and_cloudpickle_produce_ast10(self, code, sink):
+        findings = _run(code)
+        ast10 = [f for f in findings if f.rule_id == "AST10"]
+        assert len(ast10) == 1
+        assert sink in ast10[0].message
+
+    def test_restricted_unpickler_subclass_no_finding(self):
+        # The documented safe pattern names pickle.Unpickler as a base class.
+        code = (
+            "import pickle\n"
+            "class Restricted(pickle.Unpickler):\n"
+            "    def find_class(self, module, name):\n"
+            "        raise pickle.UnpicklingError(name)\n"
+            "\n"
+            "def load(f):\n"
+            "    return Restricted(f).load()\n"
+        )
+        findings = _run(code)
+        assert not any(f.rule_id == "AST10" for f in findings)
+
     def test_yaml_unsafe_load_produces_ast10(self):
         findings = _run("import yaml\nyaml.unsafe_load(s)")
         assert any(f.rule_id == "AST10" for f in findings)
