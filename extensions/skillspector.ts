@@ -156,7 +156,7 @@ function reportOutput(cwd: string, value?: string) {
   }
   const directory = lstatSync(parent, { bigint: true });
   if (!directory.isDirectory()) {
-    throw new Error("Report output directory changed during the scan.");
+    throw new Error("Report output parent must be a directory.");
   }
   const destination = join(parent, basename(output));
   const existing = lstatSync(destination, { throwIfNoEntry: false });
@@ -243,7 +243,10 @@ export default function (pi: ExtensionAPI) {
           );
           if (publication.code !== 0) {
             const error = truncateText(redactSecrets(publication.stderr ?? ""), 6000);
-            throw new Error(`SkillSpector could not publish the report.\n${error.text}`);
+            const hint = /No such command ['"]?publish-report/.test(publication.stderr ?? "")
+              ? "\nThis SkillSpector CLI cannot publish Pi reports; update SkillSpector."
+              : "";
+            throw new Error(`SkillSpector could not publish the report.${hint}\n${error.text}`);
           }
         }
         if (result.code !== 0) {

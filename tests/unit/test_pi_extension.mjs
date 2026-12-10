@@ -412,6 +412,25 @@ test("rejects a report parent replaced by another in-workspace directory during 
   assert.equal(existsSync(dirname(ctx.calls[0].output)), false);
 });
 
+test("rejects a report whose parent is a file before the scan", async (t) => {
+  const ctx = await setup(t);
+  writeFileSync(join(ctx.workspace, "reports"), "not a directory");
+  await assert.rejects(ctx.scan({ output: "reports/result.txt" }), /Report output parent must be a directory/);
+  assert.equal(ctx.calls.length, 0);
+  assert.equal(ctx.publications.length, 0);
+});
+
+test("explains that an older CLI cannot publish the report", async (t) => {
+  const ctx = await setup(t, undefined, undefined, () => ({
+    code: 2,
+    stderr: "Usage: skillspector [OPTIONS] COMMAND [ARGS]...\nError: No such command 'publish-report'.",
+  }));
+  const destination = join(ctx.workspace, "report.txt");
+  writeFileSync(destination, "preserve");
+  await assert.rejects(ctx.scan({ output: "report.txt" }), /cannot publish Pi reports; update SkillSpector/);
+  assert.equal(readFileSync(destination, "utf8"), "preserve");
+});
+
 test("does not fall back to a pathname-based write if safe publication fails", async (t) => {
   const ctx = await setup(t, undefined, undefined, () => ({
     code: 2,
