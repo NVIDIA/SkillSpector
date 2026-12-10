@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(providers): add gpt-6.2-sol and gpt-6.1-terra, OpenAI's replacements for gpt-5 and gpt-5-mini (shut down Dec 11, 2026), to the OpenAI model registry so they get their 1.05M context budget instead of the 128K fallback (#1378)
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)
