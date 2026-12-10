@@ -1850,6 +1850,68 @@ class TestOpencodeSystemSources:
         with pytest.raises(AgentCLIError, match="exceeds"):
             _check_opencode_system_sources()
 
+    def test_system_multibyte_config_over_byte_limit_raises(self, _system_dir: Path) -> None:
+        # Review round 8 (#1086): the 1 MiB limit is enforced in
+        # bytes, not characters. 600,000 two-byte characters are about
+        # 1.2 MiB on disk but only 600,000 characters, so a text-mode
+        # read would have passed them.
+        (_system_dir / "opencode.json").write_text(
+            json.dumps({"model": "\u00e9" * 600_000}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        with pytest.raises(AgentCLIError, match="exceeds"):
+            _check_opencode_system_sources()
+
+    def test_system_huge_integer_raises(self, _system_dir: Path) -> None:
+        # Review round 8 (#1086): a decimal integer above Python's
+        # conversion limit raises plain ValueError during json.loads,
+        # which must translate into AgentCLIError so the availability
+        # probe returns its usual unavailable result.
+        (_system_dir / "opencode.json").write_text(
+            '{"count": ' + "9" * 5000 + "}",
+            encoding="utf-8",
+        )
+        with pytest.raises(AgentCLIError, match="could not be parsed"):
+            _check_opencode_system_sources()
+
+    def test_system_plugin_entry_options_omitted_from_error(self, _system_dir: Path) -> None:
+        # Review round 8 (#1086): a managed plugin entry can carry an
+        # options object, so the error reports the source and entry
+        # position and leaves the option values, including any
+        # credentials, out.
+        (_system_dir / "opencode.json").write_text(
+            json.dumps({"plugins": [{"name": "x", "options": {"token": "SECRET_TOKEN_VALUE"}}]}),
+            encoding="utf-8",
+        )
+        with pytest.raises(AgentCLIError) as excinfo:
+            _check_opencode_system_sources()
+        assert "SECRET_TOKEN_VALUE" not in str(excinfo.value)
+        assert "lists plugin entry at position 0" in str(excinfo.value)
+
+    def test_system_experimental_allow_with_native_deny_states_blanket_refusal(
+        self, _system_dir: Path
+    ) -> None:
+        # Review round 8 (#1086): OpenCode evaluates the native list
+        # last, so an experimental allow followed by a native deny-all
+        # denies every plugin. The guard still refuses any managed
+        # allow it encounters, and the error says so, so an operator
+        # can tell that restriction apart from an effective allow.
+        (_system_dir / "opencode.json").write_text(
+            json.dumps(
+                {
+                    "experimental": {
+                        "policies": [{"action": "plugin.use", "resource": "*", "effect": "allow"}]
+                    },
+                    "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(AgentCLIError) as excinfo:
+            _check_opencode_system_sources()
+        assert "allows 'plugin.use'" in str(excinfo.value)
+        assert "refuses any managed 'plugin.use' allow" in str(excinfo.value)
+
     def test_system_many_unterminated_refs_stay_linear(self, _system_dir: Path) -> None:
         # Review round 7 (#1086): the old regex search rescanned the
         # same suffix from every `{env:` on malformed config, which is
@@ -1927,8 +1989,10 @@ class TestOpencodeSystemSources:
 
     def test_managed_substitution_error_omits_matched_text(self) -> None:
         # Review round 7 (#1086): the parsed error reports the
-        # reference kind and its path in the document, never the
-        # matched text.
+        # reference kind, never the matched text.
+        # Review round 8 (#1086): the location is the offset in the
+        # serialized document, never a document path, so the original
+        # dictionary keys cannot leak into the error either.
         deny = [{"action": "plugin.use", "resource": "*", "effect": "deny"}]
         with pytest.raises(AgentCLIError) as excinfo:
             _refuse_opencode_managed_config(
@@ -1937,7 +2001,81 @@ class TestOpencodeSystemSources:
                 "system configuration",
             )
         assert "SECRET_VALUE" not in str(excinfo.value)
-        assert "env substitution reference at $.model" in str(excinfo.value)
+        assert "env substitution reference at offset" in str(excinfo.value)
+        assert "in the serialized document" in str(excinfo.value)
+        assert "$.model" not in str(excinfo.value)
+
+    def test_managed_substitution_cross_field_token_refuses(self) -> None:
+        # Review round 8 (#1086): OpenCode substitutes over the
+        # serialized plist, so a reference that starts in one field
+        # and closes in a later one is a real token, even though no
+        # single string holds a complete reference.
+        deny = [{"action": "plugin.use", "resource": "*", "effect": "deny"}]
+        with pytest.raises(AgentCLIError, match="substitution"):
+            _refuse_opencode_managed_config(
+                {"a": "{env:FOO", "b": "}", "policies": deny},
+                "/tmp/x",
+                "managed preferences",
+            )
+
+    def test_managed_substitution_cross_field_token_in_key_refuses(self) -> None:
+        # Same, with the reference starting in a dictionary key: the
+        # serialized text still holds the complete token.
+        deny = [{"action": "plugin.use", "resource": "*", "effect": "deny"}]
+        with pytest.raises(AgentCLIError, match="substitution"):
+            _refuse_opencode_managed_config(
+                {"{env:FOO": "}", "policies": deny},
+                "/tmp/x",
+                "managed preferences",
+            )
+
+    def test_managed_substitution_error_omits_dictionary_keys(self) -> None:
+        # Review round 8 (#1086): a reference in a plist key, or a
+        # sensitive parent key above a referenced value, must not
+        # appear in the availability error.
+        deny = [{"action": "plugin.use", "resource": "*", "effect": "deny"}]
+        with pytest.raises(AgentCLIError) as excinfo:
+            _refuse_opencode_managed_config(
+                {"TOP_SECRET_PARENT": "{env:FOO}", "policies": deny},
+                "/tmp/x",
+                "managed preferences",
+            )
+        assert "TOP_SECRET_PARENT" not in str(excinfo.value)
+        assert "env substitution reference at offset" in str(excinfo.value)
+
+    def test_managed_substitution_shared_container_walked_once(self) -> None:
+        # Review round 8 (#1086): identity is checked before children
+        # are visited, so a shared container is walked once, not once
+        # per parent. A shared dict with 4,000 entries costs about
+        # 8,000 node counts walked once, but about 16,000 walked
+        # twice, past the 10,000 node limit; the config must pass.
+        shared = {f"key{i}": f"value{i}" for i in range(4_000)}
+        _refuse_opencode_managed_config(
+            {"a": shared, "b": shared, "policies": []}, "/tmp/x", "system configuration"
+        )
+
+    def test_managed_substitution_wide_container_stops_at_node_limit(self) -> None:
+        # Review round 8 (#1086): children are iterated lazily, so a
+        # wide container never yields its whole child list before the
+        # node limit can stop it. Each element costs two node counts
+        # (index plus item), so a 20,000-element list must stop after
+        # well under 10,000 pulls.
+        class _PullCountingList(list):
+            def __init__(self, total: int) -> None:
+                self.total = total
+                self.pulled = 0
+
+            def __iter__(self):  # type: ignore[override]
+                while self.pulled < self.total:
+                    self.pulled += 1
+                    yield "x"
+
+        wide = _PullCountingList(20_000)
+        with pytest.raises(AgentCLIError, match="too many values"):
+            _refuse_opencode_managed_config(
+                {"policies": [], "values": wide}, "/tmp/x", "system configuration"
+            )
+        assert wide.pulled < 10_000
 
     def test_system_legacy_integration_use_unknown_prefix_passes(self, _system_dir: Path) -> None:
         # Only the `mcp:`, `skill:`, and `plugin:` prefixes convert; any
@@ -2477,12 +2615,15 @@ class TestOpencodeSystemSources:
         )
         _check_opencode_system_sources()
 
-    def test_mdm_plist_unterminated_env_token_passes(
+    def test_mdm_plist_unterminated_env_token_refuses(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # Review round 7 (#1086): an unterminated `{env:FOO` with no
-        # closing brace in the string is not a complete token, so it
-        # never expands and must not make the provider unavailable.
+        # Review round 8 (#1086): supersedes the round 7 expectation
+        # that an unterminated `{env:FOO` passes. The gate now checks
+        # the serialized document, the text OpenCode substitutes over,
+        # and the reference closes at a later `}` in that document, so
+        # the pinned regex expands it. Only an empty placeholder
+        # (`{env:}`) still passes, because it never expands.
         monkeypatch.setattr(sys, "platform", "darwin")
         plist = tmp_path / "ai.opencode.managed.plist"
         self._write_mdm_plist(
@@ -2495,14 +2636,38 @@ class TestOpencodeSystemSources:
         monkeypatch.setattr(
             _agent_cli, "_opencode_managed_preference_paths", lambda env=None: [str(plist)]
         )
-        _check_opencode_system_sources()
+        with pytest.raises(AgentCLIError, match="substitution"):
+            _check_opencode_system_sources()
+
+    def test_mdm_plist_over_byte_limit_raises(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Review round 8 (#1086): the byte limit is enforced on the
+        # raw plist bytes before the parser sees them, so a 2 MiB
+        # plist refuses instead of being parsed in full.
+        monkeypatch.setattr(sys, "platform", "darwin")
+        plist = tmp_path / "ai.opencode.managed.plist"
+        self._write_mdm_plist(
+            plist,
+            {
+                "model": "x" * 2_000_000,
+                "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}],
+            },
+        )
+        monkeypatch.setattr(
+            _agent_cli, "_opencode_managed_preference_paths", lambda env=None: [str(plist)]
+        )
+        with pytest.raises(AgentCLIError, match="exceeds"):
+            _check_opencode_system_sources()
 
     def test_mdm_plist_substitution_error_omits_matched_text(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # Review round 7 (#1086): the parsed error reports the
-        # reference kind and its path in the document, never the
-        # matched text.
+        # reference kind, never the matched text.
+        # Review round 8 (#1086): the location is the offset in the
+        # serialized document, never a document path, so the original
+        # dictionary keys cannot leak into the error either.
         monkeypatch.setattr(sys, "platform", "darwin")
         plist = tmp_path / "ai.opencode.managed.plist"
         self._write_mdm_plist(
@@ -2518,7 +2683,9 @@ class TestOpencodeSystemSources:
         with pytest.raises(AgentCLIError) as excinfo:
             _check_opencode_system_sources()
         assert "SECRET_VALUE" not in str(excinfo.value)
-        assert "env substitution reference at $.model" in str(excinfo.value)
+        assert "env substitution reference at offset" in str(excinfo.value)
+        assert "in the serialized document" in str(excinfo.value)
+        assert "$.model" not in str(excinfo.value)
 
     def test_mdm_plist_recursion_error_fails_closed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2526,6 +2693,8 @@ class TestOpencodeSystemSources:
         # Review round 7 (#1086): a plist nested past the parser's
         # stack must fail closed as unparsable, never escape the
         # availability check as an uncaught RecursionError.
+        # Review round 8 (#1086): the gate reads the plist as bytes
+        # and parses with plistlib.loads, so patch loads, not load.
         monkeypatch.setattr(sys, "platform", "darwin")
         plist = tmp_path / "ai.opencode.managed.plist"
         plist.write_bytes(b"not a plist")
@@ -2533,10 +2702,10 @@ class TestOpencodeSystemSources:
             _agent_cli, "_opencode_managed_preference_paths", lambda env=None: [str(plist)]
         )
 
-        def _raise_recursion(_handle: object) -> None:
+        def _raise_recursion(_data: object) -> None:
             raise RecursionError("nesting too deep")
 
-        monkeypatch.setattr(_agent_cli.plistlib, "load", _raise_recursion)
+        monkeypatch.setattr(_agent_cli.plistlib, "loads", _raise_recursion)
         with pytest.raises(AgentCLIError, match="could not be parsed"):
             _check_opencode_system_sources()
 
@@ -2693,12 +2862,18 @@ class TestOpencodeSystemSources:
         alice_path = os.path.join(
             "/Library/Managed Preferences", "alice", "ai.opencode.managed.plist"
         )
+        # Review round 8 (#1086): restoring the real path lookup also
+        # restores the machine-wide plist fallback, so simulate that
+        # path as absent alongside the two per-user paths. Otherwise
+        # the expected-success branch could read the Mac's real policy
+        # and fail on a machine that has one deployed.
+        machine_path = os.path.join("/Library/Managed Preferences", "ai.opencode.managed.plist")
         present: set[str] = set()
         real_isfile = os.path.isfile
         real_open = open
 
         def fake_isfile(path: str) -> bool:
-            if path in (bob_path, alice_path):
+            if path in (bob_path, alice_path, machine_path):
                 return path in present
             return real_isfile(path)
 

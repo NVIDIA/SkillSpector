@@ -1037,6 +1037,13 @@ def _strip_opencode_jsonc_comments(text: str) -> str:
 _OPENCODE_MAX_MANAGED_CONFIG_BYTES = 1_048_576
 _OPENCODE_MAX_MANAGED_CONFIG_DEPTH = 64
 _OPENCODE_MAX_MANAGED_CONFIG_NODES = 10_000
+# Cap on the serialized form of a parsed managed document (review
+# round 8, #1086): the substitution check runs over the serialized
+# text, and a parsed document comes from a file already capped at
+# _OPENCODE_MAX_MANAGED_CONFIG_BYTES, so its serialized form stays
+# within a few multiples of it. The cap keeps a hand-built document
+# with huge string scalars from making serialization itself unbounded.
+_OPENCODE_MAX_MANAGED_CONFIG_SERIALIZED_BYTES = 4 * _OPENCODE_MAX_MANAGED_CONFIG_BYTES
 
 
 def _load_opencode_system_config(path: str) -> dict[str, Any]:
@@ -1045,18 +1052,29 @@ def _load_opencode_system_config(path: str) -> dict[str, Any]:
     JSONC comments and trailing commas are tolerated; anything else
     unparsable raises :class:`AgentCLIError` so an unreadable system
     policy can never be treated as an empty one. The read is capped at
-    :data:`_OPENCODE_MAX_MANAGED_CONFIG_BYTES`: the gate runs before any
+    :data:`_OPENCODE_MAX_MANAGED_CONFIG_BYTES` in bytes, enforced on
+    the raw bytes before decoding: a text-mode read counts characters,
+    so a multibyte UTF-8 file could exceed the advertised 1 MiB and
+    still pass the check. The gate runs before any
     subprocess timeout starts, so an unbounded read and scan of a
     hostile file would stall availability itself, and no real managed
     policy is anywhere near that size.
     """
     try:
-        with open(path, encoding="utf-8") as handle:
-            raw = handle.read(_OPENCODE_MAX_MANAGED_CONFIG_BYTES + 1)
+        with open(path, "rb") as handle:
+            data = handle.read(_OPENCODE_MAX_MANAGED_CONFIG_BYTES + 1)
     except OSError as exc:
         raise AgentCLIError(
             f"OpenCode system configuration {path!r} could not be read: {exc}"
         ) from exc
+    if len(data) > _OPENCODE_MAX_MANAGED_CONFIG_BYTES:
+        raise AgentCLIError(
+            f"OpenCode system configuration {path!r} exceeds the "
+            f"{_OPENCODE_MAX_MANAGED_CONFIG_BYTES} byte managed-config "
+            "limit; refusing to start a 2.x server"
+        )
+    try:
+        raw = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         # A decode failure is not an OSError, so without this it would
         # escape the auth check and is_llm_available instead of
@@ -1064,12 +1082,6 @@ def _load_opencode_system_config(path: str) -> dict[str, Any]:
         raise AgentCLIError(
             f"OpenCode system configuration {path!r} could not be decoded as UTF-8: {exc}"
         ) from exc
-    if len(raw) > _OPENCODE_MAX_MANAGED_CONFIG_BYTES:
-        raise AgentCLIError(
-            f"OpenCode system configuration {path!r} exceeds the "
-            f"{_OPENCODE_MAX_MANAGED_CONFIG_BYTES} byte managed-config "
-            "limit; refusing to start a 2.x server"
-        )
     # Substitution runs over the raw text before JSONC parsing (pinned
     # config/variable.ts), comments included, and an unescaped env
     # expansion is kept whenever the result still parses. A token
@@ -1093,6 +1105,13 @@ def _load_opencode_system_config(path: str) -> dict[str, Any]:
     try:
         config = json.loads(_strip_opencode_jsonc_comments(raw))
     except json.JSONDecodeError as exc:
+        raise AgentCLIError(
+            f"OpenCode system configuration {path!r} could not be parsed: {exc}"
+        ) from exc
+    except ValueError as exc:
+        # A decimal integer above Python's int conversion limit raises
+        # plain ValueError, not JSONDecodeError, during json.loads; it
+        # is a malformed managed policy, not an empty one.
         raise AgentCLIError(
             f"OpenCode system configuration {path!r} could not be parsed: {exc}"
         ) from exc
@@ -1220,8 +1239,8 @@ def _opencode_first_substitution_token(text: str) -> tuple[str, int] | None:
 
 def _opencode_managed_substitution(
     value: object, source_path: str, description: str
-) -> tuple[str, str] | None:
-    """Return the kind and document path of the first token in *value*, if any.
+) -> tuple[str, int] | None:
+    """Return the kind and serialized offset of the first token in *value*, if any.
 
     Pinned OpenCode 2.2.6/2.2.7 expands file and environment references
     in the raw config text before parsing (``ConfigVariable.substitute``
@@ -1232,86 +1251,99 @@ def _opencode_managed_substitution(
     including ``plugin.use``. The gate cannot evaluate those references
     the way the child would (different environment, different working
     directory, files that may change between check and start), so any
-    token that can reach plugin policy is refused instead. Keys are
-    scanned as well as values because substitution is textual and runs
-    before parsing: a token inside a key can reshape the structure the
-    decoder sees. Only the reference kind and its path in the document
-    are reported, never the matched text, which can span fields. A
-    string counts only under the same complete-token rule the pinned
-    releases use: ``{env:}`` and an unterminated ``{env:foo`` never
-    expand, so neither refuses here.
+    token that can reach plugin policy is refused instead.
 
-    The walk is bounded: binary plists can share a container between
-    several parents or refer back to an earlier container, so a subtree
-    already checked is skipped by identity (re-checking it could only
-    repeat the same verdict), while a container that refers back to one
-    of its own ancestors is a cycle and refuses: the pinned runtime
-    serializes the plist to JSON text, which cannot represent a cycle.
-    Nesting is capped at :data:`_OPENCODE_MAX_MANAGED_CONFIG_DEPTH`,
-    and the node count at :data:`_OPENCODE_MAX_MANAGED_CONFIG_NODES`.
-    A cycle, excessive depth, or excessive size raises
-    :class:`AgentCLIError` instead of revisiting a subtree many times
-    or raising an uncaught ``RecursionError`` during the availability
-    check.
+    The check runs over the bounded serialized document, the same text
+    the pinned runtime substitutes over, not over each string in
+    isolation: a reference that starts in one field can close in a
+    later one, so per-string checks accept configuration OpenCode
+    rewrites. Keys are covered too, because substitution is textual and
+    runs before parsing: a token inside a key can reshape the structure
+    the decoder sees. Only the reference kind and its offset in the
+    serialized document are reported, never the matched text (which can
+    span fields) and never a document path (which would repeat the
+    original dictionary keys). A token counts only under the same
+    complete-token rule the pinned releases use: ``{env:}`` and an
+    unterminated ``{env:foo`` never expand, so neither refuses here.
+
+    The walk that bounds the document runs first: binary plists can
+    share a container between several parents or refer back to an
+    earlier container, so a subtree already checked is skipped by
+    identity (re-checking it could only repeat the same verdict),
+    while a container that refers back to one of its own ancestors is
+    a cycle and refuses: the pinned runtime serializes the plist to
+    JSON text, which cannot represent a cycle. Identity and depth are
+    checked before any child is visited, and children are iterated
+    lazily, so a shared container is never copied again on revisit and
+    a wide container never allocates its whole child list before the
+    node limit can stop it. Nesting is capped at
+    :data:`_OPENCODE_MAX_MANAGED_CONFIG_DEPTH`, and the node count at
+    :data:`_OPENCODE_MAX_MANAGED_CONFIG_NODES`. A cycle, excessive
+    depth, or excessive size raises :class:`AgentCLIError` instead of
+    revisiting a subtree many times or raising an uncaught
+    ``RecursionError`` during the availability check.
     """
     seen: set[int] = set()
     active: set[int] = set()
     count = [0]
 
-    def scan(node: object, doc_path: str, depth: int) -> tuple[str, str] | None:
+    def walk(node: object, depth: int) -> None:
         count[0] += 1
         if count[0] > _OPENCODE_MAX_MANAGED_CONFIG_NODES:
             raise AgentCLIError(
                 f"OpenCode {description} {source_path!r} has too many values to "
                 "check; refusing to start a 2.x server"
             )
-        if isinstance(node, str):
-            found = _opencode_first_substitution_token(node)
-            if found is not None:
-                kind, _offset = found
-                return kind, doc_path
-            return None
-        if isinstance(node, dict):
-            container: object = node
-            children: list[tuple[object, object]] = list(node.items())
-        elif isinstance(node, (list, tuple)):
-            container = node
-            children = list(enumerate(node))
-        else:
-            return None
+        if not isinstance(node, (dict, list, tuple)):
+            return
+        # Identity and depth are checked before any child is visited, so
+        # an already-seen container is never touched again and a wide
+        # container never yields its children before the node limit.
         if depth > _OPENCODE_MAX_MANAGED_CONFIG_DEPTH:
             raise AgentCLIError(
                 f"OpenCode {description} {source_path!r} is nested too deeply; "
                 "refusing to start a 2.x server"
             )
-        ident = id(container)
+        ident = id(node)
         if ident in active:
             raise AgentCLIError(
                 f"OpenCode {description} {source_path!r} contains a circular "
-                f"reference at {doc_path}; refusing to start a 2.x server"
+                "reference; refusing to start a 2.x server"
             )
         if ident in seen:
-            return None
+            return
         seen.add(ident)
         active.add(ident)
         try:
+            if isinstance(node, dict):
+                children = node.items()
+            else:
+                children = enumerate(node)
             for key, item in children:
-                if isinstance(node, dict):
-                    key_path = (
-                        f"{doc_path}.{key}"
-                        if isinstance(key, str) and key.isidentifier()
-                        else f"{doc_path}[{key!r}]"
-                    )
-                else:
-                    key_path = f"{doc_path}[{key}]"
-                found = scan(key, key_path, depth + 1) or scan(item, key_path, depth + 1)
-                if found is not None:
-                    return found
-            return None
+                walk(key, depth + 1)
+                walk(item, depth + 1)
         finally:
             active.discard(ident)
 
-    return scan(value, "$", 0)
+    walk(value, 0)
+    try:
+        parts: list[str] = []
+        size = 0
+        for chunk in json.JSONEncoder().iterencode(value):
+            size += len(chunk)
+            if size > _OPENCODE_MAX_MANAGED_CONFIG_SERIALIZED_BYTES:
+                raise AgentCLIError(
+                    f"OpenCode {description} {source_path!r} serializes to more than "
+                    f"{_OPENCODE_MAX_MANAGED_CONFIG_SERIALIZED_BYTES} characters; "
+                    "refusing to start a 2.x server"
+                )
+            parts.append(chunk)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise AgentCLIError(
+            f"OpenCode {description} {source_path!r} could not be serialized "
+            f"to check for substitutions: {exc}"
+        ) from exc
+    return _opencode_first_substitution_token("".join(parts))
 
 
 def _refuse_opencode_policy_rules(rules: object, path: str, description: str, section: str) -> None:
@@ -1326,7 +1358,13 @@ def _refuse_opencode_policy_rules(rules: object, path: str, description: str, se
     with a ``plugin:`` resource refuses exactly like a direct
     ``plugin.use`` rule (pinned policy.ts); a rule whose action is not
     a string, or an ``integration.use`` rule whose resource is not a
-    string, is ambiguous managed policy and refuses too.
+    string, is ambiguous managed policy and refuses too. The guard
+    refuses any ``plugin.use`` allow it encounters, even when another
+    managed rule would deny it: pinned OpenCode evaluates the native
+    list last, so an experimental allow followed by a native deny-all
+    denies every plugin, but the guard still refuses, and the error
+    says so, so an operator can tell this blanket restriction apart
+    from an effective plugin allow.
     """
     if not isinstance(rules, list):
         raise AgentCLIError(f"OpenCode {description} {path!r} has a non-list {section!r} value")
@@ -1352,8 +1390,9 @@ def _refuse_opencode_policy_rules(rules: object, path: str, description: str, se
             raise AgentCLIError(
                 f"OpenCode {description} "
                 f"{path!r} allows 'plugin.use' in {section!r} (effect "
-                f"{str(rule.get('effect'))!r}): a managed allow outranks "
-                "the project deny, so refusing to start a 2.x server"
+                f"{str(rule.get('effect'))!r}): the guard refuses any "
+                "managed 'plugin.use' allow, even when another managed "
+                "rule would deny it, so refusing to start a 2.x server"
             )
 
 
@@ -1391,13 +1430,14 @@ def _refuse_opencode_managed_config(config: dict[str, Any], path: str, descripti
     """
     found = _opencode_managed_substitution(config, path, description)
     if found is not None:
-        kind, doc_path = found
+        kind, offset = found
         raise AgentCLIError(
             f"OpenCode {description} {path!r} uses an {kind} substitution "
-            f"reference at {doc_path}: OpenCode expands file and "
-            "environment references before parsing, so the effective "
-            "managed policy cannot be established from the literal "
-            "document; refusing to start a 2.x server"
+            f"reference at offset {offset} in the serialized document: "
+            "OpenCode expands file and environment references before "
+            "parsing, so the effective managed policy cannot be "
+            "established from the literal document; refusing to start "
+            "a 2.x server"
         )
     _refuse_opencode_policy_rules(config.get("policies", []), path, description, "policies")
     experimental = config.get("experimental")
@@ -1415,12 +1455,21 @@ def _refuse_opencode_managed_config(config: dict[str, Any], path: str, descripti
             listed = list(listed)
         elif not isinstance(listed, list):
             raise AgentCLIError(f"OpenCode {description} {path!r} has a malformed {key!r} value")
-        for entry in listed:
+        for position, entry in enumerate(listed):
             if isinstance(entry, str) and (not entry or entry.startswith("-")):
                 continue
+            # A managed plugin entry can carry an options object, so
+            # formatting the whole entry would put every option value,
+            # including credentials, into the error. Report the source
+            # and the entry position, and the plugin name only when the
+            # entry is a bare string, which holds no options.
+            if isinstance(entry, str):
+                detail = f"plugin {entry!r} at position {position}"
+            else:
+                detail = f"plugin entry at position {position}"
             raise AgentCLIError(
                 f"OpenCode {description} "
-                f"{path!r} lists plugin {entry!r}: refusing to start "
+                f"{path!r} lists {detail} in {key!r}: refusing to start "
                 "a 2.x server with a configured managed plugin"
             )
 
@@ -1488,13 +1537,24 @@ def _check_opencode_managed_preferences(env: dict[str, str] | None = None) -> No
         if not os.path.isfile(path):
             continue
         # Only the first plist present loads, matching discovery.ts.
+        # The byte limit is enforced on the raw bytes before parsing:
+        # handing the full stream to the parser first would let an
+        # unbounded plist stall availability before any size check ran.
         try:
             with open(path, "rb") as handle:
-                config = plistlib.load(handle)
+                data = handle.read(_OPENCODE_MAX_MANAGED_CONFIG_BYTES + 1)
         except OSError as exc:
             raise AgentCLIError(
                 f"OpenCode managed preferences {path!r} could not be read: {exc}"
             ) from exc
+        if len(data) > _OPENCODE_MAX_MANAGED_CONFIG_BYTES:
+            raise AgentCLIError(
+                f"OpenCode managed preferences {path!r} exceeds the "
+                f"{_OPENCODE_MAX_MANAGED_CONFIG_BYTES} byte managed-config "
+                "limit; refusing to start a 2.x server"
+            )
+        try:
+            config = plistlib.loads(data)
         except (ValueError, ExpatError) as exc:
             raise AgentCLIError(
                 f"OpenCode managed preferences {path!r} could not be parsed: {exc}"
