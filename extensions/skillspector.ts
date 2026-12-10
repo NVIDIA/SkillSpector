@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
 import { chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdtempSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -61,16 +62,41 @@ function isWithin(root: string, path: string): boolean {
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
+function windowsPathKind(path: string): string {
+  // Use the installation's interpreter and helper, never a program adjacent
+  // to a custom CLI override or a command found through the session's PATH.
+  const root = packageRoot();
+  const result = spawnSync(join(root, ".venv", "Scripts", "python.exe"), [
+    "-I", "-S", join(root, "extensions", "windows_path.py"), path,
+  ], { cwd: root, encoding: "utf8", windowsHide: true, timeout: 3000, maxBuffer: 1024 });
+  return result.status === 0 ? result.stdout.trim() : "unknown";
+}
+
+function rejectWindowsDevicePath(value: string): void {
+  if (process.platform !== "win32") return;
+  const normalized = value.replaceAll("/", "\\");
+  if (/^(?:\\\\[?.]\\|\\\?\?\\)/.test(normalized) ||
+      normalized.replace(/^[a-z]:/i, "").split("\\").some(part =>
+        part.includes(":") || /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])(?:[. ].*)?$/i.test(part)
+      )) {
+    throw new Error("Windows device paths and alternate data streams are not supported scan paths.");
+  }
+}
+
 async function approveScanInputs(
   params: SkillSpectorScanParams,
   ctx: ExtensionContext,
   signal?: AbortSignal,
 ): Promise<SkillSpectorScanParams> {
   signal?.throwIfAborted();
-  const workspace = realpathSync(ctx.cwd);
+  const cwd = resolve(ctx.cwd);
+  const windows = process.platform === "win32";
+  const workspaceKind = windows ? windowsPathKind(cwd) : undefined;
+  let workspace = windows ? cwd : realpathSync(cwd);
   const prepared = { ...params };
-  const localPaths: Array<{ field: "target" | "yaraRulesDir"; input: string; resolved?: string }> = [];
+  const localPaths: Array<{ field: "target" | "yaraRulesDir"; input: string; resolved?: string; checkedLocally?: boolean }> = [];
   const requests: string[] = [];
+  if (windows && workspaceKind !== "directory") requests.push(`Resolve session workspace: ${JSON.stringify(cwd)}`);
   const readRequest = (field: string, path: string) =>
     `Read external ${field === "target" ? "scan target" : "YARA rules"}: ${JSON.stringify(path)}`;
   async function approve(requests: string[]): Promise<void> {
@@ -99,33 +125,39 @@ async function approveScanInputs(
       prepared[field] = value;
       requests.push(`Fetch remote scan target: ${JSON.stringify(value)}`);
     } else {
-      const input = resolve(ctx.cwd, value);
+      rejectWindowsDevicePath(value);
+      const input = resolve(cwd, value);
+      const local = isWithin(cwd, input);
+      const kind = windows && local ? windowsPathKind(input) : undefined;
+      if (kind === "missing") throw new Error(`Could not resolve ${field === "target" ? "scan target" : "YARA rules directory"}.`);
       // Ask before resolving external paths, which can probe the host or access
       // a Windows network share even when the file is never opened.
-      if (!isWithin(resolve(ctx.cwd), input)) {
+      if (!local || (windows && kind !== "file" && kind !== "directory")) {
         localPaths.push({ field, input });
         requests.push(readRequest(field, input));
       } else {
         let resolved: string;
         try {
-          resolved = realpathSync(input);
+          resolved = windows ? input : realpathSync(input);
         } catch {
           throw new Error(`Could not resolve ${field === "target" ? "scan target" : "YARA rules directory"}. Check that it exists and is accessible.`);
         }
-        localPaths.push({ field, input, resolved });
+        localPaths.push({ field, input, resolved, checkedLocally: true });
         if (!isWithin(workspace, resolved)) requests.push(readRequest(field, resolved));
       }
     }
   }
   await approve(requests);
+  if (windows && workspaceKind !== "directory") workspace = realpathSync(cwd);
   const aliasRequests: string[] = [];
   for (const path of localPaths) {
+    const approvedLexicalPath = path.resolved === undefined;
     try {
       path.resolved ??= realpathSync(path.input);
     } catch {
       throw new Error(`Could not resolve ${path.field === "target" ? "scan target" : "YARA rules directory"}. Check that it exists and is accessible.`);
     }
-    if (!isWithin(resolve(ctx.cwd), path.input) && !isWithin(workspace, path.resolved) && path.resolved !== path.input) {
+    if (approvedLexicalPath && !isWithin(workspace, path.resolved) && path.resolved !== path.input) {
       aliasRequests.push(readRequest(path.field, path.resolved));
     }
     // Resolve only the workspace prefix; keep child symlinks for the CLI's
@@ -138,7 +170,11 @@ async function approveScanInputs(
   }
   await approve(aliasRequests);
   signal?.throwIfAborted();
-  if (realpathSync(ctx.cwd) !== workspace || localPaths.some(({ input, resolved }) => realpathSync(input) !== resolved)) {
+  const workspaceChanged = windows && workspaceKind === "directory"
+    ? windowsPathKind(cwd) !== "directory" : realpathSync(cwd) !== workspace;
+  if (workspaceChanged || localPaths.some(({ input, resolved, checkedLocally }) =>
+    windows && checkedLocally ? !["file", "directory"].includes(windowsPathKind(input)) : realpathSync(input) !== resolved
+  )) {
     throw new Error("Scan input path changed while awaiting confirmation.");
   }
   return prepared;
@@ -146,9 +182,19 @@ async function approveScanInputs(
 
 function reportOutputPath(cwd: string, value?: string): string | undefined {
   if (!value) return undefined;
+  rejectWindowsDevicePath(value);
   const output = resolve(cwd, value);
   if (output === resolve(cwd) || !isWithin(resolve(cwd), output)) {
     throw new Error("Report output must be a file within the current workspace.");
+  }
+  if (process.platform === "win32") {
+    if (windowsPathKind(dirname(output)) !== "directory") {
+      throw new Error("Report output parent must be an ordinary directory within the current workspace.");
+    }
+    if (!["file", "missing"].includes(windowsPathKind(output))) {
+      throw new Error("Report output must be a regular file, not a symlink or directory.");
+    }
+    return output;
   }
   const parent = realpathSync(dirname(output));
   if (!isWithin(realpathSync(cwd), parent)) {

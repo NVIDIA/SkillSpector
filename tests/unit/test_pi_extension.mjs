@@ -6,9 +6,11 @@
 import assert from "node:assert/strict";
 import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync,
   readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import fs from "node:fs";
+import childProcess from "node:child_process";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
@@ -40,6 +42,7 @@ async function setup(t, exec, confirm = async () => false) {
   writeFileSync(bin, "unused mocked executable");
   writeFileSync(join(install, "package.json"), '{"type":"module"}');
   copyFileSync(source, join(install, "extensions/skillspector.ts"));
+  copyFileSync(new URL("../../extensions/windows_path.py", import.meta.url), join(install, "extensions/windows_path.py"));
   const originalBin = process.env.SKILLSPECTOR_BIN;
   delete process.env.SKILLSPECTOR_BIN;
   t.after(() => {
@@ -140,7 +143,7 @@ test("redacts complete secrets before truncating at display boundaries", async (
 });
 
 test("finds the Windows virtualenv executable without a PATH fallback", async (t) => {
-  const ctx = await setup(t);
+  const ctx = await setup(t, undefined, async () => true);
   rmSync(ctx.bin);
   const windowsBin = join(ctx.root, "install/.venv/Scripts/skillspector.exe");
   mkdirSync(dirname(windowsBin), { recursive: true });
@@ -183,6 +186,122 @@ test("keeps nested local paths local and scans workspace inputs without a prompt
     assert.equal(ctx.calls.at(-1).args.at(-1), join(ctx.workspace, "rules"));
   }
   assert.equal(ctx.prompts.length, 0);
+});
+
+test("Windows input and report aliases are never resolved before consent", async (t) => {
+  let approve = async () => false;
+  const ctx = await setup(t, undefined, () => approve());
+  const external = join(ctx.root, "rules");
+  const alias = join(ctx.workspace, "alias");
+  mkdirSync(external);
+  writeFileSync(join(external, "SKILL.md"), "inert");
+  symlinkSync(external, alias, "junction");
+  const resolutions = [];
+  const native = fs.realpathSync;
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  let inspector;
+  let inspectorUnavailable = false;
+  if (process.platform === "win32") {
+    childProcess.execFileSync("python", ["-m", "venv", "--without-pip", join(ctx.root, "install/.venv")]);
+  } else {
+    // Exercise the Pi protocol with inert entries; the Windows CI job uses NtOpenFile.
+    inspector = t.mock.method(childProcess, "spawnSync", (exe, args, options) => {
+      assert.equal(exe, join(ctx.root, "install/.venv/Scripts/python.exe"));
+      assert.deepEqual(args.slice(0, 3), ["-I", "-S", join(ctx.root, "install/extensions/windows_path.py")]);
+      assert.equal(options.cwd, join(ctx.root, "install"));
+      if (inspectorUnavailable) return { status: null };
+      const path = args.at(-1);
+      let kind = "unknown";
+      if (path !== alias && !path.startsWith(alias + sep)) {
+        const info = fs.lstatSync(path, { throwIfNoEntry: false });
+        kind = !info ? "missing" : info.isDirectory() ? "directory" : info.isFile() ? "file" : "unknown";
+      }
+      return { status: 0, stdout: kind };
+    });
+  }
+
+  Object.defineProperty(process, "platform", { value: "win32" });
+  process.env.SKILLSPECTOR_BIN = ctx.bin;
+  const probe = t.mock.method(fs, "realpathSync", (path, ...args) => {
+    if (path === alias || String(path).startsWith(alias + sep)) {
+      resolutions.push(path);
+    }
+    return native(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    for (const inputs of [{ target: join(alias, "SKILL.md") }, { yaraRulesDir: alias }]) {
+      await assert.rejects(ctx.scan(inputs), /not approved/);
+      await assert.rejects(ctx.scan(inputs, { hasUI: false }), /require user confirmation/);
+    }
+    await assert.rejects(ctx.scan({ output: join(alias, "result.json") }), /within the current workspace/);
+    assert.deepEqual(resolutions, []);
+    assert.equal(ctx.calls.length, 0);
+    await ctx.scan({}, { hasUI: false });
+    for (const value of [String.raw`\\?\C:\Windows`, String.raw`\\.\pipe\named`, "log.txt:stream", "COM1.txt"]) {
+      await assert.rejects(ctx.scan({ target: value }), /device paths/);
+    }
+    const promptCount = ctx.prompts.length;
+    approve = async () => true;
+    await ctx.scan({ yaraRulesDir: alias });
+    const canonical = native(alias);
+    const [lexicalPrompt, canonicalPrompt] = ctx.prompts.slice(promptCount);
+    assert.equal(ctx.prompts.length, promptCount + 2);
+    assert.ok(lexicalPrompt.message.includes(JSON.stringify(alias)));
+    assert.ok(canonicalPrompt.message.includes(JSON.stringify(canonical)));
+    assert.equal(ctx.calls.at(-1).args.at(-1), canonical);
+    assert.ok(resolutions.includes(alias));
+    if (platform.value === "win32") {
+      const nested = join(ctx.workspace, "Nested");
+      mkdirSync(nested);
+      writeFileSync(join(nested, "Example.md"), "inert");
+      await ctx.scan({ target: "nested/example.md", output: "Nested/report.json" }, { hasUI: false });
+      assert.equal(readFileSync(join(nested, "report.json"), "utf8"), "new report");
+    }
+    const previousCalls = ctx.calls.length;
+    // A known ordinary input can become an alias while another input awaits approval.
+    const ordinary = join(ctx.workspace, "ordinary");
+    mkdirSync(ordinary);
+    let swapped = false;
+    approve = async () => {
+      if (!swapped) {
+        renameSync(ordinary, join(ctx.workspace, "old"));
+        symlinkSync(external, ordinary, "junction");
+        swapped = true;
+      }
+      return true;
+    };
+    let changedTargetResolutions = 0;
+    const changed = t.mock.method(fs, "realpathSync", (path, ...args) => {
+      if (path === ordinary) ++changedTargetResolutions;
+      return native(path, ...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(ctx.scan({ target: ordinary, yaraRulesDir: external }), /input path changed/);
+      assert.equal(changedTargetResolutions, 0);
+      assert.equal(ctx.calls.length, previousCalls);
+    } finally {
+      changed.mock.restore();
+      syncBuiltinESMExports();
+    }
+    const interpreter = join(ctx.root, "install/.venv/Scripts/python.exe");
+    if (platform.value === "win32") renameSync(interpreter, interpreter + ".parked");
+    inspectorUnavailable = true;
+    try {
+      await assert.rejects(ctx.scan({}, { hasUI: false }), /require user confirmation/);
+      await assert.rejects(ctx.scan({ output: "out.json" }), /within the current workspace/);
+      assert.equal(ctx.calls.length, previousCalls);
+    } finally {
+      if (platform.value === "win32") renameSync(interpreter + ".parked", interpreter);
+    }
+
+  } finally {
+    probe.mock.restore();
+    inspector?.mock.restore();
+    syncBuiltinESMExports();
+    Object.defineProperty(process, "platform", platform);
+  }
 });
 
 test("requires approval before exposing external targets or YARA rules to the CLI", async (t) => {
