@@ -409,6 +409,12 @@ def _reconstruct_default_issues(
     location and per-occurrence evidence from the occurrence, everything
     else from the issue, and the nested occurrence in the location-only
     shape plain JSON emits. Order is the grouped order, never re-sorted.
+
+    Absent occurrence keys fall back, never borrow the representative's
+    per-occurrence values: no snippet or finding text reconstructs as
+    null, no surface falls back to the issue's surface, and per-occurrence
+    provenance (source identity, digest, URL, transitive depth) overrides
+    the issue-level values the representative contributed.
     """
     reconstructed: list[dict[str, object]] = []
     for issue in grouped_issues:
@@ -418,9 +424,20 @@ def _reconstruct_default_issues(
             assert isinstance(occurrence, dict)
             record = dict(issue)
             record["finding_id"] = occurrence["finding_id"]
-            record["finding"] = occurrence["finding"]
-            record["code_snippet"] = occurrence["code_snippet"]
-            record["surface"] = occurrence["surface"]
+            # An occurrence with no finding text or snippet omits the key in
+            # grouped JSON; the default record carries null, not the
+            # representative's value (#1320 follow-up).
+            record["finding"] = occurrence.get("finding")
+            record["code_snippet"] = occurrence.get("code_snippet")
+            # An occurrence with no recorded surface inherits the issue's
+            # surface (#1320 follow-up).
+            record["surface"] = occurrence.get("surface", issue.get("surface"))
+            # Per-occurrence provenance (#1320 follow-up): occurrences that
+            # share an immutable source identity can still carry different
+            # source URLs, and each reconstructed record keeps its own.
+            for key in ("source_identity", "source_digest", "source_url", "transitive_depth"):
+                if key in occurrence:
+                    record[key] = occurrence[key]
             record["location"] = {
                 "file": occurrence["file"],
                 "start_line": occurrence["start_line"],
@@ -512,6 +529,227 @@ def test_grouped_json_round_trips_every_occurrence_evidence() -> None:
 
     reconstructed = _reconstruct_default_issues(grouped_issues)
     assert reconstructed == default_issues
+
+
+def test_grouped_json_round_trip_missing_snippet_reconstructs_null() -> None:
+    # #1320 follow-up (Spectorian): 15 occurrences in the saved clawseccheck
+    # 4.5.0 report had no snippet. A grouped occurrence with no snippet must
+    # reconstruct as a default issue with code_snippet null, not borrow the
+    # representative's snippet.
+    findings = [
+        Finding(
+            rule_id="P1",
+            message="Instruction Override",
+            finding_id="finding-first",
+            file="SKILL.md",
+            start_line=3,
+            severity="HIGH",
+            finding="ignore previous instructions",
+            matched_text="ignore previous instructions",
+            code_snippet="ignore previous instructions",
+        ),
+        Finding(
+            rule_id="P1",
+            message="Instruction Override",
+            finding_id="finding-second",
+            file="SKILL.md",
+            start_line=7,
+            severity="HIGH",
+            finding="ignore previous instructions",
+            matched_text="ignore previous instructions",
+            code_snippet=None,
+            context=None,
+        ),
+    ]
+    compacted = deduplicate(findings)
+    assert len(compacted) == 1
+
+    default_issues = json.loads(
+        report({"findings": compacted, "output_format": "json"})["report_body"]
+    )["issues"]
+    assert len(default_issues) == 2
+    assert [issue["code_snippet"] for issue in default_issues] == [
+        "ignore previous instructions",
+        None,
+    ]
+
+    grouped_issues = json.loads(
+        report({"findings": compacted, "output_format": "json", "group_json": True})["report_body"]
+    )["issues"]
+    assert len(grouped_issues) == 1
+    assert "code_snippet" not in grouped_issues[0]["occurrences"][1]
+
+    assert _reconstruct_default_issues(grouped_issues) == default_issues
+
+
+def test_grouped_json_round_trip_missing_surface_falls_back_to_issue_surface() -> None:
+    # #1320 follow-up (Spectorian): one occurrence in the saved clawseccheck
+    # 4.5.0 report carried no surface, so its default record inherited the
+    # issue's surface. Fresh scans always record an occurrence surface, so
+    # the fixture drops it from the grouped copy to reproduce that saved
+    # report shape. Both occurrences sit in the representative's file with
+    # the same explicit surface, so the fallback reproduces the default
+    # records exactly.
+    findings = [
+        Finding(
+            rule_id="P1",
+            message="Instruction Override",
+            finding_id="finding-first",
+            file="SKILL.md",
+            start_line=3,
+            severity="HIGH",
+            finding="ignore previous instructions",
+            matched_text="ignore previous instructions",
+            code_snippet="ignore previous instructions",
+            surface="instructions",
+        ),
+        Finding(
+            rule_id="P1",
+            message="Instruction Override",
+            finding_id="finding-second",
+            file="SKILL.md",
+            start_line=7,
+            severity="HIGH",
+            finding="ignore\nprevious instructions",
+            matched_text="ignore\nprevious instructions",
+            code_snippet="ignore\nprevious instructions",
+            surface="instructions",
+        ),
+    ]
+    compacted = deduplicate(findings)
+    assert len(compacted) == 1
+
+    default_issues = json.loads(
+        report({"findings": compacted, "output_format": "json"})["report_body"]
+    )["issues"]
+    assert len(default_issues) == 2
+    assert [issue["surface"] for issue in default_issues] == ["instructions", "instructions"]
+
+    grouped_issues = json.loads(
+        report({"findings": compacted, "output_format": "json", "group_json": True})["report_body"]
+    )["issues"]
+    assert len(grouped_issues) == 1
+    assert grouped_issues[0]["surface"] == "instructions"
+    assert [occurrence["surface"] for occurrence in grouped_issues[0]["occurrences"]] == [
+        "instructions",
+        "instructions",
+    ]
+    grouped_issues[0]["occurrences"][1].pop("surface")
+
+    assert _reconstruct_default_issues(grouped_issues) == default_issues
+
+
+def test_grouped_json_round_trip_null_finding_survives() -> None:
+    # #1320 follow-up (Spectorian): a default record whose finding text is
+    # null must survive the grouped round trip as null, not borrow the
+    # representative's finding text.
+    findings = [
+        Finding(
+            rule_id="P1",
+            message="Instruction Override",
+            finding_id="finding-first",
+            file="SKILL.md",
+            start_line=3,
+            severity="HIGH",
+            finding=None,
+            matched_text="ignore previous instructions",
+            code_snippet="ignore previous instructions",
+        ),
+        Finding(
+            rule_id="P1",
+            message="Instruction Override",
+            finding_id="finding-second",
+            file="SKILL.md",
+            start_line=7,
+            severity="HIGH",
+            finding="ignore\nprevious instructions",
+            matched_text="ignore\nprevious instructions",
+            code_snippet="ignore\nprevious instructions",
+        ),
+    ]
+    compacted = deduplicate(findings)
+    assert len(compacted) == 1
+
+    default_issues = json.loads(
+        report({"findings": compacted, "output_format": "json"})["report_body"]
+    )["issues"]
+    assert len(default_issues) == 2
+    assert [issue["finding"] for issue in default_issues] == [
+        None,
+        "ignore\nprevious instructions",
+    ]
+
+    grouped_issues = json.loads(
+        report({"findings": compacted, "output_format": "json", "group_json": True})["report_body"]
+    )["issues"]
+    assert len(grouped_issues) == 1
+    assert "finding" not in grouped_issues[0]["occurrences"][0]
+
+    assert _reconstruct_default_issues(grouped_issues) == default_issues
+
+
+def test_grouped_json_round_trip_same_identity_keeps_each_source_url() -> None:
+    # #1320 follow-up (Spectorian): two occurrences with the same immutable
+    # source identity but different source URLs must each retain their own
+    # URL in the reconstructed records, not inherit the representative's.
+    # The URL is display-only once an identity is present, so the shared
+    # fingerprint still folds both occurrences into one group.
+    findings = [
+        Finding(
+            rule_id="P1",
+            message="Instruction Override",
+            finding_id="finding-first",
+            file="SKILL.md",
+            start_line=3,
+            severity="HIGH",
+            finding="ignore previous instructions",
+            matched_text="ignore previous instructions",
+            code_snippet="ignore previous instructions",
+            source_identity="test-source",
+            source_url="https://example.com/first",
+        ),
+        Finding(
+            rule_id="P1",
+            message="Instruction Override",
+            finding_id="finding-second",
+            file="SKILL.md",
+            start_line=7,
+            severity="HIGH",
+            finding="ignore\nprevious instructions",
+            matched_text="ignore\nprevious instructions",
+            code_snippet="ignore\nprevious instructions",
+            source_identity="test-source",
+            source_url="https://example.com/second",
+        ),
+    ]
+    compacted = deduplicate(findings)
+    assert len(compacted) == 1
+
+    default_issues = json.loads(
+        report({"findings": compacted, "output_format": "json"})["report_body"]
+    )["issues"]
+    assert len(default_issues) == 2
+    assert [issue["source_url"] for issue in default_issues] == [
+        "https://example.com/first",
+        "https://example.com/second",
+    ]
+
+    grouped_issues = json.loads(
+        report({"findings": compacted, "output_format": "json", "group_json": True})["report_body"]
+    )["issues"]
+    assert len(grouped_issues) == 1
+    assert grouped_issues[0]["source_url"] == "https://example.com/first"
+    assert [occurrence["source_url"] for occurrence in grouped_issues[0]["occurrences"]] == [
+        "https://example.com/first",
+        "https://example.com/second",
+    ]
+
+    reconstructed = _reconstruct_default_issues(grouped_issues)
+    assert reconstructed == default_issues
+    assert [issue["source_url"] for issue in reconstructed] == [
+        "https://example.com/first",
+        "https://example.com/second",
+    ]
 
 
 def test_grouped_json_round_trip_preserves_interleaved_group_order() -> None:
