@@ -1064,6 +1064,22 @@ def test_python_ownership_requires_complete_context() -> None:
     assert _python('FENCE = "\\n```\\n"\n' + _TAIL, complete_context=False) is True
 
 
+@pytest.mark.parametrize(
+    ("shebang", "outcome"),
+    [
+        ("#!/usr/bin/env -S uv run --script\n", LedgerOutcome.COMPLETED),
+        ("#!/bin/sh\n", LedgerOutcome.PARTIAL),
+    ],
+    ids=["uv-script", "non-python"],
+)
+def test_extensionless_parser_respects_executable_host(
+    shebang: str, outcome: LedgerOutcome
+) -> None:
+    result = _ledger("scripts/helper", shebang + _FENCE_SOURCE)
+
+    assert result["inspection_ledger"][0]["outcome"] is outcome
+
+
 def test_bom_prefixed_python_keeps_conservative_result() -> None:
     # The file cache decodes with utf-8, not utf-8-sig, so a leading U+FEFF is
     # not Python syntax. Ownership stays unproven until that decoding changes.
