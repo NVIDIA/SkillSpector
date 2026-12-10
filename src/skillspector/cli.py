@@ -49,7 +49,11 @@ from skillspector.cleanup import TempDirTracker, cleanup_result
 from skillspector.cli_entry import create_app
 from skillspector.cli_entry import main as main
 from skillspector.cli_entry import version_callback as version_callback
-from skillspector.file_output import require_secure_file_output, write_text_no_follow
+from skillspector.file_output import (
+    require_secure_baseline_output,
+    require_secure_file_output,
+    write_text_no_follow,
+)
 from skillspector.graph_proxy import GraphLoadError, graph
 from skillspector.input_handler import _normalize_root_owned_alias, validate_local_input_path
 from skillspector.inspection_ledger import (
@@ -3867,7 +3871,7 @@ def baseline(
     try:
         to_stdout = str(output) == "-"
         if not to_stdout:
-            require_secure_file_output()
+            require_secure_baseline_output()
             _validate_report_destination(Path(input_path), output)
         if verbose:
             set_level("DEBUG")
