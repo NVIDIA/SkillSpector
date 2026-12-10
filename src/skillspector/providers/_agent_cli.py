@@ -1115,8 +1115,12 @@ def _load_opencode_system_config(path: str) -> dict[str, Any]:
     # reshape the document the server acts on and change the effective
     # plugin policy despite a literal deny. The parsed document cannot
     # establish that policy, so any token in the raw text refuses here,
-    # before comment stripping can hide it.
-    found = _opencode_first_substitution_token(raw)
+    # before comment stripping can hide it. One exception, pinned
+    # 2.2.6/2.2.7: a file reference on a full-line `//` comment line is
+    # left literal, so it never expands and does not refuse; an env
+    # reference on such a line, and any reference in a trailing comment,
+    # a string, or a block comment, still refuses.
+    found = _opencode_first_raw_substitution_token(raw)
     if found is not None:
         kind, offset = found
         raise AgentCLIError(
@@ -1262,31 +1266,177 @@ def _opencode_first_substitution_token(text: str) -> tuple[str, int] | None:
         return kind, start
 
 
-def _opencode_unresolved_token_start(text: str) -> int:
-    """Index of the earliest suffix of *text* that could still become a substitution token.
+def _opencode_first_raw_substitution_token(text: str) -> tuple[str, int] | None:
+    """Return the kind and offset of the first active token in raw config text.
 
-    The streaming scan keeps only that suffix between serialized
-    chunks: a token starting earlier is either complete, and already
-    found, or cannot close later. A ``{env:``/``{file:`` start with no
-    closing brace yet can still complete when the next chunk supplies
-    one, as can a trailing partial ``{e``/``{env`` prefix, so the scan
-    keeps from the first such ``{``. Anything else is scanned prefix
-    and is dropped, so the scan never retains the whole document.
+    Like :func:`_opencode_first_substitution_token`, but a ``{file:}``
+    reference that sits entirely on a full-line ``//`` comment line is
+    skipped: pinned OpenCode 2.2.6/2.2.7 leaves such a reference
+    literal, so it never expands and must not make the provider
+    unavailable. Only a file reference wholly on a line whose only
+    content is the comment is skipped: a trailing comment after
+    configuration, a ``{env:}`` reference anywhere (including a
+    full-line comment), and a reference inside a string or a block
+    comment still refuse, since pinned substitution expands those.
+    The scan tracks JSONC string, block-comment, and line-comment
+    state, so a ``//`` inside a string value never opens a comment,
+    and a file reference is only skipped when its closing brace is on
+    the same comment line: skipping a reference that closes on a later
+    line would also swallow a real token that starts after it.
     """
-    for index, char in enumerate(text):
-        if char != "{":
+    index = 0
+    length = len(text)
+    in_string = False
+    escaped = False
+    in_block_comment = False
+    in_line_comment = False
+    line_has_content = False
+    line_is_comment = False
+    while index < length:
+        char = text[index]
+        if char in "\r\n":
+            in_line_comment = False
+            line_has_content = False
+            line_is_comment = False
+            index += 1
             continue
-        rest = text[index + 1 :]
-        if rest.startswith("env:") or rest.startswith("file:"):
-            # A closing brace after this start means the token is
-            # already resolved (found, or skipped as an empty
-            # argument); without one it is still in progress.
-            if "}" not in rest:
-                return index
+        if char == "{":
+            # Substitution is textual, so a token counts inside a
+            # string or a comment exactly as in plain text; only the
+            # full-line comment file reference below is skipped.
+            kind = None
+            arg_start = 0
+            for prefix, name in (("{env:", "env"), ("{file:", "file")):
+                if text.startswith(prefix, index):
+                    kind = name
+                    arg_start = index + len(prefix)
+                    break
+            if kind is not None:
+                end = text.find("}", arg_start)
+                if end == -1:
+                    return None
+                if end == arg_start:
+                    index = end + 1
+                    continue
+                if (
+                    kind == "file"
+                    and line_is_comment
+                    and "\n" not in text[index:end]
+                    and "\r" not in text[index:end]
+                ):
+                    index = end + 1
+                    continue
+                return kind, index
+            line_has_content = True
+            index += 1
             continue
-        if "env:".startswith(rest) or "file:".startswith(rest):
-            return index
-    return len(text)
+        if in_line_comment:
+            index += 1
+            continue
+        if in_block_comment:
+            if char == "*" and index + 1 < length and text[index + 1] == "/":
+                in_block_comment = False
+                index += 2
+                continue
+            index += 1
+            continue
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == "/" and index + 1 < length and text[index + 1] == "/":
+            if not line_has_content:
+                line_is_comment = True
+            in_line_comment = True
+            line_has_content = True
+            index += 2
+            continue
+        if char == "/" and index + 1 < length and text[index + 1] == "*":
+            in_block_comment = True
+            line_has_content = True
+            index += 2
+            continue
+        if char == '"':
+            in_string = True
+            line_has_content = True
+            index += 1
+            continue
+        if char not in " \t":
+            line_has_content = True
+        index += 1
+    return None
+
+
+class _OpencodeSubstitutionScanner:
+    """Single-pass scanner for substitution tokens across serialized chunks.
+
+    The serialized document is scanned as it streams out of the JSON
+    encoder, one chunk at a time, without ever joining it: only the
+    token state (a ``{env:``/``{file:`` prefix in progress, which kind
+    it is, and whether its argument has started) and the starting
+    offset of the in-progress token are carried between chunks. A
+    chunk boundary can fall anywhere, inside the prefix, inside the
+    argument, or just before the closing brace, and the token is
+    still found with its offset in the full serialized document. An
+    unterminated reference at the end of the document is not a token,
+    matching the complete-token rule. A chunk is never rescanned and
+    no suffix of the document is ever copied or retained.
+    """
+
+    def __init__(self) -> None:
+        self._offset = 0
+        self._prefix = ""
+        self._token_start = 0
+        self._token_kind: str | None = None
+        self._arg_started = False
+
+    def feed(self, chunk: str) -> tuple[str, int] | None:
+        """Scan *chunk*, returning the first complete token found, if any."""
+        for char in chunk:
+            found = self._consume(char)
+            self._offset += 1
+            if found is not None:
+                return found
+        return None
+
+    def _consume(self, char: str) -> tuple[str, int] | None:
+        if self._token_kind is not None:
+            if char == "}":
+                kind = self._token_kind
+                start = self._token_start
+                self._token_kind = None
+                self._prefix = ""
+                if self._arg_started:
+                    return kind, start
+                # An empty argument never expands, so the token is
+                # skipped and scanning continues past it.
+                return None
+            self._arg_started = True
+            return None
+        if self._prefix:
+            candidate = self._prefix + char
+            if "{env:".startswith(candidate) or "{file:".startswith(candidate):
+                self._prefix = candidate
+                if candidate == "{env:":
+                    self._token_kind = "env"
+                    self._arg_started = False
+                elif candidate == "{file:":
+                    self._token_kind = "file"
+                    self._arg_started = False
+                return None
+            # The prefix broke: the character itself may open a new
+            # token (``{{env:x}``), so it is reprocessed from idle.
+            self._prefix = ""
+            return self._consume(char)
+        if char == "{":
+            self._prefix = "{"
+            self._token_start = self._offset
+        return None
 
 
 def _opencode_check_managed_structure(value: object, source_path: str, description: str) -> None:
@@ -1316,7 +1466,9 @@ def _opencode_check_managed_structure(value: object, source_path: str, descripti
     :data:`_OPENCODE_MAX_MANAGED_CONFIG_NODES`. A cycle, excessive
     depth, or excessive size raises :class:`AgentCLIError` instead of
     revisiting a subtree many times or raising an uncaught
-    ``RecursionError`` during the availability check.
+    ``RecursionError`` during the availability check. In both walks a
+    list element counts once: the array index is not a value of its
+    own, while dictionary keys and values both count.
     """
     seen: set[int] = set()
     active: set[int] = set()
@@ -1351,12 +1503,16 @@ def _opencode_check_managed_structure(value: object, source_path: str, descripti
         active.add(ident)
         try:
             if isinstance(node, dict):
-                children = node.items()
+                for key, item in node.items():
+                    walk(key, depth + 1)
+                    walk(item, depth + 1)
             else:
-                children = enumerate(node)
-            for key, item in children:
-                walk(key, depth + 1)
-                walk(item, depth + 1)
+                # A list element is one value: the array index is not
+                # a value of its own, so counting it as well as the
+                # element rejects a managed configuration below the
+                # node limit.
+                for item in node:
+                    walk(item, depth + 1)
         finally:
             active.discard(ident)
 
@@ -1389,29 +1545,29 @@ def _opencode_check_managed_structure(value: object, source_path: str, descripti
             return expanded_memo[ident]
         total = 1
         height = 0
-        children: Iterable[tuple[Any, Any]]
         if isinstance(node, dict):
-            children = node.items()
+            child_nodes: Iterable[object] = (
+                child for key, item in node.items() for child in (key, item)
+            )
         else:
-            children = enumerate(node)
-        for key, item in children:
-            for child in (key, item):
-                child_total, child_height = expanded(child, depth + 1)
-                total += child_total
-                if total > _OPENCODE_MAX_MANAGED_CONFIG_NODES:
-                    raise AgentCLIError(
-                        f"OpenCode {description} {source_path!r} has too many values to "
-                        "check; refusing to start a 2.x server"
-                    )
-                if (
-                    child_height >= 0
-                    and depth + 1 + child_height > _OPENCODE_MAX_MANAGED_CONFIG_DEPTH
-                ):
-                    raise AgentCLIError(
-                        f"OpenCode {description} {source_path!r} is nested too deeply; "
-                        "refusing to start a 2.x server"
-                    )
-                height = max(height, child_height + 1)
+            # A list element is one value: the array index is not a
+            # value of its own, so counting it as well as the element
+            # rejects a managed configuration below the node limit.
+            child_nodes = node
+        for child in child_nodes:
+            child_total, child_height = expanded(child, depth + 1)
+            total += child_total
+            if total > _OPENCODE_MAX_MANAGED_CONFIG_NODES:
+                raise AgentCLIError(
+                    f"OpenCode {description} {source_path!r} has too many values to "
+                    "check; refusing to start a 2.x server"
+                )
+            if child_height >= 0 and depth + 1 + child_height > _OPENCODE_MAX_MANAGED_CONFIG_DEPTH:
+                raise AgentCLIError(
+                    f"OpenCode {description} {source_path!r} is nested too deeply; "
+                    "refusing to start a 2.x server"
+                )
+            height = max(height, child_height + 1)
         result = (total, height)
         expanded_memo[ident] = result
         return result
@@ -1461,7 +1617,9 @@ def _opencode_managed_substitution(
     :data:`_OPENCODE_MAX_MANAGED_CONFIG_NODES`. A cycle, excessive
     depth, or excessive size raises :class:`AgentCLIError` instead of
     revisiting a subtree many times or raising an uncaught
-    ``RecursionError`` during the availability check.
+    ``RecursionError`` during the availability check. A list element
+    counts once in both walks: the array index is not a value of its
+    own, while dictionary keys and values both count.
     """
     _opencode_check_managed_structure(value, source_path, description)
     # Strip the profile metadata before serializing, matching pinned
@@ -1479,15 +1637,13 @@ def _opencode_managed_substitution(
         document = value
     try:
         # The serialized form is scanned as it streams out, chunk by
-        # chunk, never retained: keeping every chunk until the final
-        # join holds the whole document for no reason. Only the
-        # unscanned suffix that could still become a token is carried
-        # between chunks, so a token split across two chunk
-        # boundaries is still found, and its offset stays the offset
-        # in the serialized document.
+        # chunk, in a single pass: the scanner carries only its token
+        # state and the starting offset of an in-progress token between
+        # chunks, so a token split across chunk boundaries is still
+        # found at its offset in the full serialized document, and no
+        # chunk is ever rescanned or retained.
         size = 0
-        pending = ""
-        base = 0
+        scanner = _OpencodeSubstitutionScanner()
         for chunk in json.JSONEncoder().iterencode(document):
             size += len(chunk)
             if size > _OPENCODE_MAX_MANAGED_CONFIG_SERIALIZED_BYTES:
@@ -1496,23 +1652,15 @@ def _opencode_managed_substitution(
                     f"{_OPENCODE_MAX_MANAGED_CONFIG_SERIALIZED_BYTES} characters; "
                     "refusing to start a 2.x server"
                 )
-            pending += chunk
-            found = _opencode_first_substitution_token(pending)
+            found = scanner.feed(chunk)
             if found is not None:
                 kind, offset = found
-                return kind, base + offset
-            keep = _opencode_unresolved_token_start(pending)
-            base += keep
-            pending = pending[keep:]
+                return kind, offset
     except (TypeError, ValueError, RecursionError) as exc:
         raise AgentCLIError(
             f"OpenCode {description} {source_path!r} could not be serialized "
             f"to check for substitutions: {exc}"
         ) from exc
-    found = _opencode_first_substitution_token(pending)
-    if found is not None:
-        kind, offset = found
-        return kind, base + offset
     return None
 
 
@@ -1768,10 +1916,11 @@ def _check_opencode_managed_preferences(env: dict[str, str] | None = None) -> No
             )
         try:
             config = plistlib.loads(data)
-        except (ValueError, ExpatError, AttributeError, IndexError) as exc:
+        except (ValueError, ExpatError, AttributeError, IndexError, TypeError) as exc:
             # A malformed XML plist can fail inside the parser with
             # AttributeError (a bad <date> value) or IndexError (a
-            # <key> outside any dict); both are data-dependent
+            # <key> outside any dict), and an incomplete plist date can
+            # also raise TypeError; all three are data-dependent
             # failures, so they translate to AgentCLIError like any
             # other parse failure instead of escaping the availability
             # check. The parser message is never copied: it can name

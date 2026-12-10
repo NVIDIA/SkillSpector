@@ -69,6 +69,7 @@ from skillspector.providers._agent_cli import (
     _opencode_first_substitution_token,
     _opencode_managed_preference_paths,
     _opencode_system_config_dir,
+    _OpencodeSubstitutionScanner,
     _parse_opencode_debug_agents,
     _parse_opencode_output,
     _parse_opencode_version,
@@ -1732,6 +1733,90 @@ class TestOpencodeSystemSources:
         with pytest.raises(AgentCLIError, match="substitution"):
             _check_opencode_system_sources()
 
+    def test_system_file_reference_in_full_line_comment_passes(self, _system_dir: Path) -> None:
+        # Review round 10 (#1086): pinned OpenCode 2.2.6/2.2.7 leaves
+        # a file reference on a full-line `//` comment literal, so it
+        # never expands and must not make the provider unavailable.
+        (_system_dir / "opencode.jsonc").write_text(
+            "{\n"
+            "  // see {file:action.txt} for the allow list\n"
+            '  "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}]\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        _check_opencode_system_sources()
+
+    def test_system_file_reference_in_indented_full_line_comment_passes(
+        self, _system_dir: Path
+    ) -> None:
+        # Same, with the comment indented: only whitespace precedes
+        # the `//`, so the line is still a full-line comment.
+        (_system_dir / "opencode.jsonc").write_text(
+            "{\n"
+            "    // see {file:action.txt} for the allow list\n"
+            '  "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}]\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        _check_opencode_system_sources()
+
+    def test_system_file_reference_in_trailing_comment_raises(self, _system_dir: Path) -> None:
+        # The carve-out is full-line comments only: a file reference
+        # in a comment trailing configuration still expands in the
+        # pinned releases and still refuses.
+        (_system_dir / "opencode.jsonc").write_text(
+            "{\n"
+            '  "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}]'
+            " // see {file:action.txt}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(AgentCLIError, match="substitution"):
+            _check_opencode_system_sources()
+
+    def test_system_env_reference_in_full_line_comment_raises(self, _system_dir: Path) -> None:
+        # The comment carve-out covers file references only: an env
+        # reference on a full-line comment still expands in the pinned
+        # releases and still refuses.
+        (_system_dir / "opencode.jsonc").write_text(
+            "{\n"
+            "  // managed model: {env:SKILLSPECTOR_TEST_MODEL}\n"
+            '  "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}]\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(AgentCLIError, match="substitution"):
+            _check_opencode_system_sources()
+
+    def test_system_file_reference_in_comment_text_string_raises(self, _system_dir: Path) -> None:
+        # A `//` inside a string value never opens a comment, so a
+        # file reference in that string is active and still refuses.
+        (_system_dir / "opencode.json").write_text(
+            json.dumps(
+                {
+                    "model": "// see {file:action.txt}",
+                    "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(AgentCLIError, match="substitution"):
+            _check_opencode_system_sources()
+
+    def test_system_file_reference_in_block_comment_raises(self, _system_dir: Path) -> None:
+        # The carve-out is full-line `//` comments only: a file
+        # reference inside a block comment still expands in the pinned
+        # releases and still refuses.
+        (_system_dir / "opencode.jsonc").write_text(
+            "{\n"
+            "  /* see {file:action.txt} for the allow list */\n"
+            '  "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}]\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(AgentCLIError, match="substitution"):
+            _check_opencode_system_sources()
+
     def test_system_substitution_in_jsonc_comment_raises(self, _system_dir: Path) -> None:
         # P0 (review 6102489842, #1086): substitution runs over the raw
         # text, comments included, before JSONC parsing, so a token the
@@ -2160,12 +2245,58 @@ class TestOpencodeSystemSources:
         expected = json.dumps(doc).index("{env:FOO")
         assert f"at offset {expected} in the serialized document" in str(excinfo.value)
 
+    def test_managed_substitution_scanner_finds_token_split_across_chunks(self) -> None:
+        # Review round 10 (#1086): the serialized scan is a single
+        # pass carrying token state and the token start offset between
+        # chunks, so a chunk boundary can fall anywhere in the token
+        # and it is still found at its offset in the full document.
+        scanner = _OpencodeSubstitutionScanner()
+        assert scanner.feed("xx {en") is None
+        assert scanner.feed("v:FOO}") == ("env", 3)
+        scanner = _OpencodeSubstitutionScanner()
+        assert scanner.feed("{") is None
+        assert scanner.feed("file:") is None
+        assert scanner.feed("a.txt}") == ("file", 0)
+        scanner = _OpencodeSubstitutionScanner()
+        assert scanner.feed("{env:FO") is None
+        assert scanner.feed("O}") == ("env", 0)
+
+    def test_managed_substitution_scanner_skips_empty_and_broken_tokens(self) -> None:
+        # The scanner keeps the complete-token rule across chunks: an
+        # empty argument never expands, a `{{` opens a fresh token,
+        # and an unterminated reference at the end is not a token.
+        scanner = _OpencodeSubstitutionScanner()
+        assert scanner.feed("{env:") is None
+        assert scanner.feed("} {file:b}") == ("file", 7)
+        scanner = _OpencodeSubstitutionScanner()
+        assert scanner.feed("{{env:X}") == ("env", 1)
+        scanner = _OpencodeSubstitutionScanner()
+        assert scanner.feed("{env:FOO") is None
+        assert scanner.feed("") is None
+
+    def test_managed_substitution_many_unterminated_refs_stay_linear(self) -> None:
+        # Review round 10 (#1086): the old streaming scan rescanned
+        # the retained suffix from every chunk, which is quadratic on
+        # a document full of unterminated references. The single-pass
+        # scanner carries only token state between chunks, so a
+        # document with 2,000 unterminated references is scanned once
+        # and the cross-field token they form is found at its offset
+        # in the serialized document.
+        deny = [{"action": "plugin.use", "resource": "*", "effect": "deny"}]
+        doc = {f"key{i}": "{env:x" for i in range(2_000)}
+        doc["policies"] = deny
+        with pytest.raises(AgentCLIError) as excinfo:
+            _refuse_opencode_managed_config(doc, "/tmp/x", "managed preferences")
+        expected = json.dumps(doc).index("{env:x")
+        assert f"at offset {expected} in the serialized document" in str(excinfo.value)
+
     def test_managed_substitution_wide_container_stops_at_node_limit(self) -> None:
         # Review round 8 (#1086): children are iterated lazily, so a
         # wide container never yields its whole child list before the
-        # node limit can stop it. Each element costs two node counts
-        # (index plus item), so a 20,000-element list must stop after
-        # well under 10,000 pulls.
+        # node limit can stop it. Each element costs one node count
+        # (review round 10: the array index is not a value of its
+        # own), so a 20,000-element list must stop after about 10,000
+        # pulls.
         class _PullCountingList(list):
             def __init__(self, total: int) -> None:
                 self.total = total
@@ -2182,6 +2313,26 @@ class TestOpencodeSystemSources:
                 {"policies": [], "values": wide}, "/tmp/x", "system configuration"
             )
         assert wide.pulled < 10_000
+
+    def test_managed_substitution_list_elements_count_once(self) -> None:
+        # Review round 10 (#1086): both walks counted each array index
+        # as a value as well as the element, so a list of 9,990 values
+        # cost about 19,985 node counts and refused below the 10,000
+        # node limit. An element counts once, so the same list passes.
+        _refuse_opencode_managed_config(
+            {"policies": [], "values": ["x"] * 9_990}, "/tmp/x", "system configuration"
+        )
+
+    def test_managed_substitution_dict_keys_still_count(self) -> None:
+        # Review round 10 (#1086): the list fix keeps counting both
+        # keys and values for dictionaries, so a dict of 5,000 entries
+        # still costs about 10,005 node counts and refuses.
+        with pytest.raises(AgentCLIError, match="too many values"):
+            _refuse_opencode_managed_config(
+                {"policies": [], "values": {f"key{i}": "v" for i in range(5_000)}},
+                "/tmp/x",
+                "system configuration",
+            )
 
     def test_system_legacy_integration_use_unknown_prefix_passes(self, _system_dir: Path) -> None:
         # Only the `mcp:`, `skill:`, and `plugin:` prefixes convert; any
@@ -2932,6 +3083,33 @@ class TestOpencodeSystemSources:
         )
         with pytest.raises(AgentCLIError, match="could not be parsed"):
             _check_opencode_system_sources()
+
+    def test_mdm_plist_incomplete_date_type_error_fails_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Review round 10 (#1086): an incomplete plist date can also
+        # make plistlib.loads raise TypeError, which must translate
+        # into AgentCLIError like any other parse failure instead of
+        # escaping the availability check. The parser message is never
+        # copied: it can name the offending property.
+        monkeypatch.setattr(sys, "platform", "darwin")
+        plist = tmp_path / "ai.opencode.managed.plist"
+        plist.write_bytes(
+            b'<?xml version="1.0"?><plist version="1.0"><dict>'
+            b"<key>a</key><date>2026-12-10</date></dict></plist>"
+        )
+        monkeypatch.setattr(
+            _agent_cli, "_opencode_managed_preference_paths", lambda env=None: [str(plist)]
+        )
+
+        def _raise_type_error(_data: bytes) -> object:
+            raise TypeError("SECRET_DATE_DETAIL")
+
+        monkeypatch.setattr(plistlib, "loads", _raise_type_error)
+        with pytest.raises(AgentCLIError) as excinfo:
+            _check_opencode_system_sources()
+        assert "could not be parsed" in str(excinfo.value)
+        assert "SECRET_DATE_DETAIL" not in str(excinfo.value)
 
     def test_mdm_plist_key_outside_dict_fails_closed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
