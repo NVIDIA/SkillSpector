@@ -1130,7 +1130,10 @@ class TestTP4FragmentWorkflowContext:
                 "SKILL.md": "# Workflow\nThe AGENT selects and edits the ticket; health.py only checks readiness.\n",
                 path: code,
             },
-            "component_metadata": [{"path": path, "type": "python"}],
+            "component_metadata": [
+                {"path": path, "type": "python"},
+                {"path": "SKILL.md", "type": "markdown"},
+            ],
             "model_config": {"default": "test-model"},
         }
 
@@ -2289,6 +2292,7 @@ class TestTP4SerializedBudget:
         structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
         state = self._state("print('candidate')\n")
         state["file_cache"]["SKILL.md"] = "W" * 6144
+        state["component_metadata"].append({"path": "SKILL.md", "type": "markdown"})
 
         result = node(state)
 
@@ -2320,6 +2324,7 @@ class TestTP4SerializedBudget:
         limit = sum(len((prompt + schema).encode("utf-8")) for prompt in baseline.prompts) + 24
         monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_TOTAL_INPUT_BYTES", limit)
         state["file_cache"]["SKILL.md"] = "workflow " * 700
+        state["component_metadata"].append({"path": "SKILL.md", "type": "markdown"})
         structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}] * 2)
 
         result = node(state)

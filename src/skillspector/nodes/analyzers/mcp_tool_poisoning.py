@@ -1096,16 +1096,15 @@ def _bounded_utf8_prefix(text: str, max_bytes: int) -> tuple[str, int, bool]:
 
 
 def _tp4_workflow_excerpt(text: str) -> tuple[str, int, bool]:
-    if not text:
-        return "", 0, False
-    opening = re.compile(r"\A\ufeff*---[ \t]*\r?\n").match(text, 0, TP4_MAX_FILE_CODE_BYTES)
+    """Take workflow context from an already admitted source prefix."""
+    text = text.lstrip("\ufeff")
     start = 0
-    if opening is not None:
-        closing = re.compile(r"^(?:---|\.\.\.)[ \t]*(?:\r?\n|\Z)", re.MULTILINE).search(
-            text, opening.end(), TP4_MAX_FILE_CODE_BYTES
-        )
-        if closing is not None and (closing.end() == len(text) or closing.group().endswith("\n")):
-            start = closing.end()
+    if text.startswith("---"):
+        # Match the manifest reader: YAML's document end is not the Markdown delimiter.
+        closing = re.search(r"\n---\s*\n", text[3:])
+        if closing is None:
+            return "", 0, False
+        start = closing.end() + 3
     return _bounded_utf8_prefix(
         text[start : start + TP4_MAX_WORKFLOW_CONTEXT_BYTES + 1], TP4_MAX_WORKFLOW_CONTEXT_BYTES
     )
@@ -1318,12 +1317,11 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
             llm_cache if isinstance(llm_cache, dict) else state.get("file_cache") or {}
         )
         batch_input_tokens = min(TP4_MAX_BATCH_INPUT_TOKENS, model_input_tokens)
-        workflow = file_cache.get("SKILL.md") or file_cache.get("skill.md") or ""
-        if not isinstance(workflow, str):
-            workflow = ""
+        workflow_path = "SKILL.md" if file_cache.get("SKILL.md") else "skill.md"
         # Plan every code batch without the optional excerpt. Only after all code
         # has been planned may the excerpt use spare per-request and scan budget.
-        workflow_context, _, workflow_truncated = _tp4_workflow_excerpt(workflow)
+        workflow_context = ""
+        workflow_truncated = False
 
         def workflow_prefix(context: str, status: str) -> str:
             return _TP4_PROMPT_PREFIX.format(
@@ -1553,6 +1551,7 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
 
         def prepare_source(path: str, content: str) -> str | None:
             nonlocal retained_total_bytes, source_count
+            nonlocal workflow_context, workflow_truncated
             if stop_reason is not None:
                 add_partial_once(_tp4_partial_event(path, stop_reason, **stop_metrics))
                 return None
@@ -1617,6 +1616,9 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                         ),
                     )
                 )
+            if path == workflow_path:
+                workflow_context, _, excerpt_truncated = _tp4_workflow_excerpt(retained)
+                workflow_truncated = file_truncated or excerpt_truncated
             if not retained.strip():
                 return ""
             return retained

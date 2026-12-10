@@ -12,7 +12,12 @@ from tests import test_mcp_tool_poisoning as helpers
 
 
 @pytest.mark.parametrize(
-    ("bom", "newline", "closing"), [("", "\n", "---"), ("\ufeff", "\r\n", "...")]
+    ("bom", "newline", "closing"),
+    [
+        ("", "\n", "---"),
+        ("\ufeff", "\r\n", "---"),
+        ("\ufeff\ufeff", "\n", "...\n# HEADER_ONLY\n---"),
+    ],
 )
 def test_workflow_body_survives_large_frontmatter(monkeypatch, bom, newline, closing):
     state = helpers.TestTP4FragmentWorkflowContext._state()
@@ -32,12 +37,13 @@ def test_workflow_body_survives_large_frontmatter(monkeypatch, bom, newline, clo
     prompt = structured.prompts[0]
     assert body.replace("\n", newline) in prompt
     assert "metadata:" not in prompt
+    assert "HEADER_ONLY" not in prompt
     assert "RAW_CONTEXT_REMOVED_BY_SANITIZER" not in prompt
     assert "print('service healthy')" in prompt
 
 
 @pytest.mark.parametrize("bounded", [False, True], ids=["unterminated", "cut-off-delimiter"])
-def test_incomplete_frontmatter_keeps_workflow_context(monkeypatch, bounded):
+def test_incomplete_frontmatter_omits_workflow_context(monkeypatch, bounded):
     state = helpers.TestTP4FragmentWorkflowContext._state()
     workflow = "---\nname: health\n---not-a-delimiter\nhealth.py checks readiness.\n"
     state["file_cache"]["SKILL.md"] = workflow
@@ -50,7 +56,62 @@ def test_incomplete_frontmatter_keeps_workflow_context(monkeypatch, bounded):
     outcome = mcp_tool_poisoning._check_tp4(state)
 
     assert outcome.record["ok"] is True
-    assert workflow in structured.prompts[0]
+    assert "name: health" not in structured.prompts[0]
+    assert "health.py checks readiness." not in structured.prompts[0]
+    assert "UNTRUSTED WORKFLOW EXCERPT (unavailable)" in structured.prompts[0]
+
+
+@pytest.mark.parametrize("budget", ["file", "total"])
+@pytest.mark.parametrize("body_bytes", [-1, 0, 1, 2, 3, 12])
+def test_workflow_excerpt_stays_within_admitted_source(monkeypatch, budget, body_bytes):
+    code = "pass\n"
+    state = helpers.TestTP4FragmentWorkflowContext._state(code=code)
+    header = "---\nname: health\nmetadata: " + "界" * 30 + "\n---\n"
+    body = "界 Workflow body.\nOUTSIDE_ADMITTED_PREFIX"
+    state["file_cache"]["SKILL.md"] = header + body
+    admitted_bytes = len(header.encode("utf-8")) + body_bytes
+    monkeypatch.setattr(
+        mcp_tool_poisoning,
+        "TP4_MAX_FILE_CODE_BYTES" if budget == "file" else "TP4_MAX_TOTAL_CODE_BYTES",
+        admitted_bytes if budget == "file" else admitted_bytes + len(code.encode("utf-8")),
+    )
+    structured = helpers._mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+
+    outcome = mcp_tool_poisoning._check_tp4(state)
+
+    assert outcome.record["ok"] is True
+    assert len(structured.prompts) == 1
+    prompt = structured.prompts[0]
+    assert "### scripts/health.py (python)\npass\n" in prompt
+    assert "OUTSIDE_ADMITTED_PREFIX" not in prompt
+    assert "metadata:" not in prompt
+    if body_bytes < 3:
+        assert "UNTRUSTED WORKFLOW EXCERPT (unavailable)" in prompt
+    else:
+        excerpt = prompt.split("UNTRUSTED WORKFLOW EXCERPT (truncated) ===\n", 1)[1]
+        excerpt = excerpt.split("\n\n=== ACTUAL CODE CHUNK ===", 1)[0]
+        assert excerpt == body.encode("utf-8")[:body_bytes].decode("utf-8", errors="ignore")
+
+
+@pytest.mark.parametrize("limit", ["files", "bytes", "metadata"])
+def test_unadmitted_workflow_does_not_reach_helper_prompt(monkeypatch, limit):
+    code = "pass\n"
+    state = helpers.TestTP4FragmentWorkflowContext._state(code=code)
+    if limit == "files":
+        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_FILES", 1)
+    elif limit == "bytes":
+        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_TOTAL_CODE_BYTES", len(code))
+    else:
+        state["component_metadata"] = [{"path": "scripts/health.py", "type": "python"}]
+    structured = helpers._mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+
+    outcome = mcp_tool_poisoning._check_tp4(state)
+
+    assert outcome.record["ok"] is True
+    assert len(structured.prompts) == 1
+    assert "### scripts/health.py (python)\npass\n" in structured.prompts[0]
+    assert "The AGENT selects and edits" not in structured.prompts[0]
+    assert "UNTRUSTED WORKFLOW EXCERPT (unavailable)" in structured.prompts[0]
 
 
 @pytest.mark.parametrize("token_multiplier", [1, 2], ids=["byte-fallback", "configured-counter"])
