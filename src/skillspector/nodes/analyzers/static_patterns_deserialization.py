@@ -56,6 +56,8 @@ _LANG_BY_EXT: dict[str, str] = {
     ".cjs": "javascript",
     ".jsx": "javascript",
     ".ts": "javascript",
+    ".mts": "javascript",
+    ".cts": "javascript",
     ".tsx": "javascript",
 }
 
