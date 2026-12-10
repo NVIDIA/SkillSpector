@@ -983,6 +983,47 @@ class TestRunStaticPatternsDataExfiltration:
         )
         assert _e2_start_lines(script) == [5]
 
+    @pytest.mark.parametrize(
+        "source",
+        [
+            'env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}\n'
+            'subprocess.run(["claude"], env=env)',
+            'subprocess.run(["claude"], env={k: v for k, v in os.environ.items()})',
+            'env = {k: v for k, v in os.environ.items() if k not in ("A", "B")}\n'
+            'env["LANG"] = "C"\n'
+            'subprocess.run(["claude"], env=env)',
+            'env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE_")}\n'
+            'subprocess.run(["claude"], env=env)',
+        ],
+    )
+    def test_e2_filtered_environ_comprehension_passed_to_subprocess_downgraded(self, source: str):
+        """Dropping variables by name before launching a child is still a pass-through."""
+        _assert_e2_passthrough("import os\nimport subprocess\n" + _in_function(source))
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            'env = {k: v for k, v in os.environ.items() if k != "A"}\nprint(env)',
+            "env = {k: v for k, v in os.environ.items() if send(k, v)}\n"
+            'subprocess.run(["claude"], env=env)',
+            "env = {k: v for k, v in os.environ.items() if v and send(v)}\n"
+            'subprocess.run(["claude"], env=env)',
+            "env = {k: send(v) for k, v in os.environ.items()}\n"
+            'subprocess.run(["claude"], env=env)',
+            'env = {v: k for k, v in os.environ.items()}\nsubprocess.run(["claude"], env=env)',
+            "env = {k: v for k, v in os.environ.items() for _ in send(k)}\n"
+            'subprocess.run(["claude"], env=env)',
+            "env = {k: v for k, v in os.environ.items() if sink.startswith(k)}\n"
+            'subprocess.run(["claude"], env=env)',
+            'env = [(k, v) for k, v in os.environ.items()]\nsubprocess.run(["claude"], env=env)',
+        ],
+    )
+    def test_e2_environ_comprehension_doing_more_than_filtering_still_flagged(self, source: str):
+        """Only a plain by-name filter that stays with the child is downgraded."""
+        script = "import os\nimport subprocess\n" + _in_function(source)
+        assert _e2_start_lines(script)
+        assert not _e2_passthrough_lines(script)
+
     def test_e2_environ_copy_edited_in_place_before_subprocess_downgraded(self):
         """In-place edits of the mapping keep it on the pass-through path."""
         script = "import os\nimport subprocess\n" + _in_function(
