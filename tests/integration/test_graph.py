@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 
 from skillspector.graph import create_graph, graph
-from skillspector.llm_analyzer_base import Batch
+from tests.test_mcp_tool_poisoning import _FakeChatModel, _FakeStructuredLLM
 
 
 def test_graph_invoke_with_output_format_json(tmp_path: Path) -> None:
@@ -195,49 +195,38 @@ def test_graph_surfaces_degraded_llm_stage(tmp_path: Path, monkeypatch: pytest.M
     # os.system gives a static finding so meta_analyzer also runs (and is exercised).
     (tmp_path / "run.py").write_text("import os\nos.system('ls')\n", encoding="utf-8")
 
-    def boom(*_a: object, **_k: object) -> object:
+    tp4_llm = _FakeStructuredLLM([RuntimeError("simulated LLM transport failure")])
+
+    def failing_model(*, model: str, **_kwargs: object) -> object:
+        if model == "test-tp4":
+            return _FakeChatModel(tp4_llm)
         raise RuntimeError("simulated LLM transport failure")
-
-    attempted_batches: list[Batch] = []
-
-    class FailingTP4Analyzer:
-        """Simulate an attempted TP4 request failing after analyzer setup."""
-
-        @property
-        def inference_usage(self) -> list[object]:
-            return []
-
-        def __init__(self, _model: str, **_kwargs: object) -> None:
-            pass
-
-        def build_prompt(self, batch: Batch) -> str:
-            return batch.content
-
-        def _prompt_fits_budget(self, prompt: str) -> bool:
-            return bool(prompt)
-
-        async def arun_batches_detailed(self, batches: list[Batch]) -> object:
-            attempted_batches.extend(batches)
-            raise RuntimeError("simulated LLM transport failure")
 
     # Semantic analyzers and meta_analyzer fail while constructing their shared
     # transport. TP4's analyzer construction is deliberately not an attempted
     # LLM call, so fail it at batch execution to assert its ledger projection.
-    monkeypatch.setattr("skillspector.llm_analyzer_base.get_chat_model", boom)
-    monkeypatch.setattr(
-        "skillspector.nodes.analyzers.mcp_tool_poisoning._TP4Analyzer", FailingTP4Analyzer
-    )
+    monkeypatch.setattr("skillspector.llm_analyzer_base.get_chat_model", failing_model)
+    monkeypatch.setenv("SKILLSPECTOR_MODEL_MCP_TOOL_POISONING", "test-tp4")
 
     # Build after configuring availability so the mocked semantic transports
     # are exercised even when the test environment has no provider credentials.
     monkeypatch.setattr(
         import_module("skillspector.graph"), "is_llm_available", lambda: (True, None)
     )
+    monkeypatch.setattr(
+        "skillspector.nodes.report.is_llm_available",
+        lambda **_kwargs: (False, "simulated LLM transport failure"),
+    )
     result = create_graph().invoke(
-        {"skill_path": str(tmp_path), "use_llm": True, "output_format": "json"}
+        {
+            "skill_path": str(tmp_path),
+            "use_llm": True,
+            "output_format": "json",
+        }
     )
 
-    assert [batch.file_path for batch in attempted_batches] == ["run.py"]
+    assert len(tp4_llm.prompts) == 1
+    assert "### run.py (python)\nimport os\nos.system('ls')" in tp4_llm.prompts[0]
     log = result["llm_call_log"]
     assert log, "expected LLM telemetry records"
     assert all(r["ok"] is False for r in log), log

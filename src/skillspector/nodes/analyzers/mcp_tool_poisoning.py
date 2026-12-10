@@ -945,10 +945,14 @@ class _TP4Analyzer(LLMAnalyzerBase):
         timeout: float | None | Callable[[], float | None] = None,
     ) -> None:
         super().__init__(base_prompt="", model=model, node=ANALYZER_ID, timeout=timeout)
+        self._input_budget = min(self._input_budget, TP4_MAX_BATCH_INPUT_TOKENS)
 
     def build_prompt(self, batch: Batch, **_kwargs: object) -> str:
         """Use TP4's purpose-built prompt without the generic file wrapper."""
         return append_output_language_instruction(batch.content)
+
+    def _batch_input_bytes(self, batch: Batch) -> int:
+        return len(self._serialized_input(self.build_prompt(batch)).encode("utf-8"))
 
     def parse_response(  # type: ignore[override]  # TP4 returns its typed assessment.
         self, response: object, _batch: Batch
@@ -1089,6 +1093,22 @@ def _bounded_utf8_prefix(text: str, max_bytes: int) -> tuple[str, int, bool]:
         candidate = encoded.decode("utf-8", errors="ignore")
         encoded = candidate.encode("utf-8")
     return candidate, len(encoded), len(candidate) < len(text)
+
+
+def _tp4_workflow_excerpt(text: str) -> tuple[str, int, bool]:
+    if not text:
+        return "", 0, False
+    opening = re.compile(r"\A\ufeff*---[ \t]*\r?\n").match(text, 0, TP4_MAX_FILE_CODE_BYTES)
+    start = 0
+    if opening is not None:
+        closing = re.compile(r"^(?:---|\.\.\.)[ \t]*(?:\r?\n|\Z)", re.MULTILINE).search(
+            text, opening.end(), TP4_MAX_FILE_CODE_BYTES
+        )
+        if closing is not None and (closing.end() == len(text) or closing.group().endswith("\n")):
+            start = closing.end()
+    return _bounded_utf8_prefix(
+        text[start : start + TP4_MAX_WORKFLOW_CONTEXT_BYTES + 1], TP4_MAX_WORKFLOW_CONTEXT_BYTES
+    )
 
 
 def _tp4_line_chunks(
@@ -1303,11 +1323,7 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
             workflow = ""
         # Plan every code batch without the optional excerpt. Only after all code
         # has been planned may the excerpt use spare per-request and scan budget.
-        workflow_context, _, workflow_truncated = (
-            _bounded_utf8_prefix(workflow, TP4_MAX_WORKFLOW_CONTEXT_BYTES)
-            if workflow
-            else ("", 0, False)
-        )
+        workflow_context, _, workflow_truncated = _tp4_workflow_excerpt(workflow)
 
         def workflow_prefix(context: str, status: str) -> str:
             return _TP4_PROMPT_PREFIX.format(
@@ -1504,7 +1520,14 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                     )
                     planning_next_line = chunk_end_line + 1
                     continue
-                prompt_bytes = len(prompt.encode("utf-8"))
+                assert analyzer is not None
+                batch = Batch(
+                    file_path=path,
+                    content=prompt,
+                    start_line=chunk_start_line,
+                    end_line=chunk_end_line,
+                )
+                prompt_bytes = analyzer._batch_input_bytes(batch)
                 if total_prompt_bytes + prompt_bytes > TP4_MAX_TOTAL_INPUT_BYTES:
                     stop_planning(
                         LedgerReason.TOTAL_BYTES_LIMIT,
@@ -1523,14 +1546,7 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                     )
                     break
                 total_prompt_bytes += prompt_bytes
-                batches.append(
-                    Batch(
-                        file_path=path,
-                        content=prompt,
-                        start_line=chunk_start_line,
-                        end_line=chunk_end_line,
-                    )
-                )
+                batches.append(batch)
                 planning_next_line = chunk_end_line + 1
 
         source_count = 0
@@ -1666,10 +1682,12 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                     context_deadline is not None and time.monotonic() >= context_deadline
                 ):
                     break
-                base_bytes = len(batch.content.encode("utf-8"))
+                base_bytes = analyzer._batch_input_bytes(batch)
                 suffix = batch.content[len(prefix) :]
-                empty_context_bytes = len(
-                    (workflow_prefix("", "truncated") + suffix).encode("utf-8")
+                empty_context_bytes = analyzer._batch_input_bytes(
+                    Batch(
+                        file_path=batch.file_path, content=workflow_prefix("", "truncated") + suffix
+                    )
                 )
                 # Limit the first byte probe by the token allowance as well;
                 # with the UTF-8 byte fallback a larger excerpt cannot fit.
@@ -1689,17 +1707,16 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                     excerpt, _, truncated = _bounded_utf8_prefix(workflow_context, byte_limit)
                     if not excerpt:
                         continue
+                    if analyzer._token_counter(excerpt) > batch_input_tokens // 4:
+                        continue
                     status = "truncated" if workflow_truncated or truncated else "available"
                     candidate_prompt = workflow_prefix(excerpt, status) + suffix
-                    extra_bytes = len(candidate_prompt.encode("utf-8")) - base_bytes
+                    candidate_batch = Batch(file_path=batch.file_path, content=candidate_prompt)
+                    extra_bytes = analyzer._batch_input_bytes(candidate_batch) - base_bytes
                     if (
                         extra_bytes <= spare_bytes
                         and estimate_tokens(candidate_prompt) <= batch_input_tokens
-                        and analyzer._prompt_fits_budget(
-                            analyzer.build_prompt(
-                                Batch(file_path=batch.file_path, content=candidate_prompt)
-                            )
-                        )
+                        and analyzer._prompt_fits_budget(analyzer.build_prompt(candidate_batch))
                     ):
                         spare_bytes -= extra_bytes
                         batch.content = candidate_prompt

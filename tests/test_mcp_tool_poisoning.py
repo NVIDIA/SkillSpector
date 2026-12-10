@@ -2305,6 +2305,7 @@ class TestTP4SerializedBudget:
     def test_workflow_context_cannot_consume_budget_reserved_for_later_code(self, monkeypatch):
         from skillspector import llm_analyzer_base
 
+        monkeypatch.setenv("SKILLSPECTOR_OUTPUT_LANGUAGE", "French")
         monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _model: 6144)
         monkeypatch.setattr(llm_analyzer_base, "get_max_input_tokens", lambda _model: 6144)
         state = self._state("print('first')\n")
@@ -2313,7 +2314,10 @@ class TestTP4SerializedBudget:
         baseline = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}] * 2)
         node(state)
         assert baseline.calls == 2
-        limit = sum(len(prompt.encode("utf-8")) for prompt in baseline.prompts) + 24
+        schema = llm_analyzer_base.structured_output_instructions(
+            mcp_tool_poisoning._TP4AnalysisResult
+        )
+        limit = sum(len((prompt + schema).encode("utf-8")) for prompt in baseline.prompts) + 24
         monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_TOTAL_INPUT_BYTES", limit)
         state["file_cache"]["SKILL.md"] = "workflow " * 700
         structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}] * 2)
@@ -2323,7 +2327,8 @@ class TestTP4SerializedBudget:
         assert structured.calls == 2
         assert "print('first')" in structured.prompts[0]
         assert "print('second')" in structured.prompts[1]
-        assert sum(len(prompt.encode("utf-8")) for prompt in structured.prompts) <= limit
+        assert all("in French" in prompt for prompt in structured.prompts)
+        assert sum(len((prompt + schema).encode("utf-8")) for prompt in structured.prompts) <= limit
         completed = [
             event
             for event in result["inspection_ledger"]
@@ -2552,10 +2557,9 @@ class TestTP4Concurrency:
             "model_config": {"default": "test-model"},
         }
         monkeypatch.setenv("SKILLSPECTOR_MAX_LLM_CONCURRENCY", "2")
-        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 512)
+        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 4096)
         monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCHES", 4)
-        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MIN_CODE_TOKENS", 1)
-        monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _model: 2048)
+        monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _model: 8192)
         structured = _mock_tp4_structured_llm(
             monkeypatch, [{"is_mismatch": False} for _ in range(4)]
         )
@@ -3164,10 +3168,9 @@ class TestResourceBounds:
             "use_llm": True,
             "model_config": {"default": "test-model"},
         }
-        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 512)
+        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 4096)
         monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCHES", 3)
-        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MIN_CODE_TOKENS", 1)
-        monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _model: 2048)
+        monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _model: 8192)
         structured = _mock_tp4_structured_llm(
             monkeypatch,
             [{"is_mismatch": False} for _ in range(3)],

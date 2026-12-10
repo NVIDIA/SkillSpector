@@ -126,6 +126,9 @@ def test_tp4_permissions_through_scan_graph(
     monkeypatch.setattr(
         "skillspector.llm_analyzer_base.get_chat_model", lambda **_kwargs: OfflineChatModel()
     )
+    monkeypatch.setattr(
+        "skillspector.nodes.report.is_llm_available", lambda **_kwargs: (True, None)
+    )
     result = create_graph().invoke({"skill_path": str(tmp_path), "use_llm": True})
 
     assert len(tp4_llm.prompts) == 1
