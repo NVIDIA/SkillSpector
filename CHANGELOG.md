@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(as1): report reads of the Codex CLI (`~/.codex/auth.json`) and Gemini CLI (`~/.gemini/oauth_creds.json`) login token files as Agent Config Directory Access; reading `~/.codex/config.toml` was reported, but reading the token file next to it was not
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)
