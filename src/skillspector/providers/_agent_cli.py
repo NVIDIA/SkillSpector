@@ -1028,16 +1028,31 @@ def _strip_opencode_jsonc_comments(text: str) -> str:
     return "".join(out)
 
 
+# Bounds for the managed-config gate (review round 7, #1086). The gate
+# runs before any subprocess timeout starts, so its own work must be
+# bounded: a system config larger than this cannot be a real managed
+# policy, and a parsed document nested deeper than this, or holding
+# more nodes than this, can only come from a hostile or corrupt
+# document. Oversize input refuses instead of stalling availability.
+_OPENCODE_MAX_MANAGED_CONFIG_BYTES = 1_048_576
+_OPENCODE_MAX_MANAGED_CONFIG_DEPTH = 64
+_OPENCODE_MAX_MANAGED_CONFIG_NODES = 10_000
+
+
 def _load_opencode_system_config(path: str) -> dict[str, Any]:
     """Parse a system ``opencode.json``/``opencode.jsonc`` file, or fail closed.
 
     JSONC comments and trailing commas are tolerated; anything else
     unparsable raises :class:`AgentCLIError` so an unreadable system
-    policy can never be treated as an empty one.
+    policy can never be treated as an empty one. The read is capped at
+    :data:`_OPENCODE_MAX_MANAGED_CONFIG_BYTES`: the gate runs before any
+    subprocess timeout starts, so an unbounded read and scan of a
+    hostile file would stall availability itself, and no real managed
+    policy is anywhere near that size.
     """
     try:
         with open(path, encoding="utf-8") as handle:
-            raw = handle.read()
+            raw = handle.read(_OPENCODE_MAX_MANAGED_CONFIG_BYTES + 1)
     except OSError as exc:
         raise AgentCLIError(
             f"OpenCode system configuration {path!r} could not be read: {exc}"
@@ -1049,6 +1064,12 @@ def _load_opencode_system_config(path: str) -> dict[str, Any]:
         raise AgentCLIError(
             f"OpenCode system configuration {path!r} could not be decoded as UTF-8: {exc}"
         ) from exc
+    if len(raw) > _OPENCODE_MAX_MANAGED_CONFIG_BYTES:
+        raise AgentCLIError(
+            f"OpenCode system configuration {path!r} exceeds the "
+            f"{_OPENCODE_MAX_MANAGED_CONFIG_BYTES} byte managed-config "
+            "limit; refusing to start a 2.x server"
+        )
     # Substitution runs over the raw text before JSONC parsing (pinned
     # config/variable.ts), comments included, and an unescaped env
     # expansion is kept whenever the result still parses. A token
@@ -1058,20 +1079,28 @@ def _load_opencode_system_config(path: str) -> dict[str, Any]:
     # plugin policy despite a literal deny. The parsed document cannot
     # establish that policy, so any token in the raw text refuses here,
     # before comment stripping can hide it.
-    token = _opencode_raw_substitution_token(raw)
-    if token is not None:
+    found = _opencode_first_substitution_token(raw)
+    if found is not None:
+        kind, offset = found
         raise AgentCLIError(
-            f"OpenCode system configuration {path!r} uses substitution {token!r} "
-            "in the raw document: OpenCode expands file and environment "
-            "references in the full text before parsing, so the effective "
-            "managed policy cannot be established from the literal "
-            "document; refusing to start a 2.x server"
+            f"OpenCode system configuration {path!r} uses an {kind} "
+            f"substitution reference at offset {offset} in the raw "
+            "document: OpenCode expands file and environment references "
+            "in the full text before parsing, so the effective managed "
+            "policy cannot be established from the literal document; "
+            "refusing to start a 2.x server"
         )
     try:
         config = json.loads(_strip_opencode_jsonc_comments(raw))
     except json.JSONDecodeError as exc:
         raise AgentCLIError(
             f"OpenCode system configuration {path!r} could not be parsed: {exc}"
+        ) from exc
+    except RecursionError as exc:
+        # A hostile nesting depth blows the JSON parser's stack; that is
+        # a malformed managed policy, not an empty one.
+        raise AgentCLIError(
+            f"OpenCode system configuration {path!r} is nested too deeply to parse"
         ) from exc
     if not isinstance(config, dict):
         raise AgentCLIError(f"OpenCode system configuration {path!r} is not a JSON object")
@@ -1145,28 +1174,54 @@ def _opencode_effective_policy_action(action: str, resource: object) -> str:
 # The token shapes pinned OpenCode 2.2.6/2.2.7 actually substitutes
 # (config/variable.ts): `\{env:([^}]+)\}` over the raw text and
 # `\{file:[^}]+\}` likewise. An unterminated reference never expands,
-# so only complete tokens can change the effective document.
-_OPENCODE_RAW_SUBSTITUTION_TOKEN = re.compile(r"\{(?:env|file):[^}]+\}")
+# and neither does one with an empty argument, so only a complete
+# token with a nonempty argument can change the effective document.
 
 
-def _opencode_raw_substitution_token(raw: str) -> str | None:
-    """Return the first substitution token in raw managed config text.
+def _opencode_first_substitution_token(text: str) -> tuple[str, int] | None:
+    """Return the kind and offset of the first substitution token in *text*.
 
-    The scan runs on the unparsed text, JSONC comments included,
-    because the pinned runtime substitutes there too: env references
-    expand inside comments (only file references skip ``//`` lines),
-    and the escaped-first fallback only applies when the raw expansion
-    breaks the parse, so a value that keeps the document valid is kept
-    unescaped and can break out of its string or comment. Any complete
-    token anywhere in the text can therefore change the structure the
-    decoder sees, including in values the policy gate never inspects.
+    A linear scan for ``{env:...}``/``{file:...}``: each ``{`` is visited
+    once, and the closing ``}`` is sought once per reference start. When
+    no closing brace follows a reference, no later reference can close
+    either, so the scan stops instead of re-scanning the same suffix:
+    the regex ``[^}]+`` search rescanned it from every ``{``, which is
+    quadratic on malformed config, and this scan runs before the
+    subprocess timeout starts. Only a complete token with a nonempty
+    argument counts (``{env:}`` and an unterminated ``{env:foo`` never
+    expand in either pinned release), so an empty argument is skipped
+    and scanning continues past it. The matched text itself is never
+    returned: it can span several fields, so reporting it would leak
+    unrelated configuration values into the error.
     """
-    match = _OPENCODE_RAW_SUBSTITUTION_TOKEN.search(raw)
-    return match.group(0) if match is not None else None
+    index = 0
+    while True:
+        start = text.find("{", index)
+        if start == -1:
+            return None
+        kind = None
+        arg_start = 0
+        for prefix, name in (("{env:", "env"), ("{file:", "file")):
+            if text.startswith(prefix, start):
+                kind = name
+                arg_start = start + len(prefix)
+                break
+        if kind is None:
+            index = start + 1
+            continue
+        end = text.find("}", arg_start)
+        if end == -1:
+            return None
+        if end == arg_start:
+            index = end + 1
+            continue
+        return kind, start
 
 
-def _opencode_managed_substitution(value: object) -> str | None:
-    """Return the first ``{env:...}``/``{file:...}`` token in *value*, if any.
+def _opencode_managed_substitution(
+    value: object, source_path: str, description: str
+) -> tuple[str, str] | None:
+    """Return the kind and document path of the first token in *value*, if any.
 
     Pinned OpenCode 2.2.6/2.2.7 expands file and environment references
     in the raw config text before parsing (``ConfigVariable.substitute``
@@ -1180,26 +1235,126 @@ def _opencode_managed_substitution(value: object) -> str | None:
     token that can reach plugin policy is refused instead. Keys are
     scanned as well as values because substitution is textual and runs
     before parsing: a token inside a key can reshape the structure the
-    decoder sees.
+    decoder sees. Only the reference kind and its path in the document
+    are reported, never the matched text, which can span fields. A
+    string counts only under the same complete-token rule the pinned
+    releases use: ``{env:}`` and an unterminated ``{env:foo`` never
+    expand, so neither refuses here.
+
+    The walk is bounded: binary plists can share a container between
+    several parents or refer back to an earlier container, so a subtree
+    already checked is skipped by identity (re-checking it could only
+    repeat the same verdict), while a container that refers back to one
+    of its own ancestors is a cycle and refuses: the pinned runtime
+    serializes the plist to JSON text, which cannot represent a cycle.
+    Nesting is capped at :data:`_OPENCODE_MAX_MANAGED_CONFIG_DEPTH`,
+    and the node count at :data:`_OPENCODE_MAX_MANAGED_CONFIG_NODES`.
+    A cycle, excessive depth, or excessive size raises
+    :class:`AgentCLIError` instead of revisiting a subtree many times
+    or raising an uncaught ``RecursionError`` during the availability
+    check.
     """
-    if isinstance(value, str):
-        for prefix in ("{env:", "{file:"):
-            start = value.find(prefix)
-            if start != -1:
-                end = value.find("}", start)
-                return value[start : end + 1] if end != -1 else value[start:]
-        return None
-    if isinstance(value, dict):
-        for key, item in value.items():
-            found = _opencode_managed_substitution(key) or _opencode_managed_substitution(item)
+    seen: set[int] = set()
+    active: set[int] = set()
+    count = [0]
+
+    def scan(node: object, doc_path: str, depth: int) -> tuple[str, str] | None:
+        count[0] += 1
+        if count[0] > _OPENCODE_MAX_MANAGED_CONFIG_NODES:
+            raise AgentCLIError(
+                f"OpenCode {description} {source_path!r} has too many values to "
+                "check; refusing to start a 2.x server"
+            )
+        if isinstance(node, str):
+            found = _opencode_first_substitution_token(node)
             if found is not None:
-                return found
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            found = _opencode_managed_substitution(item)
-            if found is not None:
-                return found
-    return None
+                kind, _offset = found
+                return kind, doc_path
+            return None
+        if isinstance(node, dict):
+            container: object = node
+            children: list[tuple[object, object]] = list(node.items())
+        elif isinstance(node, (list, tuple)):
+            container = node
+            children = list(enumerate(node))
+        else:
+            return None
+        if depth > _OPENCODE_MAX_MANAGED_CONFIG_DEPTH:
+            raise AgentCLIError(
+                f"OpenCode {description} {source_path!r} is nested too deeply; "
+                "refusing to start a 2.x server"
+            )
+        ident = id(container)
+        if ident in active:
+            raise AgentCLIError(
+                f"OpenCode {description} {source_path!r} contains a circular "
+                f"reference at {doc_path}; refusing to start a 2.x server"
+            )
+        if ident in seen:
+            return None
+        seen.add(ident)
+        active.add(ident)
+        try:
+            for key, item in children:
+                if isinstance(node, dict):
+                    key_path = (
+                        f"{doc_path}.{key}"
+                        if isinstance(key, str) and key.isidentifier()
+                        else f"{doc_path}[{key!r}]"
+                    )
+                else:
+                    key_path = f"{doc_path}[{key}]"
+                found = scan(key, key_path, depth + 1) or scan(item, key_path, depth + 1)
+                if found is not None:
+                    return found
+            return None
+        finally:
+            active.discard(ident)
+
+    return scan(value, "$", 0)
+
+
+def _refuse_opencode_policy_rules(rules: object, path: str, description: str, section: str) -> None:
+    """Raise AgentCLIError when one policy list allows ``plugin.use``.
+
+    Shared by ``policies`` and ``experimental.policies``: pinned
+    OpenCode 2.2.6/2.2.7 merges both lists into the effective policy
+    (``normalize.ts`` ``normalizePolicies``), decoding each through the
+    same ``ConfigPolicy.Info``, so a managed allow in either list
+    outranks the project deny the same way. A ``plugin.use`` allow is
+    checked on the decoded action, so a legacy ``integration.use`` rule
+    with a ``plugin:`` resource refuses exactly like a direct
+    ``plugin.use`` rule (pinned policy.ts); a rule whose action is not
+    a string, or an ``integration.use`` rule whose resource is not a
+    string, is ambiguous managed policy and refuses too.
+    """
+    if not isinstance(rules, list):
+        raise AgentCLIError(f"OpenCode {description} {path!r} has a non-list {section!r} value")
+    for rule in rules:
+        if not isinstance(rule, dict):
+            raise AgentCLIError(
+                f"OpenCode {description} {path!r} has a malformed policy rule in {section!r}"
+            )
+        action = rule.get("action")
+        resource = rule.get("resource")
+        if not isinstance(action, str):
+            raise AgentCLIError(
+                f"OpenCode {description} {path!r} has a malformed policy rule in {section!r}"
+            )
+        if action == "integration.use" and not isinstance(resource, str):
+            raise AgentCLIError(
+                f"OpenCode {description} {path!r} has a malformed policy rule in {section!r}"
+            )
+        if (
+            _opencode_effective_policy_action(action, resource) == "plugin.use"
+            and rule.get("effect") != "deny"
+        ):
+            raise AgentCLIError(
+                f"OpenCode {description} "
+                f"{path!r} allows 'plugin.use' in {section!r} (effect "
+                f"{str(rule.get('effect'))!r}): a managed allow outranks "
+                "the project deny, so refusing to start a 2.x server"
+            )
 
 
 def _refuse_opencode_managed_config(config: dict[str, Any], path: str, description: str) -> None:
@@ -1211,11 +1366,13 @@ def _refuse_opencode_managed_config(config: dict[str, Any], path: str, descripti
     preferences"`` for the macOS MDM plist). Shared by both managed
     sources because both outrank the project deny the same way: a
     ``plugin.use`` allow, or any listed plugin, must refuse the start.
-    A ``plugin.use`` allow is checked on the decoded action, so a legacy
-    ``integration.use`` rule with a ``plugin:`` resource refuses exactly
-    like a direct ``plugin.use`` rule (pinned policy.ts); a rule whose
-    action is not a string, or an ``integration.use`` rule whose resource
-    is not a string, is ambiguous managed policy and refuses too.
+    Both ``policies`` and ``experimental.policies`` are validated the
+    same way: pinned OpenCode 2.2.6/2.2.7 merges the experimental list
+    into the effective policy (``normalize.ts``
+    ``normalizePolicies``), so a managed allow there outranks the
+    project deny exactly like one in ``policies``. A non-record
+    ``experimental`` value is ignored, matching the pinned
+    ``isRecord`` guard.
     A ``{env:...}`` or ``{file:...}`` substitution anywhere in the
     document refuses as well: both pinned releases expand those
     references in the full text before recognizing the action (pinned
@@ -1232,37 +1389,22 @@ def _refuse_opencode_managed_config(config: dict[str, Any], path: str, descripti
     parsed scan is the only one available for the plist source and is
     kept as defense in depth for files.
     """
-    token = _opencode_managed_substitution(config)
-    if token is not None:
+    found = _opencode_managed_substitution(config, path, description)
+    if found is not None:
+        kind, doc_path = found
         raise AgentCLIError(
-            f"OpenCode {description} {path!r} uses substitution {token!r}: "
-            "OpenCode expands file and environment references before "
-            "parsing, so the effective managed policy cannot be "
-            "established from the literal document; refusing to start a "
-            "2.x server"
+            f"OpenCode {description} {path!r} uses an {kind} substitution "
+            f"reference at {doc_path}: OpenCode expands file and "
+            "environment references before parsing, so the effective "
+            "managed policy cannot be established from the literal "
+            "document; refusing to start a 2.x server"
         )
-    policies = config.get("policies", [])
-    if not isinstance(policies, list):
-        raise AgentCLIError(f"OpenCode {description} {path!r} has a non-list 'policies' value")
-    for rule in policies:
-        if not isinstance(rule, dict):
-            raise AgentCLIError(f"OpenCode {description} {path!r} has a malformed policy rule")
-        action = rule.get("action")
-        resource = rule.get("resource")
-        if not isinstance(action, str):
-            raise AgentCLIError(f"OpenCode {description} {path!r} has a malformed policy rule")
-        if action == "integration.use" and not isinstance(resource, str):
-            raise AgentCLIError(f"OpenCode {description} {path!r} has a malformed policy rule")
-        if (
-            _opencode_effective_policy_action(action, resource) == "plugin.use"
-            and rule.get("effect") != "deny"
-        ):
-            raise AgentCLIError(
-                f"OpenCode {description} "
-                f"{path!r} allows 'plugin.use' (effect "
-                f"{str(rule.get('effect'))!r}): a managed allow outranks "
-                "the project deny, so refusing to start a 2.x server"
-            )
+    _refuse_opencode_policy_rules(config.get("policies", []), path, description, "policies")
+    experimental = config.get("experimental")
+    if isinstance(experimental, dict) and "policies" in experimental:
+        _refuse_opencode_policy_rules(
+            experimental["policies"], path, description, "experimental.policies"
+        )
     for key in ("plugin", "plugins"):
         if key not in config:
             continue
@@ -1356,6 +1498,13 @@ def _check_opencode_managed_preferences(env: dict[str, str] | None = None) -> No
         except (ValueError, ExpatError) as exc:
             raise AgentCLIError(
                 f"OpenCode managed preferences {path!r} could not be parsed: {exc}"
+            ) from exc
+        except RecursionError as exc:
+            # A hostile nesting depth blows the plist parser's stack; a
+            # plist that cannot be parsed is a malformed managed policy,
+            # not an empty one.
+            raise AgentCLIError(
+                f"OpenCode managed preferences {path!r} could not be parsed: nested too deeply"
             ) from exc
         if not isinstance(config, dict):
             raise AgentCLIError(f"OpenCode managed preferences {path!r} is not a dictionary")
@@ -1459,7 +1608,9 @@ def _check_opencode_system_sources(env: dict[str, str] | None = None) -> None:
       effect other than ``deny`` (``allow`` or ``ask`` both outrank the
       project deny): a direct ``plugin.use`` rule, or a legacy
       ``integration.use`` rule with a ``plugin:`` resource, which the
-      pinned policy decoder converts to ``plugin.use``;
+      pinned policy decoder converts to ``plugin.use``; the same
+      validation applies to ``experimental.policies``, which pinned
+      OpenCode 2.2.6/2.2.7 merges into the effective policy;
     - any plugin listed in ``plugin`` or ``plugins`` (add operations
       only: a ``-name`` removal entry configures no plugin);
     - any entry under ``<system dir>/plugin`` or ``<system dir>/plugins``;

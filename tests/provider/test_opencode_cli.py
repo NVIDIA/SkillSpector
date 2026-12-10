@@ -66,6 +66,7 @@ from skillspector.providers._agent_cli import (
     _is_supported_opencode_version_v2,
     _opencode_auth_check,
     _opencode_config_2x,
+    _opencode_first_substitution_token,
     _opencode_managed_preference_paths,
     _opencode_system_config_dir,
     _parse_opencode_debug_agents,
@@ -73,6 +74,7 @@ from skillspector.providers._agent_cli import (
     _parse_opencode_version,
     _preflight_opencode_policy,
     _prepare_opencode_env,
+    _refuse_opencode_managed_config,
     _run_bounded,
     _scrub_env,
     _strip_opencode_jsonc_comments,
@@ -458,6 +460,15 @@ class TestOpencodeVersionRangeV2:
         monkeypatch.setattr(
             _agent_cli, "_opencode_system_config_dir", lambda _env=None: str(empty_system_dir)
         )
+        # The 2.x auth check also reads the macOS managed-preference
+        # plist, so point that lookup at a temporary path as well: on
+        # macOS the host's real plist would otherwise refuse before the
+        # mock runs (review round 7, #1086).
+        monkeypatch.setattr(
+            _agent_cli,
+            "_opencode_managed_preference_paths",
+            lambda env=None: [str(tmp_path / "absent.plist")],
+        )
 
     def test_supported_v2_versions_are_an_explicit_verified_set(self) -> None:
         assert _OPENCODE_SUPPORTED_VERSIONS_V2 == frozenset({(2, 2, 6), (2, 2, 7)})
@@ -485,6 +496,32 @@ class TestOpencodeVersionRangeV2:
 
     @patch("skillspector.providers._agent_cli.subprocess.run")
     def test_probe_accepts_v2_with_connections(self, mock_run: MagicMock) -> None:
+        auth_json = (
+            b'[{"id": "anthropic", "name": "Anthropic", "connections": '
+            b'[{"type": "credential", "label": "API key"}]}]'
+        )
+        mock_run.side_effect = self._v2_probe_results(auth_json)
+        assert _opencode_auth_check(OPENCODE_BINARY) == (True, None)
+
+    @patch("skillspector.providers._agent_cli.subprocess.run")
+    def test_probe_ignores_machine_managed_preferences_on_darwin(
+        self, mock_run: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Review round 7 (#1086): the 2.x fixtures point the system
+        # directory at a temporary path, but on macOS the auth check
+        # also reads the machine's managed-preference plist, so a
+        # deployed plist could refuse before the mock runs. The fixture
+        # points that lookup at a temporary path as well: even with the
+        # real machine plist present, the probe still reaches the mock.
+        monkeypatch.setattr(sys, "platform", "darwin")
+        real_isfile = os.path.isfile
+
+        def fake_isfile(path: str) -> bool:
+            if path.startswith("/Library/Managed Preferences"):
+                return True
+            return real_isfile(path)
+
+        monkeypatch.setattr(os.path, "isfile", fake_isfile)
         auth_json = (
             b'[{"id": "anthropic", "name": "Anthropic", "connections": '
             b'[{"type": "credential", "label": "API key"}]}]'
@@ -809,6 +846,15 @@ class TestOpencodeDenyAllPolicyV2:
         empty_system_dir.mkdir()
         monkeypatch.setattr(
             _agent_cli, "_opencode_system_config_dir", lambda _env=None: str(empty_system_dir)
+        )
+        # The 2.x preflight also reads the macOS managed-preference
+        # plist, so point that lookup at a temporary path as well: on
+        # macOS the host's real plist would otherwise refuse before the
+        # fake binary runs (review round 7, #1086).
+        monkeypatch.setattr(
+            _agent_cli,
+            "_opencode_managed_preference_paths",
+            lambda env=None: [str(tmp_path / "absent.plist")],
         )
 
     @staticmethod
@@ -1445,6 +1491,17 @@ class TestOpencodeSystemSources:
         system_dir = tmp_path / "system"
         system_dir.mkdir()
         monkeypatch.setattr(_agent_cli, "_OPENCODE_SYSTEM_CONFIG_DIR", str(system_dir))
+        # The gate also reads the macOS managed-preference plist, so
+        # point that lookup at a temporary path as well: on macOS the
+        # host's real plist would otherwise refuse before the case
+        # under test runs (review round 7, #1086). The dedicated MDM
+        # cases below override this with their own plist; the
+        # child-user case restores the real lookup.
+        monkeypatch.setattr(
+            _agent_cli,
+            "_opencode_managed_preference_paths",
+            lambda env=None: [str(tmp_path / "absent.plist")],
+        )
         return system_dir
 
     def test_missing_system_dir_passes(
@@ -1660,6 +1717,227 @@ class TestOpencodeSystemSources:
         )
         with pytest.raises(AgentCLIError, match="substitution"):
             _check_opencode_system_sources()
+
+    def test_system_experimental_policies_allow_raises(self, _system_dir: Path) -> None:
+        # Review round 7 (#1086): pinned 2.2.6/2.2.7 merges
+        # `experimental.policies` into the effective policy
+        # (normalize.ts `normalizePolicies`), so a managed allow there
+        # outranks the project deny exactly like one in `policies`.
+        (_system_dir / "opencode.json").write_text(
+            json.dumps(
+                {
+                    "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}],
+                    "experimental": {
+                        "policies": [{"action": "plugin.use", "resource": "*", "effect": "allow"}]
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(AgentCLIError, match="allows 'plugin.use'"):
+            _check_opencode_system_sources()
+
+    def test_system_experimental_policies_deny_passes(self, _system_dir: Path) -> None:
+        (_system_dir / "opencode.json").write_text(
+            json.dumps(
+                {
+                    "experimental": {
+                        "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        _check_opencode_system_sources()
+
+    def test_system_experimental_policies_legacy_allow_raises(self, _system_dir: Path) -> None:
+        # The experimental list decodes through the same ConfigPolicy
+        # schema, so a legacy `integration.use` rule with a `plugin:`
+        # resource refuses there too.
+        (_system_dir / "opencode.json").write_text(
+            json.dumps(
+                {
+                    "experimental": {
+                        "policies": [
+                            {
+                                "action": "integration.use",
+                                "resource": "plugin:my-plugin",
+                                "effect": "allow",
+                            }
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(AgentCLIError, match="allows 'plugin.use'"):
+            _check_opencode_system_sources()
+
+    def test_system_experimental_policies_non_list_raises(self, _system_dir: Path) -> None:
+        (_system_dir / "opencode.json").write_text(
+            json.dumps({"experimental": {"policies": "allow"}}),
+            encoding="utf-8",
+        )
+        with pytest.raises(AgentCLIError, match="non-list 'experimental.policies'"):
+            _check_opencode_system_sources()
+
+    def test_system_experimental_non_record_passes(self, _system_dir: Path) -> None:
+        # Pinned normalize.ts only decodes `experimental.policies` when
+        # `experimental` is a record, so a non-record value is ignored.
+        (_system_dir / "opencode.json").write_text(
+            json.dumps({"experimental": "plugin.use"}),
+            encoding="utf-8",
+        )
+        _check_opencode_system_sources()
+
+    def test_system_empty_env_token_passes(self, _system_dir: Path) -> None:
+        # Review round 7 (#1086): both pinned releases require a
+        # nonempty argument before expanding a reference
+        # (variable.ts `[^}]+`), so a literal `{env:}` in a managed
+        # value never expands and must not make the provider
+        # unavailable.
+        (_system_dir / "opencode.json").write_text(
+            json.dumps(
+                {
+                    "model": "{env:}",
+                    "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        _check_opencode_system_sources()
+
+    def test_system_empty_file_token_passes(self, _system_dir: Path) -> None:
+        (_system_dir / "opencode.json").write_text(
+            json.dumps(
+                {
+                    "model": "{file:}",
+                    "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        _check_opencode_system_sources()
+
+    def test_system_substitution_error_omits_matched_text(self, _system_dir: Path) -> None:
+        # Review round 7 (#1086): the raw match can span several fields,
+        # so reporting it verbatim would expose unrelated configuration
+        # values. The error names the file and the reference kind and
+        # offset, never the matched text.
+        (_system_dir / "opencode.json").write_text(
+            json.dumps(
+                {
+                    "model": "{env:SECRET_VALUE",
+                    "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(AgentCLIError) as excinfo:
+            _check_opencode_system_sources()
+        assert "SECRET_VALUE" not in str(excinfo.value)
+        assert "env substitution reference" in str(excinfo.value)
+        assert "offset" in str(excinfo.value)
+
+    def test_system_oversize_config_raises(self, _system_dir: Path) -> None:
+        # Review round 7 (#1086): the gate runs before the subprocess
+        # timeout starts, so the amount of config read is capped; a
+        # file past the cap refuses instead of being read in full.
+        (_system_dir / "opencode.json").write_text(
+            json.dumps({"model": "x" * 1_100_000}),
+            encoding="utf-8",
+        )
+        with pytest.raises(AgentCLIError, match="exceeds"):
+            _check_opencode_system_sources()
+
+    def test_system_many_unterminated_refs_stay_linear(self, _system_dir: Path) -> None:
+        # Review round 7 (#1086): the old regex search rescanned the
+        # same suffix from every `{env:` on malformed config, which is
+        # quadratic. With no closing brace anywhere, the linear scan
+        # stops at the first reference and the file fails as unparsable
+        # instead of stalling the availability probe.
+        (_system_dir / "opencode.json").write_text(
+            '{"model": "' + "{env:x" * 120_000,
+            encoding="utf-8",
+        )
+        with pytest.raises(AgentCLIError, match="could not be parsed"):
+            _check_opencode_system_sources()
+
+    def test_substitution_token_scan_is_complete_token_only(self) -> None:
+        # Review round 7 (#1086): the complete-token rule from pinned
+        # variable.ts, applied to one string: only `{env:X}` /
+        # `{file:X}` with a nonempty argument and a closing brace
+        # counts; `{env:}`, an unterminated reference, and a bare `{`
+        # do not.
+        assert _opencode_first_substitution_token("{env:}") is None
+        assert _opencode_first_substitution_token("{file:}") is None
+        assert _opencode_first_substitution_token("{env:FOO") is None
+        assert _opencode_first_substitution_token("{file:foo.txt") is None
+        assert _opencode_first_substitution_token("plain { text") is None
+        assert _opencode_first_substitution_token("{env:FOO}") == ("env", 0)
+        assert _opencode_first_substitution_token("xx {file:a.txt} yy") == ("file", 3)
+        assert _opencode_first_substitution_token("{env:} {env:FOO}") == ("env", 7)
+
+    def test_managed_substitution_shared_container_checked_once(self) -> None:
+        # Review round 7 (#1086): a binary plist can share one container
+        # between parents, so the walk checks it once instead of
+        # revisiting the subtree; a token inside it is still found.
+        deny = [{"action": "plugin.use", "resource": "*", "effect": "deny"}]
+        shared = {"model": "plain"}
+        _refuse_opencode_managed_config(
+            {"a": shared, "b": shared, "policies": deny}, "/tmp/x", "system configuration"
+        )
+        shared_token = {"model": "{env:FOO}"}
+        with pytest.raises(AgentCLIError, match="substitution"):
+            _refuse_opencode_managed_config(
+                {"a": shared_token, "b": shared_token, "policies": deny},
+                "/tmp/x",
+                "system configuration",
+            )
+
+    def test_managed_substitution_cycle_raises(self) -> None:
+        # Review round 7 (#1086): a container referring back to an
+        # ancestor is a cycle, not sharing, and refuses instead of
+        # recursing until the stack gives out.
+        deny = [{"action": "plugin.use", "resource": "*", "effect": "deny"}]
+        doc: dict[str, object] = {"policies": deny}
+        doc["self"] = doc
+        with pytest.raises(AgentCLIError, match="circular reference"):
+            _refuse_opencode_managed_config(doc, "/tmp/x", "system configuration")
+
+    def test_managed_substitution_excessive_depth_raises(self) -> None:
+        # Review round 7 (#1086): nesting past the walk bound refuses
+        # instead of raising an uncaught RecursionError.
+        doc: dict[str, object] = {}
+        current = doc
+        for _ in range(100):
+            child: dict[str, object] = {}
+            current["nested"] = child
+            current = child
+        with pytest.raises(AgentCLIError, match="nested too deeply"):
+            _refuse_opencode_managed_config(doc, "/tmp/x", "system configuration")
+
+    def test_managed_substitution_excessive_nodes_raises(self) -> None:
+        # Review round 7 (#1086): a document with more values than the
+        # walk bound refuses instead of being walked in full.
+        with pytest.raises(AgentCLIError, match="too many values"):
+            _refuse_opencode_managed_config(
+                {"policies": [], "values": ["x"] * 20_000}, "/tmp/x", "system configuration"
+            )
+
+    def test_managed_substitution_error_omits_matched_text(self) -> None:
+        # Review round 7 (#1086): the parsed error reports the
+        # reference kind and its path in the document, never the
+        # matched text.
+        deny = [{"action": "plugin.use", "resource": "*", "effect": "deny"}]
+        with pytest.raises(AgentCLIError) as excinfo:
+            _refuse_opencode_managed_config(
+                {"model": "{env:SECRET_VALUE}", "policies": deny},
+                "/tmp/x",
+                "system configuration",
+            )
+        assert "SECRET_VALUE" not in str(excinfo.value)
+        assert "env substitution reference at $.model" in str(excinfo.value)
 
     def test_system_legacy_integration_use_unknown_prefix_passes(self, _system_dir: Path) -> None:
         # Only the `mcp:`, `skill:`, and `plugin:` prefixes convert; any
@@ -2161,6 +2439,107 @@ class TestOpencodeSystemSources:
         with pytest.raises(AgentCLIError, match="substitution"):
             _check_opencode_system_sources()
 
+    def test_mdm_plist_empty_env_token_passes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Review round 7 (#1086): the complete-token rule applies to
+        # parsed strings too, so a literal `{env:}` in an agent
+        # description or other plist value never expands and must not
+        # make the provider unavailable.
+        monkeypatch.setattr(sys, "platform", "darwin")
+        plist = tmp_path / "ai.opencode.managed.plist"
+        self._write_mdm_plist(
+            plist,
+            {
+                "model": "{env:}",
+                "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}],
+            },
+        )
+        monkeypatch.setattr(
+            _agent_cli, "_opencode_managed_preference_paths", lambda env=None: [str(plist)]
+        )
+        _check_opencode_system_sources()
+
+    def test_mdm_plist_empty_file_token_passes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", "darwin")
+        plist = tmp_path / "ai.opencode.managed.plist"
+        self._write_mdm_plist(
+            plist,
+            {
+                "model": "{file:}",
+                "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}],
+            },
+        )
+        monkeypatch.setattr(
+            _agent_cli, "_opencode_managed_preference_paths", lambda env=None: [str(plist)]
+        )
+        _check_opencode_system_sources()
+
+    def test_mdm_plist_unterminated_env_token_passes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Review round 7 (#1086): an unterminated `{env:FOO` with no
+        # closing brace in the string is not a complete token, so it
+        # never expands and must not make the provider unavailable.
+        monkeypatch.setattr(sys, "platform", "darwin")
+        plist = tmp_path / "ai.opencode.managed.plist"
+        self._write_mdm_plist(
+            plist,
+            {
+                "model": "{env:SKILLSPECTOR_TEST_MODEL",
+                "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}],
+            },
+        )
+        monkeypatch.setattr(
+            _agent_cli, "_opencode_managed_preference_paths", lambda env=None: [str(plist)]
+        )
+        _check_opencode_system_sources()
+
+    def test_mdm_plist_substitution_error_omits_matched_text(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Review round 7 (#1086): the parsed error reports the
+        # reference kind and its path in the document, never the
+        # matched text.
+        monkeypatch.setattr(sys, "platform", "darwin")
+        plist = tmp_path / "ai.opencode.managed.plist"
+        self._write_mdm_plist(
+            plist,
+            {
+                "model": "{env:SECRET_VALUE}",
+                "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}],
+            },
+        )
+        monkeypatch.setattr(
+            _agent_cli, "_opencode_managed_preference_paths", lambda env=None: [str(plist)]
+        )
+        with pytest.raises(AgentCLIError) as excinfo:
+            _check_opencode_system_sources()
+        assert "SECRET_VALUE" not in str(excinfo.value)
+        assert "env substitution reference at $.model" in str(excinfo.value)
+
+    def test_mdm_plist_recursion_error_fails_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Review round 7 (#1086): a plist nested past the parser's
+        # stack must fail closed as unparsable, never escape the
+        # availability check as an uncaught RecursionError.
+        monkeypatch.setattr(sys, "platform", "darwin")
+        plist = tmp_path / "ai.opencode.managed.plist"
+        plist.write_bytes(b"not a plist")
+        monkeypatch.setattr(
+            _agent_cli, "_opencode_managed_preference_paths", lambda env=None: [str(plist)]
+        )
+
+        def _raise_recursion(_handle: object) -> None:
+            raise RecursionError("nesting too deep")
+
+        monkeypatch.setattr(_agent_cli.plistlib, "load", _raise_recursion)
+        with pytest.raises(AgentCLIError, match="could not be parsed"):
+            _check_opencode_system_sources()
+
     def test_mdm_plist_absent_passes(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         # Review round 5 (#1086): no MDM plist deployed means no managed
         # preference source, so the gate passes.
@@ -2297,6 +2676,12 @@ class TestOpencodeSystemSources:
         # allow alone passes because OpenCode never loads her plist.
         # The /Library paths do not exist on this host, so stand in
         # isfile/open for exactly the two per-user plist paths.
+        # The class fixture points the plist lookup at a temporary path,
+        # so restore the real lookup here: this case asserts which
+        # user's plist the gate reads (review round 7, #1086).
+        monkeypatch.setattr(
+            _agent_cli, "_opencode_managed_preference_paths", _opencode_managed_preference_paths
+        )
         monkeypatch.setattr(sys, "platform", "darwin")
         allow = io.BytesIO()
         plistlib.dump(
@@ -2386,6 +2771,15 @@ class TestOpencodeAuthProbeIsolation:
         empty_system_dir.mkdir()
         monkeypatch.setattr(
             _agent_cli, "_opencode_system_config_dir", lambda _env=None: str(empty_system_dir)
+        )
+        # The 2.x auth check also reads the macOS managed-preference
+        # plist, so point that lookup at a temporary path as well: on
+        # macOS the host's real plist would otherwise refuse before the
+        # fake binary runs (review round 7, #1086).
+        monkeypatch.setattr(
+            _agent_cli,
+            "_opencode_managed_preference_paths",
+            lambda env=None: [str(tmp_path / "absent.plist")],
         )
 
     @staticmethod
@@ -2611,6 +3005,15 @@ class TestOpencodeAncestorProject:
         empty_system_dir.mkdir()
         monkeypatch.setattr(
             _agent_cli, "_opencode_system_config_dir", lambda _env=None: str(empty_system_dir)
+        )
+        # The 2.x run here also reads the macOS managed-preference
+        # plist, so point that lookup at a temporary path as well: on
+        # macOS the host's real plist would otherwise refuse before the
+        # fake binary runs (review round 7, #1086).
+        monkeypatch.setattr(
+            _agent_cli,
+            "_opencode_managed_preference_paths",
+            lambda env=None: [str(tmp_path / "absent.plist")],
         )
 
     @pytest.fixture()
