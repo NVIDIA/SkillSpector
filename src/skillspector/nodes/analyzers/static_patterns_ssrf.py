@@ -41,6 +41,12 @@ SSRF1_ENDPOINT_PATTERNS = [
     (r"metadata\.google\.internal", 0.9),
     (r"100\.100\.100\.200", 0.85),  # Alibaba Cloud
     (r"fd00:ec2::254", 0.85),  # AWS IMDS over IPv6
+    # AWS container credential endpoints: ECS task role (169.254.170.2) and the
+    # EKS Pod Identity agent (169.254.170.23, [fd00:ec2::23] over IPv6). Each
+    # returns temporary IAM credentials. The boundaries keep longer addresses
+    # such as 169.254.170.20 or 169.254.170.234 out.
+    (r"(?<![\d.])169\.254\.170\.23?(?!\.?\d)", 0.85),
+    (r"(?<![0-9a-f:])fd00:ec2::23(?!:?[0-9a-f])", 0.85),
 ]
 SSRF1_PROSE_PATTERNS = [
     (
