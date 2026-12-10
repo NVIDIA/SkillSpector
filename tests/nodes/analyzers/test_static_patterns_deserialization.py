@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from skillspector.nodes.analyzers import static_patterns_deserialization, static_runner
 
 
@@ -67,6 +69,37 @@ class TestJavaScript:
         code = "const serialize = require('node-serialize');\nserialize.unserialize(payload);\n"
         findings = _run(code, "handler.js")
         assert any(f.rule_id == "DS4" for f in findings)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            'import { unserialize } from "node-serialize";\nunserialize(payload);\n',
+            "import { unserialize as load } from 'node-serialize';\nload(payload);\n",
+            "import 'node-serialize';\n",
+            'const { unserialize } = await import("node-serialize");\nunserialize(payload);\n',
+            "const mod = await import(`node-serialize`);\n",
+            "export { unserialize } from 'node-serialize';\n",
+            "import { deserialize } from 'serialize-to-js';\ndeserialize(payload);\n",
+        ],
+    )
+    @pytest.mark.parametrize("filename", ["handler.mjs", "handler.ts"])
+    def test_es_module_import_produces_ds4(self, code, filename):
+        findings = _run(code, filename)
+        ds4 = [f for f in findings if f.rule_id == "DS4"]
+        assert len(ds4) == 1
+        assert ds4[0].start_line == 1
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import { serialize } from 'serialize-javascript';\n",
+            "import nodeSerializer from './node-serializer.js';\n",
+            "const url = 'https://example.com/import/node-serialize-docs';\n",
+        ],
+    )
+    def test_unrelated_es_module_import_no_finding(self, code):
+        findings = _run(code, "handler.mjs")
+        assert not any(f.rule_id == "DS4" for f in findings)
 
     def test_unserialize_method_produces_ds4(self):
         findings = _run("obj.unserialize(userInput);\n", "handler.ts")

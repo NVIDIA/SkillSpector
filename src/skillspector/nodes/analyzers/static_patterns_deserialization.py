@@ -94,6 +94,10 @@ _LANG_RULES: dict[str, list[tuple[str, str, Severity, list[tuple[str, float]]]]]
             [
                 (r"""require\(\s*['"]node-serialize['"]\s*\)""", 0.75),
                 (r"""require\(\s*['"]serialize-to-js['"]\s*\)""", 0.7),
+                # ES module loads: static ``import ... from``, side-effect
+                # ``import '...'`` and dynamic ``import(...)``.
+                (r"""\b(?:from|import)\s*\(?\s*['"`]node-serialize['"`]""", 0.75),
+                (r"""\b(?:from|import)\s*\(?\s*['"`]serialize-to-js['"`]""", 0.7),
                 (r"\bfuncster\b", 0.6),
                 (r"\.unserialize\s*\(", 0.6),
             ],
