@@ -1524,14 +1524,44 @@ class TestOpencodeSystemSources:
             _check_opencode_system_sources()
 
     def test_system_ask_raises(self, _system_dir: Path) -> None:
+        # Review round 9 (#1086): pinned 2.2.6/2.2.7 defines the
+        # policy effect as ``allow`` or ``deny``
+        # (``schema/config/policy.ts`` ``Effect``), so ``ask`` is not
+        # a valid managed-policy effect: it refuses as malformed
+        # rather than as an allow.
         (_system_dir / "opencode.jsonc").write_text(
             json.dumps(
                 {"policies": [{"action": "plugin.use", "resource": "my-plugin", "effect": "ask"}]}
             ),
             encoding="utf-8",
         )
-        with pytest.raises(AgentCLIError, match="allows 'plugin.use'"):
+        with pytest.raises(AgentCLIError, match="malformed policy rule"):
             _check_opencode_system_sources()
+
+    def test_system_malformed_effect_raises(self, _system_dir: Path) -> None:
+        # Review round 9 (#1086): pinned 2.2.6/2.2.7 defines the
+        # policy effect as ``allow`` or ``deny``, so a malformed value
+        # refuses with a fixed message that omits its contents instead
+        # of formatting the value into the allow error.
+        (_system_dir / "opencode.json").write_text(
+            json.dumps(
+                {
+                    "policies": [
+                        {
+                            "action": "plugin.use",
+                            "resource": "*",
+                            "effect": {"token": "SECRET_EFFECT_VALUE"},
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(AgentCLIError) as excinfo:
+            _check_opencode_system_sources()
+        assert "SECRET_EFFECT_VALUE" not in str(excinfo.value)
+        assert "malformed policy rule" in str(excinfo.value)
+        assert "not 'allow' or 'deny'" in str(excinfo.value)
 
     def test_system_legacy_integration_use_plugin_allow_raises(self, _system_dir: Path) -> None:
         # P0 (review 5977061517, #1086): pinned policy.ts decodes a legacy
@@ -1839,6 +1869,19 @@ class TestOpencodeSystemSources:
         assert "env substitution reference" in str(excinfo.value)
         assert "offset" in str(excinfo.value)
 
+    def test_system_escaped_substitution_literal_passes(self, _system_dir: Path) -> None:
+        # Review round 9 (#1086): the substitution check uses the same
+        # input as OpenCode for each source. A file is substituted over
+        # its raw text, so an escaped ``\\u007b`` that only becomes
+        # ``{env:FOO}`` after parsing never expands there, and the
+        # parsed document must not be rescanned for it.
+        (_system_dir / "opencode.json").write_text(
+            '{"model": "\\u007benv:FOO}", '
+            '"policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}]}',
+            encoding="utf-8",
+        )
+        _check_opencode_system_sources()
+
     def test_system_oversize_config_raises(self, _system_dir: Path) -> None:
         # Review round 7 (#1086): the gate runs before the subprocess
         # timeout starts, so the amount of config read is capped; a
@@ -1867,20 +1910,33 @@ class TestOpencodeSystemSources:
         # conversion limit raises plain ValueError during json.loads,
         # which must translate into AgentCLIError so the availability
         # probe returns its usual unavailable result.
-        (_system_dir / "opencode.json").write_text(
-            '{"count": ' + "9" * 5000 + "}",
-            encoding="utf-8",
-        )
-        with pytest.raises(AgentCLIError, match="could not be parsed"):
-            _check_opencode_system_sources()
+        # Review round 9 (#1086): the conversion limit is
+        # configurable and can be raised or disabled, so the case pins
+        # a known limit (640, the smallest allowed) and restores the
+        # previous value instead of assuming the default 4300.
+        previous = sys.get_int_max_str_digits()
+        try:
+            sys.set_int_max_str_digits(640)
+            (_system_dir / "opencode.json").write_text(
+                '{"count": ' + "9" * 5000 + "}",
+                encoding="utf-8",
+            )
+            with pytest.raises(AgentCLIError, match="could not be parsed"):
+                _check_opencode_system_sources()
+        finally:
+            sys.set_int_max_str_digits(previous)
 
     def test_system_plugin_entry_options_omitted_from_error(self, _system_dir: Path) -> None:
         # Review round 8 (#1086): a managed plugin entry can carry an
         # options object, so the error reports the source and entry
         # position and leaves the option values, including any
         # credentials, out.
+        # Review round 9 (#1086): the entry uses ``package``, the
+        # field pinned 2.2.6/2.2.7 defines for a native plugins entry
+        # (``schema/config/plugin.ts`` ``Config.Plugin.Entry``); with
+        # ``name`` the fixture described a malformed entry instead.
         (_system_dir / "opencode.json").write_text(
-            json.dumps({"plugins": [{"name": "x", "options": {"token": "SECRET_TOKEN_VALUE"}}]}),
+            json.dumps({"plugins": [{"package": "x", "options": {"token": "SECRET_TOKEN_VALUE"}}]}),
             encoding="utf-8",
         )
         with pytest.raises(AgentCLIError) as excinfo:
@@ -2046,13 +2102,63 @@ class TestOpencodeSystemSources:
     def test_managed_substitution_shared_container_walked_once(self) -> None:
         # Review round 8 (#1086): identity is checked before children
         # are visited, so a shared container is walked once, not once
-        # per parent. A shared dict with 4,000 entries costs about
-        # 8,000 node counts walked once, but about 16,000 walked
-        # twice, past the 10,000 node limit; the config must pass.
-        shared = {f"key{i}": f"value{i}" for i in range(4_000)}
+        # per parent. A shared dict with 2,000 entries costs about
+        # 4,000 node counts walked once and about 8,000 expanded,
+        # both under the 10,000 node limit; the config must pass.
+        # Review round 9 (#1086): the expanded count is bounded too,
+        # so the same dict at 4,000 entries (about 16,000 expanded)
+        # refuses; see
+        # test_managed_substitution_shared_container_expanded_nodes_raise.
+        shared = {f"key{i}": f"value{i}" for i in range(2_000)}
         _refuse_opencode_managed_config(
             {"a": shared, "b": shared, "policies": []}, "/tmp/x", "system configuration"
         )
+
+    def test_managed_substitution_shared_container_expanded_nodes_raise(self) -> None:
+        # Review round 9 (#1086): the distinct walk passes a shared
+        # dict with 4,000 entries referenced twice (about 8,000
+        # distinct nodes), but serialization expands the subtree at
+        # each occurrence, about 16,000 nodes, past the limit; the
+        # expanded count is bounded too, so the config refuses.
+        shared = {f"key{i}": f"value{i}" for i in range(4_000)}
+        with pytest.raises(AgentCLIError, match="too many values"):
+            _refuse_opencode_managed_config(
+                {"a": shared, "b": shared, "policies": []}, "/tmp/x", "system configuration"
+            )
+
+    def test_managed_substitution_shared_container_expanded_depth_raise(self) -> None:
+        # Review round 9 (#1086): the distinct walk checks the depth
+        # of every container occurrence, but a shared subtree revisited
+        # deep inside the document is skipped without checking its
+        # children at that depth, while serialization expands them
+        # there. A chain 10 containers deep, first seen near the top
+        # and reused at depth 56, serializes its deepest container
+        # at depth 65, past the limit, so the config refuses.
+        shared: dict[str, object] = {"leaf": "x"}
+        for _ in range(9):
+            shared = {"nested": shared}
+        doc: dict[str, object] = {"a": shared}
+        current = doc
+        for _ in range(55):
+            child: dict[str, object] = {}
+            current["nested"] = child
+            current = child
+        current["deep"] = shared
+        with pytest.raises(AgentCLIError, match="nested too deeply"):
+            _refuse_opencode_managed_config(doc, "/tmp/x", "system configuration")
+
+    def test_managed_substitution_streamed_offset_matches_serialized(self) -> None:
+        # Review round 9 (#1086): the substitution scan streams the
+        # serialized document chunk by chunk instead of joining it,
+        # so the reported offset must still be the offset in the full
+        # serialized text, including a token that starts in one field
+        # and closes in a later one.
+        deny = [{"action": "plugin.use", "resource": "*", "effect": "deny"}]
+        doc = {"pad": "x" * 5_000, "a": "{env:FOO", "b": "}", "policies": deny}
+        with pytest.raises(AgentCLIError) as excinfo:
+            _refuse_opencode_managed_config(doc, "/tmp/x", "managed preferences")
+        expected = json.dumps(doc).index("{env:FOO")
+        assert f"at offset {expected} in the serialized document" in str(excinfo.value)
 
     def test_managed_substitution_wide_container_stops_at_node_limit(self) -> None:
         # Review round 8 (#1086): children are iterated lazily, so a
@@ -2223,11 +2329,14 @@ class TestOpencodeSystemSources:
         _check_opencode_system_sources()
 
     def test_missing_effect_fails_closed(self, _system_dir: Path) -> None:
+        # Review round 9 (#1086): a missing effect is not ``allow``
+        # or ``deny``, so it refuses as malformed rather than as an
+        # allow; either way the provider stays unavailable.
         (_system_dir / "opencode.json").write_text(
             json.dumps({"policies": [{"action": "plugin.use", "resource": "*"}]}),
             encoding="utf-8",
         )
-        with pytest.raises(AgentCLIError, match="allows 'plugin.use'"):
+        with pytest.raises(AgentCLIError, match="malformed policy rule"):
             _check_opencode_system_sources()
 
     def test_malformed_policies_fail_closed(self, _system_dir: Path) -> None:
@@ -2282,6 +2391,34 @@ class TestOpencodeSystemSources:
         assert json.loads(_strip_opencode_jsonc_comments('{"policies": [], /* note */}')) == {
             "policies": []
         }
+
+    def test_jsonc_cr_only_line_comment_preserves_next_line(self, _system_dir: Path) -> None:
+        # Review round 9 (#1086): a `//` comment ends at a lone
+        # carriage return as well as a line feed. A CR-only JSONC file
+        # whose comment ran to the next line used to discard that line
+        # and fail to parse; the raw byte limit is unchanged, only the
+        # comment terminator moved.
+        assert json.loads(
+            _strip_opencode_jsonc_comments('{"a": 1, // note\r"b": 2, // another\r"c": 3}')
+        ) == {"a": 1, "b": 2, "c": 3}
+        (_system_dir / "opencode.jsonc").write_text(
+            '{"policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}],'
+            ' // trailing note\r"model": "plain"}',
+            encoding="utf-8",
+        )
+        _check_opencode_system_sources()
+
+    def test_jsonc_trailing_comma_before_cr_comment_parses(self, _system_dir: Path) -> None:
+        # Review round 9 (#1086): the trailing-comma lookahead skips
+        # trivia, and a `//` comment in that trivia ends at a lone
+        # carriage return too; otherwise the closing brace was consumed
+        # with the comment and the comma was kept, failing the parse.
+        (_system_dir / "opencode.jsonc").write_text(
+            '{"policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}],'
+            " // note\r}",
+            encoding="utf-8",
+        )
+        _check_opencode_system_sources()
 
     def test_undecodable_system_config_fails_closed(self, _system_dir: Path) -> None:
         # Review round 4 (#1086): invalid UTF-8 in a system config must
@@ -2577,6 +2714,50 @@ class TestOpencodeSystemSources:
         with pytest.raises(AgentCLIError, match="substitution"):
             _check_opencode_system_sources()
 
+    def test_mdm_plist_metadata_token_passes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Review round 9 (#1086): pinned ``loadPreferences`` strips
+        # the profile metadata keys (``PayloadDisplayName`` and the
+        # rest) from the converted JSON before substituting, so a
+        # reference in one of those fields alone never expands and
+        # must leave the provider available.
+        monkeypatch.setattr(sys, "platform", "darwin")
+        plist = tmp_path / "ai.opencode.managed.plist"
+        self._write_mdm_plist(
+            plist,
+            {
+                "PayloadDisplayName": "{env:FOO}",
+                "PayloadUUID": "{file:secret.txt}",
+                "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}],
+            },
+        )
+        monkeypatch.setattr(
+            _agent_cli, "_opencode_managed_preference_paths", lambda env=None: [str(plist)]
+        )
+        _check_opencode_system_sources()
+
+    def test_mdm_plist_nested_metadata_token_refuses(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Review round 9 (#1086): the pinned strip removes only
+        # top-level metadata keys, so the same key nested inside a
+        # config value stays in the substituted text and still refuses.
+        monkeypatch.setattr(sys, "platform", "darwin")
+        plist = tmp_path / "ai.opencode.managed.plist"
+        self._write_mdm_plist(
+            plist,
+            {
+                "nested": {"PayloadDisplayName": "{env:FOO}"},
+                "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}],
+            },
+        )
+        monkeypatch.setattr(
+            _agent_cli, "_opencode_managed_preference_paths", lambda env=None: [str(plist)]
+        )
+        with pytest.raises(AgentCLIError, match="substitution"):
+            _check_opencode_system_sources()
+
     def test_mdm_plist_empty_env_token_passes(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2733,6 +2914,61 @@ class TestOpencodeSystemSources:
         )
         with pytest.raises(AgentCLIError, match="could not be parsed"):
             _check_opencode_system_sources()
+
+    def test_mdm_plist_malformed_date_fails_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Review round 9 (#1086): a malformed ``<date>`` value raises
+        # AttributeError inside plistlib, which must translate into
+        # AgentCLIError instead of escaping the availability check.
+        monkeypatch.setattr(sys, "platform", "darwin")
+        plist = tmp_path / "ai.opencode.managed.plist"
+        plist.write_bytes(
+            b'<?xml version="1.0"?><plist version="1.0"><dict>'
+            b"<key>a</key><date>not-a-date</date></dict></plist>"
+        )
+        monkeypatch.setattr(
+            _agent_cli, "_opencode_managed_preference_paths", lambda env=None: [str(plist)]
+        )
+        with pytest.raises(AgentCLIError, match="could not be parsed"):
+            _check_opencode_system_sources()
+
+    def test_mdm_plist_key_outside_dict_fails_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Review round 9 (#1086): a ``<key>`` outside any dict raises
+        # IndexError inside plistlib, which must translate into
+        # AgentCLIError instead of escaping the availability check.
+        monkeypatch.setattr(sys, "platform", "darwin")
+        plist = tmp_path / "ai.opencode.managed.plist"
+        plist.write_bytes(b'<?xml version="1.0"?><plist version="1.0"><key>a</key></plist>')
+        monkeypatch.setattr(
+            _agent_cli, "_opencode_managed_preference_paths", lambda env=None: [str(plist)]
+        )
+        with pytest.raises(AgentCLIError, match="could not be parsed"):
+            _check_opencode_system_sources()
+
+    def test_mdm_plist_parse_error_omits_property_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Review round 9 (#1086): plistlib copies the offending
+        # property name into some parse messages ("missing value for
+        # key 'x'"), so the error reports the file and the safe line
+        # location, never the parser message.
+        monkeypatch.setattr(sys, "platform", "darwin")
+        plist = tmp_path / "ai.opencode.managed.plist"
+        plist.write_bytes(
+            b'<?xml version="1.0"?><plist version="1.0"><dict>'
+            b"<key>SECRET_PROP_NAME</key></dict></plist>"
+        )
+        monkeypatch.setattr(
+            _agent_cli, "_opencode_managed_preference_paths", lambda env=None: [str(plist)]
+        )
+        with pytest.raises(AgentCLIError) as excinfo:
+            _check_opencode_system_sources()
+        assert "SECRET_PROP_NAME" not in str(excinfo.value)
+        assert "could not be parsed" in str(excinfo.value)
+        assert "at line 1" in str(excinfo.value)
 
     def test_mdm_plist_first_present_wins(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

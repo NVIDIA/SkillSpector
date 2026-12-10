@@ -59,7 +59,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 from xml.parsers.expat import ExpatError
@@ -944,8 +944,11 @@ def _skip_jsonc_trivia(text: str, index: int) -> int:
     """Return the index of the next non-trivia character at or after *index*.
 
     Trivia is whitespace plus ``//`` line comments and ``/* ... */``
-    block comments. An unterminated block comment consumes the rest of
-    the text, so a comma before it is never treated as trailing.
+    block comments. A ``//`` comment ends at a line feed or a lone
+    carriage return, so a CR-only file still ends the comment at the
+    next configuration line instead of discarding it. An unterminated
+    block comment consumes the rest of the text, so a comma before it
+    is never treated as trailing.
     """
     length = len(text)
     while index < length:
@@ -954,7 +957,7 @@ def _skip_jsonc_trivia(text: str, index: int) -> int:
             index += 1
             continue
         if char == "/" and index + 1 < length and text[index + 1] == "/":
-            while index < length and text[index] != "\n":
+            while index < length and text[index] not in "\r\n":
                 index += 1
             continue
         if char == "/" and index + 1 < length and text[index + 1] == "*":
@@ -972,10 +975,11 @@ def _strip_opencode_jsonc_comments(text: str) -> str:
 
     A regex would corrupt string values containing ``//`` or a trailing
     ``,}`` (a URL, for example), so this walks the text once tracking
-    string and escape state instead. ``//`` runs to end of line and
-    ``/* ... */`` runs to its close; a comma whose next non-whitespace,
-    non-comment character is ``}`` or ``]`` is dropped. An unterminated
-    block comment or string is left for ``json.loads`` to reject.
+    string and escape state instead. ``//`` runs to end of line, ending
+    at a line feed or a lone carriage return, and ``/* ... */`` runs to
+    its close; a comma whose next non-whitespace, non-comment character
+    is ``}`` or ``]`` is dropped. An unterminated block comment or
+    string is left for ``json.loads`` to reject.
     """
     out: list[str] = []
     index = 0
@@ -1000,7 +1004,10 @@ def _strip_opencode_jsonc_comments(text: str) -> str:
             index += 1
             continue
         if char == "/" and index + 1 < length and text[index + 1] == "/":
-            while index < length and text[index] != "\n":
+            # A CR-only line ends the comment too: stopping only at a
+            # line feed would discard the next configuration line, or
+            # reject a valid CR-only JSONC file outright.
+            while index < length and text[index] not in "\r\n":
                 index += 1
             continue
         if char == "/" and index + 1 < length and text[index + 1] == "*":
@@ -1044,6 +1051,24 @@ _OPENCODE_MAX_MANAGED_CONFIG_NODES = 10_000
 # within a few multiples of it. The cap keeps a hand-built document
 # with huge string scalars from making serialization itself unbounded.
 _OPENCODE_MAX_MANAGED_CONFIG_SERIALIZED_BYTES = 4 * _OPENCODE_MAX_MANAGED_CONFIG_BYTES
+# Profile metadata macOS and MDM profiles inject into a managed
+# preferences plist that is not OpenCode config (pinned
+# ``discovery.ts`` ``preferenceMetadata``). ``loadPreferences``
+# strips these top-level keys from the ``plutil -convert json``
+# output before substituting, so a reference in one of them alone
+# never expands and must not make the provider unavailable. Only
+# top-level keys are stripped: the same key nested inside a config
+# value stays in the substituted text.
+_OPENCODE_PLIST_PROFILE_METADATA_KEYS = frozenset(
+    {
+        "PayloadDisplayName",
+        "PayloadIdentifier",
+        "PayloadType",
+        "PayloadUUID",
+        "PayloadVersion",
+        "_manualProfile",
+    }
+)
 
 
 def _load_opencode_system_config(path: str) -> dict[str, Any]:
@@ -1237,46 +1262,56 @@ def _opencode_first_substitution_token(text: str) -> tuple[str, int] | None:
         return kind, start
 
 
-def _opencode_managed_substitution(
-    value: object, source_path: str, description: str
-) -> tuple[str, int] | None:
-    """Return the kind and serialized offset of the first token in *value*, if any.
+def _opencode_unresolved_token_start(text: str) -> int:
+    """Index of the earliest suffix of *text* that could still become a substitution token.
 
-    Pinned OpenCode 2.2.6/2.2.7 expands file and environment references
-    in the raw config text before parsing (``ConfigVariable.substitute``
-    in ``config/variable.ts``, applied by ``loadFile`` and by
-    ``loadPreferences`` for the MDM plist), so the parsed document this
-    gate inspects is not the document the server acts on: a literal
-    action of ``{file:action.txt}`` becomes whatever that file contains,
-    including ``plugin.use``. The gate cannot evaluate those references
-    the way the child would (different environment, different working
-    directory, files that may change between check and start), so any
-    token that can reach plugin policy is refused instead.
+    The streaming scan keeps only that suffix between serialized
+    chunks: a token starting earlier is either complete, and already
+    found, or cannot close later. A ``{env:``/``{file:`` start with no
+    closing brace yet can still complete when the next chunk supplies
+    one, as can a trailing partial ``{e``/``{env`` prefix, so the scan
+    keeps from the first such ``{``. Anything else is scanned prefix
+    and is dropped, so the scan never retains the whole document.
+    """
+    for index, char in enumerate(text):
+        if char != "{":
+            continue
+        rest = text[index + 1 :]
+        if rest.startswith("env:") or rest.startswith("file:"):
+            # A closing brace after this start means the token is
+            # already resolved (found, or skipped as an empty
+            # argument); without one it is still in progress.
+            if "}" not in rest:
+                return index
+            continue
+        if "env:".startswith(rest) or "file:".startswith(rest):
+            return index
+    return len(text)
 
-    The check runs over the bounded serialized document, the same text
-    the pinned runtime substitutes over, not over each string in
-    isolation: a reference that starts in one field can close in a
-    later one, so per-string checks accept configuration OpenCode
-    rewrites. Keys are covered too, because substitution is textual and
-    runs before parsing: a token inside a key can reshape the structure
-    the decoder sees. Only the reference kind and its offset in the
-    serialized document are reported, never the matched text (which can
-    span fields) and never a document path (which would repeat the
-    original dictionary keys). A token counts only under the same
-    complete-token rule the pinned releases use: ``{env:}`` and an
-    unterminated ``{env:foo`` never expand, so neither refuses here.
 
-    The walk that bounds the document runs first: binary plists can
-    share a container between several parents or refer back to an
-    earlier container, so a subtree already checked is skipped by
-    identity (re-checking it could only repeat the same verdict),
-    while a container that refers back to one of its own ancestors is
-    a cycle and refuses: the pinned runtime serializes the plist to
-    JSON text, which cannot represent a cycle. Identity and depth are
+def _opencode_check_managed_structure(value: object, source_path: str, description: str) -> None:
+    """Enforce the node and depth bounds on a parsed managed document.
+
+    Two walks, both fail-closed with :class:`AgentCLIError`. The first
+    counts each distinct container once: binary plists can share a
+    container between several parents or refer back to an earlier
+    container, so a subtree already checked is skipped by identity
+    (re-checking it could only repeat the same verdict), while a
+    container that refers back to one of its own ancestors is a cycle
+    and refuses, since the pinned runtime serializes the plist to JSON
+    text, which cannot represent a cycle. Identity and depth are
     checked before any child is visited, and children are iterated
     lazily, so a shared container is never copied again on revisit and
     a wide container never allocates its whole child list before the
-    node limit can stop it. Nesting is capped at
+    node limit can stop it.
+
+    The second walk bounds the expanded document: serialization
+    expands every occurrence of a shared container again, so a shared
+    subtree can pass the first walk and still exceed the node and
+    depth budgets while being serialized. The expanded size of each
+    distinct container is memoized by identity, so this costs one
+    visit per distinct container plus one lookup per occurrence,
+    never a re-walk. Nesting is capped at
     :data:`_OPENCODE_MAX_MANAGED_CONFIG_DEPTH`, and the node count at
     :data:`_OPENCODE_MAX_MANAGED_CONFIG_NODES`. A cycle, excessive
     depth, or excessive size raises :class:`AgentCLIError` instead of
@@ -1326,10 +1361,134 @@ def _opencode_managed_substitution(
             active.discard(ident)
 
     walk(value, 0)
+
+    # Expanded bounds (review round 9, #1086): the walk above checks
+    # the depth of every container occurrence, but a shared subtree
+    # revisited deep inside the document is skipped without checking
+    # its children at that depth, while serialization expands them
+    # there. A shared chain first seen near the top and reused near
+    # the depth limit can therefore serialize past the limit. The
+    # expanded count and container height of each distinct container
+    # are memoized by identity: the count adds up once per occurrence,
+    # and the height is the deepest container below the node itself
+    # (0 for a container holding only scalars, -1 for a scalar), so
+    # each occurrence is checked as occurrence depth plus height.
+    expanded_memo: dict[int, tuple[int, int]] = {}
+
+    def expanded(node: object, depth: int) -> tuple[int, int]:
+        """Return (expanded node count, container height) for *node*."""
+        if not isinstance(node, (dict, list, tuple)):
+            return (1, -1)
+        if depth > _OPENCODE_MAX_MANAGED_CONFIG_DEPTH:
+            raise AgentCLIError(
+                f"OpenCode {description} {source_path!r} is nested too deeply; "
+                "refusing to start a 2.x server"
+            )
+        ident = id(node)
+        if ident in expanded_memo:
+            return expanded_memo[ident]
+        total = 1
+        height = 0
+        children: Iterable[tuple[Any, Any]]
+        if isinstance(node, dict):
+            children = node.items()
+        else:
+            children = enumerate(node)
+        for key, item in children:
+            for child in (key, item):
+                child_total, child_height = expanded(child, depth + 1)
+                total += child_total
+                if total > _OPENCODE_MAX_MANAGED_CONFIG_NODES:
+                    raise AgentCLIError(
+                        f"OpenCode {description} {source_path!r} has too many values to "
+                        "check; refusing to start a 2.x server"
+                    )
+                if (
+                    child_height >= 0
+                    and depth + 1 + child_height > _OPENCODE_MAX_MANAGED_CONFIG_DEPTH
+                ):
+                    raise AgentCLIError(
+                        f"OpenCode {description} {source_path!r} is nested too deeply; "
+                        "refusing to start a 2.x server"
+                    )
+                height = max(height, child_height + 1)
+        result = (total, height)
+        expanded_memo[ident] = result
+        return result
+
+    expanded(value, 0)
+
+
+def _opencode_managed_substitution(
+    value: object, source_path: str, description: str
+) -> tuple[str, int] | None:
+    """Return the kind and serialized offset of the first token in *value*, if any.
+
+    This is the MDM plist path. Pinned OpenCode 2.2.6/2.2.7
+    ``loadPreferences`` converts the plist to JSON text, strips the
+    profile metadata keys (``discovery.ts`` ``stripPreferenceMetadata``),
+    and then expands file and environment references over that text
+    (``ConfigVariable.substitute`` in ``config/variable.ts``), so the
+    parsed document this gate inspects is not the document the server
+    acts on: a literal action of ``{file:action.txt}`` becomes whatever
+    that file contains, including ``plugin.use``. The gate cannot
+    evaluate those references the way the child would (different
+    environment, different working directory, files that may change
+    between check and start), so any token that can reach plugin
+    policy is refused instead. System config files are not checked
+    here: pinned ``loadFile`` substitutes over the raw file text,
+    which is scanned on load, and rescanning the parsed document
+    would flag an escaped literal (``\\u007b``) that OpenCode never
+    expands.
+
+    The check runs over the bounded serialized document, the same text
+    the pinned runtime substitutes over, not over each string in
+    isolation: a reference that starts in one field can close in a
+    later one, so per-string checks accept configuration OpenCode
+    rewrites. Keys are covered too, because substitution is textual and
+    runs before parsing: a token inside a key can reshape the structure
+    the decoder sees. Only the reference kind and its offset in the
+    serialized document are reported, never the matched text (which can
+    span fields) and never a document path (which would repeat the
+    original dictionary keys). A token counts only under the same
+    complete-token rule the pinned releases use: ``{env:}`` and an
+    unterminated ``{env:foo`` never expand, so neither refuses here.
+
+    The node and depth bounds run first, in
+    :func:`_opencode_check_managed_structure`: the distinct walk and
+    the expanded walk both cap nesting at
+    :data:`_OPENCODE_MAX_MANAGED_CONFIG_DEPTH` and the node count at
+    :data:`_OPENCODE_MAX_MANAGED_CONFIG_NODES`. A cycle, excessive
+    depth, or excessive size raises :class:`AgentCLIError` instead of
+    revisiting a subtree many times or raising an uncaught
+    ``RecursionError`` during the availability check.
+    """
+    _opencode_check_managed_structure(value, source_path, description)
+    # Strip the profile metadata before serializing, matching pinned
+    # ``loadPreferences``: a reference in ``PayloadDisplayName`` or
+    # another metadata key alone never reaches substitution. The copy
+    # is shallow and top-level only, exactly like the pinned strip;
+    # the bounds above still ran on the full document.
+    if isinstance(value, dict):
+        document: object = {
+            key: item
+            for key, item in value.items()
+            if key not in _OPENCODE_PLIST_PROFILE_METADATA_KEYS
+        }
+    else:
+        document = value
     try:
-        parts: list[str] = []
+        # The serialized form is scanned as it streams out, chunk by
+        # chunk, never retained: keeping every chunk until the final
+        # join holds the whole document for no reason. Only the
+        # unscanned suffix that could still become a token is carried
+        # between chunks, so a token split across two chunk
+        # boundaries is still found, and its offset stays the offset
+        # in the serialized document.
         size = 0
-        for chunk in json.JSONEncoder().iterencode(value):
+        pending = ""
+        base = 0
+        for chunk in json.JSONEncoder().iterencode(document):
             size += len(chunk)
             if size > _OPENCODE_MAX_MANAGED_CONFIG_SERIALIZED_BYTES:
                 raise AgentCLIError(
@@ -1337,13 +1496,24 @@ def _opencode_managed_substitution(
                     f"{_OPENCODE_MAX_MANAGED_CONFIG_SERIALIZED_BYTES} characters; "
                     "refusing to start a 2.x server"
                 )
-            parts.append(chunk)
+            pending += chunk
+            found = _opencode_first_substitution_token(pending)
+            if found is not None:
+                kind, offset = found
+                return kind, base + offset
+            keep = _opencode_unresolved_token_start(pending)
+            base += keep
+            pending = pending[keep:]
     except (TypeError, ValueError, RecursionError) as exc:
         raise AgentCLIError(
             f"OpenCode {description} {source_path!r} could not be serialized "
             f"to check for substitutions: {exc}"
         ) from exc
-    return _opencode_first_substitution_token("".join(parts))
+    found = _opencode_first_substitution_token(pending)
+    if found is not None:
+        kind, offset = found
+        return kind, base + offset
+    return None
 
 
 def _refuse_opencode_policy_rules(rules: object, path: str, description: str, section: str) -> None:
@@ -1383,20 +1553,34 @@ def _refuse_opencode_policy_rules(rules: object, path: str, description: str, se
             raise AgentCLIError(
                 f"OpenCode {description} {path!r} has a malformed policy rule in {section!r}"
             )
-        if (
-            _opencode_effective_policy_action(action, resource) == "plugin.use"
-            and rule.get("effect") != "deny"
-        ):
-            raise AgentCLIError(
-                f"OpenCode {description} "
-                f"{path!r} allows 'plugin.use' in {section!r} (effect "
-                f"{str(rule.get('effect'))!r}): the guard refuses any "
-                "managed 'plugin.use' allow, even when another managed "
-                "rule would deny it, so refusing to start a 2.x server"
-            )
+        if _opencode_effective_policy_action(action, resource) == "plugin.use":
+            effect = rule.get("effect")
+            if effect not in ("allow", "deny"):
+                # Pinned 2.2.6/2.2.7 defines the effect as ``allow``
+                # or ``deny`` (``schema/config/policy.ts`` ``Effect``),
+                # so anything else is malformed managed policy. The
+                # value itself is never formatted into the error: it
+                # can be an arbitrary object, including credentials.
+                raise AgentCLIError(
+                    f"OpenCode {description} {path!r} has a malformed policy rule "
+                    f"in {section!r}: the 'effect' value is not 'allow' or 'deny'"
+                )
+            if effect == "allow":
+                raise AgentCLIError(
+                    f"OpenCode {description} "
+                    f"{path!r} allows 'plugin.use' in {section!r}: the guard refuses any "
+                    "managed 'plugin.use' allow, even when another managed "
+                    "rule would deny it, so refusing to start a 2.x server"
+                )
 
 
-def _refuse_opencode_managed_config(config: dict[str, Any], path: str, description: str) -> None:
+def _refuse_opencode_managed_config(
+    config: dict[str, Any],
+    path: str,
+    description: str,
+    *,
+    raw_substitution_checked: bool = False,
+) -> None:
     """Raise AgentCLIError when a managed config document configures plugins.
 
     *config* is the parsed document, *path* its source file (used in the
@@ -1414,21 +1598,30 @@ def _refuse_opencode_managed_config(config: dict[str, Any], path: str, descripti
     ``isRecord`` guard.
     A ``{env:...}`` or ``{file:...}`` substitution anywhere in the
     document refuses as well: both pinned releases expand those
-    references in the full text before recognizing the action (pinned
-    ``config/variable.ts``; ``loadPreferences`` serializes the plist to
-    JSON text and runs the same substitution over it), so a derived
-    action can resolve to a managed ``plugin.use`` allow after this
-    guard passes on the literal text, and an unescaped env expansion
-    in a value outside the policy sections can reshape the whole
-    document when the result still parses. The effective policy cannot
-    be established from the literal document, so the start is refused
-    rather than guessed at. File sources are additionally scanned as
-    raw text in :func:`_load_opencode_system_config`, which also sees
-    tokens inside JSONC comments that parsing would discard; this
-    parsed scan is the only one available for the plist source and is
-    kept as defense in depth for files.
+    references before recognizing the action (pinned
+    ``config/variable.ts``), so a derived action can resolve to a
+    managed ``plugin.use`` allow after this guard passes on the
+    literal text, and an unescaped env expansion in a value outside
+    the policy sections can reshape the whole document when the result
+    still parses. The effective policy cannot be established from the
+    literal document, so the start is refused rather than guessed at.
+    Each source is scanned over the exact text OpenCode substitutes
+    over. A file source is scanned as raw text in
+    :func:`_load_opencode_system_config`, which also sees tokens inside
+    JSONC comments that parsing would discard; pass
+    *raw_substitution_checked* for it, so the parsed document is not
+    rescanned here (a parsed rescan would flag an escaped literal
+    such as ``\\u007b`` that OpenCode never expands). The plist source
+    has no raw text: it is serialized, stripped of profile metadata,
+    and scanned in :func:`_opencode_managed_substitution`, matching
+    pinned ``loadPreferences``. The node and depth bounds run on both
+    paths either way.
     """
-    found = _opencode_managed_substitution(config, path, description)
+    if raw_substitution_checked:
+        _opencode_check_managed_structure(config, path, description)
+        found = None
+    else:
+        found = _opencode_managed_substitution(config, path, description)
     if found is not None:
         kind, offset = found
         raise AgentCLIError(
@@ -1513,6 +1706,26 @@ def _opencode_managed_preference_paths(
     ]
 
 
+def _opencode_plist_parse_location(exc: BaseException) -> str | None:
+    """Return a safe parse location (``"line N"``) for a plist failure, if one is known.
+
+    plistlib reports failures with a line number but also copies the
+    offending property name into some messages (``"missing value for
+    key 'x' at line 1"``), so the message itself is never reported.
+    Only the line number is extracted: from ``ExpatError`` directly,
+    or from the trailing ``"at line N"`` plistlib appends to its
+    ``ValueError`` messages. Failures with no location
+    (``AttributeError``, ``IndexError``) report none.
+    """
+    lineno = getattr(exc, "lineno", None)
+    if isinstance(lineno, int) and lineno > 0:
+        return f"line {lineno}"
+    match = re.search(r"at line (\d+)\s*$", str(exc))
+    if match is not None:
+        return f"line {match.group(1)}"
+    return None
+
+
 def _check_opencode_managed_preferences(env: dict[str, str] | None = None) -> None:
     """Fail closed when a macOS MDM managed-preference plist configures plugins.
 
@@ -1555,9 +1768,21 @@ def _check_opencode_managed_preferences(env: dict[str, str] | None = None) -> No
             )
         try:
             config = plistlib.loads(data)
-        except (ValueError, ExpatError) as exc:
+        except (ValueError, ExpatError, AttributeError, IndexError) as exc:
+            # A malformed XML plist can fail inside the parser with
+            # AttributeError (a bad <date> value) or IndexError (a
+            # <key> outside any dict); both are data-dependent
+            # failures, so they translate to AgentCLIError like any
+            # other parse failure instead of escaping the availability
+            # check. The parser message is never copied: it can name
+            # the offending property. Only the file and a safe
+            # location (the line number, when the parser reports one)
+            # are reported.
+            location = _opencode_plist_parse_location(exc)
+            detail = f" at {location}" if location is not None else ""
             raise AgentCLIError(
-                f"OpenCode managed preferences {path!r} could not be parsed: {exc}"
+                f"OpenCode managed preferences {path!r} could not be parsed: "
+                f"malformed property list{detail}"
             ) from exc
         except RecursionError as exc:
             # A hostile nesting depth blows the plist parser's stack; a
@@ -1617,7 +1842,11 @@ def _check_opencode_system_directory(system_dir: str) -> None:
         if not stat.S_ISREG(mode):
             continue
         config = _load_opencode_system_config(path)
-        _refuse_opencode_managed_config(config, path, "system configuration")
+        # The raw file text was already scanned for substitutions on
+        # load, so the parsed document is not rescanned here.
+        _refuse_opencode_managed_config(
+            config, path, "system configuration", raw_substitution_checked=True
+        )
     for subdir in ("plugin", "plugins"):
         plugin_dir = os.path.join(system_dir, subdir)
         try:
@@ -1665,12 +1894,14 @@ def _check_opencode_system_sources(env: dict[str, str] | None = None) -> None:
     Each source refuses on:
 
     - a ``policies`` rule whose decoded action is ``plugin.use`` and an
-      effect other than ``deny`` (``allow`` or ``ask`` both outrank the
-      project deny): a direct ``plugin.use`` rule, or a legacy
-      ``integration.use`` rule with a ``plugin:`` resource, which the
-      pinned policy decoder converts to ``plugin.use``; the same
-      validation applies to ``experimental.policies``, which pinned
-      OpenCode 2.2.6/2.2.7 merges into the effective policy;
+      effect of ``allow``, which outranks the project deny, or any
+      other effect value, which is malformed (pinned 2.2.6/2.2.7
+      defines the effect as ``allow`` or ``deny``): a direct
+      ``plugin.use`` rule, or a legacy ``integration.use`` rule with a
+      ``plugin:`` resource, which the pinned policy decoder converts
+      to ``plugin.use``; the same validation applies to
+      ``experimental.policies``, which pinned OpenCode 2.2.6/2.2.7
+      merges into the effective policy;
     - any plugin listed in ``plugin`` or ``plugins`` (add operations
       only: a ``-name`` removal entry configures no plugin);
     - any entry under ``<system dir>/plugin`` or ``<system dir>/plugins``;
