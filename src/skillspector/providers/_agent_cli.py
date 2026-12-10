@@ -1116,10 +1116,12 @@ def _load_opencode_system_config(path: str) -> dict[str, Any]:
     # plugin policy despite a literal deny. The parsed document cannot
     # establish that policy, so any token in the raw text refuses here,
     # before comment stripping can hide it. One exception, pinned
-    # 2.2.6/2.2.7: a file reference on a full-line `//` comment line is
-    # left literal, so it never expands and does not refuse; an env
-    # reference on such a line, and any reference in a trailing comment,
-    # a string, or a block comment, still refuses.
+    # 2.2.6/2.2.7: a file reference is left literal when the trimmed
+    # text since the last line feed starts with `//`, so it never
+    # expands and does not refuse; an env reference on such a line,
+    # and any reference in a trailing comment, a string, or a block
+    # comment, still refuses, since the env pass has no exemption and
+    # the trimmed prefix on those lines does not start with `//`.
     found = _opencode_first_raw_substitution_token(raw)
     if found is not None:
         kind, offset = found
@@ -1226,150 +1228,101 @@ def _opencode_effective_policy_action(action: str, resource: object) -> str:
 # token with a nonempty argument can change the effective document.
 
 
-def _opencode_first_substitution_token(text: str) -> tuple[str, int] | None:
-    """Return the kind and offset of the first substitution token in *text*.
-
-    A linear scan for ``{env:...}``/``{file:...}``: each ``{`` is visited
-    once, and the closing ``}`` is sought once per reference start. When
-    no closing brace follows a reference, no later reference can close
-    either, so the scan stops instead of re-scanning the same suffix:
-    the regex ``[^}]+`` search rescanned it from every ``{``, which is
-    quadratic on malformed config, and this scan runs before the
-    subprocess timeout starts. Only a complete token with a nonempty
-    argument counts (``{env:}`` and an unterminated ``{env:foo`` never
-    expand in either pinned release), so an empty argument is skipped
-    and scanning continues past it. The matched text itself is never
-    returned: it can span several fields, so reporting it would leak
-    unrelated configuration values into the error.
-    """
-    index = 0
-    while True:
-        start = text.find("{", index)
-        if start == -1:
-            return None
-        kind = None
-        arg_start = 0
-        for prefix, name in (("{env:", "env"), ("{file:", "file")):
-            if text.startswith(prefix, start):
-                kind = name
-                arg_start = start + len(prefix)
-                break
-        if kind is None:
-            index = start + 1
-            continue
-        end = text.find("}", arg_start)
-        if end == -1:
-            return None
-        if end == arg_start:
-            index = end + 1
-            continue
-        return kind, start
-
-
 def _opencode_first_raw_substitution_token(text: str) -> tuple[str, int] | None:
     """Return the kind and offset of the first active token in raw config text.
 
-    Like :func:`_opencode_first_substitution_token`, but a ``{file:}``
-    reference that sits entirely on a full-line ``//`` comment line is
-    skipped: pinned OpenCode 2.2.6/2.2.7 leaves such a reference
-    literal, so it never expands and must not make the provider
-    unavailable. Only a file reference wholly on a line whose only
-    content is the comment is skipped: a trailing comment after
-    configuration, a ``{env:}`` reference anywhere (including a
-    full-line comment), and a reference inside a string or a block
-    comment still refuse, since pinned substitution expands those.
-    The scan tracks JSONC string, block-comment, and line-comment
-    state, so a ``//`` inside a string value never opens a comment,
-    and a file reference is only skipped when its closing brace is on
-    the same comment line: skipping a reference that closes on a later
-    line would also swallow a real token that starts after it.
+    Pinned OpenCode 2.2.6/2.2.7 substitutes in two passes
+    (``ConfigVariable.substitute`` in ``config/variable.ts``), and this
+    guard follows the same order so it inspects the configuration the
+    child will. First the environment pass: ``{env:...}`` is replaced
+    over the whole original source, with no exemption, so an env
+    reference expands wherever it sits, inside a comment, inside a
+    string, or nested in a ``{file:}`` argument. Only then the file
+    pass: a ``{file:...}`` reference is left literal when the trimmed
+    text since the last line feed starts with ``//``, and expanded
+    otherwise. That is the whole upstream rule: no JSONC state is
+    consulted, a lone carriage return does not start a new line, and
+    the closing brace may sit on a later line, since the upstream
+    ``[^}]+`` match spans lines. A ``{file:}`` on a line that only
+    holds a ``//`` comment is therefore skipped, while a trailing
+    comment after configuration, a ``//`` inside a string value, and
+    a file reference inside a block comment still refuse, because the
+    trimmed prefix on those lines does not start with ``//``.
+
+    Both passes are linear: each reference start is visited once, and
+    the closing ``}`` is sought once per reference start. When no
+    closing brace follows a reference, no later reference can close
+    either, so the scan stops instead of re-scanning the same suffix:
+    the regex ``[^}]+`` search rescanned it from every ``{``, which is
+    quadratic on malformed config, and this scan runs before the
+    subprocess timeout starts. The file pass carries the start of the
+    current line with it instead of searching back for every token, so
+    a long line full of file references stays linear too. The matched
+    text itself is never returned: it can span several fields, so
+    reporting it would leak unrelated configuration values into the
+    error.
     """
+    # Pass 1: environment references over the whole original source.
+    # No exemption applies, and this pass completes before any file
+    # exemption below is considered: an env reference nested in a
+    # skipped file reference still expands upstream.
+    env_found: tuple[str, int] | None = None
     index = 0
-    length = len(text)
-    in_string = False
-    escaped = False
-    in_block_comment = False
-    in_line_comment = False
-    line_has_content = False
-    line_is_comment = False
-    while index < length:
-        char = text[index]
-        if char in "\r\n":
-            in_line_comment = False
-            line_has_content = False
-            line_is_comment = False
-            index += 1
+    while True:
+        start = text.find("{env:", index)
+        if start == -1:
+            break
+        arg_start = start + len("{env:")
+        end = text.find("}", arg_start)
+        if end == -1:
+            break
+        if end == arg_start:
+            index = end + 1
             continue
-        if char == "{":
-            # Substitution is textual, so a token counts inside a
-            # string or a comment exactly as in plain text; only the
-            # full-line comment file reference below is skipped.
-            kind = None
-            arg_start = 0
-            for prefix, name in (("{env:", "env"), ("{file:", "file")):
-                if text.startswith(prefix, index):
-                    kind = name
-                    arg_start = index + len(prefix)
-                    break
-            if kind is not None:
-                end = text.find("}", arg_start)
-                if end == -1:
-                    return None
-                if end == arg_start:
-                    index = end + 1
-                    continue
-                if (
-                    kind == "file"
-                    and line_is_comment
-                    and "\n" not in text[index:end]
-                    and "\r" not in text[index:end]
-                ):
-                    index = end + 1
-                    continue
-                return kind, index
-            line_has_content = True
-            index += 1
+        env_found = ("env", start)
+        break
+
+    # Pass 2: file references under the upstream prefix rule.
+    file_found: tuple[str, int] | None = None
+    index = 0
+    line_start = 0
+    while True:
+        start = text.find("{", index)
+        if start == -1:
+            break
+        newline = text.rfind("\n", index, start)
+        if newline != -1:
+            line_start = newline + 1
+        if not text.startswith("{file:", start):
+            index = start + 1
             continue
-        if in_line_comment:
-            index += 1
+        arg_start = start + len("{file:")
+        end = text.find("}", arg_start)
+        if end == -1:
+            break
+        if end == arg_start:
+            index = end + 1
             continue
-        if in_block_comment:
-            if char == "*" and index + 1 < length and text[index + 1] == "/":
-                in_block_comment = False
-                index += 2
-                continue
-            index += 1
+        if text[line_start:start].lstrip().startswith("//"):
+            # The skipped span may hold the line feed the next
+            # token's prefix is measured from; gaps and spans are
+            # disjoint, so tracking it here keeps the pass linear.
+            # It is applied only after the prefix check above: a
+            # line feed inside this token's own argument must not
+            # move the start of the line the token sits on.
+            newline = text.rfind("\n", start, end)
+            if newline != -1:
+                line_start = newline + 1
+            index = end + 1
             continue
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-            index += 1
-            continue
-        if char == "/" and index + 1 < length and text[index + 1] == "/":
-            if not line_has_content:
-                line_is_comment = True
-            in_line_comment = True
-            line_has_content = True
-            index += 2
-            continue
-        if char == "/" and index + 1 < length and text[index + 1] == "*":
-            in_block_comment = True
-            line_has_content = True
-            index += 2
-            continue
-        if char == '"':
-            in_string = True
-            line_has_content = True
-            index += 1
-            continue
-        if char not in " \t":
-            line_has_content = True
-        index += 1
-    return None
+        file_found = ("file", start)
+        break
+
+    if env_found is None:
+        return file_found
+    if file_found is None:
+        return env_found
+    return env_found if env_found[1] <= file_found[1] else file_found
 
 
 class _OpencodeSubstitutionScanner:

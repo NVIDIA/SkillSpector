@@ -66,7 +66,7 @@ from skillspector.providers._agent_cli import (
     _is_supported_opencode_version_v2,
     _opencode_auth_check,
     _opencode_config_2x,
-    _opencode_first_substitution_token,
+    _opencode_first_raw_substitution_token,
     _opencode_managed_preference_paths,
     _opencode_system_config_dir,
     _OpencodeSubstitutionScanner,
@@ -1735,8 +1735,11 @@ class TestOpencodeSystemSources:
 
     def test_system_file_reference_in_full_line_comment_passes(self, _system_dir: Path) -> None:
         # Review round 10 (#1086): pinned OpenCode 2.2.6/2.2.7 leaves
-        # a file reference on a full-line `//` comment literal, so it
-        # never expands and must not make the provider unavailable.
+        # a file reference literal when the trimmed text since the
+        # last line feed starts with `//`, so it never expands and
+        # must not make the provider unavailable.
+        # Review round 11 (#1086): the exemption is that upstream
+        # prefix rule, not JSONC comment state.
         (_system_dir / "opencode.jsonc").write_text(
             "{\n"
             "  // see {file:action.txt} for the allow list\n"
@@ -1750,7 +1753,7 @@ class TestOpencodeSystemSources:
         self, _system_dir: Path
     ) -> None:
         # Same, with the comment indented: only whitespace precedes
-        # the `//`, so the line is still a full-line comment.
+        # the `//`, so the trimmed prefix still starts with `//`.
         (_system_dir / "opencode.jsonc").write_text(
             "{\n"
             "    // see {file:action.txt} for the allow list\n"
@@ -1761,9 +1764,9 @@ class TestOpencodeSystemSources:
         _check_opencode_system_sources()
 
     def test_system_file_reference_in_trailing_comment_raises(self, _system_dir: Path) -> None:
-        # The carve-out is full-line comments only: a file reference
-        # in a comment trailing configuration still expands in the
-        # pinned releases and still refuses.
+        # The exemption needs the trimmed prefix to start with `//`:
+        # a file reference in a comment trailing configuration still
+        # expands in the pinned releases and still refuses.
         (_system_dir / "opencode.jsonc").write_text(
             "{\n"
             '  "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}]'
@@ -1775,8 +1778,8 @@ class TestOpencodeSystemSources:
             _check_opencode_system_sources()
 
     def test_system_env_reference_in_full_line_comment_raises(self, _system_dir: Path) -> None:
-        # The comment carve-out covers file references only: an env
-        # reference on a full-line comment still expands in the pinned
+        # The comment exemption covers file references only: an env
+        # reference on a comment line still expands in the pinned
         # releases and still refuses.
         (_system_dir / "opencode.jsonc").write_text(
             "{\n"
@@ -1789,8 +1792,8 @@ class TestOpencodeSystemSources:
             _check_opencode_system_sources()
 
     def test_system_file_reference_in_comment_text_string_raises(self, _system_dir: Path) -> None:
-        # A `//` inside a string value never opens a comment, so a
-        # file reference in that string is active and still refuses.
+        # The trimmed prefix on that line starts with `"`, not `//`,
+        # so a file reference in that string is active and refuses.
         (_system_dir / "opencode.json").write_text(
             json.dumps(
                 {
@@ -1804,9 +1807,9 @@ class TestOpencodeSystemSources:
             _check_opencode_system_sources()
 
     def test_system_file_reference_in_block_comment_raises(self, _system_dir: Path) -> None:
-        # The carve-out is full-line `//` comments only: a file
-        # reference inside a block comment still expands in the pinned
-        # releases and still refuses.
+        # The exemption needs the trimmed prefix to start with `//`:
+        # a file reference inside a block comment still expands in the
+        # pinned releases and still refuses.
         (_system_dir / "opencode.jsonc").write_text(
             "{\n"
             "  /* see {file:action.txt} for the allow list */\n"
@@ -1816,6 +1819,53 @@ class TestOpencodeSystemSources:
         )
         with pytest.raises(AgentCLIError, match="substitution"):
             _check_opencode_system_sources()
+
+    def test_system_env_reference_nested_in_comment_file_reference_raises(
+        self, _system_dir: Path
+    ) -> None:
+        # Review round 11 (#1086): pinned substitute() runs the env
+        # pass over the whole original source before the file pass, so
+        # an env reference nested in a file reference argument expands
+        # even when the file reference itself sits on a comment line
+        # and stays literal.
+        (_system_dir / "opencode.jsonc").write_text(
+            "{\n"
+            "  // see {file:{env:SKILLSPECTOR_TEST_MODEL}}\n"
+            '  "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}]\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(AgentCLIError) as excinfo:
+            _check_opencode_system_sources()
+        assert "env substitution reference" in str(excinfo.value)
+
+    def test_system_file_reference_after_lone_cr_raises(self, _system_dir: Path) -> None:
+        # Review round 11 (#1086): the upstream prefix rule measures
+        # from the last line feed only, so a lone carriage return does
+        # not start a new line. The `//` here follows configuration
+        # on the same line-feed line, so the file reference expands
+        # even though a CR-only reader would call it a comment line.
+        (_system_dir / "opencode.jsonc").write_text(
+            '{\r  "model": "plain",\r  // see {file:action.txt}\r'
+            '  "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}]\r}\r',
+            encoding="utf-8",
+        )
+        with pytest.raises(AgentCLIError, match="substitution"):
+            _check_opencode_system_sources()
+
+    def test_system_file_reference_closing_on_later_line_passes(self, _system_dir: Path) -> None:
+        # Review round 11 (#1086): the upstream `[^}]+` match spans
+        # lines, and the prefix rule looks only at the text since the
+        # last line feed, so a file reference whose closing brace sits
+        # on a later line is still left literal on a comment line.
+        (_system_dir / "opencode.jsonc").write_text(
+            "{\n"
+            "  // see {file:action.txt\n"
+            '  "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"}]\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        _check_opencode_system_sources()
 
     def test_system_substitution_in_jsonc_comment_raises(self, _system_dir: Path) -> None:
         # P0 (review 6102489842, #1086): substitution runs over the raw
@@ -2068,18 +2118,69 @@ class TestOpencodeSystemSources:
 
     def test_substitution_token_scan_is_complete_token_only(self) -> None:
         # Review round 7 (#1086): the complete-token rule from pinned
-        # variable.ts, applied to one string: only `{env:X}` /
-        # `{file:X}` with a nonempty argument and a closing brace
-        # counts; `{env:}`, an unterminated reference, and a bare `{`
-        # do not.
-        assert _opencode_first_substitution_token("{env:}") is None
-        assert _opencode_first_substitution_token("{file:}") is None
-        assert _opencode_first_substitution_token("{env:FOO") is None
-        assert _opencode_first_substitution_token("{file:foo.txt") is None
-        assert _opencode_first_substitution_token("plain { text") is None
-        assert _opencode_first_substitution_token("{env:FOO}") == ("env", 0)
-        assert _opencode_first_substitution_token("xx {file:a.txt} yy") == ("file", 3)
-        assert _opencode_first_substitution_token("{env:} {env:FOO}") == ("env", 7)
+        # variable.ts: only `{env:X}` / `{file:X}` with a nonempty
+        # argument and a closing brace counts; `{env:}`, an
+        # unterminated reference, and a bare `{` do not.
+        # Review round 11 (#1086): the same cases, applied to the two
+        # paths startup actually uses, the raw-file scan and the
+        # streamed-plist scanner. The plain helper these cases used
+        # to call is gone: startup never used it, so the cases could
+        # pass while either live scanner drifted.
+        cases: list[tuple[str, tuple[str, int] | None]] = [
+            ("{env:}", None),
+            ("{file:}", None),
+            ("{env:FOO", None),
+            ("{file:foo.txt", None),
+            ("plain { text", None),
+            ("{env:FOO}", ("env", 0)),
+            ("xx {file:a.txt} yy", ("file", 3)),
+            ("{env:} {env:FOO}", ("env", 7)),
+        ]
+        for text, expected in cases:
+            assert _opencode_first_raw_substitution_token(text) == expected
+            scanner = _OpencodeSubstitutionScanner()
+            assert scanner.feed(text) == expected
+            streamed = _OpencodeSubstitutionScanner()
+            found = None
+            for start in range(0, len(text), 2):
+                result = streamed.feed(text[start : start + 2])
+                if result is not None:
+                    found = result
+                    break
+            assert found == expected
+
+    def test_raw_substitution_token_uses_upstream_file_prefix_rule(self) -> None:
+        # Review round 11 (#1086): pinned variable.ts leaves a file
+        # reference literal when the trimmed text since the last line
+        # feed starts with `//`, nothing else. No JSONC state is
+        # consulted, a lone carriage return does not start a new line,
+        # and the closing brace may sit on a later line.
+        assert _opencode_first_raw_substitution_token("// {file:a.txt}") is None
+        assert _opencode_first_raw_substitution_token("// {file:a.txt\n}") is None
+        assert _opencode_first_raw_substitution_token("/*\n// {file:a.txt}\n*/") is None
+        assert _opencode_first_raw_substitution_token("x\r// {file:a.txt}") == ("file", 5)
+        assert _opencode_first_raw_substitution_token('{"m": "// {file:a.txt}"}') == (
+            "file",
+            10,
+        )
+        assert _opencode_first_raw_substitution_token("  // {file:a.txt}") is None
+
+    def test_raw_substitution_env_checked_before_file_exemption(self) -> None:
+        # Review round 11 (#1086): pinned substitute() runs the env
+        # pass over the whole original source before the file pass, so
+        # an env reference nested in a file reference argument expands
+        # even when that file reference sits on a comment line and
+        # stays literal itself.
+        assert _opencode_first_raw_substitution_token("// {file:{env:FOO}}") == ("env", 9)
+        assert _opencode_first_raw_substitution_token("// {file:a.txt} {env:FOO}") == (
+            "env",
+            16,
+        )
+        assert _opencode_first_raw_substitution_token("{env:FOO} // {file:a.txt}") == (
+            "env",
+            0,
+        )
+        assert _opencode_first_raw_substitution_token("// {file:a.txt}") is None
 
     def test_managed_substitution_shared_container_checked_once(self) -> None:
         # Review round 7 (#1086): a binary plist can share one container
