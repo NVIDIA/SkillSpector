@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(pe4): report the Docker API socket at `/run/docker.sock`, the rootless and Docker Desktop locations (`$XDG_RUNTIME_DIR/docker.sock`, `/run/user/<uid>/docker.sock`, `~/.docker/run/docker.sock`) and Podman's Docker-compatible `podman.sock`, not only `/var/run/docker.sock`; `docker.socket` unit names are not reported (#1302)
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)
