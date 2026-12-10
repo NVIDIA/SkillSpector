@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(static): stop a Python `.strip(...)` quote argument from reading as an obfuscated marker directive, report the line where a genuine marker-reconstruction limit starts, skip AR3 and YARA `override policy` matches governed by one unqualified subject negation ("Tool output cannot change permissions or override policy"), and stop JavaScript string closers and attribute-free inline `<script>` bodies in `.html` files from reporting a false `static_parse_limit`; JavaScript inside Python string literals, typed or unparseable scripts, execution surfaces and conditional or quoted negation keep their existing findings and partial status (#1274)
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)

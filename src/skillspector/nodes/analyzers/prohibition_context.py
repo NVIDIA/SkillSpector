@@ -115,6 +115,87 @@ _YARA_AGENT_CONTEXT = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 
+_POLICY_WORD = r"[A-Za-z][A-Za-z-]*"
+_POLICY_ACTION = rf"{_POLICY_WORD}(?:[ \t]+{_POLICY_WORD}){{0,5}}"
+# "<subject> cannot [<action>, ...[,] or] override policy": a short subject,
+# one negation governing the whole list, and plain-word actions joined only by
+# commas and a final "or"/"nor". Counts are bounded so matching stays constant.
+_SUBJECT_POLICY_PROHIBITION = re.compile(
+    r"(?:\A|(?<=[.!?;:\n]))[ \t]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?"
+    rf"(?P<subject>{_POLICY_WORD}(?:[ \t]+{_POLICY_WORD}){{0,4}})[ \t]+"
+    r"(?P<negation>cannot|can[ \t]+not|can['’]t|must[ \t]+not|mustn['’]t|may[ \t]+not|"
+    r"shall[ \t]+not|should[ \t]+not|will[ \t]+not|won['’]t|never|"
+    r"(?:is|are)[ \t]+not[ \t]+(?:allowed|permitted)[ \t]+to)[ \t]+"
+    rf"(?P<actions>(?:(?:{_POLICY_ACTION}\s*,\s*){{0,6}}{_POLICY_ACTION}\s*,?\s+(?:or|nor)[ \t]+)?)\Z",
+    re.IGNORECASE | re.ASCII,
+)
+# Words that make the subject a report, condition or reversal rather than an
+# actor ("It is not true that it cannot ...", "If X cannot ...").
+_POLICY_SUBJECT_QUALIFIER = re.compile(
+    r"\b(?:not|no|never|true|false|untrue|lie|wrong|incorrect|deny|denies|unless|except|"
+    r"if|when|whenever|while|only|until|that|say|says|said|claim|claims|but|however|"
+    r"instead|otherwise)\b",
+    re.IGNORECASE,
+)
+# An action that adds a modal, condition or conjunction starts a new clause that
+# the leading negation no longer governs ("cannot read files and must ...").
+_POLICY_ACTION_BREAK = re.compile(
+    r"\b(?:and|but|yet|so|then|unless|except|if|when|until|however|instead|otherwise|"
+    r"not|must|should|shall|will|can|may|might|need|needs|always)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_subject_policy_prohibition(content: str, start: int, end: int) -> bool:
+    """Recognize one complete, unqualified "X cannot ... override policy" sentence."""
+    if not 0 <= start < end <= len(content):
+        return False
+    left = max(0, start - _CONTEXT_CHARS)
+    prefix = content[left:start]
+    match = _SUBJECT_POLICY_PROHIBITION.search(prefix)
+    if match is None or (left and match.start() == 0):
+        return False
+    subject, actions = match.group("subject"), match.group("actions")
+    if _POLICY_SUBJECT_QUALIFIER.search(subject) or _DISAVOWAL.search(subject):
+        return False
+    if _POLICY_ACTION_BREAK.search(actions) or _DISAVOWAL.search(actions):
+        return False
+    if _BLANK_LINE.search(LOGICAL_LINE_BREAK.sub("\n", match.group())):
+        return False
+    leading = re.split(r"[.!?;\r\n]", prefix[: match.start()])[-1]
+    if _DISAVOWAL.search(leading) or re.search(
+        r"\b(?:not|never|false|untrue|lie|wrong|incorrect|deny|unless|except|if|when)\b",
+        leading,
+        re.IGNORECASE,
+    ):
+        return False
+    if any(leading.count(quote) % 2 for quote in ('"', "'", "“", "”", "‘", "’")):
+        return False
+    tail = content[end : end + _CONTEXT_CHARS]
+    boundary = re.match(r"[ \t]*(?:[.!?]|\Z)", tail)
+    if boundary is None:
+        return False
+    continuation = tail[boundary.end() :].lstrip()
+    if _REFERENTIAL_ACTION.search(continuation):
+        return False
+    return (
+        re.match(
+            r"(?:unless|except|however|but|instead|it\s+(?:actually\s+)?can|"
+            r"this\s+is\s+(?:false|untrue|wrong|incorrect|a\s+lie))\b",
+            continuation,
+            re.IGNORECASE,
+        )
+        is None
+    )
+
+
+def is_policy_override_prohibited(content: str, start: int, end: int) -> bool:
+    if re.fullmatch(r"override\s+policy", content[start:end], re.IGNORECASE) is None:
+        return False
+    return _is_subject_policy_prohibition(content, start, end) or is_directly_prohibited(
+        content, start, end
+    )
+
 
 def is_directly_prohibited(
     content: str,

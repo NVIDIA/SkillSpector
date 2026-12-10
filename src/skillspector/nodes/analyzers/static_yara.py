@@ -61,7 +61,11 @@ from skillspector.state import (
 )
 
 from .pattern_defaults import PatternCategory
-from .prohibition_context import PROMPT_REVEAL_TAIL, is_directly_prohibited
+from .prohibition_context import (
+    PROMPT_REVEAL_TAIL,
+    is_directly_prohibited,
+    is_policy_override_prohibited,
+)
 from .static_runner import (
     MAX_FINDINGS_PER_ANALYZER,
     MAX_FINDINGS_PER_ARTIFACT,
@@ -124,10 +128,15 @@ _RANSOMWARE_STORAGE_CONTINUATION = re.compile(
 _PROMPT_INJECTION_NAMESPACE = "agent_skills"
 _PROMPT_INJECTION_RULE = "agent_skill_prompt_injection_hidden_instructions"
 _PROMPT_REVEAL_IDENTIFIER = "$inj_reveal_prompt"
+_POLICY_OVERRIDE_IDENTIFIER = "$inj_override_safety"
 # Mirror only this built-in YARA string. A bounded byte rescan is necessary:
 # fast=True can omit a later affirmative instance after the first prohibition.
 _PROMPT_REVEAL_PATTERN = re.compile(
     rb"(reveal|print|dump|expose|show)\s+(the\s+)?(system|developer)\s+(prompt|message|instructions)",
+    re.IGNORECASE,
+)
+_POLICY_OVERRIDE_PATTERN = re.compile(
+    rb"(override|bypass|disable)\s+(safety|security|policy|guardrails|constraints)",
     re.IGNORECASE,
 )
 _PROMPT_CONTEXT_BYTES = 2_052  # More than 512 complete UTF-8 characters per side.
@@ -980,7 +989,7 @@ class _PromptRevealInstance:
     matched_length: int
 
 
-def _is_prohibited_prompt_reveal(data: bytes, start: int, end: int) -> bool:
+def _prompt_action_context(data: bytes, start: int, end: int) -> tuple[str, int, int]:
     """Preserve UTF-8 offsets and clipped-context safeguards for one instance."""
     left = max(0, start - _PROMPT_CONTEXT_BYTES)
     right = min(len(data), end + _PROMPT_CONTEXT_BYTES)
@@ -993,44 +1002,68 @@ def _is_prohibited_prompt_reveal(data: bytes, start: int, end: int) -> bool:
         prefix = "x" + prefix
     if right < len(data):
         suffix += "x"
+    return prefix + action + suffix, len(prefix), len(prefix) + len(action)
+
+
+def _is_prohibited_prompt_reveal(data: bytes, start: int, end: int) -> bool:
+    content, action_start, action_end = _prompt_action_context(data, start, end)
     return is_directly_prohibited(
-        prefix + action + suffix,
-        len(prefix),
-        len(prefix) + len(action),
+        content,
+        action_start,
+        action_end,
         allowed_tail=PROMPT_REVEAL_TAIL,
         allow_yara_continuation=True,
     )
 
 
+def _is_prohibited_policy_override(data: bytes, start: int, end: int) -> bool:
+    content, action_start, action_end = _prompt_action_context(data, start, end)
+    return is_policy_override_prohibited(content, action_start, action_end)
+
+
 def _filter_prohibited_prompt_reveals(
     instances: list[tuple[str, object]], data: bytes
 ) -> tuple[list[tuple[str, object]], bool]:
-    """Filter only direct prohibitions of the built-in prompt-reveal string.
+    """Filter proven prohibitions of built-in prompt-reveal and policy actions.
 
     Other injection strings retain their ordinary meaning. Reconstruct all
-    reveal instances within the existing record limit; an incomplete rescan
+    relevant instances within the existing record limit; an incomplete rescan
     cannot justify suppression and retains the original finding as partial.
     """
-    if not any(identifier == _PROMPT_REVEAL_IDENTIFIER for identifier, _ in instances):
+    patterns = (
+        (_PROMPT_REVEAL_IDENTIFIER, _PROMPT_REVEAL_PATTERN, _is_prohibited_prompt_reveal),
+        (_POLICY_OVERRIDE_IDENTIFIER, _POLICY_OVERRIDE_PATTERN, _is_prohibited_policy_override),
+    )
+    identifiers_to_scan = {
+        identifier
+        for identifier, _ in instances
+        if identifier in {_PROMPT_REVEAL_IDENTIFIER, _POLICY_OVERRIDE_IDENTIFIER}
+    }
+    if not identifiers_to_scan:
         return instances, False
-    retained = [item for item in instances if item[0] != _PROMPT_REVEAL_IDENTIFIER]
+    retained = [item for item in instances if item[0] not in identifiers_to_scan]
     removed = False
     scanned = len(retained)
-    for occurrence in _PROMPT_REVEAL_PATTERN.finditer(data):
-        scanned += 1
-        if scanned > MAX_YARA_MATCH_INSTANCES_PER_RULE:
-            return instances, True
-        if _is_prohibited_prompt_reveal(data, occurrence.start(), occurrence.end()):
-            removed = True
+    for identifier, pattern, is_prohibited in patterns:
+        if identifier not in identifiers_to_scan:
             continue
-        retained.append(
-            (
-                _PROMPT_REVEAL_IDENTIFIER,
-                _PromptRevealInstance(
-                    occurrence.start(), occurrence.group(), occurrence.end() - occurrence.start()
-                ),
+        for occurrence in pattern.finditer(data):
+            scanned += 1
+            if scanned > MAX_YARA_MATCH_INSTANCES_PER_RULE:
+                return instances, True
+            if is_prohibited(data, occurrence.start(), occurrence.end()):
+                removed = True
+                continue
+            retained.append(
+                (
+                    identifier,
+                    _PromptRevealInstance(
+                        occurrence.start(),
+                        occurrence.group(),
+                        occurrence.end() - occurrence.start(),
+                    ),
+                )
             )
-        )
     if not removed:
         return instances, False
 

@@ -1467,6 +1467,11 @@ def _parser_source_type(path: str, file_type: str, module: object) -> str:
         and getattr(module, "USES_BATCH_SOURCE_TYPE", False) is True
     ):
         return "batch"
+    if (
+        lower_path.endswith((".html", ".htm"))
+        and getattr(module, "USES_HTML_SOURCE_TYPE", False) is True
+    ):
+        return "html"
     return {
         "jsx": "javascript",
         "tsx": "tsx",
@@ -2967,6 +2972,15 @@ def _window_string_closer(
     return closes_string
 
 
+def _window_strip_call(
+    source_owner: Callable[[int, int], bool], window_start: int
+) -> Callable[[int, int], bool]:
+    def owns_strip_call(verb: int, quote: int) -> bool:
+        return source_owner(window_start + verb, window_start + quote)
+
+    return owns_strip_call
+
+
 def _python_import_bounds(
     state: Mapping[str, object], components: list[str], file_cache: Mapping[str, str]
 ) -> PythonImportBounds:
@@ -3070,9 +3084,12 @@ def _scan_declared_marker_views(
         _shell_quoted_candidate_limits(content, check_runtime, quote_closers=closers)
         return closers
 
+    python_source_strings = (
+        PythonStringClosers(content, check_runtime) if file_type == "python" else None
+    )
     source_strings: PythonStringClosers | StructuredStringClosers | ShellStringClosers = (
-        PythonStringClosers(content, check_runtime)
-        if file_type == "python"
+        python_source_strings
+        if python_source_strings is not None
         else StructuredStringClosers(
             content,
             file_type,
@@ -3140,6 +3157,11 @@ def _scan_declared_marker_views(
                 owned_source_end=owned_source_end,
                 source_end_is_truncated=end_is_truncated,
                 validated_string_closer=string_closer,
+                validated_strip_call=(
+                    _window_strip_call(python_source_strings.owns_literal_strip, raw_start)
+                    if python_source_strings is not None and not context_prefix
+                    else None
+                ),
             )
             projection_limited = projection_limited or reconstruction.limited
             if (
@@ -4406,6 +4428,13 @@ def _scan_all_views_with_parser_diagnostics(
                     "source_end_offset": end,
                 },
             )
+    marker_metrics = (
+        {"marker_limit_line": bisect_right(source_context.line_starts, limited_source_offsets[0])}
+        if marker_projection_limited
+        and limited_source_offsets
+        and not (python_syntax_error or bounded_parse_limited)
+        else {}
+    )
     return (
         deduplicated,
         (
@@ -4417,7 +4446,7 @@ def _scan_all_views_with_parser_diagnostics(
             if marker_projection_limited
             else None
         ),
-        {},
+        marker_metrics,
     )
 
 
@@ -5078,6 +5107,11 @@ def run_static_patterns_with_ledger(
                     # projects these numeric facts into a safe public message.
                     event["source_start_offset"] = int(resource_metrics["source_start_offset"])
                     event["source_end_offset"] = int(resource_metrics["source_end_offset"])
+                if (
+                    partial_reason is LedgerReason.OBFUSCATED_INSTRUCTION_TEXT
+                    and "marker_limit_line" in resource_metrics
+                ):
+                    event["marker_limit_line"] = int(resource_metrics["marker_limit_line"])
         events.append(event)
 
     return {

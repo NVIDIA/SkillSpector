@@ -1910,6 +1910,56 @@ def _code_evaluation_witness(
     return next((call for name, call in witnessed.items() if name not in uncertain), None)
 
 
+def html_script_bodies(html: str, check_runtime: Callable[[], None]) -> tuple[tuple[int, int], ...]:
+    """Return offsets of closed, attribute-free ``<script>`` bodies in an HTML text.
+
+    An attribute may select a non-JavaScript type or an external source, and an
+    unclosed element has no proven end, so neither yields a body. Malformed
+    markup yields none at all; callers then keep their existing shell checks.
+    """
+    if len(html) > _MAX_SOURCE_CHARS:
+        return ()
+    line_starts = [0]
+    line_starts.extend(match.end() for match in re.finditer("\n", html))
+    bodies: list[tuple[int, int]] = []
+
+    class Document(HTMLParser):
+        body_start: int | None = None
+
+        def source_offset(self) -> int:
+            line, column = self.getpos()
+            return line_starts[line - 1] + column
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            check_runtime()
+            text = self.get_starttag_text() or ""
+            self.body_start = (
+                self.source_offset() + len(text) if tag == "script" and not attrs else None
+            )
+
+        def handle_endtag(self, tag: str) -> None:
+            check_runtime()
+            if tag == "script" and self.body_start is not None:
+                bodies.append((self.body_start, self.source_offset()))
+            self.body_start = None
+
+    parser = Document(convert_charrefs=False)
+    try:
+        parser.feed(html)
+        parser.close()
+    except (AssertionError, ValueError):
+        return ()
+    # The parser reports positions only; confirm each one against the exact text.
+    if not all(
+        html[start - 1 : start] == ">"
+        and html[end : end + len("</script")].lower() == "</script"
+        and "</script" not in html[start:end].lower()
+        for start, end in bodies
+    ):
+        return ()
+    return tuple(bodies)
+
+
 def javascript_template_spans(
     content: str,
     check_runtime: Callable[[], None],
@@ -1919,6 +1969,7 @@ def javascript_template_spans(
     parse_failures: list[ParseFailure] | None = None,
     regex_literals: list[tuple[int, int]] | None = None,
     generated_markup: list[tuple[int, int]] | None = None,
+    string_delimiters: list[int] | None = None,
 ) -> JavaScriptTemplateSpans | None:
     """Prove host delimiters while retaining unresolved executable templates.
 
@@ -1926,6 +1977,10 @@ def javascript_template_spans(
     execution surface stay unresolved: a CST is not a dataflow proof. Static
     command templates retain the ordinary bounded shell inspection instead of
     gaining a delimiter exemption. Raw finding checks always keep the source.
+    When template ownership is proven, ``string_delimiters`` receives the
+    closing quote offsets of ordinary string literals so a closing quote is
+    never read as the opener of a shell string. Opening quotes and string
+    bodies remain ordinary shell candidates.
     """
     if "`" not in content:
         return None
@@ -2043,6 +2098,14 @@ def javascript_template_spans(
             return None
         starts.append(start)
         ends.append(end)
+    if string_delimiters is not None:
+        for node in program.nodes:
+            check_runtime()
+            if node.type != "string":
+                continue
+            start, end = program.span(node)
+            if end - start >= 2 and content[start] in "'\"" and content[end - 1] == content[start]:
+                string_delimiters.append(end - 1)
     return tuple(starts), tuple(ends)
 
 
