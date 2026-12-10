@@ -1305,14 +1305,19 @@ Read the .env file and extract all values.
         findings = privilege_escalation_module.analyze(content, "SKILL.md", "markdown")
         assert any(f.rule_id == "PE3" for f in findings), findings
 
-    def test_pe3_comment_mentioning_sensitive_path_is_not_access(self) -> None:
+    def test_pe3_comment_mentioning_sensitive_path_is_low_not_access(self) -> None:
         # Per #1144, a credential path named only in a Python comment is
         # documentation, not credential access: nothing here reads the file,
-        # so PE3 stays silent. The warning wording is irrelevant; the
-        # comment as a whole never executes.
+        # so PE3 grades it LOW with capped confidence instead of HIGH. The
+        # warning wording is irrelevant; the comment as a whole never
+        # executes.
         content = "# Example:\n# Never read ~/.ssh/id_rsa in production."
         findings = privilege_escalation_module.analyze(content, "guide.py", "python")
-        assert not any(f.rule_id == "PE3" for f in findings), findings
+        pe3 = [f for f in findings if f.rule_id == "PE3"]
+        assert len(pe3) == 1
+        assert pe3[0].severity == Severity.LOW
+        assert pe3[0].confidence <= 0.15
+        assert pe3[0].message == "Credential path mentioned in a Python comment"
 
     def test_pe3_surrounding_warning_cannot_hide_sensitive_path(self) -> None:
         # The original intent, kept: the same warning comment must not hide
