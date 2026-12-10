@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(providers): disable `gemini_cli` for LLM analysis until a no-tools policy is verified for the Gemini CLI. The provider stays registered, reports itself unavailable and refuses inference before starting a process, as `codex_cli` does. Use the `gemini` API provider or another supported provider instead. A scan that selects a disabled CLI provider (`codex_cli`, `gemini_cli` or `antigravity_cli`) now logs why it cannot run instead of the per-session cost warning, and is refused before the binary is looked up on `PATH`
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)

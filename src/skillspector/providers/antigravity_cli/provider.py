@@ -21,7 +21,7 @@ programmatically: its ``--print`` mode renders to the TTY and returns empty
 stdout on a pipe (how SkillSpector must capture it), and it takes the prompt as
 an argv value rather than stdin. So it fails closed — ``is_available()`` reports
 unavailable and any invocation raises. Its backend is Gemini, so for that
-capability use ``SKILLSPECTOR_PROVIDER=gemini_cli`` (clean JSON over stdin). See
+capability use the ``gemini`` API provider (``SKILLSPECTOR_PROVIDER=gemini``). See
 the antigravity note in :mod:`skillspector.providers._agent_cli` for the full
 findings and what would be needed to enable it.
 
@@ -41,8 +41,8 @@ class AntigravityCLIProvider(AgentCLIProviderBase):
 
     ``agy`` cannot be captured from a pipe (TTY-only print mode) — see the module
     docstring and the antigravity note in
-    :mod:`skillspector.providers._agent_cli`. Use ``gemini_cli`` for the same
-    (Gemini) backend.
+    :mod:`skillspector.providers._agent_cli`. Use the ``gemini`` API provider
+    for the same (Gemini) backend.
     """
 
     BINARY_NAME = "agy"

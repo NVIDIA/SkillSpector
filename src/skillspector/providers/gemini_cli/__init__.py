@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Gemini CLI provider package (verified against gemini 0.46.0)."""
+"""Gemini CLI provider package (registered but disabled; fails closed)."""
 
 from __future__ import annotations
 

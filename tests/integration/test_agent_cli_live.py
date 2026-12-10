@@ -17,8 +17,8 @@
 
 WHY THESE ARE OPTIONAL
 ----------------------
-These tests invoke the REAL local agent CLIs (``claude`` /
-``gemini``), so they are marked ``integration`` and are therefore EXCLUDED from
+These tests invoke the REAL local agent CLI (``claude``), so they are marked
+``integration`` and are therefore EXCLUDED from
 the default test run — ``pyproject.toml`` sets ``addopts = -m 'not
 integration'``. A developer (at NVIDIA or anywhere) who does **not** have any of
 these CLIs installed can run the full unit suite — ``make test-unit`` /
@@ -27,9 +27,8 @@ provider logic is fully covered by the mocked unit tests in
 ``tests/unit/test_agent_cli.py`` and ``tests/unit/test_providers.py``.
 
 When you DO opt in with ``-m integration``, each case additionally SKIPS
-per-CLI when that binary is absent or unauthenticated. So if you only have
-``claude`` installed, the claude cases run and the gemini cases skip
-cleanly — a missing tool never fails the suite.
+per-CLI when that binary is absent or unauthenticated — a missing tool never
+fails the suite.
 
     # exercise whichever agent CLIs you happen to have installed + logged in:
     uv run pytest -m integration tests/integration/test_agent_cli_live.py -v
@@ -41,8 +40,9 @@ Each case verifies, against the real binary:
      executed (the capability-stripped, fail-closed invocation; the flags that
      guarantee this are unit-tested in ``tests/unit/test_agent_cli.py``).
 
-``codex`` is excluded because its read-only sandbox permits host-file reads;
-its fail-closed behaviour is covered by unit tests.
+``codex`` is excluded because its read-only sandbox permits host-file reads,
+and ``gemini`` because SkillSpector has no verified no-tools policy for it;
+their fail-closed behaviour is covered by unit tests.
 
 ``agy`` (Antigravity) is intentionally NOT covered: it is registered but
 DISABLED — its print mode renders to a TTY and returns nothing on a pipe, so it
@@ -61,7 +61,7 @@ pytestmark = pytest.mark.integration
 
 #: Real ``stdin -> stdout`` agent CLIs this harness can drive. Add a new CLI here
 #: once it is wired into the ``_agent_cli`` registry and verified end-to-end.
-LIVE_CLIS = ["claude", "gemini"]
+LIVE_CLIS = ["claude"]
 
 
 def _require(cli: str) -> None:
