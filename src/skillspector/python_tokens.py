@@ -331,6 +331,52 @@ def python_literal_field_text(field: str, *, raw: bool, limit: int) -> str | Non
     return result if len(result) <= limit else None
 
 
+def python_joined_literal_spans(
+    content: str,
+    start: int,
+    end: int,
+    check_runtime: Callable[[], None],
+) -> PythonLiteralSpans | None:
+    """Return proven literal-text runs of the string tokens inside ``[start, end)``.
+
+    An implicitly concatenated f-string spans several string tokens, so the
+    single-token proof in :func:`python_fstring_literal_spans` cannot cover
+    it. Each constituent token contributes its own proven runs: a plain
+    string contributes its whole token, and a template string contributes
+    the literal runs :func:`python_fstring_literal_spans` proves for it.
+    Python can merge genuine literal text and synthetic debug-display text
+    (``f"{expr=}"``) into one AST constant, so AST constants cannot preserve
+    that distinction; token spans can. A template token whose runs cannot be
+    proven contributes nothing, so a match inside it keeps its finding
+    instead of borrowing unproven ownership. Returns ``None`` when the
+    module itself cannot be proven.
+    """
+    owners = python_literal_spans(content, check_runtime)
+    if owners is None:
+        return None
+    starts: list[int] = []
+    ends: list[int] = []
+    for index, (token_start, token_end) in enumerate(zip(*owners, strict=True)):
+        if index % 256 == 0:
+            check_runtime()
+        if token_start < start or token_end > end:
+            continue
+        if content[token_start] == "#":
+            continue
+        body_start = python_string_body(content, token_start, token_end)[0]
+        prefix = content[token_start:body_start].lower()
+        if "f" in prefix or "t" in prefix:
+            runs = python_fstring_literal_spans(content, token_start, token_end, check_runtime)
+            if runs is None:
+                continue
+            starts.extend(runs[0])
+            ends.extend(runs[1])
+        else:
+            starts.append(token_start)
+            ends.append(token_end)
+    return tuple(starts), tuple(ends)
+
+
 def _browser_html_fields(
     literal: ast.JoinedStr,
     field_kind: Callable[[ast.AST], str | None],

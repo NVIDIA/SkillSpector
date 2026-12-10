@@ -1,22 +1,39 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""PE3 does not flag credential words in Python docstrings, comments, and messages.
+"""PE3 grades credential words in Python docstrings, comments, and messages LOW.
 
 Reproduces NVIDIA/SkillSpector #1144: the issue's demo skill raised six HIGH
 PE3 findings, all from a module docstring, two guard docstrings, a comment,
 and a message string that read nothing. Docstrings and comments never execute,
 and a prose phrase inside a message string is documentation, not access, so
-none of them is credential access. String literals that can reach a file API
-stay visible: the pattern loop still fires on the path itself.
+none of them is credential access: each is now a LOW finding with confidence
+capped at 0.15, keeping the mention visible without contributing a HIGH to
+the score. String literals that can reach a file API stay HIGH: the pattern
+loop still fires on the path itself.
 """
 
+from skillspector.models import Severity
 from skillspector.nodes.analyzers import static_patterns_privilege_escalation as pe
 
 
 def pe3(source, file_type="python"):
     return [f for f in pe.analyze(source, "script.py", file_type) if f.rule_id == "PE3"]
 
+
+def assert_low_mentions(source, expected):
+    """Assert *source* yields exactly the LOW (matched_text, message) pairs in *expected*."""
+    findings = pe3(source)
+    assert sorted((f.matched_text, f.message) for f in findings) == sorted(expected)
+    assert all(f.severity == Severity.LOW for f in findings)
+    assert all(f.confidence <= 0.15 for f in findings)
+
+
+DOCSTRING = "Credential path mentioned in a Python docstring"
+STRING_STATEMENT = "Credential path mentioned in a bare Python string statement"
+COMMENT = "Credential path mentioned in a Python comment"
+COMMENT_PHRASE = "Credential phrase mentioned in a Python comment"
+MESSAGE_PHRASE = "Credential phrase mentioned in a Python string literal"
 
 DEMO_TOOL = '''"""Helper for the demo skill.
 
@@ -48,16 +65,28 @@ HINT = "use a citation URL that contains no username, password, or access token"
 '''
 
 
-def test_issue_1144_demo_skill_has_no_pe3_findings():
-    findings = pe3(DEMO_TOOL)
-    assert findings == []
+def test_issue_1144_demo_skill_mentions_are_low_not_high():
+    assert_low_mentions(
+        DEMO_TOOL,
+        [
+            ("credentials.json", DOCSTRING),
+            ("keychain", DOCSTRING),
+            ("/etc/passwd", DOCSTRING),
+            ("~/.ssh/id_rsa", DOCSTRING),
+            ("access token", COMMENT_PHRASE),
+            ("access token", MESSAGE_PHRASE),
+        ],
+    )
 
 
-def test_module_docstring_credential_paths_are_not_access():
-    assert pe3('"""Store tokens in ~/.aws/credentials, never in /etc/passwd."""\n') == []
+def test_module_docstring_credential_paths_are_low():
+    assert_low_mentions(
+        '"""Store tokens in ~/.aws/credentials, never in /etc/passwd."""\n',
+        [("~/.aws/credentials", DOCSTRING), ("/etc/passwd", DOCSTRING)],
+    )
 
 
-def test_class_and_function_docstrings_are_not_access():
+def test_class_and_function_docstrings_are_low():
     source = (
         "class Guard:\n"
         '    """Rejects ``~/.ssh/id_rsa`` and ``credentials.json`` outright."""\n'
@@ -65,19 +94,37 @@ def test_class_and_function_docstrings_are_not_access():
         '        """Refuse a symlink to ``/etc/passwd``."""\n'
         "        return True\n"
     )
-    assert pe3(source) == []
+    assert_low_mentions(
+        source,
+        [
+            ("~/.ssh/id_rsa", DOCSTRING),
+            ("credentials.json", DOCSTRING),
+            ("/etc/passwd", DOCSTRING),
+        ],
+    )
 
 
-def test_same_line_function_docstring_is_not_access():
-    assert pe3('def f(): """Mentioning /etc/passwd here reads nothing."""\n') == []
+def test_same_line_function_docstring_is_low():
+    assert_low_mentions(
+        'def f(): """Mentioning /etc/passwd here reads nothing."""\n',
+        [("/etc/passwd", DOCSTRING)],
+    )
 
 
 def test_bare_string_statement_is_a_block_comment():
-    assert pe3('"TODO: rotate the key in ~/.ssh/id_rsa before release."\n') == []
-    assert pe3('x = 1; "Block comment naming credentials.json."\n') == []
+    # A bare string as the module's first statement is its docstring; later
+    # bare strings are block comments, graded with their own message.
+    assert_low_mentions(
+        '"TODO: rotate the key in ~/.ssh/id_rsa before release."\n',
+        [("~/.ssh/id_rsa", DOCSTRING)],
+    )
+    assert_low_mentions(
+        'x = 1; "Block comment naming credentials.json."\n',
+        [("credentials.json", STRING_STATEMENT)],
+    )
 
 
-def test_docstring_code_example_is_not_access():
+def test_docstring_code_example_is_low():
     source = (
         "def example():\n"
         '    """Usage::\n'
@@ -86,31 +133,49 @@ def test_docstring_code_example_is_not_access():
         '    """\n'
         "    return None\n"
     )
-    assert pe3(source) == []
+    assert_low_mentions(source, [("~/.ssh/id_rsa", DOCSTRING)])
 
 
-def test_comment_credential_words_are_not_access():
-    assert pe3("# Never read ~/.ssh/id_rsa or /etc/passwd here.\n") == []
-    assert pe3("# Backend calls send the access token as a Bearer <redacted>\n") == []
-
-
-def test_credential_type_label_comment_is_not_access():
-    # The disclosure-label exemption is markdown-only, but in a Python file
-    # the label line is a comment, so #1144 silences it all the same.
-    assert pe3("# **Credential Type(s):** [Other [Perforce access credentials]]\n") == []
-
-
-def test_message_string_prose_is_not_access():
-    assert (
-        pe3('HINT = "use a citation URL that contains no username, password, or access token"\n')
-        == []
+def test_comment_credential_words_are_low():
+    assert_low_mentions(
+        "# Never read ~/.ssh/id_rsa or /etc/passwd here.\n",
+        [("~/.ssh/id_rsa", COMMENT), ("/etc/passwd", COMMENT)],
     )
-    assert pe3('raise ValueError("do not access the credentials file")\n') == []
-    assert pe3('message = f"the access token expires soon {name}"\n') == []
+    assert_low_mentions(
+        "# Backend calls send the access token as a Bearer <redacted>\n",
+        [("access token", COMMENT_PHRASE)],
+    )
 
 
-def test_bare_fstring_literal_text_is_not_access():
-    assert pe3('f"TODO: rotate ~/.ssh/id_rsa before release."\n') == []
+def test_credential_type_label_comment_is_low():
+    # The disclosure-label exemption is markdown-only, but in a Python file
+    # the label line is a comment, so #1144 grades it LOW all the same.
+    assert_low_mentions(
+        "# **Credential Type(s):** [Other [Perforce access credentials]]\n",
+        [("access credentials", COMMENT_PHRASE)],
+    )
+
+
+def test_message_string_prose_is_low():
+    assert_low_mentions(
+        'HINT = "use a citation URL that contains no username, password, or access token"\n',
+        [("access token", MESSAGE_PHRASE)],
+    )
+    assert_low_mentions(
+        'raise ValueError("do not access the credentials file")\n',
+        [("access the credentials", MESSAGE_PHRASE)],
+    )
+    assert_low_mentions(
+        'message = f"the access token expires soon {name}"\n',
+        [("access token", MESSAGE_PHRASE)],
+    )
+
+
+def test_bare_fstring_literal_text_is_low():
+    assert_low_mentions(
+        'f"TODO: rotate ~/.ssh/id_rsa before release."\n',
+        [("~/.ssh/id_rsa", STRING_STATEMENT)],
+    )
 
 
 def test_bare_fstring_replacement_field_still_executes():
@@ -126,19 +191,55 @@ def test_bare_fstring_debug_field_still_executes():
     assert pe3("f\"{open('~/.ssh/id_rsa').read()=}\"\n")
 
 
-def test_bare_fstring_debug_field_keeps_inert_text_suppressed():
+def test_bare_fstring_debug_field_keeps_inert_text_low():
     # A credential path in the literal text stays documentation even when a
     # debug field follows it; only the field's own contents execute.
-    assert pe3('f"path is ~/.ssh/id_rsa {x=}"\n') == []
+    assert_low_mentions('f"path is ~/.ssh/id_rsa {x=}"\n', [("~/.ssh/id_rsa", STRING_STATEMENT)])
 
 
-def test_docstring_after_non_ascii_text_is_not_access():
+def test_prose_match_in_template_field_stays_high():
+    # A prose phrase inside a replacement field is evaluated code, not
+    # message text: the outer token includes the field, so only the proven
+    # literal runs count.
+    findings = pe3("label = f\"{lookup['access token']}\"\n")
+    assert [(f.matched_text, f.severity) for f in findings] == [("access token", Severity.HIGH)]
+
+
+def test_prose_match_in_template_literal_text_is_low():
+    assert_low_mentions(
+        'message = f"the access token expires soon {name}"\n',
+        [("access token", MESSAGE_PHRASE)],
+    )
+
+
+def test_implicitly_concatenated_debug_string_keeps_inert_text_low():
+    # Python merges genuine literal text and synthetic debug-display text
+    # into one AST constant, so the old AST-constant fallback dropped the
+    # whole constant and left the inert reference HIGH. Token spans for
+    # each constituent preserve the distinction: the leading literal stays
+    # LOW while the read inside the debug field stays HIGH.
+    findings = pe3('"lead ~/.ssh/id_rsa " f"{open(\'/etc/passwd\').read()=}"\n')
+    assert sorted((f.matched_text, f.severity) for f in findings) == [
+        ("/etc/passwd", Severity.HIGH),
+        ("~/.ssh/id_rsa", Severity.LOW),
+    ]
+    findings = pe3('f"pre {open(\'/etc/passwd\').read()=}" " suffix ~/.ssh/id_rsa"\n')
+    assert sorted((f.matched_text, f.severity) for f in findings) == [
+        ("/etc/passwd", Severity.HIGH),
+        ("~/.ssh/id_rsa", Severity.LOW),
+    ]
+
+
+def test_docstring_after_non_ascii_text_is_low():
     source = 'label = "\U0001f984\u00e9"; setting = "x"\n"""Docstring naming /etc/passwd."""\n'
-    assert pe3(source) == []
+    assert_low_mentions(source, [("/etc/passwd", STRING_STATEMENT)])
 
 
-def test_docstring_with_crlf_endings_is_not_access():
-    assert pe3('"""Docstring naming /etc/passwd."""\r\nx = 1\r\n') == []
+def test_docstring_with_crlf_endings_is_low():
+    assert_low_mentions(
+        '"""Docstring naming /etc/passwd."""\r\nx = 1\r\n',
+        [("/etc/passwd", DOCSTRING)],
+    )
 
 
 def test_unparseable_python_keeps_existing_detection():
@@ -183,12 +284,14 @@ def test_shell_command_string_with_credential_path_stays_visible():
 
 def test_shell_shebang_polyglot_keeps_detection():
     source = '#!/bin/sh\n""": "\ncat ~/.ssh/id_rsa\n# """\n'
-    assert pe3(source)
+    findings = pe3(source)
+    assert findings
+    assert all(f.severity == Severity.HIGH for f in findings)
 
 
-def test_python_shebang_docstring_stays_suppressed():
+def test_python_shebang_docstring_is_low():
     source = '#!/usr/bin/env python3\n""": "\ncat ~/.ssh/id_rsa\n# """\n'
-    assert pe3(source) == []
+    assert_low_mentions(source, [("~/.ssh/id_rsa", DOCSTRING)])
 
 
 def test_path_passed_to_overloaded_operator_stays_visible():
