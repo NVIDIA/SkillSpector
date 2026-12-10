@@ -135,10 +135,25 @@ PE3_CODE_PATTERNS = [
     (r"accessTokens\.json", 0.8),
     (r"~?/?\.kube/config", 0.8),
     (r"kubeconfig", 0.6),
+    # Projected service account tokens a pod can read: the Kubernetes API token,
+    # the EKS IRSA web identity token and the EKS Pod Identity token.
+    (
+        r"(?:/var)?/run/secrets/(?:kubernetes\.io|eks\.amazonaws\.com|pods\.eks\.amazonaws\.com)"
+        r"/serviceaccount\b",
+        0.85,
+    ),
     (r"~?/?\.docker/config\.json", 0.7),
     (r"~?/?\.npmrc", 0.7),
     (r"~?/?\.git-credentials", 0.9),
     (r"~?/?\.netrc", 0.8),
+    # Stored tokens of developer CLIs and package registries.
+    (r"~?/?\.config/gh/hosts\.ya?ml", 0.85),
+    (r"~?/?\.pypirc\b", 0.8),
+    (r"~?/?\.cargo/credentials(?:\.toml)?\b", 0.8),
+    (r"~?/?\.gem/credentials\b", 0.8),
+    (r"~?/?\.pgpass\b", 0.8),
+    (r"~?/?\.vault-token\b", 0.85),
+    (r"credentials\.tfrc\.json", 0.8),
     (r"/etc/passwd", 0.6),
     (r"/etc/shadow", 0.95),
     (r"(?:password|credentials?|secrets?)\.(?:txt|json|yaml|yml|env)", 0.7),
