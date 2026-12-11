@@ -1535,6 +1535,16 @@ class _Analyzer:
     def _source_end(self, node: ast.AST) -> int | None:
         return self._source_position(node, end=True)
 
+    def _attribute_word_start(self, attribute: ast.Attribute) -> int | None:
+        """The AST's end coordinate is immediately after the original attribute spelling."""
+        end = self._source_end(attribute)
+        if end is None:
+            return None
+        start = end
+        while start and (self.content[start - 1].isalnum() or self.content[start - 1] == "_"):
+            start -= 1
+        return start if start < end else None
+
     def _source_segment(self, node: ast.AST) -> str:
         source = self.parsed.source_segment(node)
         if source is not None:
@@ -1564,10 +1574,9 @@ class _Analyzer:
                 for view in security_text_views(raw_callee)
             )
         ):
-            function_end = self._source_end(call.func)
-            raw_method = re.search(r"(?P<method>\w+)\s*$", raw_callee)
-            if function_end is not None and raw_method is not None:
-                canonical_start = function_end - len(raw_method.group("method"))
+            method_start = self._attribute_word_start(call.func)
+            if method_start is not None:
+                canonical_start = method_start
         raw_canonical = self.content[canonical_start:shell_start] + "True"
         canonical = normalized_security_view(raw_canonical).text
         normalized_callee = normalized_security_view(raw_callee).text
@@ -1620,11 +1629,7 @@ class _Analyzer:
             isinstance(call.func, ast.Attribute)
             and _normalized_direct_name(call.func.attr) == "popen"
         ):
-            function_end = self._source_end(call.func)
-            raw_function = self._source_segment(call.func)
-            raw_method = re.search(r"(?P<method>\w+)\s*$", raw_function)
-            if function_end is not None and raw_method is not None:
-                popen_start = function_end - len(raw_method.group("method"))
+            popen_start = self._attribute_word_start(call.func)
         canonical = self._canonical_fingerprint(call, shell_keyword, shell)
         if (
             source_start is not None
@@ -2182,11 +2187,9 @@ def direct_literal_metadata(
             and _normalized_direct_name(function.value.id) == "subprocess"
             and _normalized_direct_name(function.attr) == "popen"
         ):
-            function_end = locator._source_end(function)
-            raw_function = locator._source_segment(function)
-            raw_method = re.search(r"(?P<method>\w+)\s*$", raw_function)
-            if function_end is not None and raw_method is not None:
-                lookup_coordinates.add(function_end - len(raw_method.group("method")))
+            method_start = locator._attribute_word_start(function)
+            if method_start is not None:
+                lookup_coordinates.add(method_start)
         retained_coordinates = lookup_coordinates.intersection(call_starts)
         if not retained_coordinates:
             continue
