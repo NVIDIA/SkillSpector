@@ -40,6 +40,8 @@ async function setup(t, exec, confirm = async () => false, publish) {
   writeFileSync(bin, "unused mocked executable");
   writeFileSync(join(install, "package.json"), '{"type":"module"}');
   copyFileSync(source, join(install, "extensions/skillspector.ts"));
+  mkdirSync(join(install, ".opencode/tools"), { recursive: true });
+  copyFileSync(new URL("../../.opencode/tools/skillspector_scan_lib.ts", import.meta.url), join(install, ".opencode/tools/skillspector_scan_lib.ts"));
   const originalBin = process.env.SKILLSPECTOR_BIN;
   delete process.env.SKILLSPECTOR_BIN;
   t.after(() => {
@@ -148,6 +150,24 @@ test("redacts complete secrets before truncating at display boundaries", async (
   assert.match(text, /NPM_TOKEN=\[REDACTED\]/);
   assert.match(text, /CUSTOM_API_KEY: \[REDACTED\]/);
   assert.match(text, /api_key=\[REDACTED\]/);
+});
+
+test("masks unlabeled configured values in success output and runner failures", async (t) => {
+  const key = "opaque-pi-placeholder";
+  const saved = process.env.MINIMAX_API_KEY;
+  process.env.MINIMAX_API_KEY = key;
+  t.after(() => {
+    if (saved === undefined) delete process.env.MINIMAX_API_KEY;
+    else process.env.MINIMAX_API_KEY = saved;
+  });
+  const ctx = await setup(t, () => ({
+    code: 0, stdout: " ".repeat(11996) + key, stderr: "human label " + key,
+  }));
+  const text = (await ctx.scan()).content[0].text;
+  assert.ok(!text.includes("opaq"));
+  assert.ok(text.includes("human label [REDACTED]"));
+  const failing = await setup(t, () => { throw new Error("runner: " + key); });
+  await assert.rejects(failing.scan(), { message: "runner: [REDACTED]" });
 });
 
 test("finds the Windows virtualenv executable without a PATH fallback", async (t) => {
