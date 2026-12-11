@@ -93,6 +93,7 @@ from skillspector.python_tokens import (
 )
 from skillspector.python_tokens import python_literal_spans as _python_literal_spans
 from skillspector.python_tokens import python_string_body as _python_string_body
+from skillspector.rust_tokens import project_rust_comment_possessive
 from skillspector.security_reconstruction import markdown_html_block, validated_json_string_spans
 from skillspector.semgrep_tokens import semgrep_rule_scalar_roles
 from skillspector.shell_helper_argv import is_managed_shell_variable, reconstruct_helper_commands
@@ -15064,6 +15065,32 @@ def bounded_parse_diagnostic(
         python_import_check=python_import_check,
         python_stdlib_check=python_stdlib_check,
     )
+    if (
+        file_type == "rust"
+        and complete_context
+        and (source_view is None or source_view.name == "raw" and source_view.text == content)
+        and exhausted is not None
+        and exhausted.cause is ParserCause.BOUNDARY_UNRESOLVED
+        and exhausted.check
+        in {ParserCheck.COMMAND_WORD_BOUNDARY, ParserCheck.COMMAND_ARGUMENT_BOUNDARY}
+    ):
+        projected = project_rust_comment_possessive(content, exhausted.start, check_runtime)
+        if projected is not None:
+            remaining_checks = 16_384
+
+            def check_rust_retry() -> None:
+                nonlocal remaining_checks
+                check_runtime()
+                remaining_checks -= 1
+                if remaining_checks < 0:
+                    raise _ShellOwnershipBudgetExceededError
+
+            try:
+                exhausted = _has_bounded_parse_exhaustion(
+                    projected, check_rust_retry, file_type="rust"
+                )
+            except _ShellOwnershipBudgetExceededError:
+                pass
     if (
         complete_context
         and file_type in {"batch", "other", "xml"}
