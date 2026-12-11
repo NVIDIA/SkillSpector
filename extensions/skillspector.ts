@@ -61,6 +61,11 @@ function isWithin(root: string, path: string): boolean {
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
+function quoteConsentValue(value: string): string {
+  return JSON.stringify(value).replace(/\p{Bidi_Control}/gu, (control) =>
+    "\\u" + control.charCodeAt(0).toString(16).padStart(4, "0"));
+}
+
 async function approveScanInputs(
   params: SkillSpectorScanParams,
   ctx: ExtensionContext,
@@ -72,7 +77,7 @@ async function approveScanInputs(
   const localPaths: Array<{ field: "target" | "yaraRulesDir"; input: string; resolved?: string }> = [];
   const requests: string[] = [];
   const readRequest = (field: string, path: string) =>
-    `Read external ${field === "target" ? "scan target" : "YARA rules"}: ${JSON.stringify(path)}`;
+    `Read external ${field === "target" ? "scan target" : "YARA rules"}: ${quoteConsentValue(path)}`;
   async function approve(requests: string[]): Promise<void> {
     if (!requests.length) return;
     signal?.throwIfAborted();
@@ -97,7 +102,7 @@ async function approveScanInputs(
     if (remote) {
       if (field !== "target") throw new Error("YARA rules must be a local directory.");
       prepared[field] = value;
-      requests.push(`Fetch remote scan target: ${JSON.stringify(value)}`);
+      requests.push(`Fetch remote scan target: ${quoteConsentValue(value)}`);
     } else {
       const input = resolve(ctx.cwd, value);
       // Ask before resolving external paths, which can probe the host or access
