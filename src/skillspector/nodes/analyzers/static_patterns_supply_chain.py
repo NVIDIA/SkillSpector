@@ -140,13 +140,30 @@ SC1_PROSE_PATTERNS = [
     (r"(?:don't|do\s+not)\s+(?:pin|lock|specify)\s+(?:package\s+)?versions?", 0.7),
 ]
 SC1_PATTERNS = SC1_CODE_PATTERNS + SC1_PROSE_PATTERNS
+# The program that receives a download: an optional ``sudo``, directory and
+# ``env`` wrapper, then a whole program name, so ``sha256sum``, ``shasum`` and
+# ``shellcheck`` are not read as ``sh``. ``static_runner`` repeats the patterns
+# built from these in its linear-match table.
+_SC2_SINK_PREFIX = (
+    r"(?:sudo\s+(?:-[A-Za-z]+\s+)*)?(?:(?:/[\w.-]+)*/)?(?:env\s+(?:(?:/[\w.-]+)*/)?)?"
+)
+# The program word ends at whitespace, an operator, a quote, a closing bracket or
+# the end of the text. A dot, slash, dash or word character continues the name
+# (``sh.check``, ``sh/check``, ``bash-ish``); a dot or comma that ends a sentence
+# is not part of it.
+_SC2_WORD_END = r"(?=[\s;&|()<>'\x22`]|[.,:](?:\s|\Z)|\Z)"
+_SC2_SHELL_SINK = _SC2_SINK_PREFIX + r"(?:ba|da|z|k)?sh" + _SC2_WORD_END
+_SC2_INTERPRETER_SINK = (
+    _SC2_SINK_PREFIX + r"(?:python(?:[23](?:\.\d+)?)?|node(?:js)?|ruby|perl)" + _SC2_WORD_END
+)
+
 SC2_CODE_PATTERNS = [
-    (r"curl\s+[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh", 0.9),
-    (r"wget\s+[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh", 0.9),
-    (r"curl\s+[^|]*\|\s*(?:sudo\s+)?(?:python|python3|node|ruby|perl)", 0.9),
-    (r"wget\s+[^|]*\|\s*(?:sudo\s+)?(?:python|python3|node|ruby|perl)", 0.9),
-    (r"curl\s+[^&]*-o\s+\S+\s*&&\s*(?:sudo\s+)?(?:ba)?sh", 0.8),
-    (r"wget\s+[^&]*-O\s+\S+\s*&&\s*(?:sudo\s+)?(?:ba)?sh", 0.8),
+    (r"curl\s+[^|]*\|\s*" + _SC2_SHELL_SINK, 0.9),
+    (r"wget\s+[^|]*\|\s*" + _SC2_SHELL_SINK, 0.9),
+    (r"curl\s+[^|]*\|\s*" + _SC2_INTERPRETER_SINK, 0.9),
+    (r"wget\s+[^|]*\|\s*" + _SC2_INTERPRETER_SINK, 0.9),
+    (r"curl\s+[^&]*-o\s+\S+\s*&&\s*" + _SC2_SHELL_SINK, 0.8),
+    (r"wget\s+[^&]*-O\s+\S+\s*&&\s*" + _SC2_SHELL_SINK, 0.8),
     (r"exec\s*\(\s*(?:urllib|requests|httpx)\.[^)]+\.(?:read|text|content)", 0.95),
     (r"eval\s*\(\s*(?:urllib|requests|httpx)\.[^)]+\.(?:read|text|content)", 0.95),
     (r"eval\s*\(\s*(?:await\s+)?fetch\s*\(", 0.9),
@@ -162,7 +179,7 @@ _SC2_SHELL_PATTERNS = frozenset(SC2_CODE_PATTERNS[:6])
 _SC2_FETCH_COMMAND = re.compile(r"(?:curl|wget)\s+", re.IGNORECASE)
 _SC2_SUBSTITUTION_START = re.compile(r"\$\(|`")
 _SC2_ATTACHED_EXECUTOR = re.compile(
-    r"(?:\||&&)\s*(?:sudo\s+)?(?:bash|sh|python3?|node|ruby|perl)",
+    r"(?:\||&&)\s*(?:" + _SC2_SHELL_SINK + "|" + _SC2_INTERPRETER_SINK + ")",
     re.IGNORECASE,
 )
 _SC2_FENCE_LINE = re.compile(
@@ -195,7 +212,7 @@ _INSTALLER_WARNING_NEGATION = re.compile(
     re.IGNORECASE,
 )
 _PIPE_TO_SHELL = re.compile(
-    r"\b(?:curl|wget)\b[^|\n]*\|\s*(?:sudo\s+)?(?:ba)?sh\b",
+    r"\b(?:curl|wget)\b[^|\n]*\|\s*" + _SC2_SHELL_SINK,
     re.IGNORECASE,
 )
 _MAX_WARNED_INSTALLER_LINE_CHARS = 4_096
