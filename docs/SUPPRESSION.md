@@ -131,7 +131,14 @@ Field reference:
 | `id` (or `rule_id`) | `Finding.rule_id` | glob |
 | `path` (or `file`) | `Finding.file` | glob; `*` crosses `/`, `**` is an alias for `*` |
 | `message` | `Finding.message`, plus the matched text shown as `finding` in reports | glob, case-insensitive; wrap a keyword in `*` for substring |
+| `detector_message` (version 3) | `Finding.message` only | case-insensitive glob over the analyzer message |
 | `reason` | — | required; recorded in reports and audits |
+
+For a detector-only rule, set `version: 3` and use `detector_message` alongside
+the desired rule ID and path. Version 3 keeps the existing `message` behavior.
+When both fields are set, both must match. Older scanners reject version 3,
+so they cannot silently ignore the narrower selector. Existing version 1 and
+2 rules keep their behavior. Use fingerprints below to accept exact evidence.
 
 Glob matching uses Python's [`fnmatch`](https://docs.python.org/3/library/fnmatch.html),
 so `*` matches across path separators (`*SKILL.md` matches `a/b/SKILL.md`).
