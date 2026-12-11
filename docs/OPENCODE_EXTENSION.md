@@ -47,6 +47,22 @@ that invocation: target reads (and remote fetches), report writes, external
 paths, and the CLI subprocess. A denied request stops the invocation before
 the subprocess starts.
 
+### Permissions and path checks
+
+- OpenCode saves an "always" answer as a wildcard rule, where `*` and `?`
+  match any text and `\` matches `/`. When a target, report path, URL or
+  binary path contains one of these characters literally (`\` only outside
+  Windows), the tool saves no rule, so the approval covers that call only.
+- Before starting the CLI, the tool refuses a local target, report path or
+  absolute binary path that passes through a symlink. The CLI repeats the
+  target and report checks when it opens files, without following symlinks,
+  so a symlink swapped in after the tool's check makes the scan fail instead
+  of reading or writing somewhere else.
+- The CLI binary is trusted by location: `SKILLSPECTOR_BIN`, the worktree's
+  `.venv`, or `PATH`. Anyone who can write to that location can change what
+  runs, with or without a symlink, so keep the binary where only you can
+  write.
+
 ## Tool parameters
 
 - `target`: path, URL, zip, Git repo, or `SKILL.md` to scan.

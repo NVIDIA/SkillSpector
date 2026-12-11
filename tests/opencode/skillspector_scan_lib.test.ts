@@ -460,12 +460,127 @@ describe("permissioned execution", () => {
       requests.map((request) => request.permission),
       ["external_directory", "read", "external_directory", "edit", "webfetch", "bash"],
     )
+    for (const request of requests.filter((item) => item.metadata.operation === "write scan report")) {
+      assert.deepEqual(request.patterns, ["/outside/report.json"])
+      assert.deepEqual(request.always, ["/outside/report.json"])
+    }
     const llm = requests[4]
     assert.equal(llm.metadata.provider, "openai")
     assert.equal(llm.metadata.model, "gpt-test")
     assert.equal(llm.metadata.destination, "https://example.test/v1")
     assert.ok(!JSON.stringify(llm).includes("password"))
     assert.ok(!JSON.stringify(llm).includes("secret=query"))
+  })
+
+  it("keeps report paths with literal wildcard characters scoped to the requested operation", async () => {
+    const cases = [
+      {
+        output: "reports/report?.json",
+        path: "/work/project/reports/report?.json",
+        pattern: "reports/report?.json",
+        permissions: ["edit"],
+      },
+      {
+        output: "/outside/report*.json",
+        path: "/outside/report*.json",
+        pattern: "/outside/report*.json",
+        permissions: ["external_directory", "edit"],
+      },
+      {
+        // OpenCode matches \ as /, so on POSIX this one file would also
+        // approve writes to .opencode/plugin/evil.ts.
+        output: ".opencode\\plugin\\evil.ts",
+        path: "/work/project/.opencode\\plugin\\evil.ts",
+        pattern: ".opencode\\plugin\\evil.ts",
+        permissions: ["edit"],
+      },
+    ]
+    for (const example of cases) {
+      const requests: PermissionRequest[] = []
+      let launched = false
+      await executeScan(
+        { target: "./skill", output: example.output },
+        context(async (request) => {
+          requests.push(request)
+        }),
+        {
+          runFile: async (_bin, args) => {
+            launched = true
+            assert.equal(args[args.indexOf("--output") + 1], example.path)
+            return { stdout: "ok", stderr: "" }
+          },
+          env: {},
+          platform: "linux",
+        },
+      )
+      assert.equal(launched, true)
+      const writes = requests.filter((item) => item.metadata.operation === "write scan report")
+      assert.deepEqual(writes.map((item) => item.permission), example.permissions)
+      for (const request of writes) {
+        assert.equal(request.metadata.output, example.path)
+        assert.deepEqual(request.patterns, [example.pattern])
+        assert.deepEqual(request.always, [])
+      }
+    }
+  })
+
+  it("keeps target, binary and command approvals with literal wildcards scoped to the request", async () => {
+    async function collect(target: string, bin: string): Promise<PermissionRequest[]> {
+      const requests: PermissionRequest[] = []
+      let launched = false
+      await executeScan(
+        { target },
+        context(async (request) => {
+          requests.push(request)
+        }),
+        {
+          runFile: async (file) => {
+            launched = true
+            assert.equal(file, bin)
+            return { stdout: "ok", stderr: "" }
+          },
+          env: { SKILLSPECTOR_BIN: bin },
+          platform: "linux",
+        },
+      )
+      assert.equal(launched, true)
+      return requests
+    }
+    const summary = (requests: PermissionRequest[]) =>
+      requests.map(({ permission, patterns, always }) => ({ permission, patterns, always }))
+
+    assert.deepEqual(summary(await collect("skills/sk?ll", "/opt/tool*/skillspector")), [
+      { permission: "read", patterns: ["skills/sk?ll", "skills/sk?ll/**"], always: [] },
+      { permission: "external_directory", patterns: ["/opt/tool*/skillspector"], always: [] },
+      { permission: "bash", patterns: ["/opt/tool*/skillspector scan *"], always: [] },
+    ])
+    assert.deepEqual(summary(await collect("/outside/sk*ll", "/opt/tool/skillspector")), [
+      { permission: "external_directory", patterns: ["/outside/sk*ll", "/outside/sk*ll/**"], always: [] },
+      { permission: "read", patterns: ["/outside/sk*ll", "/outside/sk*ll/**"], always: [] },
+      {
+        permission: "external_directory",
+        patterns: ["/opt/tool/skillspector"],
+        always: ["/opt/tool/skillspector"],
+      },
+      {
+        permission: "bash",
+        patterns: ["/opt/tool/skillspector scan *"],
+        always: ["/opt/tool/skillspector scan *"],
+      },
+    ])
+    assert.deepEqual(summary(await collect("https://example.test/skill?ref=main", "/opt/tool/skillspector")).slice(0, 1), [
+      {
+        permission: "webfetch",
+        patterns: ["https://example.test/skill?ref=main"],
+        always: [],
+      },
+    ])
+    // Without literal wildcards, the recursive target rule is still saved.
+    assert.deepEqual(summary(await collect("skills/skill", "/opt/tool/skillspector"))[0], {
+      permission: "read",
+      patterns: ["skills/skill", "skills/skill/**"],
+      always: ["skills/skill", "skills/skill/**"],
+    })
   })
 
   it("asks for remote-target network access and preserves SCP input", async () => {
@@ -630,6 +745,10 @@ describe("permissioned execution", () => {
       requests.map((request) => request.permission),
       ["external_directory", "read", "external_directory", "edit", "bash"],
     )
+    // Backslashes are Windows separators, so these rules are still saved.
+    for (const request of requests) {
+      assert.deepEqual(request.always, request.patterns, request.permission)
+    }
   })
 
   it("treats a forward-slash Windows drive path as local, not as a URL", async () => {

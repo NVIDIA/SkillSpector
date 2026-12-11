@@ -410,6 +410,15 @@ function localScope(
   return recursive ? [displayed, `${displayed.replace(/\/$/, "")}/**`] : [displayed]
 }
 
+// OpenCode saves "always" approvals as wildcard rules: * and ? match any text,
+// and \ matches /. A path, URL or command that contains these characters
+// literally would become a rule that also approves other targets, so such a
+// request is approved for this call only. On Windows \ is the path separator,
+// so it stays literal in Windows paths and commands.
+function alwaysFor(literal: string, patterns: string[], windowsPath: boolean): string[] {
+  return (windowsPath ? /[*?]/ : /[*?\\]/).test(literal) ? [] : patterns
+}
+
 function assertNoSymlinkedPath(
   candidate: string,
   platform: string,
@@ -487,41 +496,44 @@ export function buildPermissionRequests(
     requests.push({
       permission: "webfetch",
       patterns: [args.target],
-      always: [args.target],
+      always: alwaysFor(args.target, [args.target], false),
       metadata: { operation: "scan remote skill", target: args.target },
     })
   } else {
     const patterns = localScope(options, args.target, true)
+    // The trailing /** is meant as a wildcard; only the path itself is literal.
+    const always = alwaysFor(patterns[0], patterns, options.platform === "win32")
     if (!isInternalPath(options, args.target)) {
       requests.push({
         permission: "external_directory",
         patterns,
-        always: patterns,
+        always,
         metadata: { operation: "read scan target", target: args.target },
       })
     }
     requests.push({
       permission: "read",
       patterns,
-      always: patterns,
+      always,
       metadata: { operation: "read scan target", target: args.target },
     })
   }
 
   if (args.output) {
     const patterns = localScope(options, args.output, false)
+    const always = alwaysFor(patterns[0], patterns, options.platform === "win32")
     if (!isInternalPath(options, args.output)) {
       requests.push({
         permission: "external_directory",
         patterns,
-        always: patterns,
+        always,
         metadata: { operation: "write scan report", output: args.output },
       })
     }
     requests.push({
       permission: "edit",
       patterns,
-      always: patterns,
+      always,
       metadata: { operation: "write scan report", output: args.output },
     })
   }
@@ -547,7 +559,7 @@ export function buildPermissionRequests(
     requests.push({
       permission: "external_directory",
       patterns,
-      always: patterns,
+      always: alwaysFor(patterns[0], patterns, options.platform === "win32"),
       metadata: { operation: "execute SkillSpector CLI", binary: bin },
     })
   }
@@ -556,7 +568,8 @@ export function buildPermissionRequests(
   requests.push({
     permission: "bash",
     patterns: [commandPattern],
-    always: [commandPattern],
+    // The trailing * stands for the scan arguments; the binary path is literal.
+    always: alwaysFor(bin, [commandPattern], options.platform === "win32"),
     metadata: { operation: "run SkillSpector CLI", command: [bin, ...cliArgs] },
   })
   return requests
