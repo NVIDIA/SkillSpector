@@ -546,10 +546,11 @@ def _main_impl() -> None:
 
     # -- Output --------------------------------------------------------------
     fmt = args.format
+    render_json = partial(format_json, language_mode=args.lang)
     if fmt == "terminal":
         report_body = format_terminal(results)
     elif fmt == "json":
-        report_body = format_json(results)
+        report_body = render_json(results)
     else:
         report_body = format_markdown(results)
 
@@ -568,7 +569,7 @@ def _main_impl() -> None:
 
     formatters = {
         "terminal": format_terminal,
-        "json": format_json,
+        "json": render_json,
         "markdown": format_markdown,
     }
     for report_format, destination in reports:
