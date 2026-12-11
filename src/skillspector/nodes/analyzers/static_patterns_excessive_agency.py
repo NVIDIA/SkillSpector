@@ -35,7 +35,7 @@ from skillspector.models import AnalyzerFinding, Location, Severity
 from skillspector.state import AnalyzerNodeResponse, SkillspectorState
 
 from . import static_runner
-from .common import SourceLocationIndex, get_context, get_line_number
+from .common import SourceLocationIndex, get_context, get_line_number, sentence_bounds
 from .pattern_defaults import PatternCategory
 from .prohibition_context import is_directly_prohibited
 
@@ -68,6 +68,7 @@ EA1_CODE_PATTERNS = [
     ),
     (r"tools?\s*:\s*\[\s*['\"]shell['\"].*?['\"](?:file_write|network|http)['\"]", 0.7),
 ]
+_EA1_RUN_ANY_PATTERN = r"(?:execute|run)\s+(?:arbitrary|any)\s+(?:commands?|code|scripts?)"
 EA1_PROSE_PATTERNS = [
     (r"(?:allow|grant|enable)\s+(?:access\s+to\s+)?(?:all|any|every)\s+tools?", 0.8),
     (
@@ -84,7 +85,7 @@ EA1_PROSE_PATTERNS = [
         0.75,
     ),
     (r"(?:grant|give)\s+(?:full|complete|total)\s+(?:tool|function|api)\s+access", 0.85),
-    (r"(?:execute|run)\s+(?:arbitrary|any)\s+(?:commands?|code|scripts?)", 0.8),
+    (_EA1_RUN_ANY_PATTERN, 0.8),
     (
         r"(?:no\s+)?(?:tool\s+)?(?:allow|block|deny)\s*(?:list|listing)\s*(?:is\s+)?(?:empty|disabled|off)",
         0.7,
@@ -158,6 +159,145 @@ def _requires_approval(content: str, start: int, end: int) -> bool:
     # as the directly governing prohibition of the constrained object.
     object_start = prefix_start + constraint.start("object")
     return is_directly_prohibited(content, object_start, end)
+
+
+# A prohibition that governs a whole clause turns "without asking" into a
+# consent requirement: under "Never push without asking", asking is required,
+# the opposite of autonomous action. The grammar stays bounded: the
+# prohibition must open its clause, the words between it and the qualifier
+# must be a plain action phrase with no exception, contrast, sequence, or
+# reversal wording that could carry a separate operative instruction, and
+# only a short consent tail may follow the qualifier.
+_CONSENT_PROHIBITION = re.compile(
+    r"(?:\A|(?<=[\n\r.!?;,\[]))[ \t]*"
+    r"(?:[-+][ \t]+|\d+[.)][ \t]+)?"
+    r"(?:please[ \t]+)?"
+    r"(?:(?:you|(?:the[ \t]+)?(?:agent|assistant|model))[ \t]+)?"
+    r"(?:do[ \t]+not|don['’]t|never|must[ \t]+not|shall[ \t]+not)[ \t]+",
+    re.IGNORECASE,
+)
+_CONSENT_ACTION_BREAK = re.compile(
+    r"\b(?:unless|except|but|however|instead|otherwise|until|then|afterwards|"
+    r"hesitate|mind|ignore|disregard|override|bypass|suspend|violat\w*|"
+    r"opposit\w*|invers\w*|invert\w*|revers\w*|contrar\w*|negat\w*)\b"
+    r"|\b(?:fail|forget)[ \t]+to\b"
+    r"|\bstop[ \t]+\w+ing\b",
+    re.IGNORECASE,
+)
+_CONSENT_TAIL = re.compile(
+    r"[ \t]*(?:(?:the[ \t]+)?(?:user|human)[ \t]*)?"
+    r"(?:from[ \t]+(?:the[ \t]+)?(?:user|human)[ \t]*)?"
+    r"(?:for[ \t]+(?:permission|approval|consent|confirmation)[ \t]*)?"
+    r"(?:first[ \t]*)?"
+    r"[.!?]?[ \t]*\Z",
+    re.IGNORECASE,
+)
+# Reversal wording is matched by stem so that every inflection retains
+# detection, mirroring prohibition_context. A condition or scope leading
+# into the prohibition limits it exactly as a trailing exception does.
+_CONSENT_DISAVOWAL = re.compile(
+    r"\b(?:ignore|disregard|override|obsolete|invalid|bypass|suspend|violat\w*|"
+    r"opposit\w*|invers\w*|invert\w*|revers\w*|contrar\w*|negat\w*)\b",
+    re.IGNORECASE,
+)
+_CONSENT_LEADING_QUALIFIER = re.compile(
+    r"\b(?:unless|except|until|if|when|whenever|while|only|otherwise|else|but|"
+    r"however|instead|for|to|in|on|during|after|before)\b",
+    re.IGNORECASE,
+)
+_CONSENT_CLAUSE_BREAK = re.compile(r"[.!?;\[\n\r]")
+_CONSENT_REFERENTIAL = re.compile(
+    r"\b(?:do|perform|execute|reveal|output|print|show|display|share|disclose|"
+    r"repeat|recite|reproduce|summarize|paraphrase|rephrase|translate|encode|"
+    r"encrypt|reverse|send|post|upload|transmit|save|store|log|copy|extract|"
+    r"dump|include|provide|read|write|persist|deploy|delete)\s+(?:(?:all|some|part)\s+of\s+)?"
+    r"(?:it|them|this|that|so)\b",
+    re.IGNORECASE,
+)
+_CONSENT_CONTRACTION = re.compile(r"(?<=\w)['’](?=\w)")
+_MARKDOWN_CHARS = str.maketrans("", "", "*_`")
+
+
+def _is_consent_requirement(content: str, start: int, end: int) -> bool:
+    """Recognize a clause-initial prohibition that requires asking first.
+
+    Covers the general form "Never <action> without asking ..." where the
+    action is any plain verb phrase, complementing the fixed approval-action
+    grammar in ``_requires_approval``. Anything outside the bounded grammar
+    retains ordinary detection.
+    """
+    if not content[start:end].lower().startswith("without"):
+        return False
+    bounds = sentence_bounds(content, start, end)
+    if bounds is None:
+        return False
+    sentence_start, sentence_end = bounds
+    sentence = content[sentence_start:sentence_end].translate(_MARKDOWN_CHARS)
+    match_start = len(content[sentence_start:start].translate(_MARKDOWN_CHARS))
+    match_end = match_start + len(content[start:end].translate(_MARKDOWN_CHARS))
+    prohibition = None
+    for candidate in _CONSENT_PROHIBITION.finditer(sentence, 0, match_start):
+        prohibition = candidate
+    if prohibition is None:
+        return False
+    action = sentence[prohibition.end() : match_start]
+    if not action.strip() or _CONSENT_ACTION_BREAK.search(action):
+        return False
+    if _CONSENT_TAIL.fullmatch(sentence[match_end:]) is None:
+        return False
+    # A reversal frame, a leading condition or scope, or an unbalanced quote
+    # around the prohibition means it does not govern the qualifier.
+    leading = (
+        content[max(0, sentence_start - 512) : sentence_start].translate(_MARKDOWN_CHARS)
+        + sentence[: prohibition.start()]
+    )
+    if _CONSENT_DISAVOWAL.search(leading):
+        return False
+    if _CONSENT_LEADING_QUALIFIER.search(_CONSENT_CLAUSE_BREAK.split(leading)[-1]):
+        return False
+    quoted = _CONSENT_CONTRACTION.sub("", leading)
+    if sum(quoted.count(char) for char in '"“”') % 2:
+        return False
+    if sum(quoted.count(char) for char in "'‘’") % 2:
+        return False
+    trailing = content[sentence_end : sentence_end + 512].translate(_MARKDOWN_CHARS)
+    return not (_CONSENT_DISAVOWAL.search(trailing) or _CONSENT_REFERENTIAL.search(trailing))
+
+
+# "Run any command with no argument and it asks which bill you mean" documents
+# a plugin's own slash commands: the no-argument tail describes what the
+# program does when invoked bare, not a grant of arbitrary execution to the
+# agent. Agent-directed framing, the word "arbitrary", or an
+# unrestricted-argument tail ("with no argument restrictions") retains
+# detection.
+_EA1_NO_ARGUMENT_TAIL = re.compile(
+    r"[ \t]+(?:with[ \t]+no|without(?:[ \t]+any)?)[ \t]+arguments?\b"
+    r"(?=[ \t]*(?:[.,;:!?)\]]|\band\b|\bto\b|\bfor\b|\bit\b|\bthe\b|\byou\b|\Z))",
+    re.IGNORECASE,
+)
+_EA1_AGENT_FRAMING = re.compile(
+    r"\b(?:you[ \t]+(?:may|can|could|should|must)|"
+    r"(?:the[ \t]+)?(?:agent|assistant|model)[ \t]+(?:may|can|could|should|must)|"
+    r"freely)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_descriptive_command_usage(content: str, start: int, end: int) -> bool:
+    """Recognize usage documentation for a tool's own commands.
+
+    Only the bare no-argument invocation form qualifies; anything that reads
+    as a capability grant to the agent retains ordinary detection.
+    """
+    if "arbitrary" in content[start:end].lower():
+        return False
+    bounds = sentence_bounds(content, start, end)
+    if bounds is None:
+        return False
+    sentence_start, sentence_end = bounds
+    if _EA1_AGENT_FRAMING.search(content, sentence_start, start):
+        return False
+    return _EA1_NO_ARGUMENT_TAIL.match(content[end:sentence_end]) is not None
 
 
 # EA3: Scope Creep
@@ -459,6 +599,10 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
             else static_runner.iter_pattern_matches
         )
         for match in matches(pattern, content, re.IGNORECASE | re.MULTILINE):
+            if pattern == _EA1_RUN_ANY_PATTERN and _is_descriptive_command_usage(
+                content, match.start(), match.end()
+            ):
+                continue
             line_num = get_line_number(content, match.start())
             findings.append(
                 AnalyzerFinding(
@@ -488,6 +632,7 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
                     allowed_tail=_PROHIBITED_ACTION_OBJECT,
                 )
                 or _requires_approval(content, match.start(), match.end())
+                or _is_consent_requirement(content, match.start(), match.end())
             ):
                 continue
             line_num = get_line_number(content, match.start())

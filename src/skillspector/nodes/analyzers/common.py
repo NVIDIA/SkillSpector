@@ -114,6 +114,33 @@ def logical_line_starts(content: str) -> tuple[int, ...]:
     return (0, *(separator.end() for separator in LOGICAL_LINE_BREAK.finditer(content)))
 
 
+_SENTENCE_BOUNDARY = re.compile(r"[.!?;]|" + LOGICAL_LINE_BREAK.pattern)
+
+
+def sentence_bounds(
+    content: str, start: int, end: int, *, limit: int = 512
+) -> tuple[int, int] | None:
+    """Return the bounded sentence span containing ``content[start:end]``.
+
+    The span runs from just after the previous sentence boundary to just
+    after the next one. Returns ``None`` when either boundary lies outside
+    the bounded window, so callers fail closed instead of inferring clause
+    structure from a clipped fragment.
+    """
+    window_start = max(0, start - limit)
+    boundary = None
+    for candidate in _SENTENCE_BOUNDARY.finditer(content, window_start, start):
+        boundary = candidate
+    if boundary is None and window_start:
+        return None
+    sentence_start = boundary.end() if boundary is not None else 0
+    tail_boundary = _SENTENCE_BOUNDARY.search(content, end, end + limit)
+    if tail_boundary is None and end + limit < len(content):
+        return None
+    sentence_end = tail_boundary.end() if tail_boundary is not None else len(content)
+    return sentence_start, sentence_end
+
+
 @dataclass(frozen=True)
 class SourceLocationIndex:
     """Map character offsets to public locations using one shared line index."""
