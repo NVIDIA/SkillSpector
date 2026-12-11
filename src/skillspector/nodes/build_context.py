@@ -2483,8 +2483,9 @@ def _project_manifest(
     if version is not None:
         manifest["version"] = _scalar_text(version)
 
-    manifest["triggers"] = _string_list(data.get("triggers", []))
-    manifest["permissions"] = _string_list(data.get("permissions", []))
+    for key in ("triggers", "permissions"):
+        if data.get(key) is not None:
+            manifest[key] = _string_list(data[key])
     # `allowed-tools` (Agent Skills standard) — accept list, comma string, or space-separated string.
     # Separators inside a `Tool(specifier)` scope belong to the scope, so
     # `Bash(git status:*) Read` stays two grants.
@@ -2533,7 +2534,8 @@ def _parse_manifest(
 
     Returns dict with name, description, version, triggers (list), permissions
     (list), allowed-tools (list), parameters (list), along with the optional
-    version source. Returns an empty manifest if no file or parse fails.
+    version source. Unspecified triggers and permissions are omitted.
+    Returns an empty manifest if no file or parse fails.
     Parsing is restricted to a bounded byte prefix, including for direct helper
     callers that do not provide the bundle's already-bounded raw cache.
     """
