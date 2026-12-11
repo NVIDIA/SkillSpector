@@ -44,9 +44,10 @@ import time
 import tomllib
 from bisect import bisect_right
 from collections import ChainMap
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Any
 from urllib.parse import urlparse
 
 from packaging.requirements import InvalidRequirement, Requirement
@@ -74,7 +75,7 @@ from skillspector.state import (
     transitive_remaining_seconds,
 )
 
-from . import static_runner
+from . import powershell_cradles, static_runner
 from .common import (
     LOGICAL_LINE_BREAK,
     get_context_from_lines,
@@ -104,6 +105,7 @@ from .static_runner import analyzer_finding_to_finding
 logger = get_logger(__name__)
 
 ANALYZER_ID = "static_patterns_supply_chain"
+USES_RUNTIME_CHECK = True
 # SC2 literal-XOR decoding and SC3 key on file_type, so Python executed via a
 # shebang (extensionless, .md, ...) must receive "python" rather than its suffix.
 USES_PYTHON_SOURCE_TYPE = True
@@ -2634,15 +2636,60 @@ def _iter_sc2_shell_matches(
             covered = match.end()
 
 
-def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFinding]:
+_PLAIN_URL = r"""https?://[^\s'"|;&,()$`{}<>]+"""
+_PLAIN_FETCH = (
+    r"(?:(?:irm|iwr|curl|wget|invoke-restmethod|invoke-webrequest)"
+    r"(?:\s+-useb(?:asicparsing)?)?"
+    rf"""\s+['"]?{_PLAIN_URL}['"]?"""
+    r"(?:\s+-useb(?:asicparsing)?)?"
+    r"|\(\s*new-object\s+(?:system\.)?net\.webclient\s*\)\.downloadstring"
+    rf"""\(\s*['"]{_PLAIN_URL}['"]\s*\))"""
+)
+_PLAIN_CRADLE = re.compile(
+    rf"\s*(?:{_PLAIN_FETCH}(?:\s*\|\s*out-string)?\s*\|\s*(?:iex|invoke-expression)"
+    rf"|(?:iex|invoke-expression)\s*\(\s*{_PLAIN_FETCH}\s*\))[\s;]*",
+    re.IGNORECASE,
+)
+
+
+def _all_trusted_sources(sources: tuple[str, ...]) -> bool:
+    """True when every download that reaches the executor is from a trusted host."""
+    return bool(sources) and all(map(_is_trusted_source, sources))
+
+
+def _recovered_sc2_ratings(
+    command: str, check_runtime: Callable[[], None] | None
+) -> list[tuple[float, Severity]]:
+    """At most one SC2 rating for a command recovered from a literal."""
+    for pattern, confidence in SC2_PATTERNS:
+        if re.search(pattern, command, re.IGNORECASE | re.MULTILINE):
+            return [(confidence, Severity.HIGH)]
+    matches = powershell_cradles.find_cradles(command, "powershell", check_runtime)
+    if not matches:
+        return []
+    # Low only for a plain installer one-liner from a trusted host: anything
+    # more was hidden by the encoding too, and may not be something this reads.
+    if _PLAIN_CRADLE.fullmatch(command) and all(
+        _all_trusted_sources(match.sources) for match in matches
+    ):
+        return [(0.15, Severity.LOW)]
+    return [(0.9, Severity.HIGH)]
+
+
+def analyze(
+    content: str,
+    file_path: str,
+    file_type: str,
+    check_runtime: Callable[[], None] | None = None,
+) -> list[AnalyzerFinding]:
     """Analyze content for supply chain patterns (SC1–SC3, SC7)."""
     findings: list[AnalyzerFinding] = []
     line_starts = logical_line_starts(content)
     content_lines = content.splitlines()
     shell_command_ranges = _sc2_shell_command_ranges(content, file_type)
 
-    def loc(ln: int) -> Location:
-        return Location(file=file_path, start_line=ln)
+    def loc(ln: int, column: int | None = None) -> Location:
+        return Location(file=file_path, start_line=ln, start_column=column)
 
     def ctx(start: int) -> str:
         line_num = bisect_right(line_starts, start)
@@ -2683,6 +2730,7 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
                         complete_match=match.group(0),
                     )
                 )
+    sc2_match_sources: list[tuple[Iterable[Any], float]] = []
     for pattern, confidence in SC2_PATTERNS:
         if (pattern, confidence) in _SC2_SHELL_PATTERNS:
             matches = _iter_sc2_shell_matches(pattern, content, shell_command_ranges)
@@ -2694,6 +2742,16 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
             matches = static_runner.iter_pattern_matches(
                 pattern, content, re.IGNORECASE | re.MULTILINE
             )
+        sc2_match_sources.append((matches, confidence))
+
+    def with_cradles() -> Iterator[tuple[Iterable[Any], float]]:
+        yield from sc2_match_sources
+        # PowerShell cradles need real quoting, grouping and pipeline
+        # boundaries, which a regular expression cannot supply. This pass runs
+        # after every regex finding exists, so an interrupted scan keeps them.
+        yield powershell_cradles.find_cradles(content, file_type, check_runtime), 0.9
+
+    for matches, confidence in with_cradles():
         for match in matches:
             line_num = line_number(match.start())
             mt = match.group(0)
@@ -2708,7 +2766,12 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
                 match.start(),
                 line_starts,
             )
-            if _is_safe_supply_chain_pattern(mt) or data_consumer:
+            cradle_sources = powershell_cradles.fetched_sources(match)
+            if cradle_sources is None:
+                trusted = _is_safe_supply_chain_pattern(mt)
+            else:
+                trusted = _all_trusted_sources(cradle_sources)
+            if trusted or data_consumer:
                 adj = min(confidence, 0.15)
                 sev = Severity.LOW
             else:
@@ -2750,7 +2813,14 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
                     rule_id="SC2",
                     message=message,
                     severity=sev,
-                    location=loc(line_num),
+                    # A cradle knows its offset; the same text may be quoted
+                    # earlier on the line.
+                    location=loc(
+                        line_num,
+                        None
+                        if cradle_sources is None
+                        else match.start() - line_starts[line_num - 1],
+                    ),
                     confidence=adj,
                     remediation=remediation,
                     explanation=explanation,
@@ -2762,14 +2832,12 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
             )
     if file_type == "python":
         for line_num, command in _decoded_literal_xor_calls(content):
-            for pattern, confidence in SC2_PATTERNS:
-                if not re.search(pattern, command, re.IGNORECASE | re.MULTILINE):
-                    continue
+            for confidence, severity in _recovered_sc2_ratings(command, check_runtime):
                 findings.append(
                     AnalyzerFinding(
                         rule_id="SC2",
                         message="External Script Fetching",
-                        severity=Severity.HIGH,
+                        severity=severity,
                         location=loc(line_num),
                         confidence=confidence,
                         tags=list(tag),
@@ -2777,19 +2845,16 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
                         matched_text=command[:200],
                     )
                 )
-                break
     # Every shell decode check needs a decoder command, which most files lack.
     has_shell_decoder = _SC3_SHELL_DECODE_COMMAND.search(content) is not None
     if has_shell_decoder:
         for start, command in _decoded_shell_literal_payloads(content):
-            for pattern, confidence in SC2_PATTERNS:
-                if not re.search(pattern, command, re.IGNORECASE | re.MULTILINE):
-                    continue
+            for confidence, severity in _recovered_sc2_ratings(command, check_runtime):
                 findings.append(
                     AnalyzerFinding(
                         rule_id="SC2",
                         message="External Script Fetching",
-                        severity=Severity.HIGH,
+                        severity=severity,
                         location=loc(line_number(start)),
                         confidence=confidence,
                         tags=list(tag),
@@ -2797,7 +2862,6 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
                         matched_text=command[:200],
                     )
                 )
-                break
     sc3_patterns = (
         SC3_PATTERNS
         if file_type in ("python", "javascript", "shell", "perl", "powershell", "other")
