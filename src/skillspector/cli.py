@@ -79,7 +79,7 @@ from skillspector.multi_skill import (
 )
 from skillspector.report_outputs import parse_reports
 from skillspector.sarif_models import SARIF_SCHEMA_URI, validate_sarif_report
-from skillspector.scan_policy import RISK_THRESHOLD
+from skillspector.scan_policy import RISK_THRESHOLD, has_active_critical
 from skillspector.semantic_runtime import (
     has_semantic_runtime_event,
     semantic_runtime_intent,
@@ -1151,7 +1151,8 @@ def scan(
         )
         if fail_on_incomplete and not is_complete:
             raise typer.Exit(code=1)
-        if fail_on_findings and effective_findings(result):
+        active = effective_findings(result)
+        if has_active_critical(active) or (fail_on_findings and active):
             raise typer.Exit(code=1)
         if _coverage_below_threshold(result, min_coverage) or _omissions_fail_threshold(
             recursive_omitted_skills, min_coverage
@@ -3076,10 +3077,11 @@ def _multi_skill_risk_assessment(
     *,
     execution_failed: bool,
     analysis_incomplete: bool,
+    has_critical: bool = False,
 ) -> dict[str, object]:
     """Return bounded aggregate risk evidence independent of child retention."""
     severity, recommendation = risk_severity_and_recommendation(max_score)
-    if execution_failed:
+    if execution_failed or has_critical:
         recommendation = "DO_NOT_INSTALL"
     elif analysis_incomplete and recommendation == "SAFE":
         recommendation = "CAUTION"
@@ -3296,6 +3298,7 @@ def _scan_multi_skill(
     transitive_sources: set[str] = set()
     analysis_incomplete = not detection.complete
     has_findings = False
+    has_critical = False
     aggregate_limitations = [
         f"recursive discovery {limitation.resource} limit reached"
         for limitation in detection.limitations[:256]
@@ -3392,7 +3395,9 @@ def _scan_multi_skill(
             result_body = _result_body(result)
             result_characters = len(result_body)
             result_records = _multi_skill_public_record_count(result)
-            child_has_findings = bool(effective_findings(result))
+            active = effective_findings(result)
+            child_has_findings = bool(active)
+            has_critical = has_critical or has_active_critical(active)
             exceeds_record_limit = (
                 retained_public_records + result_records > _MULTI_SKILL_MAX_PUBLIC_RECORDS
             )
@@ -3502,6 +3507,7 @@ def _scan_multi_skill(
     analysis_incomplete = not bool(aggregate_completeness["is_complete"])
     aggregate_risk_assessment = _multi_skill_risk_assessment(
         max_score,
+        has_critical=has_critical,
         execution_failed=execution_failed,
         analysis_incomplete=analysis_incomplete,
     )
@@ -3661,6 +3667,7 @@ def _scan_multi_skill(
                         "execution_successful": not execution_failed,
                         "risk_recommendation": _multi_skill_risk_assessment(
                             max_score,
+                            has_critical=has_critical,
                             execution_failed=execution_failed,
                             analysis_incomplete=True,
                         )["recommendation"],
@@ -3705,6 +3712,7 @@ def _scan_multi_skill(
                     )
                     aggregate_risk_assessment = _multi_skill_risk_assessment(
                         max_score,
+                        has_critical=has_critical,
                         execution_failed=execution_failed,
                         analysis_incomplete=True,
                     )
@@ -3740,6 +3748,7 @@ def _scan_multi_skill(
                     )
                     aggregate_risk_assessment = _multi_skill_risk_assessment(
                         max_score,
+                        has_critical=has_critical,
                         execution_failed=execution_failed,
                         analysis_incomplete=True,
                     )
@@ -3768,7 +3777,7 @@ def _scan_multi_skill(
         raise typer.Exit(code=2)
     if fail_on_incomplete and primary_incomplete:
         raise typer.Exit(code=1)
-    if fail_on_findings and has_findings:
+    if has_critical or (fail_on_findings and has_findings):
         raise typer.Exit(code=1)
     if coverage_failed:
         raise typer.Exit(code=1)

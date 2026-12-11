@@ -85,6 +85,7 @@ from skillspector.sarif_models import (
     SarifTool,
     validate_sarif_report,
 )
+from skillspector.scan_policy import has_active_critical
 from skillspector.semantic_runtime import (
     all_llm_calls_failed_with_structured_output_rejection,
     has_semantic_runtime_event,
@@ -784,6 +785,8 @@ def _compute_risk_score(
     final_score = min(100, max(score_floor, int(score)))
 
     severity_band, recommendation = risk_severity_and_recommendation(final_score)
+    if has_active_critical(findings):
+        recommendation = "DO_NOT_INSTALL"
     return final_score, severity_band, recommendation
 
 
@@ -2193,6 +2196,11 @@ def prepare_report(state: SkillspectorState) -> PreparedReport:
         file_cache=file_cache,
         scanner_version=skillspector_version,
     )
+    # Match exact suppressions against the original evidence before applying the
+    # established LOW default to legacy findings used in reports and installation gates.
+    for index, finding in enumerate(active_findings):
+        if not finding.severity:
+            active_findings[index] = replace(finding, severity="LOW")
     risk_score, risk_severity, risk_recommendation = _compute_risk_score(
         active_findings, has_executable_scripts, component_metadata
     )

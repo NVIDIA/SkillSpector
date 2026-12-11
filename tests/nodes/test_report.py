@@ -428,6 +428,14 @@ class TestComputeRiskScoreBands:
         assert band == "MEDIUM"
         assert rec == "CAUTION"
 
+    def test_single_active_critical_blocks_at_score_50(self) -> None:
+        finding = _finding("R1", "CRITICAL", confidence=1.0)
+        assert _compute_risk_score([finding], False) == (50, "MEDIUM", "DO_NOT_INSTALL")
+
+    def test_missing_severity_keeps_the_default_low_band(self) -> None:
+        finding = _finding("R1", None, confidence=1.0)
+        assert _compute_risk_score([finding], False) == (5, "LOW", "SAFE")
+
     def test_score_51_to_80_is_high(self) -> None:
         findings = [
             _finding("R1", "CRITICAL", confidence=1.0),
@@ -522,6 +530,15 @@ class TestReportNode:
         assert "report_body" in result
         assert "sarif_report" in result
 
+    @pytest.mark.parametrize("output_format", ["json", "sarif", "markdown", "terminal"])
+    def test_legacy_null_severity_report(self, output_format):
+        finding = _finding("R1", None, confidence=1.0)
+        result = report({"findings": [finding], "output_format": output_format})
+        assert result["risk_score"] == 5
+        assert result["risk_recommendation"] == "SAFE"
+        assert result["filtered_findings"][0].severity == "LOW"
+        assert finding.severity is None
+
     def test_report_critical_finding_medium_band(self) -> None:
         """One CRITICAL finding at confidence 1.0 yields score 50, MEDIUM band."""
         state: SkillspectorState = {
@@ -543,7 +560,7 @@ class TestReportNode:
         result = report(state)
         assert result["risk_score"] == 50
         assert result["risk_severity"] == "MEDIUM"
-        assert result["risk_recommendation"] == "CAUTION"
+        assert result["risk_recommendation"] == "DO_NOT_INSTALL"
 
     def test_report_high_severity_do_not_install(self) -> None:
         """Score >= 51 yields severity HIGH and DO_NOT_INSTALL."""
