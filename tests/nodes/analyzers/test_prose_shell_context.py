@@ -1025,8 +1025,28 @@ def test_documentation_can_quote_a_path_in_console_output():
     "content",
     [
         "- `` ```chart `` blocks → native charts.\n",
+        "| Markdown | Wiki markup |\n|---|---|\n| ` ```code``` ` | `{code}...{code}` |\n",
+        pytest.param(
+            "| Markdown | Wiki markup |\n|---|---|\n| `` ```code``` `` | `{code}...{code}` |\n",
+            id="wiki-format-fence-double-delimited",
+        ),
         "No line starts with\n`command (`.\n".lower(),
         'The output is wrapped as `{"<key>": "<value>", "result": <code>}`.\n',
+        pytest.param(
+            'The service returns true HTTP `401` plus `{"error":"unauthorized"}` for invalid credentials.\n\n'
+            + _OBSERVATIONS,
+            id="http-json-response",
+        ),
+        pytest.param(
+            'The service returns true HTTP ``401`` plus `{"error":"unauthorized"}` for invalid credentials.\n\n'
+            + _OBSERVATIONS,
+            id="http-status-double-delimited",
+        ),
+        pytest.param(
+            'The service returns true HTTP `401` plus ``{"error":"unauthorized"}`` for invalid credentials.\n\n'
+            + _OBSERVATIONS,
+            id="http-json-response-double-delimited",
+        ),
         "```\n[ ] Uses `core`, not `extension`.\n[ ] Data types match.\n```\n",
         '| Signature (grep -E) | Name |\n|---|---|\n| `Value="[^"]+"` | Example |\n',
     ],
