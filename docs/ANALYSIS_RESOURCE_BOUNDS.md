@@ -355,6 +355,11 @@ receiving a fresh allowance per child. If discovery or scanning reaches a ceilin
 partial skill list is discarded or the unscanned suffix is represented by one sanitized omitted-
 scope record. The aggregate JSON, Markdown, and SARIF projections carry partial completeness.
 
+The CLI uses the operator’s Git configuration for a directly selected repository.
+For repositories referenced by scanned content, every traversal depth uses unauthenticated HTTPS
+with isolated Git configuration. A private dependency that requires credentials yields an incomplete
+scan. Select the repository directly to scan it with your configured Git identity.
+
 Transitive external-reference scanning adds the following shared ceilings. Root and dependency
 work consume the same allowance.
 

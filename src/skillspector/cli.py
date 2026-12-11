@@ -1829,6 +1829,7 @@ def _run_graph_scan(
     exclude_patterns: list[str] | None = None,
     inspect_dependencies: bool = False,
     use_shipped_baseline: bool = False,
+    allow_git_credentials: bool = True,
 ) -> dict[str, object]:
     state = _scan_state(
         input_path=input_path,
@@ -1841,6 +1842,7 @@ def _run_graph_scan(
         exclude_patterns=exclude_patterns,
         use_shipped_baseline=use_shipped_baseline,
     )
+    state["allow_git_credentials"] = allow_git_credentials
     if inspect_dependencies:
         state["inspect_dependencies"] = True
     if transitive_traversal is not None:
@@ -1953,11 +1955,14 @@ def _run_graph_scan_for_source(
     exclude_patterns: list[str] | None = None,
     inspect_dependencies: bool = False,
     use_shipped_baseline: bool = False,
+    allow_git_credentials: bool = True,
 ) -> dict[str, object]:
     """Invoke a scan without widening the legacy call contract for public sources."""
     run_graph_scan = (
         partial(_run_graph_scan, stream_progress=True) if stream_progress else _run_graph_scan
     )
+    if not allow_git_credentials:
+        run_graph_scan = partial(run_graph_scan, allow_git_credentials=False)
     if exclude_patterns:
         run_graph_scan = partial(run_graph_scan, exclude_patterns=exclude_patterns)
     if inspect_dependencies:
@@ -2468,6 +2473,7 @@ def _scan_transitive(
                 if cached is None:
                     traversal.record_scan()
                     child_result = scan_child(
+                        allow_git_credentials=False,
                         input_path=target,
                         format=format,
                         no_llm=no_llm,
