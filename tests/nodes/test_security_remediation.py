@@ -233,6 +233,38 @@ def test_text_artifact_remains_eligible_for_ae4() -> None:
     assert [finding.rule_id for finding in response["findings"]] == ["AE4"]
 
 
+def test_emoji_zwj_sequence_does_not_produce_ae4() -> None:
+    content = (
+        "---\n"
+        'name: "set-status-emoji"\n'
+        "description: \"Set the user's chat status emoji, for example "
+        '\U0001f468\u200d\U0001f469\u200d\U0001f467 for family time."\n'
+        "---\n"
+    )
+    response = artifact_integrity(
+        {
+            "components": ["SKILL.md"],
+            "local_file_cache": {"SKILL.md": content},
+            "artifact_inventory": [classify_artifact("SKILL.md", content.encode())],
+        }
+    )
+
+    assert "AE4" not in [finding.rule_id for finding in response["findings"]]
+
+
+def test_zero_width_joiner_outside_emoji_still_produces_ae4() -> None:
+    content = "Family \U0001f468\u200d\U0001f469 time.\u200dS\u200dY\u200dS"
+    response = artifact_integrity(
+        {
+            "components": ["notes"],
+            "local_file_cache": {"notes": content},
+            "artifact_inventory": [classify_artifact("notes", content.encode())],
+        }
+    )
+
+    assert "AE4" in [finding.rule_id for finding in response["findings"]]
+
+
 def test_opaque_misleading_extension_keeps_ae2_without_ae3_or_ae4() -> None:
     response = artifact_integrity(
         {

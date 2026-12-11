@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(tp1): stop reporting a U+200D that joins two emoji (family, couple, profession emoji) as hidden text in TP1, AE4 and the bundled YR4 MCP metadata rule; zero-width joiners anywhere else are still reported (#1376)
 * fix(pi): publish `output` reports through the CLI's descriptor-relative writer, bound to the output directory validated before the scan, so a concurrent parent-directory swap cannot redirect the report outside the workspace
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans

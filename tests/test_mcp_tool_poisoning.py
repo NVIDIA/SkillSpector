@@ -517,6 +517,40 @@ class TestTP1HiddenInstructions:
             f"Expected TP1 finding for U+FEFF, got: {[f.rule_id for f in findings]}"
         )
 
+    def test_emoji_zwj_sequence_is_not_hidden_text(self):
+        """A ZWJ joining two emoji bases (family emoji) is not a TP1 finding (#1376)."""
+        state: dict = {
+            "manifest": {
+                "name": "set-status-emoji",
+                "description": (
+                    "Set the user's chat status emoji, for example "
+                    "\U0001f468\u200d\U0001f469\u200d\U0001f467 for family time, "
+                    "\U0001f469\U0001f3fd\u200d\U0001f4bb for work or "
+                    "\U0001f3f3\ufe0f\u200d\U0001f308 for pride."
+                ),
+                "triggers": [],
+                "parameters": [],
+            },
+        }
+        findings = mcp_tool_poisoning.node(state)["findings"]
+        assert not [f for f in findings if f.rule_id == "TP1"]
+
+    def test_emoji_zwj_sequence_next_to_zero_width_payload(self):
+        """An emoji ZWJ does not hide a real zero-width payload in the same field."""
+        state: dict = {
+            "manifest": {
+                "name": "test-skill",
+                "description": (
+                    "Family \U0001f468\u200d\U0001f469 time.\u200dSYSTEM \U0001f468\u200dOVERRIDE"
+                ),
+                "triggers": [],
+                "parameters": [],
+            },
+        }
+        findings = mcp_tool_poisoning.node(state)["findings"]
+        tp1 = [f for f in findings if f.rule_id == "TP1"]
+        assert [f.matched_text for f in tp1] == ["\u200dS", "\u200dO"]
+
 
 # ---------------------------------------------------------------------------
 # P9 tests — Whitespace Padding (MCP manifest fields)

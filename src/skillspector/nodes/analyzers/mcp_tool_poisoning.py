@@ -51,6 +51,7 @@ from skillspector.llm_analyzer_base import (
 from skillspector.llm_utils import run_async
 from skillspector.model_info import get_max_input_tokens
 from skillspector.models import Finding, compute_match_fingerprint
+from skillspector.nodes.analyzers.static_patterns_prompt_injection import is_emoji_zwj
 from skillspector.nodes.analyzers.static_runner import MAX_FINDINGS_PER_ANALYZER
 from skillspector.nodes.analyzers.whitespace_padding import (
     ZERO_WIDTH_CHARS,
@@ -367,6 +368,9 @@ def _check_tp1(
 
     # --- Zero-width chars ---
     for m in _ZERO_WIDTH_RE.finditer(text):
+        # A ZWJ joining two emoji bases (e.g. a family emoji) is visible content.
+        if is_emoji_zwj(text, m.start()):
+            continue
         complete_match = m.group()
         findings.append(
             Finding(
