@@ -2817,6 +2817,60 @@ class TestSupplyChainSafePatterns:
         assert sc_mod._decoded_literal_xor_calls(content) == []
         assert time.monotonic() - started < 1
 
+    @pytest.mark.parametrize("helpers", [1, 32])
+    def test_xor_helpers_share_call_and_line_indexes(self, helpers: int) -> None:
+        definitions = "".join(
+            f"def decode_{i}(v):\n    k = b'A'\n    return bytes(c ^ k[0] for c in v).decode()\n"
+            for i in range(helpers)
+        )
+        calls = "".join(f"decode_{i}([0])\n" for i in reversed(range(helpers)))
+        source = definitions + calls
+        with (
+            patch.object(sc_mod, "_LITERAL_XOR_CALL", wraps=sc_mod._LITERAL_XOR_CALL) as scan,
+            patch.object(sc_mod, "logical_line_starts", wraps=sc_mod.logical_line_starts) as lines,
+        ):
+            assert sc_mod._decoded_literal_xor_calls(source) == [
+                (4 * helpers - i, "A") for i in range(helpers)
+            ]
+            scan.finditer.assert_called_once_with(source)
+            lines.assert_called_once_with(source)
+
+    @pytest.mark.parametrize(
+        ("key_size", "count", "accepted"), [(256, 4096, True), (257, 1, False), (1, 4097, False)]
+    )
+    def test_xor_key_and_value_limits(self, key_size: int, count: int, accepted: bool) -> None:
+        source = (
+            "def decode(v):\n    k = b'" + "A" * key_size + "'\n"
+            "    return bytes(c ^ k[0] for c in v).decode()\ndecode([" + "0," * count + "])"
+        )
+        result = sc_mod._decoded_literal_xor_calls(source)
+        assert result == ([(4, "A" * count)] if accepted else [])
+
+    def test_xor_decoding_stops_at_the_artifact_deadline(self) -> None:
+        source = (
+            "def decode(v):\n    k = b'A'\n    return bytes(c ^ k[0] for c in v).decode()\n"
+            "decode([0,1])\n"
+        )
+        now = 1.0
+        original = sc_mod._LITERAL_XOR_FIELD
+
+        def expire_in_field(*args):
+            nonlocal now
+            for field in original.finditer(*args):
+                now += static_runner.MAX_STATIC_ANALYSIS_SECONDS_PER_ARTIFACT + 1
+                yield field
+                pytest.fail("read another XOR field after the artifact deadline")
+
+        with (
+            patch.object(sc_mod, "_LITERAL_XOR_FIELD") as fields,
+            patch.object(static_runner.time, "monotonic", lambda: now),
+        ):
+            fields.finditer.side_effect = expire_in_field
+            result = static_runner.run_static_patterns_with_ledger(
+                {"components": ["helper.py"], "file_cache": {"helper.py": source}}, [sc_mod]
+            )
+        assert any(event["reason_code"] == "runtime_limit" for event in result["inspection_ledger"])
+
     @pytest.mark.parametrize(
         ("literal", "key"),
         [

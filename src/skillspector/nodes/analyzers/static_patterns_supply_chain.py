@@ -107,6 +107,7 @@ ANALYZER_ID = "static_patterns_supply_chain"
 # SC2 literal-XOR decoding and SC3 key on file_type, so Python executed via a
 # shebang (extensionless, .md, ...) must receive "python" rather than its suffix.
 USES_PYTHON_SOURCE_TYPE = True
+USES_RUNTIME_CHECK = True
 
 # Dependency work is supplemental to the canonical text scan and therefore
 # needs its own aggregate ceilings.  These apply across every manifest in a
@@ -201,9 +202,15 @@ _PIPE_TO_SHELL = re.compile(
 _MAX_WARNED_INSTALLER_LINE_CHARS = 4_096
 _MAX_LITERAL_XOR_KEY_BYTES = 256
 _MAX_LITERAL_XOR_VALUES = 4_096
+_LITERAL_XOR_CALL = re.compile(r"\b(?P<name>[A-Za-z_]\w*+)\(\s*\[(?P<values>[\d,\s]++)\]\s*\)")
+_LITERAL_XOR_FIELD = re.compile(r"[^,]+")
 
 
-def _decoded_literal_xor_calls(content: str) -> list[tuple[int, str]]:
+def _decoded_literal_xor_calls(
+    content: str,
+    line_starts: tuple[int, ...] | None = None,
+    check_runtime: Callable[[], None] = lambda: None,
+) -> list[tuple[int, str]]:
     """Decode literal byte arrays passed to a recognizable local XOR helper.
 
     This stays regex-based because the workflow shares one Python AST parse among
@@ -215,10 +222,11 @@ def _decoded_literal_xor_calls(content: str) -> list[tuple[int, str]]:
     # A backslash belongs only to an escape, so a missing closing quote cannot
     # explore exponentially many partitions of a run of backslashes.
     key_pattern = re.compile(r"\b\w+\s*=\s*b(['\"])(?P<key>(?:\\[\s\S]|[^'\"\\])*)\1")
-    decoded: list[tuple[int, str]] = []
+    helpers: list[tuple[str, bytes]] = []
     closing_paren = -1
     consumed_until = 0
     for function in function_pattern.finditer(content):
+        check_runtime()
         if function.start() < consumed_until:
             continue
         # Reuse the next closing parenthesis across malformed headers instead
@@ -243,20 +251,37 @@ def _decoded_literal_xor_calls(content: str) -> list[tuple[int, str]]:
             continue
         if not key or len(key) > _MAX_LITERAL_XOR_KEY_BYTES:
             continue
-        call_pattern = re.compile(
-            rf"\b{re.escape(function.group('name'))}\(\s*\[(?P<values>[\d,\s]+)\]\s*\)"
-        )
-        for call in call_pattern.finditer(content):
+        helpers.append((function["name"], key))
+
+    if not helpers:
+        return []
+    if line_starts is None:
+        line_starts = logical_line_starts(content)
+    calls: dict[str, list[tuple[int, bytearray]]] = {name: [] for name, _ in helpers}
+    for call in _LITERAL_XOR_CALL.finditer(content):
+        check_runtime()
+        if call["name"] not in calls:
+            continue
+        values = bytearray()
+        for field in _LITERAL_XOR_FIELD.finditer(content, *call.span("values")):
+            check_runtime()
+            value = field[0].strip()
+            if not value:
+                continue
+            if len(values) == _MAX_LITERAL_XOR_VALUES:
+                break
             try:
-                values = [int(value) for value in call.group("values").split(",") if value.strip()]
+                values.append(int(value))
             except ValueError:
-                continue
-            if (
-                not values
-                or len(values) > _MAX_LITERAL_XOR_VALUES
-                or any(value < 0 or value > 255 for value in values)
-            ):
-                continue
+                break
+        else:
+            if values:
+                calls[call["name"]].append((bisect_right(line_starts, call.start()), values))
+
+    decoded: list[tuple[int, str]] = []
+    for name, key in helpers:
+        for line, values in calls[name]:
+            check_runtime()
             try:
                 decoded_bytes = bytes(
                     value ^ key[index % len(key)] for index, value in enumerate(values)
@@ -264,7 +289,7 @@ def _decoded_literal_xor_calls(content: str) -> list[tuple[int, str]]:
                 command = decoded_bytes.decode("utf-8")
             except (UnicodeDecodeError, ValueError):
                 continue
-            decoded.append((get_line_number(content, call.start()), command))
+            decoded.append((line, command))
     return decoded
 
 
@@ -2634,7 +2659,13 @@ def _iter_sc2_shell_matches(
             covered = match.end()
 
 
-def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFinding]:
+def analyze(
+    content: str,
+    file_path: str,
+    file_type: str,
+    *,
+    check_runtime: Callable[[], None] = lambda: None,
+) -> list[AnalyzerFinding]:
     """Analyze content for supply chain patterns (SC1–SC3, SC7)."""
     findings: list[AnalyzerFinding] = []
     line_starts = logical_line_starts(content)
@@ -2761,7 +2792,8 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
                 )
             )
     if file_type == "python":
-        for line_num, command in _decoded_literal_xor_calls(content):
+        for line_num, command in _decoded_literal_xor_calls(content, line_starts, check_runtime):
+            check_runtime()
             for pattern, confidence in SC2_PATTERNS:
                 if not re.search(pattern, command, re.IGNORECASE | re.MULTILINE):
                     continue
