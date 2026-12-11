@@ -147,6 +147,8 @@ feat(analyzer): add new detection rule for X
 Signed-off-by: Your Name <your.email@example.com>
 ```
 
+Merge commits also require sign-off. When updating a branch, rebase it or create a signed-off merge with `git merge --signoff`.
+
 This sign-off certifies that you agree to the Developer Certificate of Origin
 (DCO) below.
 
