@@ -9,6 +9,7 @@ import json
 import sys
 from copy import deepcopy
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from markdown_it import MarkdownIt
@@ -367,3 +368,31 @@ def test_batch_cli_rejects_nonpositive_worker_counts(
     assert "--workers must be a positive integer" in captured.err
     assert "SkillSpector Batch Scan" not in captured.err
     assert not output.exists()
+
+
+def test_batch_cli_reuses_rendered_additional_report_format(
+    batch_cli, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root, _ = batch_cli
+    render_json = Mock(wraps=batch_scan.format_json)
+    monkeypatch.setattr(batch_scan, "format_json", render_json)
+    first = tmp_path / "first.json"
+    second = tmp_path / "second.json"
+    primary_copy = tmp_path / "extra.md"
+
+    _run_batch_cli(
+        monkeypatch,
+        root,
+        "markdown",
+        "--report",
+        f"json={first}",
+        "--report",
+        f"markdown={primary_copy}",
+        "--report",
+        f"json={second}",
+    )
+
+    render_json.assert_called_once()
+    assert first.read_bytes() == second.read_bytes()
+    assert json.loads(first.read_bytes())["batch"]["total_skills"] == 1
+    assert primary_copy.read_text(encoding="utf-8").startswith("# SkillSpector Batch Scan Report")

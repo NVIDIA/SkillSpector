@@ -68,6 +68,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, TimeoutError, as_completed
 from contextlib import ExitStack
 from functools import partial
@@ -571,9 +572,15 @@ def _main_impl() -> None:
         "json": format_json,
         "markdown": format_markdown,
     }
+    report_counts = Counter(name for name, _ in reports)
+    rendered_reports = {fmt: report_body}
     for report_format, destination in reports:
         try:
-            body = report_body if report_format == fmt else formatters[report_format](results)
+            body = rendered_reports.get(report_format)
+            if body is None:
+                body = formatters[report_format](results)
+                if report_counts[report_format] > 1:
+                    rendered_reports[report_format] = body
             write_text_no_follow(destination, body)
         except (OSError, ValueError) as exc:
             _print(f"Error: {exc}", markup=False, file=sys.stderr)
