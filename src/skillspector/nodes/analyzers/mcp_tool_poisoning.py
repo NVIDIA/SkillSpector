@@ -997,7 +997,9 @@ _TP4_MARKDOWN_EXECUTABLE_LABELS = {
     "rust": "rust",
     "rs": "rust",
 }
-_TP4_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*([^ \t]+)?[ \t]*$")
+# The delimiter, padding and label each own their entire run. An invalid
+# second label must not cause the opening delimiter to be split and retried.
+_TP4_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}+|~{3,}+)[ \t]*+([^ \t]++)?[ \t]*+$")
 _TP4_FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
 
 
