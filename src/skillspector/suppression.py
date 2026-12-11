@@ -317,9 +317,9 @@ class SuppressedFinding:
     finding: Finding
     reason: str
 
-    def to_dict(self) -> dict[str, object]:
+    def to_dict(self, *, include_occurrence_evidence: bool = False) -> dict[str, object]:
         """JSON-serializable form: the full finding plus its suppression reason."""
-        data = self.finding.to_dict()
+        data = self.finding.to_dict(include_occurrence_evidence=include_occurrence_evidence)
         data["suppressed"] = True
         data["suppression_reason"] = self.reason
         return data
