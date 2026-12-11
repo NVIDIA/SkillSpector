@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import zipfile
@@ -44,7 +45,11 @@ def test_linked_zip_inspection_is_complete(tmp_path: Path, layout: str) -> None:
     elif layout == "empty":
         members = {}
     elif layout == "passive":
-        members = {"image.png": b"\x89PNG\r\n\x1a\n\x00"}
+        members = {
+            "image.png": base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII="
+            )
+        }
     result = _scan(tmp_path, _zip(members))
     report = json.loads(result["report_body"])
     assert report["analysis_completeness"]["is_complete"] is True
@@ -55,6 +60,17 @@ def test_linked_zip_inspection_is_complete(tmp_path: Path, layout: str) -> None:
         for artifact in result["artifact_inventory"]
         if "inspected_members" in artifact
     )
+
+
+@pytest.mark.parametrize("name", ["data.bin", "image.png"])
+def test_opaque_member_keeps_nested_container_partial(tmp_path: Path, name: str) -> None:
+    result = _scan(tmp_path, _zip({"inner.zip": _zip({name: b"\xff\x00\xfe\x80"})}))
+    rows = {row["path"]: row for row in result["artifact_inventory"]}
+    member = rows[f"guide.zip!/inner.zip!/{name}"]
+    assert member["disposition"] == "partial"
+    assert member["reason"] == "opaque_content"
+    assert rows["guide.zip"]["disposition"] == "partial"
+    assert result["analysis_completeness"]["coverage_percent"] < 100
 
 
 @pytest.mark.parametrize("gap", ["late_failure", "missing_member"])
