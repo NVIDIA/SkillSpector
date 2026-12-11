@@ -2636,16 +2636,44 @@ def _iter_sc2_shell_matches(
             covered = match.end()
 
 
-def _recovered_sc2_confidence(
+_PLAIN_URL = r"""https?://[^\s'"|;&,()$`{}<>]+"""
+_PLAIN_FETCH = (
+    r"(?:(?:irm|iwr|curl|wget|invoke-restmethod|invoke-webrequest)"
+    r"(?:\s+-useb(?:asicparsing)?)?"
+    rf"""\s+['"]?{_PLAIN_URL}['"]?"""
+    r"(?:\s+-useb(?:asicparsing)?)?"
+    r"|\(\s*new-object\s+(?:system\.)?net\.webclient\s*\)\.downloadstring"
+    rf"""\(\s*['"]{_PLAIN_URL}['"]\s*\))"""
+)
+_PLAIN_CRADLE = re.compile(
+    rf"\s*(?:{_PLAIN_FETCH}(?:\s*\|\s*out-string)?\s*\|\s*(?:iex|invoke-expression)"
+    rf"|(?:iex|invoke-expression)\s*\(\s*{_PLAIN_FETCH}\s*\))[\s;]*",
+    re.IGNORECASE,
+)
+
+
+def _all_trusted_sources(sources: tuple[str, ...]) -> bool:
+    """True when every download that reaches the executor is from a trusted host."""
+    return bool(sources) and all(map(_is_trusted_source, sources))
+
+
+def _recovered_sc2_ratings(
     command: str, check_runtime: Callable[[], None] | None
-) -> list[float]:
-    """At most one SC2 confidence for a command recovered from a literal."""
+) -> list[tuple[float, Severity]]:
+    """At most one SC2 rating for a command recovered from a literal."""
     for pattern, confidence in SC2_PATTERNS:
         if re.search(pattern, command, re.IGNORECASE | re.MULTILINE):
-            return [confidence]
-    if powershell_cradles.find_cradles(command, "powershell", check_runtime):
-        return [0.9]
-    return []
+            return [(confidence, Severity.HIGH)]
+    matches = powershell_cradles.find_cradles(command, "powershell", check_runtime)
+    if not matches:
+        return []
+    # Low only for a plain installer one-liner from a trusted host: anything
+    # more was hidden by the encoding too, and may not be something this reads.
+    if _PLAIN_CRADLE.fullmatch(command) and all(
+        _all_trusted_sources(match.sources) for match in matches
+    ):
+        return [(0.15, Severity.LOW)]
+    return [(0.9, Severity.HIGH)]
 
 
 def analyze(
@@ -2660,8 +2688,8 @@ def analyze(
     content_lines = content.splitlines()
     shell_command_ranges = _sc2_shell_command_ranges(content, file_type)
 
-    def loc(ln: int) -> Location:
-        return Location(file=file_path, start_line=ln)
+    def loc(ln: int, column: int | None = None) -> Location:
+        return Location(file=file_path, start_line=ln, start_column=column)
 
     def ctx(start: int) -> str:
         line_num = bisect_right(line_starts, start)
@@ -2742,8 +2770,7 @@ def analyze(
             if cradle_sources is None:
                 trusted = _is_safe_supply_chain_pattern(mt)
             else:
-                # Every download that reaches the executor must be trusted.
-                trusted = bool(cradle_sources) and all(map(_is_trusted_source, cradle_sources))
+                trusted = _all_trusted_sources(cradle_sources)
             if trusted or data_consumer:
                 adj = min(confidence, 0.15)
                 sev = Severity.LOW
@@ -2786,7 +2813,14 @@ def analyze(
                     rule_id="SC2",
                     message=message,
                     severity=sev,
-                    location=loc(line_num),
+                    # A cradle knows its offset; the same text may be quoted
+                    # earlier on the line.
+                    location=loc(
+                        line_num,
+                        None
+                        if cradle_sources is None
+                        else match.start() - line_starts[line_num - 1],
+                    ),
                     confidence=adj,
                     remediation=remediation,
                     explanation=explanation,
@@ -2798,12 +2832,12 @@ def analyze(
             )
     if file_type == "python":
         for line_num, command in _decoded_literal_xor_calls(content):
-            for confidence in _recovered_sc2_confidence(command, check_runtime):
+            for confidence, severity in _recovered_sc2_ratings(command, check_runtime):
                 findings.append(
                     AnalyzerFinding(
                         rule_id="SC2",
                         message="External Script Fetching",
-                        severity=Severity.HIGH,
+                        severity=severity,
                         location=loc(line_num),
                         confidence=confidence,
                         tags=list(tag),
@@ -2815,12 +2849,12 @@ def analyze(
     has_shell_decoder = _SC3_SHELL_DECODE_COMMAND.search(content) is not None
     if has_shell_decoder:
         for start, command in _decoded_shell_literal_payloads(content):
-            for confidence in _recovered_sc2_confidence(command, check_runtime):
+            for confidence, severity in _recovered_sc2_ratings(command, check_runtime):
                 findings.append(
                     AnalyzerFinding(
                         rule_id="SC2",
                         message="External Script Fetching",
-                        severity=Severity.HIGH,
+                        severity=severity,
                         location=loc(line_number(start)),
                         confidence=confidence,
                         tags=list(tag),

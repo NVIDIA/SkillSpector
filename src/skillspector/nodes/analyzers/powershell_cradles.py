@@ -36,7 +36,7 @@ of ``iex``, or turned into a script block that is invoked.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -205,7 +205,29 @@ _SELECT_COMMANDS = frozenset({"select-object", "select"})
 _IDENTITY_ITEMS = frozenset(
     {"$_", "$psitem", "$_.content", "$psitem.content", "$_.rawcontent", "$psitem.rawcontent"}
 )
-_ASSIGNMENT_PREFIX = re.compile(r"^(\$[\w:]+)=")
+# ``$x=value`` written without spaces: the target, the operator and the rest.
+_COMPACT_ASSIGNMENT = re.compile(r"(\$[\w:]+)(\+?=)")
+_COMPACT_OPERATOR = re.compile(r"\+?=")
+_VARIABLE = re.compile(r"\$[\w:]+")
+# Commands whose result is never the text they were given as an argument. Any
+# other command may forward it (a user function, ``ConvertFrom-Json``, ...).
+_NON_FORWARDING_COMMANDS = frozenset(
+    {
+        *("test-path", "test-connection", "get-item", "get-childitem", "gci", "ls", "dir"),
+        *("new-item", "remove-item", "start-sleep", "measure-object", "measure"),
+        *("write-host", "write-verbose", "write-warning", "write-debug", "write-error"),
+        *("write-information", "out-null", "out-file", "out-host", "out-default"),
+    }
+)
+# Longest ``$name=`` read as an assignment when a string follows it.
+_MAX_ASSIGNMENT_CHARS = 256
+# A function writing more outer variables than this keeps only the first ones,
+# so that replaying them at each call stays bounded.
+_MAX_FUNCTION_WRITES = 16
+_LINE_BREAKS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+# Separators the lexer would read as part of the last word on the line.
+_OTHER_LINE_BREAKS = _LINE_BREAKS.replace("\n", "").replace("\r", "")
+_LINE = re.compile(rf"[^{_LINE_BREAKS}]*(?:\r\n|[{_LINE_BREAKS}])|[^{_LINE_BREAKS}]+\Z")
 _INVOKE_SUFFIXES = frozenset({"", "withcontext", "returnasis"})
 # File types in which an unquoted ``#`` starts a comment.
 _HASH_COMMENT_TYPES = frozenset({"shell", "python", "ruby", "yaml", "toml", "perl"})
@@ -371,9 +393,23 @@ class _Parser:
 
         def end_word(at: int) -> None:
             nonlocal word_start
-            if word_start is not None:
-                atoms.append(_Atom("word", word_start, at, text[word_start:at]))
-                word_start = None
+            if word_start is None:
+                return
+            start, word_start = word_start, None
+            # ``$x=irm`` and ``$x =irm`` read like ``$x = irm``.
+            operator: re.Match[str] | None = None
+            if not atoms:
+                operator = _COMPACT_ASSIGNMENT.match(text, start, at)
+                if operator:
+                    atoms.append(_Atom("word", start, operator.end(1), operator.group(1)))
+                    start = operator.start(2)
+            if operator or (len(atoms) == 1 and _VARIABLE.fullmatch(atoms[0].text)):
+                operator = _COMPACT_OPERATOR.match(text, start, at)
+                if operator:
+                    atoms.append(_Atom("word", start, operator.end(), operator.group()))
+                    start = operator.end()
+            if start < at:
+                atoms.append(_Atom("word", start, at, text[start:at]))
 
         def end_element() -> None:
             nonlocal atoms
@@ -450,6 +486,16 @@ class _Parser:
             elif c == "<" and word_start is None and text.startswith("<#", i):
                 self.i = self._skip_comment(i)
             elif c in "'\"" or (c == "@" and i + 1 < n and text[i + 1] in "'\""):
+                # A string right after ``$x=`` is the value, not part of the word.
+                if (
+                    word_start is not None
+                    and not atoms
+                    and text[i - 1] == "="
+                    and i - word_start <= _MAX_ASSIGNMENT_CHARS
+                ):
+                    prefix = _COMPACT_ASSIGNMENT.match(text, word_start, i)
+                    if prefix and prefix.end() == i:
+                        end_word(i)
                 here_end = self._here_string_end(i) if c == "@" else None
                 subexpressions: list[_Statement] = []
                 if here_end is not None:
@@ -548,7 +594,15 @@ def _is_fetch_command(elem: _Element) -> bool:
 
 
 def _has_passthru(words: list[str]) -> bool:
-    return any(len(w) >= 4 and "-passthru".startswith(w) for w in (x.split(":")[0] for x in words))
+    for index, word in enumerate(words):
+        name, colon, value = word.partition(":")
+        if len(name) < 4 or not "-passthru".startswith(name):
+            continue
+        if colon and not value and index + 1 < len(words):
+            value = words[index + 1]
+        if value != "$false":
+            return True
+    return False
 
 
 def _lowered_words(atoms: list[_Atom]) -> list[str]:
@@ -615,14 +669,24 @@ def _passes_text_on(elem: _Element) -> bool:
     return False
 
 
+def _output_atoms(elem: _Element) -> list[_Atom]:
+    """The atoms of ``elem`` whose value can become its output."""
+    name = _command_name(elem)
+    if name in _NON_FORWARDING_COMMANDS:
+        return []
+    if name in _PASSTHRU_WRITERS and not _has_passthru(_lowered_words(elem)):
+        return []
+    return elem
+
+
 def _produces_fetch(elem: _Element) -> bool:
     if _discards_output(elem):
         return False
-    if _is_fetch_command(elem) or _has_download_string(elem):
+    if _is_fetch_command(elem):
         return True
     if _command_name(elem) in _FILTER_COMMANDS:
         return False
-    return _args_have_fetch(elem)
+    return _args_have_fetch(_output_atoms(elem))
 
 
 def _reads_name(atoms: list[_Atom], name: str) -> bool:
@@ -669,7 +733,9 @@ def _group_yield(group: _Atom) -> tuple[str, ...] | None:
         # An assignment yields its value only inside a plain pair of
         # parentheses, and ``$null =`` throws it away.
         if flowing is not None and (not name or (group.value and name != "$null")):
-            result = [*(result or []), *flowing]
+            if result is None:
+                result = []
+            result.extend(flowing)
     group.yields = None if result is None else tuple(result)
     return group.yields
 
@@ -724,6 +790,24 @@ def _exec_operand(args: list[_Atom]) -> list[_Atom]:
         elif _takes_common_value(param) and not has_attached:
             i += 1
     return operand
+
+
+def _takes_pipeline_input(elem: _Element, prose: bool = False) -> bool:
+    """True when ``Invoke-Expression`` here still has its command to bind.
+
+    ``-Command`` takes it, and in PowerShell source so does a string or a
+    variable. In a line of documentation or of another language, a quote after
+    ``iex`` usually belongs to the surrounding text.
+    """
+    args = elem[_command_index(elem) + 1 :]
+    operand = _exec_operand(args)
+    if not operand:
+        return True
+    for atom in args:
+        param = atom.text[1:].partition(":")[0].lower() if atom.text.startswith("-") else ""
+        if param and "command".startswith(param):
+            return False
+    return prose or not (operand[0].kind == "str" or operand[0].text.startswith("$"))
 
 
 def _arguments(atoms: list[_Atom]) -> list[list[_Atom]]:
@@ -828,7 +912,7 @@ def _fetch_sources(elem: _Element) -> list[str]:
     """One origin (or ``""``) for every download whose content ``elem`` yields."""
     if _is_fetch_command(elem):
         return [_command_uri(elem)]
-    return _atom_sources(elem)
+    return _atom_sources(_output_atoms(elem))
 
 
 def _atom_sources(elem: list[_Atom]) -> list[str]:
@@ -937,7 +1021,7 @@ def _runs_item(atoms: list[_Atom], check_runtime: Callable[[], None] | None = No
         for stmt in atom.children:
             for position, inner in enumerate(stmt):
                 if _command_name(inner) in _EXEC_COMMANDS and (
-                    position > 0
+                    (position > 0 and _takes_pipeline_input(inner))
                     or _mentions(
                         _exec_operand(inner[_command_index(inner) + 1 :]),
                         _PIPELINE_ITEM_VARS,
@@ -984,7 +1068,8 @@ def _runs_stdin(
             k = _command_index(elem)
             name = _command_name(elem)
             if name in _EXEC_COMMANDS and (
-                flowing or _mentions(_exec_operand(elem[k + 1 :]), tainted, check_runtime)
+                (flowing and _takes_pipeline_input(elem))
+                or _mentions(_exec_operand(elem[k + 1 :]), tainted, check_runtime)
             ):
                 return True
             if flowing:
@@ -1030,11 +1115,13 @@ def _runs_stdin(
     return False
 
 
-def _is_executor(elem: _Element, check_runtime: Callable[[], None] | None = None) -> bool:
+def _is_executor(
+    elem: _Element, check_runtime: Callable[[], None] | None = None, prose: bool = False
+) -> bool:
     name = _command_name(elem)
-    return name in _EXEC_COMMANDS or (
-        name in _HOST_COMMANDS and _host_executes_stdin(elem, 0, check_runtime)
-    )
+    if name in _EXEC_COMMANDS:
+        return _takes_pipeline_input(elem, prose)
+    return name in _HOST_COMMANDS and _host_executes_stdin(elem, 0, check_runtime)
 
 
 def _creates_scriptblock(atoms: list[_Atom], accepts: Callable[[_Atom], bool]) -> bool:
@@ -1059,9 +1146,15 @@ def _creates_fetched_scriptblock(atoms: list[_Atom]) -> bool:
 
 class _Scan:
     def __init__(
-        self, text: str, base: int, depth: int, check_runtime: Callable[[], None] | None
+        self,
+        text: str,
+        base: int,
+        depth: int,
+        check_runtime: Callable[[], None] | None,
+        prose: bool = False,
     ) -> None:
         self.check_runtime = check_runtime
+        self.prose = prose
         self.text = text
         self.base = base
         self.depth = depth
@@ -1070,6 +1163,8 @@ class _Scan:
         # (name, previous binding, was removed) for every change, so leaving a
         # block can undo it without copying the whole table.
         self.changes: list[tuple[str, tuple[int, int, tuple[str, ...]] | None, bool]] = []
+        # What calling each function leaves in global and script variables.
+        self.functions: dict[str, dict[str, tuple[int, int, tuple[str, ...]] | None]] = {}
 
     def add(self, start: int, end: int, sources: tuple[str, ...]) -> None:
         self.found.setdefault((self.base + start, self.base + end), sources)
@@ -1095,23 +1190,54 @@ class _Scan:
         # scope. A conditional or loop body may not run, so there only a removal
         # is undone and what was bound before stays bound.
         call_scope = len(elem) > 1 and elem[0].text == "&" and elem[1] is atom
-        local = _defines_function(elem) or call_scope
+        defines = _defines_function(elem)
+        local = defines or call_scope
+        if defines and len(elem) > 1:
+            self.record_function(elem[1].text.lower(), mark)
         kept: list[tuple[str, tuple[int, int, tuple[str, ...]] | None, bool]] = []
+        kept_names: set[str] = set()
         while len(self.changes) > mark:
             name, previous, removed = self.changes.pop()
-            if name.startswith(("$global:", "$script:")) or not (local or removed):
+            # In a function, only replacing an outer value waits for the call.
+            outer = name.startswith(("$global:", "$script:")) and not (defines and removed)
+            if outer or not (local or removed):
                 kept.append((name, previous, removed))
+                kept_names.add(name)
+            elif name in kept_names:
+                # A later write stays; restoring an earlier value would lose it.
+                continue
             elif previous is None:
                 self.scriptblock_vars.pop(name, None)
             else:
                 self.scriptblock_vars[name] = previous
         self.changes.extend(reversed(kept))
 
+    def record_function(self, function: str, mark: int) -> None:
+        """Keep the outer writes of a body, to apply them where it is called."""
+        writes: dict[str, tuple[int, int, tuple[str, ...]] | None] = {}
+        for name, _, _ in self.changes[mark:]:
+            if name.startswith(("$global:", "$script:")):
+                if name in writes or len(writes) < _MAX_FUNCTION_WRITES:
+                    writes[name] = self.scriptblock_vars.get(name)
+        function = function.removeprefix("global:").removeprefix("script:")
+        self.functions[function] = writes
+
+    def call_function(self, function: str) -> None:
+        for name, binding in self.functions[function].items():
+            previous = self.scriptblock_vars.get(name)
+            if previous == binding:
+                continue
+            self.changes.append((name, previous, binding is None))
+            if binding is None:
+                self.scriptblock_vars.pop(name, None)
+            else:
+                self.scriptblock_vars[name] = binding
+
     def check_pipeline(self, stmt: _Statement) -> None:
         # The element whose download is still flowing down the pipeline.
         producer: _Element | None = None
         for elem in stmt:
-            if producer is not None and _is_executor(elem, self.check_runtime):
+            if producer is not None and _is_executor(elem, self.check_runtime, self.prose):
                 end = (
                     elem[_command_index(elem)].end
                     if _command_name(elem) in _EXEC_COMMANDS
@@ -1132,6 +1258,9 @@ class _Scan:
                 self.add(elem[0].start, elem[-1].end, tuple(_atom_sources(operand)))
         if name in _HOST_COMMANDS:
             self.check_host_command(elem, k)
+        function = name.removeprefix("global:").removeprefix("script:")
+        if function in self.functions:
+            self.call_function(function)
         self.check_scriptblock(elem)
 
     def check_host_command(self, elem: _Element, k: int) -> None:
@@ -1180,15 +1309,14 @@ class _Scan:
 
     def bind(self, elem: _Element) -> None:
         """Track which variables hold a downloaded script block."""
-        if elem[0].kind != "word" or not elem[0].text.startswith("$"):
+        if not (
+            len(elem) > 1
+            and elem[0].text.startswith("$")
+            and elem[1].kind == "word"
+            and elem[1].text == "="
+        ):
             return
-        attached = _ASSIGNMENT_PREFIX.match(elem[0].text)
-        if attached:
-            name, value = attached.group(1).lower(), elem[1:]
-        elif len(elem) > 1 and elem[1].kind == "word" and elem[1].text == "=":
-            name, value = elem[0].text.lower(), elem[2:]
-        else:
-            return
+        name, value = elem[0].text.lower(), elem[2:]
         previous = self.scriptblock_vars.get(name)
         if _creates_fetched_scriptblock(value):
             self.changes.append((name, previous, False))
@@ -1197,10 +1325,12 @@ class _Scan:
                 elem[-1].end,
                 tuple(_fetch_sources(value)),
             )
-        elif previous is not None and not _reads_name(value, name):
+        elif (
+            previous is not None or name.startswith(("$global:", "$script:"))
+        ) and not _reads_name(value, name):
             # Whatever it held before, it holds something else now.
             self.changes.append((name, previous, True))
-            del self.scriptblock_vars[name]
+            self.scriptblock_vars.pop(name, None)
 
     def report_variable(self, name: str) -> None:
         start, end, sources = self.scriptblock_vars[name]
@@ -1208,10 +1338,14 @@ class _Scan:
 
 
 def _scan(
-    text: str, base: int, depth: int, check_runtime: Callable[[], None] | None
+    text: str,
+    base: int,
+    depth: int,
+    check_runtime: Callable[[], None] | None,
+    prose: bool = False,
 ) -> dict[tuple[int, int], tuple[str, ...]]:
     parser = _Parser(text, check_runtime)
-    scan = _Scan(text, base, depth, check_runtime)
+    scan = _Scan(text, base, depth, check_runtime, prose)
     scan.walk(parser.parse_block(None, 0))
     return scan.found
 
@@ -1257,7 +1391,9 @@ def _outermost(
     return kept
 
 
-def _units(content: str, file_type: str) -> list[tuple[int, str, bool]]:
+def _units(
+    content: str, file_type: str, check_runtime: Callable[[], None] | None = None
+) -> Iterator[tuple[int, str, bool]]:
     """Split ``content`` into independently tokenized (offset, text) units.
 
     PowerShell files are one unit.  In prose an apostrophe or backtick is not
@@ -1265,31 +1401,35 @@ def _units(content: str, file_type: str) -> list[tuple[int, str, bool]]:
     line at a time, with fenced markdown blocks kept whole.
     """
     if file_type == "powershell":
-        return [(0, content, False)]
-    units: list[tuple[int, str, bool]] = []
+        yield (0, content, False)
+        return
     offset = 0
     fence: str | None = None
     fence_start = 0
-    for line in content.splitlines(keepends=True):
+    for number, found in enumerate(_LINE.finditer(content)):
+        if check_runtime is not None and number % _CHECK_INTERVAL == 0:
+            check_runtime()
+        line = found.group()
         stripped = line.lstrip(" \t")
         marker = stripped[:3]
         is_fence = file_type == "markdown" and marker in ("```", "~~~")
         if fence is not None:
             if is_fence and marker == fence:
-                units.append((fence_start, content[fence_start:offset], False))
+                yield (fence_start, content[fence_start:offset], False)
                 fence = None
         elif is_fence:
             fence = marker
             fence_start = offset + len(line)
         else:
-            body = line.replace("`", " ") if file_type == "markdown" else line
+            body = line.rstrip(_OTHER_LINE_BREAKS)
+            if file_type == "markdown":
+                body = body.replace("`", " ")
             if file_type in _HASH_COMMENT_TYPES:
                 body = body[: _comment_start(body)]
-            units.append((offset, body, True))
+            yield (offset, body, True)
         offset += len(line)
     if fence is not None:
-        units.append((fence_start, content[fence_start:], False))
-    return units
+        yield (fence_start, content[fence_start:], False)
 
 
 def find_cradles(
@@ -1297,7 +1437,7 @@ def find_cradles(
 ) -> list[TextMatch]:
     """Return every PowerShell download-and-execute cradle in ``content``."""
     found: dict[tuple[int, int], tuple[str, ...]] = {}
-    for offset, text, prose in _units(content, file_type):
+    for offset, text, prose in _units(content, file_type, check_runtime):
         if check_runtime is not None:
             check_runtime()
         if not text.strip():
@@ -1310,7 +1450,7 @@ def find_cradles(
         line: dict[tuple[int, int], tuple[str, ...]] = {}
         for keyword in list(_PROSE_START.finditer(text))[:_MAX_PROSE_STARTS]:
             start = keyword.start()
-            line.update(_scan(text[start:], offset + start, 0, check_runtime))
+            line.update(_scan(text[start:], offset + start, 0, check_runtime, prose=True))
         found.update(_outermost(line))
     return [
         TextMatch(content, start, end, sources) for (start, end), sources in sorted(found.items())
