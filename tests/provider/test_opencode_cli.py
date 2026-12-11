@@ -2079,6 +2079,23 @@ class TestOpencodeSystemSources:
         assert "SECRET_TOKEN_VALUE" not in str(excinfo.value)
         assert "lists plugin entry at position 0" in str(excinfo.value)
 
+    def test_system_plugin_string_entry_omitted_from_error(self, _system_dir: Path) -> None:
+        # Review round 12 (#1086): a bare string plugin entry can be
+        # a package URL carrying credentials or a signed query, so
+        # the error reports only the source and entry position, the
+        # same as for an entry object, and never copies the string.
+        (_system_dir / "opencode.json").write_text(
+            json.dumps(
+                {"plugins": ["https://user:SECRET_TOKEN@example.com/pkg.tgz?sig=SECRET_SIG"]}
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(AgentCLIError) as excinfo:
+            _check_opencode_system_sources()
+        assert "SECRET_TOKEN" not in str(excinfo.value)
+        assert "SECRET_SIG" not in str(excinfo.value)
+        assert "lists plugin entry at position 0" in str(excinfo.value)
+
     def test_system_experimental_allow_with_native_deny_states_blanket_refusal(
         self, _system_dir: Path
     ) -> None:
@@ -2164,6 +2181,27 @@ class TestOpencodeSystemSources:
             10,
         )
         assert _opencode_first_raw_substitution_token("  // {file:a.txt}") is None
+
+    def test_raw_substitution_token_prefix_uses_ecmascript_trim_start(self) -> None:
+        # Review round 12 (#1086): the prefix rule trims with
+        # ECMAScript trimStart rules, not Python lstrip(). U+FEFF is
+        # trimmed by ECMAScript but not by lstrip(), so a comment
+        # line starting with it is still skipped; U+0085 and
+        # U+001C are trimmed by lstrip() but not by ECMAScript, so a
+        # line starting with them is not a comment line. The prefix
+        # is classified once per line, so many skipped references on
+        # one comment line stay linear, and the verdict resets on
+        # the next line.
+        assert _opencode_first_raw_substitution_token("\ufeff// {file:a.txt}") is None
+        assert _opencode_first_raw_substitution_token("\x85// {file:a.txt}") == ("file", 4)
+        assert _opencode_first_raw_substitution_token("\x1c// {file:a.txt}") == ("file", 4)
+        assert (
+            _opencode_first_raw_substitution_token("// {file:a.txt} {file:b.txt} {file:c.txt}")
+            is None
+        )
+        assert _opencode_first_raw_substitution_token(
+            "  // {file:a.txt}\n{file:b.txt}"
+        ) == ("file", 18)
 
     def test_raw_substitution_env_checked_before_file_exemption(self) -> None:
         # Review round 11 (#1086): pinned substitute() runs the env

@@ -1228,6 +1228,35 @@ def _opencode_effective_policy_action(action: str, resource: object) -> str:
 # token with a nonempty argument can change the effective document.
 
 
+# ECMAScript ``trimStart`` trims WhiteSpace plus LineTerminator
+# (ECMA-262): tab, vertical tab, form feed, space, no-break space,
+# zero-width no-break space, the Unicode space separators, line feed,
+# carriage return, line separator, and paragraph separator. Python
+# ``str.lstrip()`` trims a different set: it also trims U+001C-U+001F
+# and U+0085, which ECMAScript keeps, and it does not trim U+FEFF,
+# which ECMAScript does. The two can therefore disagree about whether
+# a file reference sits on a comment line, so the prefix rule below
+# uses this set, never ``lstrip()``.
+_ECMASCRIPT_TRIM_START = frozenset(
+    "\t\v\f \u00a0\ufeff\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+    "\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000\n\r\u2028\u2029"
+)
+
+
+def _ecmascript_trimmed_prefix_is_comment(text: str, line_start: int, end: int) -> bool:
+    """Whether the ECMAScript-trimmed prefix ``text[line_start:end]`` starts with ``//``.
+
+    The scan stops at the first character ``trimStart`` would keep,
+    so it never copies the prefix: on a long line full of skipped
+    file references the prefix would otherwise be sliced and
+    re-scanned from every reference, which is quadratic.
+    """
+    pos = line_start
+    while pos < end and text[pos] in _ECMASCRIPT_TRIM_START:
+        pos += 1
+    return text[pos : pos + 2] == "//"
+
+
 def _opencode_first_raw_substitution_token(text: str) -> tuple[str, int] | None:
     """Return the kind and offset of the first active token in raw config text.
 
@@ -1238,12 +1267,12 @@ def _opencode_first_raw_substitution_token(text: str) -> tuple[str, int] | None:
     over the whole original source, with no exemption, so an env
     reference expands wherever it sits, inside a comment, inside a
     string, or nested in a ``{file:}`` argument. Only then the file
-    pass: a ``{file:...}`` reference is left literal when the trimmed
-    text since the last line feed starts with ``//``, and expanded
-    otherwise. That is the whole upstream rule: no JSONC state is
-    consulted, a lone carriage return does not start a new line, and
-    the closing brace may sit on a later line, since the upstream
-    ``[^}]+`` match spans lines. A ``{file:}`` on a line that only
+    pass: a ``{file:...}`` reference is left literal when the text
+    since the last line feed, trimmed with ECMAScript ``trimStart``
+    rules, starts with ``//``, and expanded otherwise. That is the
+    whole upstream rule: no JSONC state is consulted, a lone carriage
+    return does not start a new line, and the closing brace may sit
+    on a later line, since the upstream ``[^}]+`` match spans lines. A ``{file:}`` on a line that only
     holds a ``//`` comment is therefore skipped, while a trailing
     comment after configuration, a ``//`` inside a string value, and
     a file reference inside a block comment still refuse, because the
@@ -1256,11 +1285,11 @@ def _opencode_first_raw_substitution_token(text: str) -> tuple[str, int] | None:
     the regex ``[^}]+`` search rescanned it from every ``{``, which is
     quadratic on malformed config, and this scan runs before the
     subprocess timeout starts. The file pass carries the start of the
-    current line with it instead of searching back for every token, so
-    a long line full of file references stays linear too. The matched
-    text itself is never returned: it can span several fields, so
-    reporting it would leak unrelated configuration values into the
-    error.
+    current line with it instead of searching back for every token,
+    and classifies the line prefix once per line, so a long line full
+    of file references stays linear too. The matched text itself is
+    never returned: it can span several fields, so reporting it would
+    leak unrelated configuration values into the error.
     """
     # Pass 1: environment references over the whole original source.
     # No exemption applies, and this pass completes before any file
@@ -1286,6 +1315,12 @@ def _opencode_first_raw_substitution_token(text: str) -> tuple[str, int] | None:
     file_found: tuple[str, int] | None = None
     index = 0
     line_start = 0
+    # Whether the current line's prefix, trimmed with ECMAScript
+    # trimStart rules, starts with `//`. Classified once per line:
+    # the first non-whitespace character of a line cannot change as
+    # later references on the same line extend the prefix, so the
+    # cached verdict stays valid for every reference on the line.
+    line_prefix_comment: bool | None = None
     while True:
         start = text.find("{", index)
         if start == -1:
@@ -1293,6 +1328,7 @@ def _opencode_first_raw_substitution_token(text: str) -> tuple[str, int] | None:
         newline = text.rfind("\n", index, start)
         if newline != -1:
             line_start = newline + 1
+            line_prefix_comment = None
         if not text.startswith("{file:", start):
             index = start + 1
             continue
@@ -1303,7 +1339,9 @@ def _opencode_first_raw_substitution_token(text: str) -> tuple[str, int] | None:
         if end == arg_start:
             index = end + 1
             continue
-        if text[line_start:start].lstrip().startswith("//"):
+        if line_prefix_comment is None:
+            line_prefix_comment = _ecmascript_trimmed_prefix_is_comment(text, line_start, start)
+        if line_prefix_comment:
             # The skipped span may hold the line feed the next
             # token's prefix is measured from; gaps and spans are
             # disjoint, so tracking it here keeps the pass linear.
@@ -1313,6 +1351,7 @@ def _opencode_first_raw_substitution_token(text: str) -> tuple[str, int] | None:
             newline = text.rfind("\n", start, end)
             if newline != -1:
                 line_start = newline + 1
+                line_prefix_comment = None
             index = end + 1
             continue
         file_found = ("file", start)
@@ -1752,15 +1791,12 @@ def _refuse_opencode_managed_config(
         for position, entry in enumerate(listed):
             if isinstance(entry, str) and (not entry or entry.startswith("-")):
                 continue
-            # A managed plugin entry can carry an options object, so
-            # formatting the whole entry would put every option value,
-            # including credentials, into the error. Report the source
-            # and the entry position, and the plugin name only when the
-            # entry is a bare string, which holds no options.
-            if isinstance(entry, str):
-                detail = f"plugin {entry!r} at position {position}"
-            else:
-                detail = f"plugin entry at position {position}"
+            # A managed plugin entry can be a bare string holding a
+            # package URL, so formatting it would put credentials or
+            # a signed query into the error, and an entry object can
+            # carry option values the same way. Report only the
+            # source and the entry position either way.
+            detail = f"plugin entry at position {position}"
             raise AgentCLIError(
                 f"OpenCode {description} "
                 f"{path!r} lists {detail} in {key!r}: refusing to start "
