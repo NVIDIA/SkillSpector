@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import threading
+from itertools import count
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -27,6 +28,7 @@ from skillspector.inspection_ledger import LedgerReason
 from skillspector.nodes.analyzers.osv_client import (
     ECOSYSTEM_NPM,
     ECOSYSTEM_PYPI,
+    MAX_OSV_LIMITATIONS,
     OsvQueryBudget,
     VulnResult,
     _cache,
@@ -599,6 +601,17 @@ class TestQueryResourceBounds:
         assert results == [[]]
         assert client.post.call_count == 0
         assert any(item.reason is LedgerReason.RUNTIME_LIMIT for item in results.limitations)
+
+    def test_repeated_expired_deadline_reports_each_query_without_overflow(self) -> None:
+        with patch("skillspector.nodes.analyzers.osv_client.time.monotonic", side_effect=count()):
+            budget = OsvQueryBudget.create(timeout_seconds=0.0)
+            for i in range(MAX_OSV_LIMITATIONS + 2):
+                result = query_batch([(f"demo-{i}", "1.0.0")], ECOSYSTEM_PYPI, budget=budget)
+                assert result == [[]]
+                assert [item.reason for item in result.limitations] == [LedgerReason.RUNTIME_LIMIT]
+
+        assert budget.limitations is not None
+        assert [item.reason for item in budget.limitations] == [LedgerReason.RUNTIME_LIMIT]
 
 
 def _client_returning(results: list | None = None, error: Exception | None = None) -> MagicMock:
