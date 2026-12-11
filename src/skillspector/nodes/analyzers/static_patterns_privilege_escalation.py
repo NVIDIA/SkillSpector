@@ -1059,7 +1059,6 @@ def _constructed_sensitive_paths(
         parts = [arg.value for arg in node.args if isinstance(arg, ast.Constant)]
         if len(parts) != len(node.args) or not all(isinstance(part, str) for part in parts):
             continue
-        value = posixpath.join(*parts)
         start_line = node.lineno
         end_line = node.end_lineno or node.lineno
         if owned_span is not None:
@@ -1070,8 +1069,9 @@ def _constructed_sensitive_paths(
                 continue
             start_line -= owned_span[0]
             end_line -= owned_span[0]
+        value = posixpath.join(*parts)
         for pattern, confidence in PE3_PATTERNS:
-            if re.search(pattern, value, re.IGNORECASE):
+            if next(static_runner.iter_pattern_matches(pattern, value, re.IGNORECASE), None):
                 resolved.append((start_line, end_line, value, confidence))
                 break
     return resolved
