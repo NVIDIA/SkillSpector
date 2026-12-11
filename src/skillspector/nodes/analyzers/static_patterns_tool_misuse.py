@@ -10928,6 +10928,12 @@ _SEQUENCE_DIAGRAM_ARROW = re.compile(
     r"^(?:[ \t]*\|){2,}[ \t]+[A-Za-z][A-Za-z0-9_]*[ \t]+-{2,}(>)\|[ \t]*\r?$", re.M
 )
 
+# A prose note quoting PowerShell's newline escape, "`n", as a line separator.
+_LINE_JOIN_NOTE = re.compile(
+    r'form passed to `[A-Za-z][A-Za-z0-9_]*` \(stdout lines joined with (?P<separator>"`n")\), so'
+    r"(?:\r?\n)?"
+)
+
 
 # Restrict prose punctuation to complete, nonexecutable records. Code examples
 # and neighboring command words still pass through the shell projection.
@@ -11260,6 +11266,11 @@ def _markdown_shell_text(
     inline_possessives: set[int] = set()
     runs: list[tuple[int, int]] = []
     closed_fences: list[tuple[int, int]] = []
+    # Opening quote of a newline note -> (end of the note, its backtick). Mask
+    # the backtick only when the shell-word walk reaches the note's start.
+    newline_notes: dict[int, tuple[int, int]] = {}
+    # An interpreter or a heredoc may own otherwise document-shaped lines.
+    allow_newline_notes = complete_context and not content.startswith("#!") and "<<" not in content
     inline_messages: dict[int, int] = {}
     list_marker = re.compile(r"(?:[-+*]|[0-9]{1,9}[.)])(?=[ \t])")
     backtick_runs = re.compile(r"`+")
@@ -12157,9 +12168,29 @@ def _markdown_shell_text(
                         # after ')' is not the shell's dot (source) command.
                         prose_apostrophes.add(offset + prefix + sentence.start("period"))
                     pending_inline = bool(runs)
+                    newline_tick = None
+                    if (
+                        allow_newline_notes
+                        and not pending_inline
+                        and not has_list_marker
+                        and len(leading) <= 512
+                        and '"`n"' in leading
+                        and (
+                            line_index == 0
+                            or (
+                                lines[line_index - 1].endswith("\n")
+                                and not lines[line_index - 1].rstrip("\r\n").endswith("\\")
+                            )
+                        )
+                        and (note := _LINE_JOIN_NOTE.fullmatch(line, prefix))
+                    ):
+                        quote = offset + note.start("separator")
+                        newline_tick = quote + 1
+                        newline_notes[quote] = (offset + note.end("separator"), newline_tick)
                     for match in backtick_runs.finditer(line):
                         check_runtime()
-                        runs.append((offset + match.start(), offset + match.end()))
+                        if offset + match.start() != newline_tick:
+                            runs.append((offset + match.start(), offset + match.end()))
                     if heading:
                         mask_inline_delimiters()
                     else:
@@ -12207,14 +12238,14 @@ def _markdown_shell_text(
                     ]
                     if len(apostrophes) == prose.count("'"):
                         prose_apostrophes.update(apostrophes)
-    if prose_apostrophes or quoted_code:
+    if prose_apostrophes or quoted_code or newline_notes:
         # A prose-looking line can still be inside an earlier shell word, such
         # as a multiline bash -c string. Reuse the shell parser to preserve that
         # ownership before masking prose punctuation. Unresolved words retain all
         # remaining bytes; this pass never grants ownership past a parse limit.
         cursor = 0
         next_runtime_check = 0
-        last_candidate = max(prose_apostrophes | quoted_code.keys())
+        last_candidate = max(prose_apostrophes | newline_notes.keys() | quoted_code.keys())
         parameter_ends: dict[int, _ParameterExpansionEnd] = {}
         substitution_ends: dict[int, int | None] = {}
         backtick_ends: dict[int, int | None] = {}
@@ -12239,6 +12270,10 @@ def _markdown_shell_text(
                 next_runtime_check = cursor + 4096
             if cursor in inline_messages:
                 cursor = inline_messages[cursor]
+                continue
+            if cursor in newline_notes:
+                cursor, tick = newline_notes[cursor]
+                output[tick] = " "
                 continue
             if cursor in quoted_code:
                 body, close, end = quoted_code[cursor]

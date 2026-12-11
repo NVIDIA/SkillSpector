@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import shlex
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -45,6 +46,79 @@ def _assert_static_parse_limit(source: str, path: str) -> None:
         and event["reason_code"] == LedgerReason.STATIC_PARSE_LIMIT
         for event in result["inspection_ledger"]
     )
+
+
+def test_skill_inspector_backticks_complete_static_inspection() -> None:
+    path = "skills/skill-inspector/SKILL.md"
+    source = (Path(__file__).resolve().parents[3] / path).read_text(encoding="utf-8")
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown") is None
+    (event,) = _public_result(source, path)["inspection_ledger"]
+    assert (event["path"], event["analyzer_id"], event["outcome"]) == (
+        path,
+        tm.ANALYZER_ID,
+        LedgerOutcome.COMPLETED,
+    )
+
+
+_LINE_JOIN_ASIDE = 'form passed to `WriteAllText` (stdout lines joined with "`n"), so\n'
+
+
+def test_documented_newline_backtick_in_markdown() -> None:
+    source = _LINE_JOIN_ASIDE + "More details.\n" * 350
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown") is None
+    (row,) = _public_result(source, "guide.md")["inspection_ledger"]
+    assert row["outcome"] is LedgerOutcome.COMPLETED
+
+
+def test_documented_newline_backtick_on_final_line_without_newline() -> None:
+    source = "Details.\n" + _LINE_JOIN_ASIDE.removesuffix("\n")
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown") is None
+    (row,) = _public_result(source, "guide.md")["inspection_ledger"]
+    assert row["outcome"] is LedgerOutcome.COMPLETED
+
+
+@pytest.mark.parametrize(
+    ("example", "opener"),
+    [
+        # Other wording is not recognized.
+        ('Output lines are joined with "`n".\n', "`n"),
+        # A real command backtick after the note is reported, not paired with the note.
+        (_LINE_JOIN_ASIDE + "printf `date\n", "`date"),
+        # The note is part of a shell command or string.
+        ("echo " + _LINE_JOIN_ASIDE, "`n"),
+        ("printf \\\n" + _LINE_JOIN_ASIDE, "`n"),
+        ('printf "before\n' + _LINE_JOIN_ASIDE + 'end"\n', "`n"),
+        ('echo $(printf "before\n' + _LINE_JOIN_ASIDE + 'end")\n', "$("),
+        ("cat <<END\n" + _LINE_JOIN_ASIDE + "END\n", "`n"),
+        ("#!/bin/sh\n" + _LINE_JOIN_ASIDE, "`n"),
+        # The note is not a plain paragraph line.
+        ("* " + _LINE_JOIN_ASIDE, "`n"),
+        ("```sh\n" + _LINE_JOIN_ASIDE + "```\n", "`n"),
+        ("An ``open span\n" + _LINE_JOIN_ASIDE + "ends here``\n", "`n"),
+    ],
+)
+def test_documented_newline_backtick_preserves_shell_boundary(example: str, opener: str) -> None:
+    # Extend past the reader's substitution window so an unresolved boundary is observable.
+    source = example + "More details.\n" * 350
+    _assert_newline_backtick_boundary(source, opener, complete_context=True)
+    _assert_static_parse_limit(source, "guide.md")
+
+
+def test_documented_newline_backtick_in_incomplete_context() -> None:
+    source = _LINE_JOIN_ASIDE + "More details.\n" * 350
+    _assert_newline_backtick_boundary(source, "`n", complete_context=False)
+
+
+def _assert_newline_backtick_boundary(source: str, opener: str, *, complete_context: bool) -> None:
+    diagnostic = tm.bounded_parse_diagnostic(
+        source, lambda: None, file_type="markdown", complete_context=complete_context
+    )
+    assert diagnostic is not None
+    assert (diagnostic.cause, diagnostic.check) == (
+        ParserCause.BOUNDARY_UNRESOLVED,
+        ParserCheck.EXPANSION_BOUNDARY,
+    )
+    assert (diagnostic.start, diagnostic.end) == (source.index(opener), len(source))
 
 
 @pytest.mark.parametrize(
