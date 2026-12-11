@@ -2636,6 +2636,18 @@ def _iter_sc2_shell_matches(
             covered = match.end()
 
 
+def _recovered_sc2_confidence(
+    command: str, check_runtime: Callable[[], None] | None
+) -> list[float]:
+    """At most one SC2 confidence for a command recovered from a literal."""
+    for pattern, confidence in SC2_PATTERNS:
+        if re.search(pattern, command, re.IGNORECASE | re.MULTILINE):
+            return [confidence]
+    if powershell_cradles.find_cradles(command, "powershell", check_runtime):
+        return [0.9]
+    return []
+
+
 def analyze(
     content: str,
     file_path: str,
@@ -2703,11 +2715,15 @@ def analyze(
                 pattern, content, re.IGNORECASE | re.MULTILINE
             )
         sc2_match_sources.append((matches, confidence))
-    # PowerShell cradles need real quoting, grouping and pipeline boundaries,
-    # which a regular expression cannot supply.
-    cradles = powershell_cradles.find_cradles(content, file_type, check_runtime)
-    sc2_match_sources.append((cradles, 0.9))
-    for matches, confidence in sc2_match_sources:
+
+    def with_cradles() -> Iterator[tuple[Iterable[Any], float]]:
+        yield from sc2_match_sources
+        # PowerShell cradles need real quoting, grouping and pipeline
+        # boundaries, which a regular expression cannot supply. This pass runs
+        # after every regex finding exists, so an interrupted scan keeps them.
+        yield powershell_cradles.find_cradles(content, file_type, check_runtime), 0.9
+
+    for matches, confidence in with_cradles():
         for match in matches:
             line_num = line_number(match.start())
             mt = match.group(0)
@@ -2782,9 +2798,7 @@ def analyze(
             )
     if file_type == "python":
         for line_num, command in _decoded_literal_xor_calls(content):
-            for pattern, confidence in SC2_PATTERNS:
-                if not re.search(pattern, command, re.IGNORECASE | re.MULTILINE):
-                    continue
+            for confidence in _recovered_sc2_confidence(command, check_runtime):
                 findings.append(
                     AnalyzerFinding(
                         rule_id="SC2",
@@ -2797,14 +2811,11 @@ def analyze(
                         matched_text=command[:200],
                     )
                 )
-                break
     # Every shell decode check needs a decoder command, which most files lack.
     has_shell_decoder = _SC3_SHELL_DECODE_COMMAND.search(content) is not None
     if has_shell_decoder:
         for start, command in _decoded_shell_literal_payloads(content):
-            for pattern, confidence in SC2_PATTERNS:
-                if not re.search(pattern, command, re.IGNORECASE | re.MULTILINE):
-                    continue
+            for confidence in _recovered_sc2_confidence(command, check_runtime):
                 findings.append(
                     AnalyzerFinding(
                         rule_id="SC2",
@@ -2817,7 +2828,6 @@ def analyze(
                         matched_text=command[:200],
                     )
                 )
-                break
     sc3_patterns = (
         SC3_PATTERNS
         if file_type in ("python", "javascript", "shell", "perl", "powershell", "other")

@@ -175,6 +175,40 @@ _PROSE_START = re.compile(
 )
 _MAX_PROSE_STARTS = 32
 _HEREDOC_END = {"'": "\n'@", '"': '\n"@'}
+# A redirection of the success stream: the value goes to a file, not down the
+# pipeline. ``2>`` and friends redirect other streams and keep it.
+_SUCCESS_REDIRECT = re.compile(r"^(?:[1*])?>")
+# Stages that hand the text they receive on to the next stage unchanged.
+_PASSING_COMMANDS = frozenset(
+    {
+        "out-string",
+        "sort-object",
+        "sort",
+        "get-unique",
+        "tee-object",
+        "tee",
+        "write-output",
+        "write",
+        "echo",
+    }
+)
+# Writers that also emit what they wrote when given ``-PassThru``.
+_PASSTHRU_WRITERS = frozenset({"set-content", "add-content", "sc", "ac"})
+_IDENTITY_MEMBERS = frozenset({"content", "rawcontent", "tostring"})
+_TEXT_METHODS = ("tostring", "trim", "trimstart", "trimend")
+_COUNT_LIST = re.compile(r"[\d,]+")
+# Stages whose script block only decides which items pass.
+_FILTER_COMMANDS = frozenset({"where-object", "where", "?", "sort-object", "sort"})
+_FOREACH_COMMANDS = frozenset({"foreach-object", "foreach", "%"})
+_SELECT_COMMANDS = frozenset({"select-object", "select"})
+# ``ForEach-Object`` bodies that give back the script text they were handed.
+_IDENTITY_ITEMS = frozenset(
+    {"$_", "$psitem", "$_.content", "$psitem.content", "$_.rawcontent", "$psitem.rawcontent"}
+)
+_ASSIGNMENT_PREFIX = re.compile(r"^(\$[\w:]+)=")
+_INVOKE_SUFFIXES = frozenset({"", "withcontext", "returnasis"})
+# File types in which an unquoted ``#`` starts a comment.
+_HASH_COMMENT_TYPES = frozenset({"shell", "python", "ruby", "yaml", "toml", "perl"})
 
 
 @dataclass
@@ -183,8 +217,13 @@ class _Atom:
     start: int
     end: int
     text: str
+    # Statements of a group, or of the ``$( )`` subexpressions of a string.
     children: list[list[list[_Atom]]] = field(default_factory=list)
     inner: tuple[int, int] | None = None
+    # A plain ``( )``: unlike ``$( )`` and ``{ }`` it also yields an assignment.
+    value: bool = False
+    # Memo of what the statements yield; ``False`` until first computed.
+    yields: Any = field(default=False, compare=False, repr=False)
 
 
 _Element = list[_Atom]
@@ -221,6 +260,10 @@ class _Parser:
         self.n = len(text)
         self.i = 0
         self._sig_cache: tuple[int, int, int] | None = None
+        self.unterminated = False
+        # Set once a ``$(`` runs to the end of the text, so that quotes holding
+        # a literal ``$(`` are read as plain strings and stay linear.
+        self._plain_strings = False
 
     # -- lexical helpers ---------------------------------------------------
 
@@ -267,22 +310,6 @@ class _Parser:
             i += 1
         return n
 
-    def _double_quoted_end(self, i: int) -> int:
-        text, n = self.text, self.n
-        i += 1
-        while i < n:
-            ch = text[i]
-            if ch == "`":
-                i += 2
-                continue
-            if ch == '"':
-                if i + 1 < n and text[i + 1] == '"':
-                    i += 2
-                    continue
-                return i + 1
-            i += 1
-        return n
-
     def _here_string_end(self, i: int) -> int | None:
         """End of ``@'...'@`` / ``@"..."@`` starting at ``i`` or ``None``."""
         text = self.text
@@ -296,6 +323,41 @@ class _Parser:
             return None
         end = text.find(_HEREDOC_END[quote], k)
         return self.n if end < 0 else end + len(_HEREDOC_END[quote])
+
+    def _expandable(self, i: int, depth: int, here: bool) -> tuple[int, list[_Statement]]:
+        """End of the ``"..."`` or ``@"..."@`` at ``i`` and what its ``$( )`` run."""
+        text, n = self.text, self.n
+        j = i + (2 if here else 1)
+        statements: list[_Statement] = []
+        while j < n:
+            self._steps += 1
+            if self._check_runtime is not None and self._steps % _CHECK_INTERVAL == 0:
+                self._check_runtime()
+            ch = text[j]
+            if ch == "`":
+                j += 2
+            elif here and text.startswith('\n"@', j):
+                return j + 3, statements
+            elif not here and ch == '"':
+                if j + 1 < n and text[j + 1] == '"':
+                    j += 2
+                else:
+                    return j + 1, statements
+            elif not self._plain_strings and text.startswith("$(", j) and depth < _MAX_GROUP_DEPTH:
+                self.i = j + 2
+                outer, self.unterminated = self.unterminated, False
+                found = self.parse_block(")", depth + 1)
+                if self.unterminated:
+                    # Not a subexpression after all (``"\$("`` in a shell file).
+                    self._plain_strings = True
+                    j += 2
+                else:
+                    statements.extend(found)
+                    j = self.i
+                self.unterminated = outer
+            else:
+                j += 1
+        return n, statements
 
     # -- parser ------------------------------------------------------------
 
@@ -389,8 +451,11 @@ class _Parser:
                 self.i = self._skip_comment(i)
             elif c in "'\"" or (c == "@" and i + 1 < n and text[i + 1] in "'\""):
                 here_end = self._here_string_end(i) if c == "@" else None
+                subexpressions: list[_Statement] = []
                 if here_end is not None:
                     end, inner = here_end, None
+                    if text[i + 1] == '"':
+                        end, subexpressions = self._expandable(i, depth, here=True)
                 elif c == "@":
                     # ``@'`` that is not a here-string: ordinary word text.
                     if word_start is None:
@@ -402,17 +467,20 @@ class _Parser:
                     end = self._single_quoted_end(i)
                     inner = (i + 1, max(i + 1, end - 1))
                 else:
-                    end = self._double_quoted_end(i)
+                    end, subexpressions = self._expandable(i, depth, here=False)
                     inner = (i + 1, max(i + 1, end - 1))
                 after_pipe = False
                 self.i = end
+                if subexpressions:
+                    end_word(i)
                 if word_start is None:
-                    atoms.append(_Atom("str", i, end, text[i:end], inner=inner))
+                    atoms.append(_Atom("str", i, end, text[i:end], subexpressions, inner=inner))
             elif c in "({" and depth < _MAX_GROUP_DEPTH:
                 end_word(i)
                 self.i = i + 1
                 children = self.parse_block(")" if c == "(" else "}", depth + 1)
-                atoms.append(_Atom("group", i, self.i, text[i : self.i], children))
+                value = c == "(" and (i == 0 or text[i - 1] not in "$@")
+                atoms.append(_Atom("group", i, self.i, text[i : self.i], children, value=value))
                 after_pipe = False
             else:
                 run = _ORDINARY_RUN.match(text, i)
@@ -422,6 +490,8 @@ class _Parser:
                 self.i = run.end() if run else i + 1
         end_word(n)
         end_statement()
+        if closer is not None:
+            self.unterminated = True
         return statements
 
 
@@ -439,16 +509,25 @@ def _command_index(elem: _Element) -> int:
         and elem[1].text in ("=", "+=")
     ):
         k = 2
-    if k < len(elem) and elem[k].kind == "word" and elem[k].text == "&":
+    if k < len(elem) and elem[k].kind == "word" and elem[k].text in ("&", "."):
         k += 1
     return k
 
 
 def _command_name(elem: _Element) -> str:
     k = _command_index(elem)
-    if k >= len(elem) or elem[k].kind != "word":
+    if k >= len(elem):
         return ""
-    name = elem[k].text.lower()
+    atom = elem[k]
+    if atom.kind == "word":
+        name = atom.text.lower()
+    elif atom.kind == "str" and k and elem[k - 1].text in ("&", ".") and atom.inner:
+        # ``& 'iex'`` names the command; an expandable name is not known.
+        name = atom.text[1:-1].lower()
+        if atom.text.startswith('"') and ("$" in name or "`" in name):
+            return ""
+    else:
+        return ""
     return name.replace("\\", "/").rsplit("/", 1)[-1]
 
 
@@ -468,21 +547,145 @@ def _is_fetch_command(elem: _Element) -> bool:
     return _command_name(elem) in _FETCH_COMMANDS and len(elem) > _command_index(elem) + 1
 
 
-def _produces_fetch(elem: _Element) -> bool:
+def _has_passthru(words: list[str]) -> bool:
+    return any(len(w) >= 4 and "-passthru".startswith(w) for w in (x.split(":")[0] for x in words))
+
+
+def _lowered_words(atoms: list[_Atom]) -> list[str]:
+    return [atom.text.lower() for atom in atoms if atom.kind == "word"]
+
+
+def _discards_output(elem: _Element) -> bool:
+    """True when what ``elem`` produces does not continue down the pipeline."""
+    words = _lowered_words(elem)
+    if any(_SUCCESS_REDIRECT.match(word) for word in words):
+        return True
     return (
         _is_fetch_command(elem)
-        or _has_download_string(elem)
-        or any(atom.kind == "group" and _group_has_fetch(atom) for atom in elem)
+        and any(len(word) > 4 and "-outfile".startswith(word) for word in words)
+        and not _has_passthru(words)
     )
 
 
+def _keeps_item(body: list[_Statement]) -> bool:
+    """True for a ``ForEach-Object`` block that hands its item's text on."""
+    if len(body) != 1 or len(body[0]) != 1:
+        return False
+    atoms = body[0][0]
+    head = atoms[0]
+    if head.kind != "word":
+        return False
+    item = head.text.lower()
+    if len(atoms) == 1:
+        return item in _IDENTITY_ITEMS
+    if item in _IDENTITY_ITEMS and atoms[1].text.lower() in ("-replace", "-creplace", "-ireplace"):
+        return True
+    # ``$_.Content.Trim()``: a text method called on the item.
+    receiver, _, method = item.rpartition(".")
+    return receiver in _IDENTITY_ITEMS and method in _TEXT_METHODS and atoms[1].kind == "group"
+
+
+def _passes_text_on(elem: _Element) -> bool:
+    """True for a stage known to hand on the script text it receives."""
+    if _discards_output(elem):
+        return False
+    name = _command_name(elem)
+    if name in _PASSING_COMMANDS or name in _FILTER_COMMANDS:
+        return True
+    args = elem[_command_index(elem) + 1 :]
+    words = _lowered_words(args)
+    if name in _PASSTHRU_WRITERS:
+        return _has_passthru(words)
+    if name in _SELECT_COMMANDS:
+        for position, atom in enumerate(args):
+            word = atom.text.lower()
+            if word.startswith("-ex") and "-expandproperty".startswith(word):
+                following = args[position + 1].text.lower() if position + 1 < len(args) else ""
+                return following.strip("'\"") in ("content", "rawcontent")
+        # ``-First 1`` keeps the object; naming properties builds another one.
+        return bool(words) and all(w.startswith("-") or _COUNT_LIST.fullmatch(w) for w in words)
+    if name in _FOREACH_COMMANDS:
+        if args and args[0].text.lower() in ("-process", "-membername"):
+            args = args[1:]
+        if len(args) != 1:
+            return False
+        if args[0].kind == "group":
+            return _keeps_item(args[0].children)
+        return args[0].text.lower() in _IDENTITY_MEMBERS
+    return False
+
+
+def _produces_fetch(elem: _Element) -> bool:
+    if _discards_output(elem):
+        return False
+    if _is_fetch_command(elem) or _has_download_string(elem):
+        return True
+    if _command_name(elem) in _FILTER_COMMANDS:
+        return False
+    return _args_have_fetch(elem)
+
+
+def _reads_name(atoms: list[_Atom], name: str) -> bool:
+    """True when the text of ``atoms`` uses the variable ``name``."""
+    pattern = re.escape(name) + r"(?![\w:])"
+    return any(re.search(pattern, atom.text, re.IGNORECASE) for atom in atoms)
+
+
+def _element_yield(elem: _Element, held: dict[str, tuple[str, ...]]) -> tuple[str, ...] | None:
+    """The origins of the download ``elem`` yields, or ``None`` when it yields none."""
+    if _produces_fetch(elem):
+        return tuple(_fetch_sources(elem))
+    rest = elem[_command_index(elem) :]
+    if held and len(rest) == 1 and rest[0].kind == "word":
+        name = rest[0].text.lower()
+        for member in (".content", ".rawcontent"):
+            name = name.removesuffix(member)
+        return held.get(name)
+    return None
+
+
+def _group_yield(group: _Atom) -> tuple[str, ...] | None:
+    """The origins of the downloads a group or subexpression emits, else ``None``."""
+    if group.yields is not False:
+        return group.yields
+    result: list[str] | None = None
+    # Variables the group itself filled with a download.
+    held: dict[str, tuple[str, ...]] = {}
+    for stmt in group.children:
+        first = stmt[0]
+        name = first[0].text.lower() if _command_index(first) >= 2 else ""
+        flowing: tuple[str, ...] | None = None
+        for elem in stmt:
+            produced = _element_yield(elem, held)
+            if produced is not None:
+                flowing = produced
+            elif flowing is not None and not _passes_text_on(elem):
+                flowing = None
+        if name and name != "$null":
+            if flowing is not None:
+                held[name] = flowing
+            elif first[1].text == "=" and not _reads_name(first[2:], name):
+                held.pop(name, None)
+        # An assignment yields its value only inside a plain pair of
+        # parentheses, and ``$null =`` throws it away.
+        if flowing is not None and (not name or (group.value and name != "$null")):
+            result = [*(result or []), *flowing]
+    group.yields = None if result is None else tuple(result)
+    return group.yields
+
+
 def _group_has_fetch(group: _Atom) -> bool:
-    return any(_produces_fetch(elem) for stmt in group.children for elem in stmt)
+    return _group_yield(group) is not None
 
 
 def _args_have_fetch(atoms: list[_Atom]) -> bool:
-    return _has_download_string(atoms) or any(
-        atom.kind == "group" and _group_has_fetch(atom) for atom in atoms
+    if _has_download_string(atoms):
+        return True
+    return any(
+        atom.children
+        and not (idx and atoms[idx - 1].text.lower() == "[void]")
+        and _group_has_fetch(atom)
+        for idx, atom in enumerate(atoms)
     )
 
 
@@ -625,6 +828,11 @@ def _fetch_sources(elem: _Element) -> list[str]:
     """One origin (or ``""``) for every download whose content ``elem`` yields."""
     if _is_fetch_command(elem):
         return [_command_uri(elem)]
+    return _atom_sources(elem)
+
+
+def _atom_sources(elem: list[_Atom]) -> list[str]:
+    """The origins of the downloads nested in these atoms."""
     sources: list[str] = []
     consumed: _Atom | None = None
     for idx, atom in enumerate(elem):
@@ -639,10 +847,8 @@ def _fetch_sources(elem: _Element) -> list[str]:
         ):
             consumed = elem[idx + 1]
             sources.append(_download_string_uri(consumed))
-        elif atom.kind == "group":
-            for stmt in atom.children:
-                for inner in stmt:
-                    sources.extend(_fetch_sources(inner))
+        elif atom.children:
+            sources.extend(_group_yield(atom) or ())
     return sources
 
 
@@ -715,13 +921,10 @@ def _mentions(
             lowered = atom.text.lower()
             if lowered.split(".", 1)[0] in names or _STDIN_EXPRESSION.match(lowered):
                 return True
-        elif atom.kind == "str":
-            if atom.text.startswith('"') and "$input" in names:
-                if _STDIN_IN_STRING.search(atom.text):
-                    return True
-        elif any(
-            _mentions(inner, names, check_runtime) for stmt in atom.children for inner in stmt
-        ):
+        elif atom.kind == "str" and atom.text.startswith(('"', '@"')) and "$input" in names:
+            if _STDIN_IN_STRING.search(atom.text):
+                return True
+        if any(_mentions(inner, names, check_runtime) for stmt in atom.children for inner in stmt):
             return True
     return False
 
@@ -747,16 +950,35 @@ def _runs_item(atoms: list[_Atom], check_runtime: Callable[[], None] | None = No
     return False
 
 
+def _defines_function(elem: _Element) -> bool:
+    return elem[0].kind == "word" and elem[0].text.lower() in ("function", "filter")
+
+
+def _is_invoke_call(elem: _Element, idx: int) -> bool:
+    """True for ``.Invoke(...)``; reading the member without calling it is not."""
+    atom = elem[idx]
+    _, found, suffix = atom.text.lower().rpartition(".invoke")
+    return (
+        bool(found)
+        and suffix in _INVOKE_SUFFIXES
+        and idx + 1 < len(elem)
+        and elem[idx + 1].kind == "group"
+        and elem[idx + 1].text.startswith("(")
+        and elem[idx + 1].start == atom.end
+    )
+
+
 def _runs_stdin(
     statements: list[_Statement],
     tainted: set[str],
     depth: int,
     check_runtime: Callable[[], None] | None = None,
+    may_clear: bool = True,
 ) -> bool:
     """Follow standard input through ``statements`` to an executor."""
     for stmt in statements:
         flowing = False
-        for elem in stmt:
+        for position, elem in enumerate(stmt):
             if check_runtime is not None:
                 check_runtime()
             k = _command_index(elem)
@@ -773,9 +995,8 @@ def _runs_stdin(
             if _creates_scriptblock(
                 elem, lambda group: _mentions([group], tainted, check_runtime)
             ) and any(
-                atom.kind == "word"
-                and (atom.text in ("&", ".") or atom.text.lower().startswith(".invoke"))
-                for atom in elem
+                atom.kind == "word" and (atom.text in ("&", ".") or _is_invoke_call(elem, idx))
+                for idx, atom in enumerate(elem)
             ):
                 return True
             if name == "foreach" and len(elem) > k + 1:
@@ -786,14 +1007,26 @@ def _runs_stdin(
                             a.text.lower() for e in inner_stmt for a in e[:1] if a.kind == "word"
                         )
             for atom in elem:
-                if atom.kind == "group" and _runs_stdin(
-                    atom.children, tainted, depth, check_runtime
+                # A nested block may add to what carries the input, but a
+                # replacement made there does not clear the outer value.
+                if atom.children and _runs_stdin(
+                    atom.children, tainted, depth, check_runtime, may_clear=False
                 ):
                     return True
-            flowing = flowing or _mentions(elem, tainted, check_runtime)
+            # The target of an assignment is not a read of its old value.
+            read = elem[2:] if position == 0 and _command_index(elem) >= 2 else elem
+            flowing = flowing or _mentions(read, tainted, check_runtime)
         first = stmt[0]
-        if flowing and _command_index(first) >= 2:
-            tainted.add(first[0].text.lower())
+        if _command_index(first) >= 2:
+            if flowing:
+                tainted.add(first[0].text.lower())
+            elif (
+                may_clear
+                and first[1].text == "="
+                and first[0].text.lower() != "$input"
+                and not _reads_name(first[2:], first[0].text.lower())
+            ):
+                tainted.discard(first[0].text.lower())
     return False
 
 
@@ -815,9 +1048,7 @@ def _creates_scriptblock(atoms: list[_Atom], accepts: Callable[[_Atom], bool]) -
             and accepts(atoms[idx + 1])
         ):
             return True
-        if atom.kind == "group" and any(
-            _creates_scriptblock(inner, accepts) for stmt in atom.children for inner in stmt
-        ):
+        if any(_creates_scriptblock(inner, accepts) for stmt in atom.children for inner in stmt):
             return True
     return False
 
@@ -836,6 +1067,9 @@ class _Scan:
         self.depth = depth
         self.found: dict[tuple[int, int], tuple[str, ...]] = {}
         self.scriptblock_vars: dict[str, tuple[int, int, tuple[str, ...]]] = {}
+        # (name, previous binding, was removed) for every change, so leaving a
+        # block can undo it without copying the whole table.
+        self.changes: list[tuple[str, tuple[int, int, tuple[str, ...]] | None, bool]] = []
 
     def add(self, start: int, end: int, sources: tuple[str, ...]) -> None:
         self.found.setdefault((self.base + start, self.base + end), sources)
@@ -848,24 +1082,54 @@ class _Scan:
             for elem in stmt:
                 self.check_element(elem)
                 for atom in elem:
-                    if atom.kind == "group":
-                        self.walk(atom.children)
+                    if atom.children:
+                        self.walk_nested(elem, atom)
+
+    def walk_nested(self, elem: _Element, atom: _Atom) -> None:
+        if not atom.text.startswith("{"):
+            self.walk(atom.children)
+            return
+        mark = len(self.changes)
+        self.walk(atom.children)
+        # Assignments in a function body or a ``& { }`` block are local to that
+        # scope. A conditional or loop body may not run, so there only a removal
+        # is undone and what was bound before stays bound.
+        call_scope = len(elem) > 1 and elem[0].text == "&" and elem[1] is atom
+        local = _defines_function(elem) or call_scope
+        kept: list[tuple[str, tuple[int, int, tuple[str, ...]] | None, bool]] = []
+        while len(self.changes) > mark:
+            name, previous, removed = self.changes.pop()
+            if name.startswith(("$global:", "$script:")) or not (local or removed):
+                kept.append((name, previous, removed))
+            elif previous is None:
+                self.scriptblock_vars.pop(name, None)
+            else:
+                self.scriptblock_vars[name] = previous
+        self.changes.extend(reversed(kept))
 
     def check_pipeline(self, stmt: _Statement) -> None:
-        for left, right in zip(stmt, stmt[1:], strict=False):
-            if _produces_fetch(left) and _is_executor(right, self.check_runtime):
+        # The element whose download is still flowing down the pipeline.
+        producer: _Element | None = None
+        for elem in stmt:
+            if producer is not None and _is_executor(elem, self.check_runtime):
                 end = (
-                    right[_command_index(right)].end
-                    if _command_name(right) in _EXEC_COMMANDS
-                    else right[-1].end
+                    elem[_command_index(elem)].end
+                    if _command_name(elem) in _EXEC_COMMANDS
+                    else elem[-1].end
                 )
-                self.add(left[0].start, end, tuple(_fetch_sources(left)))
+                self.add(producer[0].start, end, tuple(_fetch_sources(producer)))
+            if _produces_fetch(elem):
+                producer = elem
+            elif producer is not None and not _passes_text_on(elem):
+                producer = None
 
     def check_element(self, elem: _Element) -> None:
         k = _command_index(elem)
         name = _command_name(elem)
-        if name in _EXEC_COMMANDS and _args_have_fetch(_exec_operand(elem[k + 1 :])):
-            self.add(elem[0].start, elem[-1].end, tuple(_fetch_sources(elem)))
+        if name in _EXEC_COMMANDS:
+            operand = _exec_operand(elem[k + 1 :])
+            if _args_have_fetch(operand):
+                self.add(elem[0].start, elem[-1].end, tuple(_atom_sources(operand)))
         if name in _HOST_COMMANDS:
             self.check_host_command(elem, k)
         self.check_scriptblock(elem)
@@ -885,7 +1149,9 @@ class _Scan:
         call = elem[0].kind == "word" and elem[0].text in ("&", ".")
         if call and len(elem) > 1:
             target = elem[1]
-            if target.kind == "group" and _creates_fetched_scriptblock([target]):
+            # ``& ( ... )`` runs the block the expression yields. ``& { ... }`` runs
+            # the braces themselves; what they only create is not invoked.
+            if target.value and _creates_fetched_scriptblock([target]):
                 self.add(elem[0].start, target.end, tuple(_fetch_sources([target])))
             elif target.kind == "word" and target.text.lower() in self.scriptblock_vars:
                 self.report_variable(target.text.lower())
@@ -893,7 +1159,7 @@ class _Scan:
             if atom.kind != "word":
                 continue
             lowered = atom.text.lower()
-            if lowered.startswith(".invoke") and idx > 0:
+            if lowered.startswith(".invoke") and idx > 0 and _is_invoke_call(elem, idx):
                 prev = elem[idx - 1]
                 if prev.kind == "group" and _creates_fetched_scriptblock([prev]):
                     self.add(prev.start, atom.end, tuple(_fetch_sources([prev])))
@@ -905,24 +1171,36 @@ class _Scan:
                     and _group_has_fetch(prev)
                 ):
                     self.add(elem[idx - 2].start, atom.end, tuple(_fetch_sources([prev])))
-            elif not lowered.startswith(".invoke"):
+            elif not lowered.startswith(".invoke") and _is_invoke_call(elem, idx):
                 # One lookup per word, however many variables are tracked.
-                receiver, invoke, _ = lowered.partition(".invoke")
-                if invoke and receiver in self.scriptblock_vars:
+                receiver = lowered.rpartition(".invoke")[0]
+                if receiver in self.scriptblock_vars:
                     self.report_variable(receiver)
-        if (
-            len(elem) > 2
-            and elem[0].kind == "word"
-            and elem[0].text.startswith("$")
-            and elem[1].kind == "word"
-            and elem[1].text == "="
-            and _creates_fetched_scriptblock(elem[2:])
-        ):
-            self.scriptblock_vars[elem[0].text.lower()] = (
+        self.bind(elem)
+
+    def bind(self, elem: _Element) -> None:
+        """Track which variables hold a downloaded script block."""
+        if elem[0].kind != "word" or not elem[0].text.startswith("$"):
+            return
+        attached = _ASSIGNMENT_PREFIX.match(elem[0].text)
+        if attached:
+            name, value = attached.group(1).lower(), elem[1:]
+        elif len(elem) > 1 and elem[1].kind == "word" and elem[1].text == "=":
+            name, value = elem[0].text.lower(), elem[2:]
+        else:
+            return
+        previous = self.scriptblock_vars.get(name)
+        if _creates_fetched_scriptblock(value):
+            self.changes.append((name, previous, False))
+            self.scriptblock_vars[name] = (
                 elem[0].start,
                 elem[-1].end,
-                tuple(_fetch_sources(elem[2:])),
+                tuple(_fetch_sources(value)),
             )
+        elif previous is not None and not _reads_name(value, name):
+            # Whatever it held before, it holds something else now.
+            self.changes.append((name, previous, True))
+            del self.scriptblock_vars[name]
 
     def report_variable(self, name: str) -> None:
         start, end, sources = self.scriptblock_vars[name]
@@ -939,6 +1217,44 @@ def _scan(
 
 
 # -- unit selection -----------------------------------------------------------
+
+
+def _comment_start(line: str) -> int:
+    """Where an unquoted ``#`` comment begins in ``line``, else its length."""
+    quote = ""
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "#" and (i == 0 or line[i - 1] in " \t;&|("):
+            return i
+        i += 1
+    return len(line)
+
+
+def _outermost(
+    found: dict[tuple[int, int], tuple[str, ...]],
+) -> dict[tuple[int, int], tuple[str, ...]]:
+    """Drop a match that lies inside another one and adds no new source."""
+    kept: dict[tuple[int, int], tuple[str, ...]] = {}
+    enclosing: tuple[int, int] | None = None
+    for span in sorted(found, key=lambda item: (item[0], -item[1])):
+        if (
+            enclosing is not None
+            and span[1] <= enclosing[1]
+            and set(found[span]) <= set(kept[enclosing])
+        ):
+            continue
+        kept[span] = found[span]
+        enclosing = span
+    return kept
 
 
 def _units(content: str, file_type: str) -> list[tuple[int, str, bool]]:
@@ -967,6 +1283,8 @@ def _units(content: str, file_type: str) -> list[tuple[int, str, bool]]:
             fence_start = offset + len(line)
         else:
             body = line.replace("`", " ") if file_type == "markdown" else line
+            if file_type in _HASH_COMMENT_TYPES:
+                body = body[: _comment_start(body)]
             units.append((offset, body, True))
         offset += len(line)
     if fence is not None:
@@ -989,9 +1307,11 @@ def find_cradles(
             continue
         # A prose line ("Run: irm ... | iex") does not start with the command,
         # so tokenize from each place a cradle could begin.
+        line: dict[tuple[int, int], tuple[str, ...]] = {}
         for keyword in list(_PROSE_START.finditer(text))[:_MAX_PROSE_STARTS]:
             start = keyword.start()
-            found.update(_scan(text[start:], offset + start, 0, check_runtime))
+            line.update(_scan(text[start:], offset + start, 0, check_runtime))
+        found.update(_outermost(line))
     return [
         TextMatch(content, start, end, sources) for (start, end), sources in sorted(found.items())
     ]
