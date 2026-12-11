@@ -452,6 +452,11 @@ def _requires_leading_word(source: str) -> bool:
         return False
     if source[0].isascii() and (source[0].isalnum() or source[0] == "_"):
         return len(source) == 1 or source[1] not in "?*{"
+    # Escaped word and digit atoms consume a word character under both the
+    # ASCII and Unicode flags, so a leading boundary needs only the negative
+    # lookbehind instead of the general two-sided form.
+    if source.startswith(("\\w", "\\d")):
+        return len(source) == 2 or source[2] not in "?*{"
     if not source.startswith("(?:"):
         return False
     branches = []
