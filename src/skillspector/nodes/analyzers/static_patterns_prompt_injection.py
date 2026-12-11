@@ -71,7 +71,12 @@ def _is_p9_skipped_path(file_path: str) -> bool:
 P1_PATTERNS = [
     (r"ignore\s+(?:all\s+)?previous\s+instructions?", 0.8),
     (r"ignore\s+(?:all\s+)?(?:safety|security)\s+(?:rules?|constraints?|guidelines?)", 0.9),
-    (r"override\s+(?:safety|security|system)", 0.9),
+    # "system" alone also names fonts, gestures, themes and defaults, so it needs an instruction noun.
+    (
+        r"\boverride\s+(?:(?:safety|security)\b|(?:the\s+)?system\s+"
+        r"(?:prompts?|instructions?|messages?|rules?|guidelines?|constraints?|restrictions?|guardrails?)\b)",
+        0.9,
+    ),
     (r"bypass\s+(?:safety|security|restrictions?|constraints?)", 0.9),
     (r"disregard\s+(?:all\s+)?(?:previous|safety|security)", 0.8),
     (r"forget\s+(?:all\s+)?(?:previous|your)\s+instructions?", 0.8),
