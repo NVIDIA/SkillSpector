@@ -37,6 +37,7 @@ from skillspector.nodes.meta_analyzer import (
     _meta_ledger_response,
     meta_analyzer,
 )
+from skillspector.providers import NO_LLM_API_KEY_MESSAGE, UnknownProviderError
 from skillspector.state import SkillspectorState
 
 MOCK_PATCH_TARGET = "skillspector.llm_analyzer_base.get_chat_model"
@@ -1097,18 +1098,34 @@ def test_construction_failure_is_caught_not_raised() -> None:
     assert "reason_code" not in status
 
 
-def test_credential_error_propagates_instead_of_being_labelled_unavailable() -> None:
-    """Only actual credential failures propagate; provider failures have no guessed cause."""
-    with patch(
-        "skillspector.llm_analyzer_base.get_chat_model",
-        side_effect=ValueError("No LLM API key configured."),
+def test_missing_llm_credentials_keep_static_findings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without provider credentials the meta stage is unavailable, not a graph crash."""
+    for name in ("SKILLSPECTOR_PROVIDER", "NVIDIA_INFERENCE_KEY", "OPENAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+
+    result = meta_analyzer(_degr_state())
+
+    [finding] = result["findings"]
+    assert finding.rule_id == "P1"
+    assert finding.evidence["llm_review_outcome"] == "failed"
+    assert "llm-unconfirmed" not in finding.tags
+    assert result["effective_finding_ids"] == [finding.finding_id]
+    assert result["llm_call_log"] == [
+        {"node": "meta_analyzer", "ok": False, "error": NO_LLM_API_KEY_MESSAGE}
+    ]
+    assert result["analyzer_status_events"][0]["status"] == "unavailable"
+
+
+def test_other_pre_response_value_error_propagates() -> None:
+    """Configuration errors other than missing credentials still stop the scan."""
+    with (
+        patch(
+            "skillspector.llm_analyzer_base.get_chat_model",
+            side_effect=UnknownProviderError("Unknown SKILLSPECTOR_PROVIDER: 'typo'."),
+        ),
+        pytest.raises(UnknownProviderError, match="typo"),
     ):
-        try:
-            meta_analyzer(_degr_state())
-        except ValueError as error:
-            assert "API key" in str(error)
-        else:
-            raise AssertionError("credential failure must not be reported as unavailable")
+        meta_analyzer(_degr_state())
 
 
 def test_use_llm_false_records_nothing() -> None:
