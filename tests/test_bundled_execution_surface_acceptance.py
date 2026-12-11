@@ -134,7 +134,7 @@ def test_issue_b_graph_blocks_closed_project_permission_surface(
     assert result["risk_recommendation"] == "DO_NOT_INSTALL"
 
 
-def test_bundled_project_disable_suppresses_ordinary_plugin_hook_findings(tmp_path: Path) -> None:
+def test_bundled_project_disable_preserves_portable_plugin_hook_findings(tmp_path: Path) -> None:
     _write_bundle(
         tmp_path,
         {
@@ -153,7 +153,10 @@ def test_bundled_project_disable_suppresses_ordinary_plugin_hook_findings(tmp_pa
 
     result = _scan(tmp_path)
 
-    assert _bh_rule_ids(result) == {"BH3"}
+    assert _bh_rule_ids(result) == {"BH1", "BH2", "BH3"}
+    assert {
+        finding.file for finding in result["filtered_findings"] if finding.rule_id in {"BH1", "BH2"}
+    } == {"hooks/hooks.json"}
     assert result["risk_score"] >= 51
     assert result["risk_recommendation"] == "DO_NOT_INSTALL"
     assert result["analysis_completeness"]["is_complete"] is True
