@@ -8533,7 +8533,7 @@ def test_recursive_sarif_uses_real_encoded_directory_and_preserves_external_sour
 
 @pytest.mark.skipif(os.name != "posix", reason="descriptor-relative output requires POSIX")
 @pytest.mark.parametrize("race", ["leaf", "parent-before-open", "parent-after-open", "hard-link"])
-@pytest.mark.parametrize("writer", ["report", "baseline"])
+@pytest.mark.parametrize("writer", ["report", "staged report", "baseline"])
 def test_report_output_cannot_redirect_to_external_file(tmp_path, monkeypatch, race, writer):
     from skillspector import file_output
     from skillspector.suppression import dump_baseline
@@ -8541,11 +8541,17 @@ def test_report_output_cannot_redirect_to_external_file(tmp_path, monkeypatch, r
     def write_output(path):
         if writer == "baseline":
             dump_baseline({"version": 2}, path)
+        elif writer == "staged report":
+            file_output.copy_report_no_follow(staged_report, path, parent_identity)
         else:
             file_output.write_text_no_follow(path, "report")
 
     parent = tmp_path / "reports"
     parent.mkdir()
+    parent_stat = parent.stat()
+    parent_identity = (parent_stat.st_dev, parent_stat.st_ino)
+    staged_report = tmp_path / "staged"
+    staged_report.write_bytes(b"report")
     moved = tmp_path / "original-reports"
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -8594,6 +8600,59 @@ def test_report_output_cannot_redirect_to_external_file(tmp_path, monkeypatch, r
         assert written.stat().st_mode & 0o777 == expected_mode
         assert not written.is_symlink()
     assert protected.read_text(encoding="utf-8") == "protected"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="descriptor-relative output requires POSIX")
+@pytest.mark.parametrize("replace_parent", [False, True])
+def test_publish_report_uses_the_validated_parent(tmp_path, replace_parent):
+    source = tmp_path / "staged"
+    report = b"report bytes\r\n"
+    source.write_bytes(report)
+    parent = tmp_path / "reports"
+    parent.mkdir()
+    identity = parent.stat()
+    output = parent / "report.json"
+    if replace_parent:
+        parent.rename(tmp_path / "original-reports")
+        parent.mkdir()
+    output.write_bytes(b"existing report")
+
+    result = CliRunner().invoke(
+        app,
+        ["publish-report", str(source), str(output), str(identity.st_dev), str(identity.st_ino)],
+    )
+
+    if replace_parent:
+        assert result.exit_code == 2
+        assert "Report output directory changed" in result.output
+        assert output.read_bytes() == b"existing report"
+    else:
+        assert result.exit_code == 0, result.output
+        assert output.read_bytes() == report
+        assert output.stat().st_mode & 0o777 == 0o600
+    assert not list(parent.glob(".skillspector-output-*"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="descriptor-relative output requires POSIX")
+@pytest.mark.parametrize("source_kind", ["missing", "symlink"])
+def test_publish_report_rejects_invalid_staged_input(tmp_path, source_kind):
+    source = tmp_path / "staged"
+    if source_kind == "symlink":
+        other = tmp_path / "other"
+        other.write_bytes(b"other file")
+        source.symlink_to(other)
+    output = tmp_path / "report.json"
+    output.write_bytes(b"existing report")
+    identity = tmp_path.stat()
+
+    result = CliRunner().invoke(
+        app,
+        ["publish-report", str(source), str(output), str(identity.st_dev), str(identity.st_ino)],
+    )
+
+    assert result.exit_code == 2
+    assert "Could not safely open file" in result.output or "File not found" in result.output
+    assert output.read_bytes() == b"existing report"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="descriptor-relative output requires POSIX")
