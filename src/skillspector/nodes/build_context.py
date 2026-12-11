@@ -130,7 +130,6 @@ MAX_MANIFEST_PARSE_SECONDS = 1.0
 MAX_MANIFEST_OUTPUT_RECORDS = 1_024
 MAX_MANIFEST_OUTPUT_CHARACTERS = 256 * 1024
 _EXECUTABLE_PROBE_BYTES = 1024
-_PRINTABLE_CONTAINER_PREFIXES = ("GIF87a", "GIF89a", "%PDF-")
 
 
 def _is_allowed_inactive_git_hook_template(path: str, probe: bytes) -> bool:
@@ -3746,21 +3745,23 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
         ):
             continue
         _, projection_truncated = binary_instruction_view(local_file_cache.get(path, ""))
-        reason = None
+        reason: LedgerReason | None = None
         if artifact.get("referenced"):
             reason = (
                 LedgerReason.SIZE_LIMIT if projection_truncated else LedgerReason.OPAQUE_CONTENT
             )
-        if artifact["disposition"] == ArtifactDisposition.ANALYZED:
-            # Printable GIF/PDF prefixes are also valid instruction text, so text
-            # beyond the projection limit is uninspected rather than out of scope.
-            if (
-                reason is None
-                and projection_truncated
-                and local_file_cache.get(path, "").startswith(_PRINTABLE_CONTAINER_PREFIXES)
-            ):
+        # Office printer settings are classified as opaque binary before their
+        # readable text is recognized, so they arrive out of scope without a reason.
+        if artifact["disposition"] == ArtifactDisposition.ANALYZED or (
+            artifact["disposition"] == ArtifactDisposition.OUT_OF_SCOPE
+            and not artifact.get("reason")
+        ):
+            # Readable text in these files can carry instructions (a printable
+            # GIF/PDF prefix is itself valid text), so text beyond the projection
+            # limit is uninspected rather than out of scope.
+            if reason is None and projection_truncated:
                 reason = LedgerReason.BINARY_TEXT_PROJECTION_LIMIT
-                artifact.setdefault("reason", reason.value)
+                artifact["reason"] = reason.value
             artifact["disposition"] = (
                 ArtifactDisposition.PARTIAL if reason else ArtifactDisposition.OUT_OF_SCOPE
             )

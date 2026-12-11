@@ -429,7 +429,7 @@ REASON_MESSAGES: Final[dict[LedgerReason, str]] = {
         "Only bounded printable text was inspected; binary structure and behavior are outside scope."
     ),
     LedgerReason.BINARY_TEXT_PROJECTION_LIMIT: (
-        "Printable text in a GIF- or PDF-prefixed file exceeded the inspection limit; "
+        "Readable text in a binary file exceeded the inspection limit; "
         "the remaining text was not inspected."
     ),
     LedgerReason.BINARY_EXECUTABLE_TEXT: (
