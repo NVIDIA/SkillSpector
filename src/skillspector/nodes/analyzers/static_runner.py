@@ -3306,6 +3306,7 @@ def _scan_all_views_detailed(
     started_at: float | None = None,
     python_ast: ParsedPythonFile | None = None,
     python_source: bool | None = None,
+    source_classification: PythonSourceClassification | None = None,
     readable_binary: bool = False,
     source_cache: _CompleteSourceCache | None = None,
     _oms_projected: bool = False,
@@ -3343,6 +3344,7 @@ def _scan_all_views_detailed(
             started_at=started_at,
             python_ast=python_ast,
             python_source=python_source,
+            source_classification=source_classification,
             readable_binary=readable_binary,
             source_cache=source_cache,
             _oms_projected=_oms_projected,
@@ -3370,6 +3372,7 @@ def _scan_all_views_with_parser_diagnostics(
     started_at: float | None = None,
     python_ast: ParsedPythonFile | None = None,
     python_source: bool | None = None,
+    source_classification: PythonSourceClassification | None = None,
     readable_binary: bool = False,
     source_cache: _CompleteSourceCache | None = None,
     _oms_projected: bool = False,
@@ -3479,17 +3482,27 @@ def _scan_all_views_with_parser_diagnostics(
         if isinstance(diagnostic, StaticParserDiagnostic):
             parser_diagnostics.append(diagnostic.enclosed(0, len(content)))
         return findings, reason, metrics
-    # Decode ownership uses JSON grammar; rule applicability retains the carrier
-    # type so opaque and unknown bundle fields keep their original security checks.
-    parser_file_type = "json" if _oms_projected else _infer_file_type(path)
     ast_modules = [module for module in pattern_modules if _uses_python_ast(module)]
     lexical_modules = [module for module in pattern_modules if not _uses_python_ast(module)]
     if python_source is None:
-        python_source = (
-            may_be_python_source(path, content)
-            if _requires_python_source_type(pattern_modules)
-            else False
-        )
+        if source_classification is None:
+            source_classification = (
+                resolve_python_source_classification(path, content)
+                if _requires_python_source_type(pattern_modules)
+                else PythonSourceClassification.NON_PYTHON
+            )
+        python_source = source_classification is not PythonSourceClassification.NON_PYTHON
+    # Use definite Python classification for extensionless launchers. Files
+    # with a suffix retain their parser grammar, and OMS metadata uses JSON.
+    parser_type_override = None
+    if _oms_projected:
+        parser_type_override = "json"
+    elif (
+        source_classification is PythonSourceClassification.PYTHON
+        and not os.path.splitext(path.replace("\\", "/"))[1]
+    ):
+        parser_type_override = "python"
+    parser_file_type = parser_type_override or _infer_file_type(path)
     python_ast_eligible = python_source and len(content) <= MAX_FILE_CHARS
     if python_ast_eligible and _requires_python_ast(pattern_modules) and python_ast is None:
         python_ast = get_python_ast(python_ast_cache_key, content, path)
@@ -3731,7 +3744,7 @@ def _scan_all_views_with_parser_diagnostics(
                 parser_diagnostics=parser_diagnostics,
                 python_import_bounds=python_import_bounds,
                 limited_source_offsets=limited_source_offsets,
-                parser_file_type="json" if _oms_projected else None,
+                parser_file_type=parser_type_override,
             )
             bounded_parse_limited = bounded_parse_limited or marker_bounded_parse_limited
         except _StaticResourceLimitError as exc:
@@ -3761,7 +3774,7 @@ def _scan_all_views_with_parser_diagnostics(
         # artifact. Scan reconstructed commands before accepting their proof;
         # a prior partial flag must not short-circuit these additional findings.
         try:
-            if source_cache is not None and _infer_file_type(path) == "shell":
+            if source_cache is not None and parser_file_type == "shell":
                 for module in modules_for_windows:
                     prepare_source = _explicit_analysis_hook(module, "prepare_source_analysis")
                     if prepare_source is None:
@@ -4581,7 +4594,7 @@ def run_static_patterns(
         shared_remaining = transitive_remaining_seconds(cast(SkillspectorState, state))
         if shared_remaining is not None and shared_remaining <= 0:
             break
-        python_source = False
+        source_classification = PythonSourceClassification.NON_PYTHON
         if needs_python_source:
             source_classification = resolve_python_source_classification(
                 path,
@@ -4589,10 +4602,10 @@ def run_static_patterns(
                 source_classifications=source_classifications,
                 raw_file_cache=raw_file_cache,
             )
-            python_source = source_classification is not PythonSourceClassification.NON_PYTHON
             current_remaining = transitive_remaining_seconds(cast(SkillspectorState, state))
             if current_remaining is not None and current_remaining <= 0:
                 break
+        python_source = source_classification is not PythonSourceClassification.NON_PYTHON
         python_ast = _python_ast_for_path(
             path,
             content,
@@ -4610,7 +4623,7 @@ def run_static_patterns(
             timeout_seconds=shared_remaining,
             started_at=path_started_at,
             python_ast=python_ast,
-            python_source=python_source,
+            source_classification=source_classification,
             readable_binary=path in readable_binary_paths,
             source_cache=source_cache,
             python_import_bounds=python_import_bounds,
@@ -4831,7 +4844,8 @@ def run_static_patterns_with_ledger(
                             timeout_seconds=shared_remaining,
                             started_at=path_started_at,
                             python_ast=python_ast,
-                            python_source=python_source,
+                            source_classification=source_classification
+                            or PythonSourceClassification.NON_PYTHON,
                             readable_binary=bool(artifact.get("readable_binary")),
                             source_cache=source_cache,
                             python_import_bounds=python_import_bounds,
