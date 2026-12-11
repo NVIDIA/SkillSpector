@@ -34,7 +34,16 @@ def test_frontmatter_without_version_skips_yaml_reference_pass(
     assert result.accepted_references == 2
 
 
-@pytest.mark.parametrize("field", ["version", "metadata:\n  version"])
+@pytest.mark.parametrize(
+    "field",
+    [
+        "version",
+        "metadata:\n  version",
+        "bp_skill_version",
+        "schema-version",
+        "metadata:\n  spec_version",
+    ],
+)
 @pytest.mark.parametrize("value", ['"1.2.3"', "'1.0.0'", "1.2.3", '"v1.2.0-beta.1"'])
 def test_pinned_version_is_complete_through_strict_cli(
     tmp_path: Path, field: str, value: str
@@ -100,6 +109,9 @@ def test_numeric_file_references_keep_normal_resolution(
         '---\nversion: "1.2.3"\n---\nversion: "1.2"',  # Body text.
         '---\nversion: "1.2.3"\n---  \nversion: "1.2"',  # Closing delimiter whitespace.
         '---\nfile: "1.2"\n---',  # A different metadata field.
+        '---\nconversion: "1.2"\n---',  # Ends in "version" without a separator.
+        '---\nversion_file: "1.2"\n---',  # "version" is not the final key segment.
+        '---\nbp_skill_version: "docs/tool.1"\n---',  # Explicit path in a suffixed key.
         '---\nversion: "docs/tool.1"\n---',  # Explicit path, even in version.
         '---\nversion: "tool.1"\n---',  # Filename with a numeric extension.
         '---\nversion: "./1.2"\n---',  # Explicit numeric filename.
