@@ -323,6 +323,17 @@ class TestDataExfiltration:
             r"env | grep -e SECRET -e $'\' <'",
             "<code>env | grep SECRET</code>",
             "Then run <code>env | grep -i token</code>.",
+            "env | grep -e SECRET --reg -v",
+            "env | grep --reg -v -e SECRET",
+            "env | grep --rege=TOKEN -i",
+            "env | grep --regex SECRET",
+            "env | grep -- SECRET - -v",
+            "env | grep -i -- SECRET /dev/stdin -v",
+            "env | grep -- SECRET '-v' -",
+            'env | grep -i -- SECRET "-v" -',
+            "env | grep -E -- 'KEY|TOKEN' '-v' -",
+            r'env | grep -E "prefix\"SECRET"',
+            r'env | grep -e "a\"b|TOKEN"',
         ],
     )
     def test_e2_shell_env_grep_forms(self, command: str) -> None:
@@ -392,6 +403,11 @@ class TestDataExfiltration:
             "env | grep SECRET --label env -v",
             "env | grep -E 'KEY|TOKEN' '-v'",
             "env | grep -E 'KEY|TOKEN' \"-v\"",
+            "env | grep --reg=SECRET -v",
+            "env | grep --rege PATH -v -e SECRET",
+            "env | grep -- PATH SECRET",
+            r'env | grep "PATH\\" token.txt',
+            r'env | grep -E "SECRET\"|TOKEN" -v',
         ],
     )
     def test_e2_shell_env_grep_ordinary_or_inverted_is_not_harvesting(self, command: str) -> None:
