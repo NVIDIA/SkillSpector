@@ -84,6 +84,7 @@ class LedgerReason(StrEnum):
     SIZE_LIMIT = "size_limit"
     BINARY_CONTENT = "binary_content"
     BINARY_TEXT_PROJECTION = "binary_text_projection"
+    BINARY_TEXT_PROJECTION_LIMIT = "binary_text_projection_limit"
     BINARY_EXECUTABLE_TEXT = "binary_executable_text"
     EVAL_DATASET = "eval_dataset"
     SYNTAX_ERROR = "syntax_error"
@@ -426,6 +427,10 @@ REASON_MESSAGES: Final[dict[LedgerReason, str]] = {
     LedgerReason.BINARY_CONTENT: "Binary content is unsupported by this analyzer.",
     LedgerReason.BINARY_TEXT_PROJECTION: (
         "Only bounded printable text was inspected; binary structure and behavior are outside scope."
+    ),
+    LedgerReason.BINARY_TEXT_PROJECTION_LIMIT: (
+        "Readable text in a binary file exceeded the inspection limit; "
+        "the remaining text was not inspected."
     ),
     LedgerReason.BINARY_EXECUTABLE_TEXT: (
         "Readable text was inspected, but binary executable behavior remains outside analyzer coverage."

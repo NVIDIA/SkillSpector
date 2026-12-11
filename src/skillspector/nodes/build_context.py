@@ -3745,11 +3745,25 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
         ):
             continue
         _, projection_truncated = binary_instruction_view(local_file_cache.get(path, ""))
-        partial = bool(artifact.get("referenced"))
-        reason = LedgerReason.SIZE_LIMIT if projection_truncated else LedgerReason.OPAQUE_CONTENT
-        if artifact["disposition"] == ArtifactDisposition.ANALYZED:
+        reason: LedgerReason | None = None
+        if artifact.get("referenced"):
+            reason = (
+                LedgerReason.SIZE_LIMIT if projection_truncated else LedgerReason.OPAQUE_CONTENT
+            )
+        # Office printer settings are classified as opaque binary before their
+        # readable text is recognized, so they arrive out of scope without a reason.
+        if artifact["disposition"] == ArtifactDisposition.ANALYZED or (
+            artifact["disposition"] == ArtifactDisposition.OUT_OF_SCOPE
+            and not artifact.get("reason")
+        ):
+            # Readable text in these files can carry instructions (a printable
+            # GIF/PDF prefix is itself valid text), so text beyond the projection
+            # limit is uninspected rather than out of scope.
+            if reason is None and projection_truncated:
+                reason = LedgerReason.BINARY_TEXT_PROJECTION_LIMIT
+                artifact["reason"] = reason.value
             artifact["disposition"] = (
-                ArtifactDisposition.PARTIAL if partial else ArtifactDisposition.OUT_OF_SCOPE
+                ArtifactDisposition.PARTIAL if reason else ArtifactDisposition.OUT_OF_SCOPE
             )
         content_interpretation_events.append(
             ledger_event(
@@ -3760,7 +3774,7 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
                 reason=LedgerReason.BINARY_TEXT_PROJECTION,
             )
         )
-        if partial:
+        if reason is not None:
             content_interpretation_events.append(
                 ledger_event(
                     outcome=LedgerOutcome.PARTIAL,

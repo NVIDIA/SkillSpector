@@ -1,6 +1,7 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
 * fix(pi): publish `output` reports through the CLI's descriptor-relative writer, bound to the output directory validated before the scan, so a concurrent parent-directory swap cannot redirect the report outside the workspace
+* fix(coverage): report an unreferenced GIF- or PDF-prefixed file or Office printer-settings part whose readable text exceeds the 32,768-character inspection projection as partially inspected (`binary_text_projection_limit`), so a `SAFE` verdict becomes `CAUTION`. Large genuine images and PDFs are included: valid container framing does not cover readable text appended to or embedded in the file
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)
