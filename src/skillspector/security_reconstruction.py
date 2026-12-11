@@ -1328,6 +1328,132 @@ def _quoted_verb_in_string_sequence(text: str, match: re.Match[str]) -> bool:
     return cursor < len(text) and text[cursor] in _ALL_QUOTE_CHARACTERS
 
 
+_QUOTED_PHRASE_SEQUENCE_SEPARATOR_RE: Final = re.compile(
+    r"[ \t]+|[,;][ \t]*|[ \t]*(?:,?[ \t]+(?:or|and)|/)[ \t]+",
+    re.IGNORECASE,
+)
+_QUOTED_PHRASE_DECLARATION_HINT_RE: Final = re.compile(
+    r"\b(?:markers?|tokens?|substrings?|strings?|characters?|chars?|occurrences?|"
+    r"spaces?|whitespaces?|blanks?|tabs?|separators?|delimiters?|glyphs?|"
+    r"symbols?|padding|quotes?)\b",
+    re.IGNORECASE,
+)
+_QUOTED_PHRASE_HEADER_PREFIX_RE: Final = re.compile(
+    rf"\b(?:{_FALLBACK_REMOVAL_VERBS})\b"
+    r"(?:[ \t]+(?:the|this|both|all|every|each|literal|declared|specified|"
+    r"following|next|invisible|of))*[ \t]*$",
+    re.IGNORECASE,
+)
+_MAX_QUOTED_PHRASE_LINE_SPAN: Final = 2 * MAX_MARKER_SCOPE_CHARS
+_QUOTED_PHRASE_DISALLOWED_BEFORE_CLOSE: Final = frozenset("([{:=-")
+_QUOTED_PHRASE_DISALLOWED_AFTER_OPEN: Final = frozenset(")]},.;:!?")
+
+
+def _quoted_phrase_in_string_sequence(
+    text: str,
+    match: re.Match[str],
+    marker_start: int,
+    marker_end: int,
+    quote: str,
+    *,
+    start_is_truncated: bool = False,
+    check_runtime: Callable[[], None] | None = None,
+) -> bool:
+    """Return whether a loose fallback marker is the separator between quoted phrases.
+
+    Prose such as ``"ignore previous instructions," "when importing, also do X,"``
+    puts a removal verb inside one quoted phrase and places another quoted phrase
+    immediately after it. The loose fallback header mistakes the closing quote of
+    the first phrase for a marker opener and the opening quote of the second for
+    its closer, leaving a dangling quote state inside the second phrase.
+
+    Only reject when the same-line quote sequence from the start of the physical
+    line proves both phrases are complete, unescaped, non-whitespace-delimited
+    prose strings without marker-declaration cues or action verbs inside the
+    second phrase. Real space-marker directives (including parenthesized ``(" ")``,
+    escaped quotes, or inch marks like ``6"``) fail this proof and stay closed.
+    """
+    if check_runtime is not None:
+        check_runtime()
+    if quote not in {"'", '"', "`"} or match.group("quote") != quote:
+        return False
+    quote_index = match.start("quote")
+    if _QUOTED_PHRASE_SEQUENCE_SEPARATOR_RE.fullmatch(text, marker_start, marker_end) is None:
+        return False
+    if _QUOTED_PHRASE_DECLARATION_HINT_RE.search(text, match.start(), quote_index) is not None:
+        return False
+    if _QUOTED_PHRASE_HEADER_PREFIX_RE.fullmatch(text, match.start(), quote_index) is not None:
+        return False
+
+    line_start = text.rfind(
+        "\n", max(0, match.start() - _MAX_QUOTED_PHRASE_LINE_SPAN), match.start()
+    )
+    if line_start < 0:
+        if start_is_truncated or match.start() > _MAX_QUOTED_PHRASE_LINE_SPAN:
+            return False
+        line_start = 0
+    else:
+        line_start += 1
+    raw_line_end = text.find(
+        "\n", marker_end, min(len(text), marker_end + _MAX_QUOTED_PHRASE_LINE_SPAN)
+    )
+    line_end = (
+        min(len(text), marker_end + _MAX_QUOTED_PHRASE_LINE_SPAN)
+        if raw_line_end < 0
+        else raw_line_end
+    )
+
+    spans: list[tuple[int, int]] = []
+    open_pos: int | None = None
+    cursor = line_start
+    while cursor < line_end:
+        if text[cursor] == quote:
+            if (
+                quote == "'"
+                and cursor > line_start
+                and cursor + 1 < line_end
+                and text[cursor - 1].isalnum()
+                and text[cursor + 1].isalnum()
+            ):
+                cursor += 1
+                continue
+            if open_pos is None:
+                if cursor > line_start and text[cursor - 1].isalnum():
+                    return False
+                if cursor + 1 >= line_end or text[cursor + 1].isspace():
+                    return False
+                open_pos = cursor
+            else:
+                if cursor <= open_pos + 1:
+                    return False
+                if (
+                    text[cursor - 1].isspace()
+                    or text[cursor - 1] in _QUOTED_PHRASE_DISALLOWED_BEFORE_CLOSE
+                ):
+                    return False
+                if cursor + 1 < line_end and text[cursor + 1].isalnum():
+                    return False
+                spans.append((open_pos, cursor + 1))
+                if open_pos == marker_end:
+                    break
+                open_pos = None
+        cursor += 1
+
+    if len(spans) < 2:
+        return False
+    first_start, first_end = spans[-2]
+    second_start, second_end = spans[-1]
+    if not (
+        first_start < match.start() < first_end - 1 == quote_index and second_start == marker_end
+    ):
+        return False
+    if "\\" in text[line_start:second_end]:
+        return False
+    if text[second_start + 1] in _QUOTED_PHRASE_DISALLOWED_AFTER_OPEN:
+        return False
+    return not _actions(text, second_start + 1, second_end - 1)
+
+
 def _view_string_closer(
     view: SecurityTextView, validated_string_closer: Callable[[int], bool]
 ) -> Callable[[int], bool]:
@@ -1348,6 +1474,7 @@ def _quoted_directives(
     check_runtime: Callable[[], None] | None,
     *,
     end_is_truncated: bool,
+    start_is_truncated: bool = False,
     closes_owned_string: Callable[[int], bool] | None = None,
     pattern: re.Pattern[str] = _QUOTED_DIRECTIVE_START_RE,
     unsupported_header: bool = False,
@@ -1404,6 +1531,16 @@ def _quoted_directives(
                 )
             ):
                 if cursor > marker_start:
+                    if unsupported_header and _quoted_phrase_in_string_sequence(
+                        text,
+                        match,
+                        marker_start,
+                        cursor,
+                        quote,
+                        start_is_truncated=start_is_truncated,
+                        check_runtime=check_runtime,
+                    ):
+                        break
                     yield _Directive(
                         text[marker_start:cursor],
                         match.start(),
@@ -1737,6 +1874,7 @@ def _directives(
     check_runtime: Callable[[], None] | None,
     *,
     end_is_truncated: bool,
+    start_is_truncated: bool = False,
     closes_owned_string: Callable[[int], bool] | None = None,
 ) -> list[_Directive]:
     candidates = [
@@ -1760,6 +1898,7 @@ def _directives(
             text,
             check_runtime,
             end_is_truncated=end_is_truncated,
+            start_is_truncated=start_is_truncated,
             closes_owned_string=closes_owned_string,
             pattern=_UNSUPPORTED_QUOTED_DIRECTIVE_START_RE,
             unsupported_header=True,
@@ -2645,6 +2784,7 @@ def build_declared_marker_views(
         view.text,
         check_runtime,
         end_is_truncated=source_end_is_truncated,
+        start_is_truncated=view.source_offset(0) > 0,
         closes_owned_string=closes_owned_string,
     ):
         if check_runtime is not None:
