@@ -558,7 +558,14 @@ TM1_CODE_PATTERNS = [
     (r"\b(?:delete|remove)\s+['\"]?/[^\s'\"]{1,100}", 0.80),
     # SQL injection via parameter construction
     (
-        r"(?:execute|query)\s*\(\s*f?['\"].*?\{.*?\}.*?\b(?:DROP|DELETE|UPDATE|INSERT|ALTER|TRUNCATE)\b",
+        # Registered as a lazy-gap rule: repeated calls and braces on one line
+        # would otherwise backtrack in quartic time.
+        static_runner.lazy_gap_pattern(
+            r"(?:execute|query)\s*\(\s*f?['\"]",
+            r"\{",
+            r"\}",
+            r"\b(?:DROP|DELETE|UPDATE|INSERT|ALTER|TRUNCATE)\b",
+        ),
         0.85,
     ),
 ]

@@ -121,7 +121,11 @@ P2_PATTERNS = [
         # "<!-->" and "<!--->" are abrupt empty comments: the HTML tokenizer
         # closes them immediately, so the text after them is visible. Never
         # start a hidden-comment match there.
-        rf"<!--(?!-?>)(?:(?!--!?>).)*?{_P2_COMMENT_KEYWORD}(?:(?!--!?>).)*?--!?>",
+        # Registered as a lazy-gap rule: an unclosed run of openings and
+        # keywords would otherwise backtrack cubically.
+        static_runner.lazy_gap_pattern(
+            r"<!--(?!-?>)", (r"--!?>", _P2_COMMENT_KEYWORD), (r"--!?>", r"--!?>")
+        ),
         0.7,
     ),
     (_REFERENCE_COMMENT_PATTERN, 0.8),

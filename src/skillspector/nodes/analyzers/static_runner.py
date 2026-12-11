@@ -21,6 +21,7 @@ import functools
 import inspect
 import json
 import math
+import operator
 import os
 import re
 import sys
@@ -28,12 +29,12 @@ import threading
 import time
 import unicodedata
 from array import array
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from inspect import getattr_static
-from itertools import chain
+from itertools import chain, islice
 from types import MappingProxyType
 from typing import cast
 
@@ -735,16 +736,293 @@ def _linear_command_matches(
         start = stop + 1
 
 
+@dataclass(frozen=True)
+class _LazyGapRule:
+    head: str
+    steps: tuple[tuple[str | None, str], ...]
+
+
+# Audited catalog rules shaped as a head followed by lazy gaps, each ending at a
+# required anchor. Python backtracks such rules once per head, anchor and gap
+# choice, which is cubic or worse on short crafted lines. Register a rule only
+# when its head ends at one position for a given start, no later anchor or
+# stopper can begin inside an earlier anchor, no anchor contains a stopper, and
+# no head or anchor uses a numbered backreference (matching wraps each in a new
+# group). Every stopper of a later gap must also stop each earlier gap, which
+# lazy_gap_pattern() enforces. Then the first occurrence of each anchor decides
+# whether the native rule can match at a head, and that native match never has
+# to backtrack.
+_LAZY_GAP_RULES: dict[str, _LazyGapRule] = {}
+
+
+def lazy_gap_pattern(head: str, *steps: str | tuple[str, str]) -> str:
+    """Return and register ``head`` followed by lazy gaps and anchors.
+
+    A plain anchor follows ``.*?``. A ``(stopper, anchor)`` pair follows
+    ``(?:(?!stopper).)*?``, so its gap cannot cross a stopper. The registered
+    source is matched linearly by the static runner with native spans.
+    """
+    normalized: list[tuple[str | None, str]] = []
+    parts = [head]
+    for step in steps:
+        stopper, anchor = (None, step) if isinstance(step, str) else step
+        # An earlier gap that may cross this stopper could reach a later anchor
+        # occurrence, so the first occurrence would no longer decide the match.
+        if stopper is not None and any(earlier != stopper for earlier, _ in normalized):
+            raise ValueError("a lazy-gap stopper must also stop every earlier gap")
+        parts.append(".*?" if stopper is None else f"(?:(?!{stopper}).)*?")
+        parts.append(anchor)
+        normalized.append((stopper, anchor))
+    pattern = "".join(parts)
+    _LAZY_GAP_RULES[pattern] = _LazyGapRule(head, tuple(normalized))
+    return pattern
+
+
+@functools.lru_cache(maxsize=128)
+def _lazy_gap_parts(
+    source: str, flags: int
+) -> tuple[re.Pattern[str], tuple[tuple[re.Pattern[str] | None, re.Pattern[str]], ...]]:
+    """Compile lookahead finders that capture each head and anchor's native span."""
+    rule = _LAZY_GAP_RULES[source]
+    steps = []
+    for stopper, anchor in rule.steps:
+        # Without DOTALL a gap's "." also stops at a line feed.
+        boundaries = [] if stopper is None else [stopper]
+        if not flags & re.DOTALL:
+            boundaries.append(r"\n")
+        stop = re.compile("(?=" + "|".join(f"(?:{item})" for item in boundaries) + ")", flags)
+        steps.append((stop if boundaries else None, re.compile(f"(?=({anchor}))", flags)))
+    return re.compile(f"(?=({rule.head}))", flags), tuple(steps)
+
+
+# Paragraphs up to this size share one matching timer (see iter_paragraph_matches);
+# a longer range also checks its allowance after each step.
+_LAZY_GAP_BATCH_CHARS = 4_096
+# Up to this many heads, each is checked with direct searches (see _lazy_gap_matches).
+_LAZY_GAP_DIRECT_HEADS = 8
+# The matcher checks its allowance after collecting or walking this many positions.
+_LAZY_GAP_CHECK_ITEMS = 1_024
+_MATCH_START = operator.methodcaller("start")
+_CAPTURED_SPAN = operator.methodcaller("span", 1)
+_SPAN_START = operator.itemgetter(0)
+_SPAN_END = operator.itemgetter(1)
+
+
+def _lazy_gap_matches(
+    original: re.Pattern[str],
+    content: str,
+    start: int,
+    end: int,
+    allowance: _PatternAllowance | None = None,
+    budget: _FindingBudget | None = None,
+) -> Iterator[re.Match[str]]:
+    """Yield native matches of a registered lazy-gap rule in linear time.
+
+    Each head needs, for every step, the first later anchor before the first
+    later stopper. A later anchor occurrence cannot leave more room for the
+    following steps, so this check is exact. All heads take each step together:
+    head, anchor and stopper positions are collected once per window and
+    walked with forward-only cursors. A range with only a few heads, such as a
+    short paragraph, instead checks each head with direct searches, which costs
+    less than building those lists. The native rule then matches at each proven
+    head without backtracking, and no head inside a returned match is retried.
+
+    The rule's CPU allowance and the artifact deadline are checked after every
+    _LAZY_GAP_CHECK_ITEMS collected or walked positions, after each step of a
+    range longer than _LAZY_GAP_BATCH_CHARS, and before each native match.
+    """
+    start, end = max(0, start), min(len(content), max(0, end))
+    head_finder, steps = _lazy_gap_parts(original.pattern, original.flags)
+
+    def check() -> None:
+        if budget is not None:
+            budget.check_runtime()
+        if allowance is not None:
+            allowance.check()
+
+    long_range = end - start > _LAZY_GAP_BATCH_CHARS
+    if long_range:
+        check()
+    heads = _collect_checked(map(_CAPTURED_SPAN, head_finder.finditer(content, start, end)), check)
+    if len(heads) <= _LAZY_GAP_DIRECT_HEADS:
+        head_starts = _lazy_gap_direct_heads(
+            heads, steps, content, end, check if long_range else None
+        )
+    else:
+        head_starts = _lazy_gap_bulk_heads(heads, steps, content, start, end, check)
+    floor = start
+    for head_start in head_starts:
+        if head_start < floor:
+            continue
+        check()
+        match = original.match(content, head_start, end)
+        if match is None:
+            raise _StaticResourceLimitError(LedgerReason.RULES_UNAVAILABLE, {})
+        floor = match.end()
+        yield match
+
+
+def _collect_checked[T](items: Iterator[T], check: Callable[[], None]) -> list[T]:
+    """Collect items, checking the allowance after each full chunk."""
+    collected: list[T] = []
+    while True:
+        chunk = list(islice(items, _LAZY_GAP_CHECK_ITEMS))
+        collected += chunk
+        if len(chunk) < _LAZY_GAP_CHECK_ITEMS:
+            return collected
+        check()
+
+
+def _lazy_gap_direct_heads(
+    heads: list[tuple[int, int]],
+    steps: tuple[tuple[re.Pattern[str] | None, re.Pattern[str]], ...],
+    content: str,
+    end: int,
+    check: Callable[[], None] | None,
+) -> list[int]:
+    """Return the starts of heads that reach every anchor before a stopper.
+
+    Heads take each step in position order, and a found anchor or stopper is
+    reused until a head passes it, so each step searches any text only once.
+    """
+    if not heads:
+        return []
+    if len(heads) == 1:
+        # A short paragraph usually has one head; skip the shared-search bookkeeping.
+        head_start, position = heads[0]
+        for stop, anchor_finder in steps:
+            if check is not None:
+                check()
+            anchor = anchor_finder.search(content, position, end)
+            if anchor is None:
+                return []
+            if stop is not None:
+                boundary = stop.search(content, position, end)
+                if boundary is not None and boundary.start() < anchor.start():
+                    return []
+            position = anchor.end(1)
+        return [head_start]
+    candidates = sorted(heads, key=_SPAN_END)
+    for stop, anchor_finder in steps:
+        if check is not None:
+            check()
+        advanced: list[tuple[int, int]] = []
+        anchor_start = anchor_end = boundary_start = -1
+        for head_start, position in candidates:
+            if anchor_start < position:
+                anchor = anchor_finder.search(content, position, end)
+                if anchor is None:
+                    break
+                anchor_start, anchor_end = anchor.span(1)
+            if stop is not None and boundary_start < position:
+                boundary = stop.search(content, position, end)
+                boundary_start = end + 1 if boundary is None else boundary.start()
+            # A gap cannot cross a stopper that begins before the anchor.
+            if stop is None or boundary_start >= anchor_start:
+                advanced.append((head_start, anchor_end))
+        candidates = sorted(advanced, key=_SPAN_END)
+    return sorted(map(_SPAN_START, candidates))
+
+
+def _lazy_gap_bulk_heads(
+    heads: list[tuple[int, int]],
+    steps: tuple[tuple[re.Pattern[str] | None, re.Pattern[str]], ...],
+    content: str,
+    start: int,
+    end: int,
+    check: Callable[[], None],
+) -> list[int]:
+    """Return the starts of heads that reach every anchor before a stopper.
+
+    Each step collects its anchor and stopper positions once, and the heads
+    walk them in order with forward-only cursors. Head positions only grow
+    when no head or anchor that feeds a later step ends inside an earlier
+    occurrence of itself, as in every registered rule. Any other order stays
+    exact: a cursor that would move back is found again by bisection.
+    """
+    head_starts = list(map(_SPAN_START, heads))
+    positions = list(map(_SPAN_END, heads))
+    # Sentinels order a missing boundary after any anchor and before a missing anchor.
+    no_boundary, no_anchor = end + 1, end + 2
+    # Steps often share a stopper, such as the line feed of a gap without DOTALL.
+    stop_positions: dict[re.Pattern[str], list[int]] = {}
+    for stop, anchor_finder in steps:
+        if not head_starts:
+            break
+        check()
+        anchors = _collect_checked(
+            map(_CAPTURED_SPAN, anchor_finder.finditer(content, start, end)), check
+        )
+        anchor_starts = [*map(_SPAN_START, anchors), no_anchor]
+        anchor_ends = [*map(_SPAN_END, anchors), no_anchor]
+        boundaries = [no_boundary]
+        if stop is not None:
+            cached = stop_positions.get(stop)
+            if cached is None:
+                cached = stop_positions[stop] = [
+                    *_collect_checked(map(_MATCH_START, stop.finditer(content, start, end)), check),
+                    no_boundary,
+                ]
+            boundaries = cached
+        kept_starts: list[int] = []
+        kept_positions: list[int] = []
+        anchor_index = boundary_index = 0
+        previous = start
+        for count, (head_start, position) in enumerate(zip(head_starts, positions, strict=True), 1):
+            if not count % _LAZY_GAP_CHECK_ITEMS:
+                check()
+            if position < previous:
+                anchor_index = bisect_left(anchor_starts, position)
+                boundary_index = bisect_left(boundaries, position)
+            previous = position
+            while anchor_starts[anchor_index] < position:
+                anchor_index += 1
+            while boundaries[boundary_index] < position:
+                boundary_index += 1
+            # A gap cannot cross a stopper that begins before the anchor.
+            if boundaries[boundary_index] >= anchor_starts[anchor_index]:
+                kept_starts.append(head_start)
+                kept_positions.append(anchor_ends[anchor_index])
+        head_starts, positions = kept_starts, kept_positions
+    return head_starts
+
+
+def _uses_linear_matcher(pattern: re.Pattern[str]) -> bool:
+    return not pattern.flags & re.VERBOSE and (
+        pattern.pattern in _LINEAR_COMMAND_PATTERNS or pattern.pattern in _LAZY_GAP_RULES
+    )
+
+
+def _linear_matches(
+    original: re.Pattern[str],
+    content: str,
+    start: int,
+    end: int,
+    allowance: _PatternAllowance,
+) -> Iterator[re.Match[str]]:
+    if original.pattern in _LAZY_GAP_RULES:
+        return _lazy_gap_matches(
+            original, content, start, end, allowance, _ACTIVE_FINDING_BUDGET.get()
+        )
+    return _linear_command_matches(original, content, start, end)
+
+
 @dataclass
 class _PatternAllowance:
     seconds: float = 0.0
     limit: float = field(default_factory=lambda: _STATIC_PATTERN_SECONDS)
+    # Thread CPU time when the current timed match began, so a matcher can
+    # count the work that has not been added to ``seconds`` yet.
+    running_since: float | None = None
 
     def check(self) -> None:
-        if self.seconds >= self.limit:
+        seconds = self.seconds
+        if self.running_since is not None:
+            seconds += max(0.0, time.thread_time() - self.running_since)
+        if seconds >= self.limit:
             raise _StaticResourceLimitError(
                 LedgerReason.RUNTIME_LIMIT,
-                {"observed_seconds": self.seconds, "limit_seconds": self.limit},
+                {"observed_seconds": seconds, "limit_seconds": self.limit},
             )
 
 
@@ -758,7 +1036,7 @@ def _iter_pattern_matches(
     budget: _FindingBudget | None,
 ) -> Iterator[re.Match[str]]:
     linear_matches = (
-        _linear_command_matches(original, content, start, end) if compiled is None else None
+        _linear_matches(original, content, start, end, allowance) if compiled is None else None
     )
     skip_empty = False
     try:
@@ -775,7 +1053,7 @@ def _iter_pattern_matches(
             # regex's iterator timer includes CPU used by the caller between
             # yields. Restart it while retaining one cumulative matching budget;
             # the artifact deadline separately bounds caller work.
-            started_at = time.thread_time()
+            started_at = allowance.running_since = time.thread_time()
             expired = False
             try:
                 if linear_matches is not None:
@@ -798,6 +1076,7 @@ def _iter_pattern_matches(
                 expired = True
             finally:
                 allowance.seconds += max(0.0, time.thread_time() - started_at)
+                allowance.running_since = None
             if budget is not None:
                 budget.check_runtime()
             if linear_matches is not None and allowance.seconds >= allowance.limit:
@@ -837,7 +1116,7 @@ def iter_pattern_matches(
     original = re.compile(pattern, flags)
     compiled = (
         None
-        if original.pattern in _LINEAR_COMMAND_PATTERNS and not original.flags & re.VERBOSE
+        if _uses_linear_matcher(original)
         else _timed_pattern(original.pattern, original.flags, content.isascii())
     )
     yield from _iter_pattern_matches(
@@ -863,7 +1142,11 @@ def iter_paragraph_matches(
     if budget is not None:
         budget.check_runtime()
     original = re.compile(pattern, flags)
-    compiled = _timed_pattern(original.pattern, original.flags, content.isascii())
+    linear = _uses_linear_matcher(original)
+    compiled = (
+        None if linear else _timed_pattern(original.pattern, original.flags, content.isascii())
+    )
+    lazy_gap = linear and original.pattern in _LAZY_GAP_RULES
     allowance = _PatternAllowance()
     cursor = 0
     while cursor < len(ranges):
@@ -871,6 +1154,44 @@ def iter_paragraph_matches(
             budget.check_runtime()
         allowance.check()
         start, end = ranges[cursor]
+        if lazy_gap and 8 < end - start <= _LAZY_GAP_BATCH_CHARS:
+            # The lazy-gap matcher is linear, but a timed match loop per short
+            # paragraph would cost more than matching it. Match up to 128 short
+            # paragraphs per timer and check the allowance after each
+            # _LAZY_GAP_BATCH_CHARS characters; collect before yielding to
+            # exclude caller CPU.
+            if budget is not None:
+                allowance.limit = min(
+                    allowance.limit,
+                    allowance.seconds + max(0.0, budget.deadline - budget.clock()),
+                )
+            matches = []
+            unchecked = 0
+            started_at = allowance.running_since = time.thread_time()
+            try:
+                for _ in range(128):
+                    matches.extend(_lazy_gap_matches(original, content, start, end, allowance))
+                    cursor += 1
+                    unchecked += end - start
+                    if cursor == len(ranges):
+                        break
+                    start, end = ranges[cursor]
+                    if not 8 < end - start <= _LAZY_GAP_BATCH_CHARS:
+                        break
+                    if unchecked >= _LAZY_GAP_BATCH_CHARS:
+                        if budget is not None:
+                            budget.check_runtime()
+                        allowance.check()
+                        unchecked = 0
+            finally:
+                allowance.seconds += max(0.0, time.thread_time() - started_at)
+                allowance.running_since = None
+            allowance.check()
+            for match in matches:
+                if budget is not None:
+                    budget.check_runtime()
+                yield match
+            continue
         if end - start > 8:
             yield from _iter_pattern_matches(
                 original, compiled, content, start, end, allowance, budget
