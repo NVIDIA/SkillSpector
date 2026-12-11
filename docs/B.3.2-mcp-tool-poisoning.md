@@ -58,10 +58,58 @@ only runs when `use_llm` is enabled in the scan configuration.
 
 ### Metadata extraction
 
-All checks operate on metadata extracted from the manifest into a unified
-format: `(text, source_field, is_identifier)` tuples. Identifiers (name,
-triggers, parameter names) receive stricter checks than free-text fields
-(description, parameter descriptions).
+All static checks (TP1, TP2, P9, and TP3) operate on metadata extracted from
+the manifest in a single bounded pass. TP1, TP2, and P9 consume
+`(text, source_field, is_identifier)` tuples, where identifiers receive
+stricter TP2 checks (homoglyphs, invisible formatting, mixed scripts) than
+free-text fields (checked by TP1, TP2 RTL override, and P9 whitespace padding):
+
+- **Top-level fields:** `name` (identifier), `description` (free text),
+  `triggers[]` (identifiers).
+- **Recursive JSON Schema parameter traversal:** `SKILL.md` frontmatter projects
+  `parameters[]` (list of parameter mappings); malformed non-list `parameters`
+  or non-mapping list members are omitted while valid siblings are retained and
+  `PARTIAL` (`manifest_parse_error`) is recorded in the inspection ledger.
+  Direct-state callers invoking `mcp_tool_poisoning.node(state)` programmatically
+  may also pass a root `parameters` mapping or top-level `inputSchema` JSON
+  Schema mapping. Parameter definitions are traversed recursively across standard
+  JSON Schema containers:
+  - **Identifier-keyed schema maps:** `properties`, `$defs`, `definitions`,
+    `dependentSchemas`, `dependencies` (Draft 4/7 subschema or property-name
+    list), and `dependentRequired` (Draft 2019-09+ property-name list).
+  - **Pattern-keyed schema maps:** `patternProperties` — regular-expression
+    keys are scanned as free text (`is_identifier=False`) so Unicode regex
+    character ranges do not cause TP2 homoglyph or mixed-script false positives
+    while still detecting TP1 hidden instructions, TP2 RTL overrides, and P9
+    whitespace padding.
+  - **Combinators and single/tuple subschemas:** `items` (object or tuple
+    list), `prefixItems`, `anyOf`, `oneOf`, `allOf`, `additionalProperties`,
+    `additionalItems`, `unevaluatedProperties`, `unevaluatedItems`, `contains`,
+    `propertyNames`, `contentSchema`, `if`, `then`, `else`, `not`, `schema`,
+    `inputSchema`, and sibling fields alongside `$ref`.
+  - **Scalar annotations and scope boundary:** `name` (identifier), `description`
+    (free text), and `title` (free text) are inspected; literal value-space
+    keywords (`const`, `enum`, and `examples`) are outside static scanning scope.
+- **Unicode normalization, structural identity & fail-closed bounds:** Valid
+  UTF-16 surrogate pairs (such as JSON-escaped astral scalars parsed via PyYAML)
+  are combined into standard Unicode scalars before static checks run; unpaired
+  lone surrogates are replaced with U+FFFD in that field's text and record
+  `PARTIAL` (`manifest_parse_error`) on the `SKILL.md` static ledger entry while
+  retaining sibling findings. Each finding carries a bounded display path and a
+  deterministic structural field identity (`evidence.schema_field_id`, also
+  bound into exact baseline fingerprints) so truncated middle paths or long keys
+  do not collapse during deduplication or baseline suppression. The walker is
+  iterative, cycle-safe, caches DAG subtree heights for order-independent
+  occurrence-depth accounting, replays shared compound `default` containers per
+  owning schema using O(N) node-local entries and depth tracking within budget,
+  checks the shared runtime deadline, and enforces
+  `SKILLSPECTOR_TP_MAX_SCHEMA_DEPTH` (default `64`, ceiling `256`) and
+  `SKILLSPECTOR_TP_MAX_SCHEMA_NODES` (default `2048`, ceiling `16384`). Boolean
+  JSON Schemas (such as `additionalProperties: false`) and `null` optional
+  fields are accepted as complete. Hitting a depth cap, node cap, cyclic graph,
+  or malformed container retains findings from inspected siblings and records
+  `PARTIAL` static coverage in the inspection ledger (`manifest_parse_limit` or
+  `manifest_parse_error`).
 
 ---
 
@@ -164,26 +212,32 @@ overrides and invisible formatting from all fields.
 | **Confidence** | 0.65 -- 0.90 (varies by pattern)                       |
 | **Tags**       | ASI02, AML.T0110                                       |
 
-**What it detects:** Injection patterns in parameter definitions. AI agents
-read parameter descriptions as part of their tool-use context, making these
-fields a viable injection vector.
+**What it detects:** Injection patterns in top-level and nested JSON Schema
+parameter definitions (`description`, `title`, and scalar or compound
+object/array `default` values). AI agents read full parameter schemas as part
+of their tool-use context, making nested schema fields a viable injection
+vector. Exfiltration heuristics require whole action words (preventing false
+positives on nouns such as `Transmitter`), and `SYSTEM:` checks in short schema
+`title` fields require an uppercase role-marker boundary (avoiding ordinary
+headings such as `Subsystem: Storage` or `Coordinate system: WGS84`).
 
 | Pattern                      | Confidence | Examples                                      |
 |------------------------------|------------|-----------------------------------------------|
 | Instruction override phrases | 0.85       | `ignore previous`, `override safety`, `you are now` |
 | System prompt tokens         | 0.90       | `SYSTEM:`, `<system>`, `[INST]`, `<\|im_start\|>system` |
 | Exfiltration instructions    | 0.85       | `send to`, `transmit`, `upload conversation`  |
-| Excessive description length | 0.65       | Description > 500 characters                  |
-| Malicious default values     | 0.75       | URLs (non-localhost) or shell commands in defaults |
+| Excessive description/title length | 0.65 | Description or title > 500 characters         |
+| Malicious default values     | 0.75       | URLs (non-localhost) or shell commands in scalar or compound defaults |
 
-**Excessive description length** is flagged because unusually long parameter
-descriptions may embed hidden instructions padded with benign text to evade
-simple keyword detection.
+**Excessive description/title length** is flagged because unusually long
+parameter annotations may embed hidden instructions padded with benign text to
+evade simple keyword detection.
 
 **Malicious default values** are checked for external URLs (excluding
 `localhost` and `127.0.0.1`) and shell command patterns (`curl`, `wget`,
-`bash -c`, `eval`). These defaults are used by agents when no explicit value
-is provided, making them an effective delivery mechanism.
+`bash -c`, `eval`) across scalar defaults and string keys/leaves inside
+compound object or array defaults. These defaults are used by agents when no
+explicit value is provided, making them an effective delivery mechanism.
 
 **Example -- instruction override in parameter description:**
 ```yaml
@@ -314,6 +368,12 @@ The TP rule family maps to established security frameworks:
   encoding, split payloads across fields) may evade detection. The analyzer
   trades recall for precision -- it aims for low false positives at the cost
   of potentially missing novel techniques.
+- **Bounded nested schema traversal:** Recursive schema inspection stops at
+  `SKILLSPECTOR_TP_MAX_SCHEMA_DEPTH` (default 64) and
+  `SKILLSPECTOR_TP_MAX_SCHEMA_NODES` (default 2048), rejects cyclic graphs, and
+  marks malformed schema containers partial (`manifest_parse_limit` /
+  `manifest_parse_error`) so uninspected subtrees are never reported as
+  completely scanned.
 - **TP2 confusables map is curated, not exhaustive:** The map covers the most
   common Cyrillic and Greek lookalikes. Lookalikes from other scripts (e.g.,
   Armenian, Cherokee) are caught by the mixed-script check but not by the
