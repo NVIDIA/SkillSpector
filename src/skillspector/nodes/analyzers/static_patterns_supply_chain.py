@@ -1754,19 +1754,47 @@ def _extract_packages_from_pyproject(
     return results
 
 
-_LOCKFILE_PACKAGE_BLOCK_RE = re.compile(
-    r"(?ms)^\s*\[\[package\]\]\s*$.*?(?=^\s*\[\[package\]\]\s*$|\Z)"
-)
-
 _PIPFILE_METADATA_SECTIONS = frozenset({"source", "requires", "scripts", "pipenv"})
-_PIPFILE_KEY_RE = re.compile(r"""^[ \t]*("(?:\\.|[^"\\])*"|'[^']*'|[A-Za-z0-9_-]+)[ \t]*=""")
+_TOML_KEY_RE = re.compile(r"""^[ \t]*("(?:\\.|[^"\\])*"|'[^']*'|[A-Za-z0-9_-]+)[ \t]*=""")
 _JSON_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|[{}\[\]]')
 _JSON_KEY_SUFFIX_RE = re.compile(r"\s*:")
-_TOML_STRING_TOKEN_RE = re.compile(r'''"""|\x27{3}|"(?:\\.|[^"\\])*"|'[^']*'|\#.*''')
+_TOML_TOKEN_RE = re.compile(r'''"""|\x27{3}|"(?:\\.|[^"\\])*"|'[^']*'|\#.*|[\[\]{}]''')
 _TOML_MULTILINE_END_RE = {
-    '"""': re.compile(r'(?<!\\)(?:\\\\)*"""'),
-    "'''": re.compile("'''"),
+    '"""': re.compile(r'(?<!\\)(?:\\\\)*"{3,5}'),
+    "'''": re.compile("'{3,5}"),
 }
+
+
+def _toml_statement_lines(content: str) -> Iterator[tuple[int, str]]:
+    """Yield physical statement starts, excluding array and multiline-string contents."""
+    depth = 0
+    multiline_quote: str | None = None
+    for line_number, line in enumerate(io.StringIO(content), 1):
+        starts_statement = multiline_quote is None and depth == 0
+        position = 0
+        if multiline_quote is not None:
+            closing = _TOML_MULTILINE_END_RE[multiline_quote].search(line)
+            if closing is None:
+                continue
+            multiline_quote = None
+            position = closing.end()
+        while token := _TOML_TOKEN_RE.search(line, position):
+            quote = token.group(0)
+            if quote.startswith("#"):
+                break
+            position = token.end()
+            if quote in {"[", "{"}:
+                depth += 1
+            elif quote in {"]", "}"}:
+                depth -= 1
+            elif quote in _TOML_MULTILINE_END_RE:
+                closing = _TOML_MULTILINE_END_RE[quote].search(line, position)
+                if closing is None:
+                    multiline_quote = quote
+                    break
+                position = closing.end()
+        if starts_statement:
+            yield line_number, line
 
 
 def _pipenv_package_lines(
@@ -1798,29 +1826,7 @@ def _pipenv_package_lines(
         return locations
 
     section = ""
-    multiline_quote: str | None = None
-    for line_number, line in enumerate(io.StringIO(content), 1):
-        was_multiline = multiline_quote is not None
-        position = 0
-        if multiline_quote is not None:
-            closing = _TOML_MULTILINE_END_RE[multiline_quote].search(line)
-            if closing is None:
-                continue
-            multiline_quote = None
-            position = closing.end()
-        while token := _TOML_STRING_TOKEN_RE.search(line, position):
-            quote = token.group(0)
-            if quote.startswith("#"):
-                break
-            position = token.end()
-            if quote in _TOML_MULTILINE_END_RE:
-                closing = _TOML_MULTILINE_END_RE[quote].search(line, position)
-                if closing is None:
-                    multiline_quote = quote
-                    break
-                position = closing.end()
-        if was_multiline:
-            continue
+    for line_number, line in _toml_statement_lines(content):
         stripped = line.strip()
         if stripped.startswith("["):
             try:
@@ -1835,7 +1841,7 @@ def _pipenv_package_lines(
                     if (section, name) in requested:
                         locations[(section, name)] = line_number
             continue
-        key_match = _PIPFILE_KEY_RE.match(line)
+        key_match = _TOML_KEY_RE.match(line)
         if key_match is None:
             continue
         try:
@@ -2122,6 +2128,28 @@ def _extract_packages_from_npm_lock(
     return found if limit is None else found[:limit]
 
 
+def _toml_lock_package_lines(content: str) -> Iterator[int]:
+    """Yield the name line (or table header) for each package in table order."""
+    header = 0
+    for number, line in _toml_statement_lines(content):
+        stripped = line.lstrip(" \t")
+        if stripped.startswith("["):
+            if header:
+                yield header
+                header = 0
+            if stripped.startswith("[[") and tomllib.loads(stripped) == {"package": [{}]}:
+                header = number
+        elif header and (match := _TOML_KEY_RE.match(line)):
+            key = match[1]
+            if key in {"name", "'name'", '"name"'} or (
+                "\\" in key and "name" in tomllib.loads(f"{key} = 0")
+            ):
+                yield number
+                header = 0
+    if header:
+        yield header
+
+
 def _extract_packages_from_toml_lock(
     content: str,
     *,
@@ -2142,8 +2170,9 @@ def _extract_packages_from_toml_lock(
     if not isinstance(packages, list):
         return []
     results: list[tuple[str, str | None, int]] = []
-    blocks = _LOCKFILE_PACKAGE_BLOCK_RE.finditer(content)
-    for package, block in zip(packages, blocks, strict=False):
+    lines = _toml_lock_package_lines(content)
+    for package in packages:
+        line_num = next(lines, 1)
         if not isinstance(package, dict):
             continue
         name = package.get("name")
@@ -2151,9 +2180,6 @@ def _extract_packages_from_toml_lock(
         if not isinstance(name, str) or not name.strip():
             continue
         version_value = version.strip() if isinstance(version, str) and version.strip() else None
-        name_match = re.search(r"(?m)^\s*name\s*=", block.group(0))
-        idx = block.start() + name_match.start() if name_match else block.start()
-        line_num = get_line_number(content, idx)
         results.append((name, version_value, line_num))
         if limit is not None and len(results) >= max(0, limit):
             break
