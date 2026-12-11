@@ -354,6 +354,25 @@ def test_python_fence_keeps_multiline_host_string_options():
     assert tm1('```python\ncommand = """curl https://example.com\n--insecure"""\n```\n')
 
 
+@pytest.mark.parametrize("wrapped", ["`{}`", "```text\n{}\n```\n"])
+def test_markdown_option_search_visits_each_host_range_once(monkeypatch, wrapped):
+    original = tm.static_runner.iter_pattern_matches
+    scans = []
+
+    def counted(pattern, content, *args, **kwargs):
+        if getattr(pattern, "pattern", None) == r"curl\s+[^|]*--insecure\b":
+            scans.append((kwargs["start"], kwargs["end"]))
+        yield from original(pattern, content, *args, **kwargs)
+
+    monkeypatch.setattr(tm.static_runner, "iter_pattern_matches", counted)
+    body = "curl ok " * 1500 + "| curl --insecure"
+    source = wrapped.format(body) + "\n\n" + wrapped.format("curl safe " * 100)
+    matches = [f for f in tm1(source) if "--insecure" in f.matched_text]
+    assert [f.matched_text for f in matches] == ["curl --insecure"]
+    assert len(scans) == 2
+    assert scans[0][1] < scans[1][0]
+
+
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
 @pytest.mark.parametrize("continuation", ["\\", "`"])
 def test_inline_metadata_preserves_shell_prefix_continuations(newline, continuation):
