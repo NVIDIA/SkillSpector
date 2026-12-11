@@ -11091,6 +11091,14 @@ def _documented_expansion_placeholder(content: str, start: int, end: int) -> boo
     before = content[max(0, start - 160) : start - 1].rpartition("\n")[2]
     after = content[end + 1 : end + 50]
     body = content[start:end]
+    if body == r"$(subst /,\\,...)":
+        # Corroborate the path placeholder with its Make paragraph and filename.
+        paragraph = re.split(r"\r?\n[ \t]*\r?\n", content[max(0, start - 384) : start - 1])[-1]
+        return bool(
+            re.search(r"\bMake(?:file|'s shell)\b", paragraph, re.I)
+            and re.search(r"\bwrap (?:each|the) path in $", before, re.I)
+            and re.match(r" in the `[A-Za-z0-9_.-]+<[A-Za-z0-9_-]+>\.mk`\.", after)
+        )
     if body == "$()":
         return bool(
             re.search(r"\b(?:no|without) +$", before) and re.match(r", +`(?:&&|\|\|)`", after)
