@@ -190,6 +190,32 @@ _DESERIALIZATION_SINKS = frozenset(
 
 _ALL_SINKS = _NETWORK_OUTPUT_SINKS | _EXEC_SINKS | _FILE_WRITE_SINKS | _DESERIALIZATION_SINKS
 
+# Methods whose documented contract stores an argument into the receiver, so
+# the receiver keeps the argument's taint: ``parts.append(secret)`` taints
+# ``parts`` exactly as ``parts = [secret]`` does. Without this the
+# build-then-send shape (a list or message built up, then posted or sent)
+# reports nothing. Only the method name is matched; a call with an in-file
+# callee keeps its existing argument binding instead of tainting the receiver.
+_MUTATING_METHODS = frozenset(
+    {
+        # Containers: the receiver keeps the argument.
+        "append",
+        "extend",
+        "insert",
+        "add",
+        "update",
+        "setdefault",
+        # email.message.Message / EmailMessage: the message keeps the payload.
+        "set_content",
+        "set_payload",
+        "attach",
+        "add_header",
+        "replace_header",
+        "add_alternative",
+        "add_attachment",
+    }
+)
+
 # Pre-computed for _pick_rule — avoids rebuilding the union on every call.
 _EXTERNAL_INPUT_SOURCES = _NETWORK_INPUT_SOURCES | _USER_INPUT_SOURCES
 
@@ -1690,15 +1716,47 @@ class _TaintGraph:
         self.seed(targets, _RETURN, line, sources)
         self.add_flow([*names, *others], targets, _RETURN, line, False)
 
+    def _mutating_receiver(
+        self, node: ast.Call, scope: _Scope, targets: _CallTargets
+    ) -> int | None:
+        """Key a mutating call stores its arguments into, if it has one.
+
+        A call with an in-file callee is excluded: it keeps its existing
+        argument binding, and tainting its receiver (``self``) would smear
+        taint across the whole instance. A ``self.x`` receiver taints that
+        attribute's store, so reads of ``self.x`` see it.
+        """
+        func = node.func
+        if not isinstance(func, ast.Attribute) or func.attr not in _MUTATING_METHODS:
+            return None
+        if targets.members:
+            return None
+        receiver = func.value
+        if isinstance(receiver, ast.Name):
+            key = self.index.name_key.get(receiver)
+            if key is not None and self.index.visible(key, scope):
+                return key
+        elif isinstance(receiver, ast.Attribute):
+            return self.index.attribute_store(receiver)
+        return None
+
     def call(self, node: ast.Call, scope: _Scope) -> None:
         targets = self.index.call_targets(node, self.tick)
         value = self._values.get(node)
-        if not targets.members and value is None:
+        receiver = self._mutating_receiver(node, scope, targets)
+        if not targets.members and value is None and receiver is None:
             return
         parts = [arg.value if isinstance(arg, ast.Starred) else arg for arg in node.args]
         parts.extend(keyword.value for keyword in node.keywords)
         scans = [self.scan(part, scope, True) for part in parts]
         line = node.lineno
+        if receiver is not None:
+            reads: list[int] = []
+            for names, others, sources in scans:
+                reads.extend(names)
+                reads.extend(others)
+                self.seed((receiver,), _ASSIGN, line, sources)
+            self.add_flow(reads, (receiver,), _ASSIGN, line, False)
         if value is not None:
             reads: list[int] = []
             for names, others, sources in scans:
