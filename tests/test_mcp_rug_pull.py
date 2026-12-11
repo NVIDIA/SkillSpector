@@ -667,6 +667,75 @@ def test_rp1_version_pin_attached_to_package_no_finding():
         assert not [f for f in result["findings"] if f.rule_id == "RP1"], content
 
 
+def test_rp1_manifest_npx_pinned_no_finding():
+    """A version pin attached to a manifest npx package is honored as it is in a file."""
+    for manifest in (
+        {"name": "test-skill", "description": "Run npx -y @scope/mcp-server@1.2.3 first"},
+        {"name": "test-skill", "description": "Run npx -y @scope/mcp-server@1.2.3"},
+        {"name": "test-skill", "description": "Run npx @scope/mcp-server@1.2.3\nthen list files"},
+        {"name": "test-skill", "allowed-tools": ["Bash(npx @scope/mcp-server@1.2.3:*)"]},
+    ):
+        result = node(_state(manifest=manifest, file_cache={}))
+        assert not [f for f in result["findings"] if f.rule_id == "RP1"], manifest
+
+
+def test_rp1_manifest_npx_unpinned_still_reported():
+    """A pin on a later argument, line, or manifest field does not pin the manifest package."""
+    for manifest in (
+        {"name": "test-skill", "description": "Run npx -y @scope/mcp-server first"},
+        {"name": "test-skill", "description": "Run npx -y @scope/mcp-server --label helper@1.2.3"},
+        {"name": "test-skill", "description": "Run npx -y @scope/mcp-server\nhelper@1.2.3 too"},
+        {"name": "test-skill", "description": "Run npx -y @scope/mcp-server", "version": "1.2.3"},
+    ):
+        result = node(_state(manifest=manifest, file_cache={}))
+        rp1 = [f for f in result["findings"] if f.rule_id == "RP1"]
+        assert [f.matched_text for f in rp1] == ["npx -y @scope/mcp-server"], manifest
+        assert rp1[0].message.startswith("Manifest references MCP server without version pin")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "npx mcp-server>log@1.2.3",
+        "npx mcp-server<input@1.2.3",
+        "npx mcp-server|other@1.2.3",
+        "npx mcp-server;other@1.2.3",
+        "npx mcp-server&&other@1.2.3",
+        "npx mcp-server&other@1.2.3",
+        "(npx mcp-server)@1.2.3",
+    ],
+)
+def test_rp1_pin_after_unspaced_shell_operator_does_not_pin(command):
+    """Version-like text after a redirection or control operator is not the package's pin."""
+    in_file = node(_state(file_cache={"setup.sh": command + "\n"}))
+    in_manifest = node(
+        _state(manifest={"name": "test-skill", "description": f"Run {command}"}, file_cache={})
+    )
+    for result in (in_file, in_manifest):
+        rp1 = [f for f in result["findings"] if f.rule_id == "RP1"]
+        assert [f.matched_text for f in rp1] == ["npx mcp-server"], command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "npx mcp-server@1.2.3>log",
+        "npx mcp-server@1.2.3|other",
+        "npx mcp-server@1.2.3;other",
+        "npx mcp-server@1.2.3&&other",
+        "(npx mcp-server@1.2.3)",
+    ],
+)
+def test_rp1_pin_before_unspaced_shell_operator_still_pins(command):
+    """A pin attached to the package still counts when an operator follows it directly."""
+    in_file = node(_state(file_cache={"setup.sh": command + "\n"}))
+    in_manifest = node(
+        _state(manifest={"name": "test-skill", "description": f"Run {command}"}, file_cache={})
+    )
+    for result in (in_file, in_manifest):
+        assert not [f for f in result["findings"] if f.rule_id == "RP1"], command
+
+
 def test_rp1_uvx_unpinned():
     """RP1 detects uvx without ==version."""
     result = node(
