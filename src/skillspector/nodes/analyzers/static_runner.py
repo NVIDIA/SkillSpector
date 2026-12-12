@@ -1498,8 +1498,8 @@ def _bounded_parser_incomplete(
             source_view=_absolute_source_view(view, source_start=source_start),
         )
     if vars(module).get("USES_PYTHON_IMPORT_BOUNDS") is True and python_import_bounds is not None:
-        kwargs["python_import_check"] = lambda check: python_import_bounds.allows(
-            path, view.text, check
+        kwargs["python_import_check"] = lambda check, source=None: python_import_bounds.allows(
+            path, view.text if source is None else source, check
         )
         kwargs["python_stdlib_check"] = python_import_bounds.allows_stdlib
     detailed_hook = _explicit_analysis_hook(module, "bounded_parse_diagnostic")
