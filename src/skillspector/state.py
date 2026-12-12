@@ -308,6 +308,7 @@ class SkillspectorState(TypedDict, total=False):
     # outside state because they are not checkpoint-serializable.
     python_ast_cache_key: str | None
     manifest: dict[str, object]
+    manifest_path: str | None
     manifest_version_source: ManifestVersionSource | None
     previous_manifest: dict[str, object] | None
 
