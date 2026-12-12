@@ -151,6 +151,9 @@ class LedgerReason(StrEnum):
     DEPENDENCY_WORKER_FAILED = "dependency_worker_failed"
     DEPENDENCY_SANDBOX_UNAVAILABLE = "dependency_sandbox_unavailable"
     MANIFEST_PARSE_LIMIT = "manifest_parse_limit"
+    MCP_CONFIG_PARSE_ERROR = "mcp_config_parse_error"
+    MCP_CONFIG_PARSE_LIMIT = "mcp_config_parse_limit"
+    MCP_CONFIG_UNSUPPORTED = "mcp_config_unsupported"
     ARTIFACT_COUNT_LIMIT = "artifact_count_limit"
     TRAVERSAL_DEPTH_LIMIT = "traversal_depth_limit"
     TOTAL_BYTES_LIMIT = "total_bytes_limit"
@@ -546,6 +549,15 @@ REASON_MESSAGES: Final[dict[LedgerReason, str]] = {
     ),
     LedgerReason.MANIFEST_PARSE_LIMIT: (
         "Manifest frontmatter could not be completely examined within its resource limits."
+    ),
+    LedgerReason.MCP_CONFIG_PARSE_ERROR: (
+        "MCP configuration is malformed or uses an unsupported value shape."
+    ),
+    LedgerReason.MCP_CONFIG_PARSE_LIMIT: (
+        "MCP configuration could not be completely examined within its resource limits."
+    ),
+    LedgerReason.MCP_CONFIG_UNSUPPORTED: (
+        "MCP configuration has no supported server map, so its servers were not evaluated."
     ),
     LedgerReason.ARTIFACT_COUNT_LIMIT: ("Bundle discovery reached its artifact-count limit."),
     LedgerReason.TRAVERSAL_DEPTH_LIMIT: ("Bundle discovery reached its directory-depth limit."),

@@ -46,13 +46,14 @@ The B.3.1 analyzer bridges this gap by cross-referencing what the manifest
                    └───────────────┘
 ```
 
-The analyzer runs as a LangGraph node. It requires three pieces of state:
+The analyzer runs as a LangGraph node. It uses four pieces of state:
 
 | State key              | Type             | Description                                  |
 |------------------------|------------------|----------------------------------------------|
 | `manifest`             | `dict`           | Parsed SKILL.md frontmatter                  |
 | `file_cache`           | `dict[str, str]` | File path -> content for all skill files     |
 | `component_metadata`   | `list[dict]`     | Per-file metadata including `executable` flag |
+| `mcp_config`           | `list[dict]`     | Servers parsed from bundled MCP configurations |
 
 The analyzer is **pure static analysis** -- no LLM calls, no network access.
 It completes in milliseconds regardless of skill size.
@@ -157,6 +158,23 @@ permissions:
 **Remediation:** Replace the wildcard with an explicit list of required
 permissions. Request only the minimum access needed.
 
+**MCP configurations:** LP2 also evaluates `.mcp.json`, `mcp.json` and
+`.vscode/mcp.json`, with or without a SKILL.md. It fires when a filesystem MCP
+server (recognized by `filesystem` in its name, command or arguments) receives
+an argument that is, or defaults to, `/`, a Windows drive root, `~` or `$HOME`.
+Defaults are resolved, so `${ROOT:-/}` is reported. A variable with no default
+has an unknown value and is not reported.
+
+VS Code files may use the `servers` or `mcpServers` key and may contain comments
+and trailing commas. The other two names use `mcpServers` and strict JSON.
+
+| Configuration state | Reported as |
+|---------------------|-------------|
+| Malformed JSON, duplicate keys, or an unexpected value shape | Incomplete, `mcp_config_parse_error` |
+| Size, server or string limit exceeded | Incomplete, `mcp_config_parse_limit` |
+| No supported server map in `.mcp.json` or `.vscode/mcp.json` | Incomplete, `mcp_config_unsupported` |
+| No `mcpServers` key in a bare `mcp.json` | Out of scope, `mcp_config_unsupported` |
+
 ---
 
 ### LP3 -- Missing Permission Declaration
@@ -251,5 +269,9 @@ The rules are designed to avoid redundant or contradictory findings:
 - **No transitive analysis:** If a skill calls a library function that
   internally uses `subprocess`, the analyzer won't detect `shell` capability
   unless the skill's own code mentions the patterns directly.
+- **MCP configurations are checked by LP2 only:** LP1, LP3 and LP4 compare
+  declared permissions with code, which a server definition does not provide.
+  Roots passed through container mounts or the server's environment are not
+  resolved.
 - **Permission keywords are English-only:** The keyword-to-category mapping
   assumes English permission names.

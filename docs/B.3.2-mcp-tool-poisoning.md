@@ -63,6 +63,19 @@ format: `(text, source_field, is_identifier)` tuples. Identifiers (name,
 triggers, parameter names) receive stricter checks than free-text fields
 (description, parameter descriptions).
 
+### MCP configurations
+
+TP1, TP2 and the shared whitespace-padding check (P9) also evaluate the servers
+in `.mcp.json`, `mcp.json` and `.vscode/mcp.json`, with or without a SKILL.md.
+They cover each server name and the strings in `command`, `args`, `env`, `url`
+and `headers`. Server names, commands, URLs, and environment and header names
+are treated as identifiers. JWTs and HTTP `Basic`/`Bearer` credentials are
+masked first, so they are neither flagged nor quoted. TP3 and TP4 do not apply:
+these files contain no parameter or tool descriptions.
+
+See [B.3.1](B.3.1-mcp-least-privilege.md) for accepted formats and how malformed
+or unsupported files are reported.
+
 ---
 
 ## 3. Rules

@@ -49,6 +49,12 @@ from skillspector.llm_analyzer_base import (
     estimate_tokens,
 )
 from skillspector.llm_utils import run_async
+from skillspector.mcp_config import (
+    McpConfigSource,
+    display_name,
+    mcp_config_event,
+    mcp_config_status,
+)
 from skillspector.model_info import get_max_input_tokens
 from skillspector.models import Finding, compute_match_fingerprint
 from skillspector.nodes.analyzers.static_runner import MAX_FINDINGS_PER_ANALYZER
@@ -1863,11 +1869,62 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
 
 
 # ---------------------------------------------------------------------------
+# MCP configuration (TP1, TP2 and P9)
+# ---------------------------------------------------------------------------
+
+# JWTs and HTTP credentials are legitimately long base64 that decodes to UTF-8.
+# Mask them so TP1 neither flags nor quotes a secret. The lookbehind and ASCII
+# classes keep matching linear and leave Unicode deception visible to TP2.
+_CONFIG_CREDENTIAL_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"
+    r"|\b(?:basic|bearer)\s+[A-Za-z0-9+/=._~-]+(?!\S)",
+    re.IGNORECASE,
+)
+
+
+def _check_mcp_config(
+    source: McpConfigSource,
+    findings: list[Finding],
+    check_runtime: Callable[[], bool],
+) -> LedgerReason | None:
+    """Append findings for one configuration and return the limit that stopped it."""
+    checks: tuple[Callable[..., list[Finding]], ...] = (_check_tp1, _check_tp2, _check_p9_padding)
+    for server in source["servers"]:
+        for item in server["texts"]:
+            if check_runtime():
+                return LedgerReason.RUNTIME_LIMIT
+            text = _CONFIG_CREDENTIAL_RE.sub("<credential>", item["text"])
+            label = f"MCP server {display_name(server['name'])} {item['field']}"
+            for check in checks:
+                if check is _check_p9_padding and item["is_identifier"]:
+                    continue
+                arguments = (text, label)
+                if check is _check_tp2:
+                    arguments = (text, label, item["is_identifier"])
+                limit: LedgerReason | None = None
+                try:
+                    produced = check(
+                        *arguments,
+                        max_findings=MAX_FINDINGS_PER_ANALYZER - len(findings),
+                        check_runtime=check_runtime,
+                    )
+                except _MCPStaticResourceLimitError as exc:
+                    produced, limit = exc.findings, exc.reason
+                for finding in produced:
+                    finding.file = source["path"]
+                    finding.start_line = server["line"]
+                findings.extend(produced)
+                if limit is not None:
+                    return limit
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Main node
 # ---------------------------------------------------------------------------
 
 
-def node(state: SkillspectorState) -> AnalyzerNodeResponse:
+def _analyze_manifest(state: SkillspectorState) -> AnalyzerNodeResponse:
     """Analyze MCP tool manifest for tool-poisoning indicators (TP1-TP4)."""
     manifest: dict = state.get("manifest") or {}
 
@@ -2090,4 +2147,31 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
     if tp4_outcome.record is not None:
         result["llm_call_log"] = [tp4_outcome.record]
         result["inference_usage"] = tp4_outcome.inference_usage
+    return result
+
+
+def node(state: SkillspectorState) -> AnalyzerNodeResponse:
+    """Run the manifest checks, then TP1/TP2 over bundled MCP configurations."""
+    result = _analyze_manifest(state)
+    sources = state.get("mcp_config") or []
+    if not sources:
+        return result
+
+    def _deadline_exhausted() -> bool:
+        remaining = transitive_remaining_seconds(state)
+        return remaining is not None and remaining <= 0
+
+    findings = list(result["findings"])
+    events = list(result["inspection_ledger"])
+    for source in sources:
+        first_finding = len(findings)
+        limit = _check_mcp_config(source, findings, _deadline_exhausted)
+        emitted = [finding.finding_id for finding in findings[first_finding:]]
+        events.append(mcp_config_event(ANALYZER_ID, source, finding_ids=emitted, limit=limit))
+
+    result["findings"] = findings
+    result["inspection_ledger"] = events
+    result["analyzer_status_events"] = [
+        mcp_config_status(ANALYZER_ID, result["analyzer_status_events"][0], events)
+    ]
     return result

@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* feat(mcp): evaluate the servers declared in `.mcp.json`, `mcp.json` and `.vscode/mcp.json` with TP1/TP2, and report LP2 for filesystem servers granted `/`, `~` or `$HOME`, including through `${VAR:-/}` defaults; malformed and unsupported configurations are reported explicitly instead of as `manifest_absent` (#1147)
 * fix(pi): publish `output` reports through the CLI's descriptor-relative writer, bound to the output directory validated before the scan, so a concurrent parent-directory swap cannot redirect the report outside the workspace
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans

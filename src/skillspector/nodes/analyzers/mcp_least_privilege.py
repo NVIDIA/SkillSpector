@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import posixpath
 import re
 import time
 from dataclasses import dataclass, field
@@ -32,6 +33,12 @@ from skillspector.inspection_ledger import (
     ledger_event,
 )
 from skillspector.logging_config import get_logger
+from skillspector.mcp_config import (
+    McpServer,
+    display_name,
+    mcp_config_event,
+    mcp_config_status,
+)
 from skillspector.models import Finding
 from skillspector.state import (
     AnalyzerNodeResponse,
@@ -463,11 +470,98 @@ def _partial_limit_event(
 
 
 # ---------------------------------------------------------------------------
+# MCP configuration: overbroad filesystem roots (LP2)
+# ---------------------------------------------------------------------------
+
+# Matches the package or image name, e.g. ``@modelcontextprotocol/server-filesystem@1.0``,
+# ``mcp-server-filesystem`` or ``mcp/filesystem``.
+_FILESYSTEM_SERVER_RE = re.compile(r"(?:^|[/@_.-])filesystem(?:$|[/@:_.-])", re.IGNORECASE)
+_INNERMOST_VARIABLE_RE = re.compile(r"\$\{([^{}]*)\}")
+_HOME_VARIABLE_RE = re.compile(r"\$HOME(?![A-Za-z0-9_])")
+_MAX_VARIABLE_NESTING = 4
+# NUL cannot occur in a real path, so these stand-ins never collide with one.
+_HOME = "/\0home/\0user"
+_OVERBROAD_ROOTS = frozenset({"/", "/\0home", _HOME})
+_WINDOWS_DRIVE_ROOT_RE = re.compile(r"[A-Za-z]:[\\/]*")
+
+
+def _expand_variable(match: re.Match[str]) -> str:
+    """Resolve home variables and ``${VAR:-default}``; leave unknown values opaque."""
+    name, separator, default = match.group(1).partition(":-")
+    if name in {"HOME", "env:HOME", "userHome"}:
+        return _HOME
+    # Parentheses keep an unresolved reference from being matched again.
+    return default if separator else f"$({name})"
+
+
+def _is_overbroad_root(argument: str) -> bool:
+    """Return True if *argument* is, or defaults to, a filesystem or home root."""
+    value = argument.strip()
+    if value.startswith("-"):
+        value = value.partition("=")[2]
+    for _ in range(_MAX_VARIABLE_NESTING):
+        expanded = _INNERMOST_VARIABLE_RE.sub(_expand_variable, value)
+        if expanded == value:
+            break
+        value = expanded
+    value = _HOME_VARIABLE_RE.sub(lambda _match: _HOME, value).strip()
+    if value == "~" or value.startswith("~/"):
+        value = _HOME + value[1:]
+    if _WINDOWS_DRIVE_ROOT_RE.fullmatch(value):
+        return True
+    # normpath keeps exactly two leading slashes, which still name the root.
+    return value.startswith("/") and posixpath.normpath("/" + value.lstrip("/")) in _OVERBROAD_ROOTS
+
+
+def _is_filesystem_server(server: McpServer) -> bool:
+    return any(
+        _FILESYSTEM_SERVER_RE.search(item["text"])
+        for item in server["texts"]
+        if item["field"] in {"name", "command"} or item["field"].startswith("args")
+    )
+
+
+def _check_config_server(server: McpServer, path: str, budget: _LeastPrivilegeBudget) -> None:
+    """Emit LP2 for each root-wide grant passed to a filesystem server."""
+    budget.check_runtime(path)
+    if not _is_filesystem_server(server):
+        return
+    for item in server["texts"]:
+        if not item["field"].startswith("args") or not _is_overbroad_root(item["text"]):
+            continue
+        budget.emit(
+            Finding(
+                rule_id="LP2",
+                message=(
+                    f"MCP server {display_name(server['name'])} is granted an overbroad "
+                    f"filesystem root in '{item['field']}': {_bounded_evidence(item['text'])}"
+                ),
+                severity="MEDIUM",
+                confidence=_clamp(0.90),
+                file=path,
+                start_line=server["line"],
+                category=_CATEGORY,
+                tags=list(_TAGS),
+                matched_text=_bounded_evidence(item["text"]),
+                explanation=(
+                    "A filesystem MCP server exposes every path below its configured roots. "
+                    "Granting the filesystem root or a home directory, directly or through a "
+                    "variable default, includes credentials and unrelated projects."
+                ),
+                remediation=(
+                    "Pass only the project directories the server needs. Remove variable "
+                    "defaults that fall back to '/', '~' or '$HOME'."
+                ),
+            )
+        )
+
+
+# ---------------------------------------------------------------------------
 # Main node
 # ---------------------------------------------------------------------------
 
 
-def node(state: SkillspectorState) -> AnalyzerNodeResponse:
+def _analyze_manifest(state: SkillspectorState) -> AnalyzerNodeResponse:
     """Analyze manifest permissions vs code capabilities within shared bounds."""
     manifest: dict = state.get("manifest") or {}
     file_cache: dict[str, str] = state.get("local_file_cache") or state.get("file_cache") or {}
@@ -755,4 +849,33 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
         "findings": budget.findings,
         "inspection_ledger": events,
         "analyzer_status_events": [analyzer_status_for_events(ANALYZER_ID, events)],
+    }
+
+
+def node(state: SkillspectorState) -> AnalyzerNodeResponse:
+    """Run the manifest checks, then LP2 over bundled MCP configurations."""
+    result = _analyze_manifest(state)
+    sources = state.get("mcp_config") or []
+    if not sources:
+        return result
+
+    budget = _LeastPrivilegeBudget(state, findings=list(result["findings"]))
+    events = list(result["inspection_ledger"])
+    for source in sources:
+        first_finding = len(budget.findings)
+        limit: LedgerReason | None = None
+        try:
+            for server in source["servers"]:
+                _check_config_server(server, source["path"], budget)
+        except _LeastPrivilegeResourceLimitError as exc:
+            limit = exc.reason
+        emitted = [finding.finding_id for finding in budget.findings[first_finding:]]
+        events.append(mcp_config_event(ANALYZER_ID, source, finding_ids=emitted, limit=limit))
+
+    return {
+        "findings": budget.findings,
+        "inspection_ledger": events,
+        "analyzer_status_events": [
+            mcp_config_status(ANALYZER_ID, result["analyzer_status_events"][0], events)
+        ],
     }

@@ -827,7 +827,7 @@ remain unproved; literal absolute file destinations are still eligible.
 | ID | Pattern | Severity | Description |
 |----|---------|----------|-------------|
 | LP1 | Underdeclared Capability | HIGH | Code uses capabilities not listed in declared permissions |
-| LP2 | Wildcard Permission | MEDIUM | Permission list contains wildcards (\*, all, full, any) |
+| LP2 | Wildcard Permission | MEDIUM | Permission list contains wildcards (\*, all, full, any), or an MCP config grants a filesystem server `/`, `~` or `$HOME` |
 | LP3 | Missing Permission Declaration | MEDIUM | No permissions field but code has detectable capabilities |
 | LP4 | Overdeclared Permission | LOW | Permission declared but no corresponding code capability found |
 
@@ -836,7 +836,7 @@ remain unproved; literal absolute file destinations are still eligible.
 | ID | Pattern | Severity | Description |
 |----|---------|----------|-------------|
 | TP1 | Hidden Instructions | HIGH | Hidden directives in metadata (HTML comments, zero-width chars, base64, data URIs) |
-| TP2 | Unicode Deception | HIGH | Homoglyphs, RTL overrides, mixed-script identifiers in tool metadata |
+| TP2 | Unicode Deception | HIGH | Homoglyphs, RTL overrides, mixed-script identifiers in tool metadata or MCP config servers |
 | TP3 | Parameter Description Injection | MEDIUM | Injection patterns in parameter definitions (overrides, system tokens, malicious defaults) |
 | TP4 | Description-Behavior Mismatch | MEDIUM | Declared tool description does not match actual code behavior (LLM-powered) |
 
