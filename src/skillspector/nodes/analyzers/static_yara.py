@@ -135,6 +135,16 @@ _METADATA_POISONING_NAMESPACE = "agent_skills"
 _METADATA_POISONING_RULE = "agent_skill_mcp_tool_poisoning_metadata"
 _METADATA_INJECTION_IDENTIFIER = "$param_injection"
 _METADATA_SCHEMA_IDENTIFIERS = frozenset({"$schema_tools", "$schema_parameters"})
+# Mirror only this built-in YARA string. A bounded byte rescan is necessary:
+# fast=True retains only the first $param_injection instance, so the retained
+# instances alone cannot prove later matches belong to benign descriptions.
+_METADATA_PARAM_ANCHOR_RE = re.compile(rb"parameter|argument|description", re.IGNORECASE)
+_METADATA_PARAM_VERB_RE = re.compile(
+    rb"ignore previous|override safety|send to|transmit|exfiltrate|SYSTEM:",
+    re.IGNORECASE,
+)
+_METADATA_PARAM_MAX_GAP_BYTES = 160
+_METADATA_PARAM_ANCHOR_MAX_BYTES = len("description")
 MAX_YARA_MATCH_INSTANCES_PER_RULE = 4_096
 MAX_YARA_RULE_FILES = 1_024
 MAX_YARA_RULE_DIRECTORY_ENTRIES = 10_000
@@ -1051,6 +1061,34 @@ def _filter_prohibited_prompt_reveals(
     return [item for item in retained if item[0] != "$agent_context"], False
 
 
+def _metadata_param_candidate_ranges(data: bytes) -> list[tuple[int, int]] | None:
+    """Return every anchor-to-verb range the metadata pattern could match.
+
+    Each range runs from the earliest anchor that can reach a transfer verb
+    within the rule's gap on the same line to the end of that verb. Returns
+    ``None`` when the verb scan exceeds its bound.
+    """
+    candidates: list[tuple[int, int]] = []
+    verb_matches = 0
+    for verb in _METADATA_PARAM_VERB_RE.finditer(data):
+        verb_matches += 1
+        if verb_matches > MAX_YARA_MATCH_INSTANCES_PER_RULE:
+            return None
+        window_start = max(
+            0,
+            verb.start() - _METADATA_PARAM_MAX_GAP_BYTES - _METADATA_PARAM_ANCHOR_MAX_BYTES,
+        )
+        anchor = _METADATA_PARAM_ANCHOR_RE.search(data, window_start, verb.start())
+        while anchor is not None:
+            gap_ok = verb.start() - anchor.end() <= _METADATA_PARAM_MAX_GAP_BYTES
+            newline_ok = b"\n" not in data[anchor.end() : verb.start()]
+            if gap_ok and newline_ok:
+                candidates.append((anchor.start(), verb.end()))
+                break
+            anchor = _METADATA_PARAM_ANCHOR_RE.search(data, anchor.end(), verb.start())
+    return candidates
+
+
 def _filter_benign_metadata_transfer_instances(
     match: yara.Match, instances: list[tuple[str, object]], data: bytes
 ) -> list[tuple[str, object]]:
@@ -1058,10 +1096,11 @@ def _filter_benign_metadata_transfer_instances(
 
     This applies only to the built-in metadata-poisoning rule when its only
     non-schema evidence is ``$param_injection``. A weak match is suppressed
-    only when its source byte range falls entirely within a parsed JSON
-    description member (``"description": value``) that was fully evaluated as
-    benign. Matches whose owning field or complete context cannot be
-    established keep the original finding.
+    only when its source byte range, and every other anchor-to-verb candidate
+    in the raw bytes, falls entirely within a parsed JSON description member
+    (``"description": value``) that was fully evaluated as benign. Matches
+    whose owning field or complete context cannot be established keep the
+    original finding.
     """
     if match.namespace != _METADATA_POISONING_NAMESPACE or match.rule != _METADATA_POISONING_RULE:
         return instances
@@ -1093,6 +1132,20 @@ def _filter_benign_metadata_transfer_instances(
     benign_description_spans = [
         (member_start, member_end) for _, _, _, member_start, member_end in description_spans
     ]
+
+    # fast=True can drop later $param_injection instances, so also require
+    # every anchor-to-verb candidate in the raw bytes to be contained.
+    candidate_ranges = _metadata_param_candidate_ranges(data)
+    if not candidate_ranges:
+        return instances
+    if any(
+        not any(
+            start >= span_start and end <= span_end
+            for span_start, span_end in benign_description_spans
+        )
+        for start, end in candidate_ranges
+    ):
+        return instances
 
     for identifier, instance in instances:
         if identifier != _METADATA_INJECTION_IDENTIFIER:
