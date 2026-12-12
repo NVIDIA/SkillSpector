@@ -206,7 +206,7 @@ def typescript_template_spans(
     # Expression-bodied arrows introduce an unproven context that ends at the
     # first statement separator or closing delimiter at the arrow's depth. The
     # scan depth is recorded so an interpolation cannot close an outer context.
-    expression_arrow_depths: list[tuple[int, int, int]] = []
+    expression_arrow_depths: list[tuple[int, int, int, int]] = []
     class_header_active = False
     class_header_phase = ""
     class_header_paren_depth = 0
@@ -509,19 +509,26 @@ def typescript_template_spans(
                 class_header_active = False
                 class_header_phase = ""
             while expression_arrow_depths:
-                arrow_parens, arrow_squares, arrow_depth = expression_arrow_depths[-1]
+                arrow_parens, arrow_squares, arrow_depth, arrow_delimiters = (
+                    expression_arrow_depths[-1]
+                )
                 if not (
                     arrow_depth == depth
                     and character in {";", ",", ")", "]", "}"}
                     and len(paren_stack) == arrow_parens
                     and len(square_stack) == arrow_squares
+                    and len(delimiters) == arrow_delimiters
                     and function_stack
                     and function_stack[-1] is None
                 ):
                     break
                 # Nested expression-bodied arrows that start at this depth all
                 # end at the same separator, so close every unproven context
-                # that is still on top of the stack.
+                # that is still on top of the stack. The delimiter depth must
+                # also match: a separator inside a nested brace (a method body
+                # or an unknown arrow body in the expression) is not at the
+                # arrow level, and closing the arrow context there would pop
+                # the nested context and expose the enclosing scope.
                 expression_arrow_depths.pop()
                 function_stack.pop()
             was_async = last_was_async
@@ -537,6 +544,7 @@ def typescript_template_spans(
             if (
                 pending_function is not None
                 and not pending_function_from_arrow
+                and pending_function_return_type_object_depth is None
                 and pending_function_depth == depth
                 and len(paren_stack) == pending_function_paren_depth
                 and len(square_stack) == pending_function_square_depth
@@ -561,7 +569,12 @@ def typescript_template_spans(
                 # or generator role.
                 function_stack.append(None)
                 expression_arrow_depths.append(
-                    (pending_function_paren_depth, pending_function_square_depth, depth)
+                    (
+                        pending_function_paren_depth,
+                        pending_function_square_depth,
+                        depth,
+                        len(delimiters),
+                    )
                 )
                 pending_function = None
                 pending_function_unknown = False
@@ -692,11 +705,23 @@ def typescript_template_spans(
                     async_arrow_uncertain = False
                     function_header_active = False
                     function_header_phase = ""
-                elif brace_object_stack and brace_object_stack[-1]:
+                elif (
+                    brace_object_stack
+                    and brace_object_stack[-1]
+                    and not (
+                        pending_function is not None
+                        and not pending_function_from_arrow
+                        and pending_function_has_return_type
+                        and pending_function_depth == depth
+                    )
+                ):
                     # A parameter list closed directly inside an object literal or
                     # class body is a method, constructor, getter, or setter. Its
                     # role is unproven here; keep it pending so a TypeScript return
-                    # type object is not mistaken for the method body.
+                    # type object is not mistaken for the method body. A closing
+                    # paren inside an already pending return annotation (a method
+                    # signature in an object type, or a function type) belongs to
+                    # that annotation and must not replace the pending function.
                     pending_function = (False, False)
                     pending_function_paren_depth = len(paren_stack)
                     pending_function_square_depth = len(square_stack)
@@ -725,20 +750,23 @@ def typescript_template_spans(
                             pending_function_return_type_object_depth is not None
                             and pending_function_return_type_object_depth > 0
                         )
-                        return_type_object_start = last_kind == "punct" and last_value in {
-                            ":",
-                            "|",
-                            "&",
-                            "(",
-                            ",",
-                            "<",
-                            "=",
-                            "[",
-                        }
-                        if in_return_type_object or (
-                            not pending_function_return_type_top_level_seen
-                            and return_type_object_start
-                        ):
+                        return_type_object_start = (
+                            last_kind == "punct"
+                            and last_value
+                            in {
+                                ":",
+                                "|",
+                                "&",
+                                "(",
+                                ",",
+                                "<",
+                                "=",
+                                "[",
+                                "=>",
+                                "?",
+                            }
+                        ) or (last_kind == "identifier" and last_value == "extends")
+                        if in_return_type_object or return_type_object_start:
                             # A TypeScript function or method may have an object type
                             # in its return annotation. That brace is not the body;
                             # keep the pending function until the real body opens.
@@ -841,11 +869,11 @@ def typescript_template_spans(
                         pending_function_return_type_object_depth == 0
                         and pending_function_return_type_top_level_seen
                     ):
-                        # The top-level return-type object has closed. Keep the
-                        # fact that it was seen so the next brace at this depth is
-                        # treated as the real function body, not another return
-                        # type object literal.
-                        pending_function_has_return_type = False
+                        # A top-level return-type object has closed. Keep the
+                        # return annotation pending: a union, intersection, or
+                        # generic argument list can contain further object
+                        # types, and only a brace that does not continue the
+                        # annotation is the real function body.
                         pending_function_return_type_object_depth = None
                 async_arrow_uncertain = False
                 class_header_active = False
@@ -971,6 +999,7 @@ def typescript_template_spans(
                         and pending_function_depth == depth
                         and len(paren_stack) == pending_function_paren_depth
                         and len(square_stack) == pending_function_square_depth
+                        and not pending_function_return_type_object_depth
                     ):
                         pending_function = None
                         pending_function_unknown = False
