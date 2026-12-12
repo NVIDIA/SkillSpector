@@ -763,7 +763,13 @@ def _is_access_token_documentation_noun(
     in_documentation_directory = any(
         part in _PE3_TOKEN_DOCUMENTATION_DIRS for part in normalized_parts
     )
-    if not in_documentation_directory:
+    # A Markdown/text file is documentation in its own right unless it is the
+    # skill's instruction file. The directory list was written for skill
+    # bundles, so a standalone document (NVIDIA/SkillSpector #1387) never
+    # qualified even though the whole file is documentation. SKILL.md stays
+    # fail-closed, mirroring is_code_example: it is the primary attack
+    # surface, so a bare noun there keeps its finding.
+    if not in_documentation_directory and normalized_parts[-1] == "skill.md":
         return False
     if context is None:
         context = get_context(content, match.start())
@@ -1260,6 +1266,15 @@ def analyze(
                 line_ends,
                 context,
             )
+            doc_noun = _is_access_token_documentation_noun(
+                content,
+                match,
+                file_type,
+                file_path,
+                line_starts,
+                line_ends,
+                context,
+            )
             companion_oauth_result = _is_companion_cli_oauth_result_noun(
                 content,
                 match,
@@ -1292,6 +1307,12 @@ def analyze(
                         "The matched phrase is an access-token label in documentation; no "
                         "instruction to read, copy, or transmit stored credentials was matched."
                     )
+            elif doc_noun:
+                token_explanation = (
+                    'The matched phrase is the compound noun "access token" in '
+                    "documentation; no instruction to read, copy, or transmit stored "
+                    "credentials was matched."
+                )
             findings.append(
                 AnalyzerFinding(
                     rule_id="PE3",
