@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 
 from skillspector.graph import create_graph, graph
+from skillspector.providers import reset_provider, use_provider
 from tests.test_mcp_tool_poisoning import _FakeChatModel, _FakeStructuredLLM
 
 
@@ -180,7 +181,10 @@ def test_graph_invalid_skill_path_raises() -> None:
         )
 
 
-def test_graph_surfaces_degraded_llm_stage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("method", ["", "json_schema"], ids=["default", "json-schema"])
+def test_graph_surfaces_degraded_llm_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
     """End-to-end: use_llm requested but every LLM call fails.
 
     Proves (a) the operator.add reducer accumulates llm_call_log across the
@@ -189,6 +193,19 @@ def test_graph_surfaces_degraded_llm_stage(tmp_path: Path, monkeypatch: pytest.M
     chat model outside the try/except), and (c) the report flags the
     degraded, static-only scan in every surface.
     """
+
+    def unexpected_credentials(*_args, **_kwargs):
+        pytest.fail("Offline scan must not look up machine credentials")
+
+    monkeypatch.setenv("SKILLSPECTOR_PROVIDER", "nv_build")
+    monkeypatch.setenv("SKILLSPECTOR_STRUCTURED_OUTPUT_METHOD", method)
+    monkeypatch.setattr(
+        "skillspector.providers.nv_build.NvBuildProvider.resolve_credentials",
+        unexpected_credentials,
+    )
+    monkeypatch.setattr(
+        "skillspector.providers.openai.OpenAIProvider.resolve_credentials", unexpected_credentials
+    )
     (tmp_path / "SKILL.md").write_text(
         "---\nname: demo\ndescription: reads files\n---\n# Demo\n", encoding="utf-8"
     )
@@ -201,6 +218,25 @@ def test_graph_surfaces_degraded_llm_stage(tmp_path: Path, monkeypatch: pytest.M
         if model == "test-tp4":
             return _FakeChatModel(tp4_llm)
         raise RuntimeError("simulated LLM transport failure")
+
+    class OfflineProvider:
+        DEFAULT_MODEL = "offline-test-model"
+        SLOT_DEFAULTS = {}
+
+        def resolve_model(self, slot="default"):
+            return self.DEFAULT_MODEL
+
+        def get_context_length(self, model):
+            return 131072
+
+        def get_max_output_tokens(self, model):
+            return 4096
+
+        def resolve_credentials(self):
+            return None
+
+        def create_chat_model(self, model, *, max_tokens, timeout=120):
+            return failing_model(model=model)
 
     # Semantic analyzers and meta_analyzer fail while constructing their shared
     # transport. TP4's analyzer construction is deliberately not an attempted
@@ -217,13 +253,17 @@ def test_graph_surfaces_degraded_llm_stage(tmp_path: Path, monkeypatch: pytest.M
         "skillspector.nodes.report.is_llm_available",
         lambda **_kwargs: (False, "simulated LLM transport failure"),
     )
-    result = create_graph().invoke(
-        {
-            "skill_path": str(tmp_path),
-            "use_llm": True,
-            "output_format": "json",
-        }
-    )
+    token = use_provider(OfflineProvider())
+    try:
+        result = create_graph().invoke(
+            {
+                "skill_path": str(tmp_path),
+                "use_llm": True,
+                "output_format": "json",
+            }
+        )
+    finally:
+        reset_provider(token)
 
     assert len(tp4_llm.prompts) == 1
     assert "### run.py (python)\nimport os\nos.system('ls')" in tp4_llm.prompts[0]

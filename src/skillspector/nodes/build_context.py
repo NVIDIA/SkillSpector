@@ -2529,12 +2529,12 @@ def _parse_manifest(
     ledger_events: list[InspectionLedgerEvent] | None = None,
     clock: Callable[[], float] = monotonic,
     deadline: float | None = None,
-) -> tuple[dict[str, object], ManifestVersionSource | None]:
+) -> tuple[dict[str, object], ManifestVersionSource | None, str | None]:
     """Parse bounded SKILL.md or skill.md frontmatter and retain the version source.
 
     Returns dict with name, description, version, triggers (list), permissions
     (list), allowed-tools (list), parameters (list), along with the optional
-    version source. Unspecified triggers and permissions are omitted.
+    version source and selected path. Unspecified triggers and permissions are omitted.
     Returns an empty manifest if no file or parse fails.
     Parsing is restricted to a bounded byte prefix, including for direct helper
     callers that do not provide the bundle's already-bounded raw cache.
@@ -2576,10 +2576,10 @@ def _parse_manifest(
                 observed=exc.observed,
                 runtime_limit=runtime_limit,
             )
-            return {}, None
+            return {}, None, None
         except (OSError, _FileOpenError, _UnsafeFileError):
             logger.debug("Could not read manifest file: %s", name)
-            return {}, None
+            return {}, None, None
         truncated = len(observed) > MAX_MANIFEST_FRONTMATTER_BYTES
         try:
             _check_runtime()
@@ -2593,7 +2593,7 @@ def _parse_manifest(
                 observed=exc.observed,
                 runtime_limit=runtime_limit,
             )
-            return {}, None
+            return {}, None, None
         while content.startswith("\ufeff"):
             # decode_text() decodes with plain "utf-8", which never strips a
             # leading byte-order mark (only "utf-8-sig" does), so a BOM-prefixed
@@ -2604,7 +2604,7 @@ def _parse_manifest(
             # in file bodies.
             content = content[1:]
         if not content.startswith("---"):
-            return {}, None
+            return {}, None, None
         end_match = re.search(r"\n---\s*\n", content[3:])
         try:
             _check_runtime()
@@ -2616,7 +2616,7 @@ def _parse_manifest(
                 observed=exc.observed,
                 runtime_limit=runtime_limit,
             )
-            return {}, None
+            return {}, None, None
         if not end_match:
             if truncated:
                 _record_manifest_limit(
@@ -2627,7 +2627,7 @@ def _parse_manifest(
                 )
             else:
                 _record_manifest_parse_error(ledger_events, path=name)
-            return {}, None
+            return {}, None, None
         frontmatter = content[3 : end_match.start() + 3]
         loader: _BoundedManifestLoader | None = None
         version_marks: tuple[yaml.NodeEvent, yaml.Mark, yaml.Mark] | None = None
@@ -2654,7 +2654,7 @@ def _parse_manifest(
                     path=name,
                     error_class=type(exc).__name__,
                 )
-                return {}, None
+                return {}, None, None
             _validate_manifest_graph(
                 data,
                 started_at=started_at,
@@ -2669,7 +2669,7 @@ def _parse_manifest(
                 observed=exc.observed,
                 runtime_limit=runtime_limit,
             )
-            return {}, None
+            return {}, None, None
         except (yaml.YAMLError, RecursionError) as exc:
             logger.debug("Manifest parse failed for %s", name)
             _record_manifest_parse_error(
@@ -2677,13 +2677,13 @@ def _parse_manifest(
                 path=name,
                 error_class=type(exc).__name__,
             )
-            return {}, None
+            return {}, None, None
         finally:
             if loader is not None:
                 loader.dispose()
         if not isinstance(data, dict):
             _record_manifest_parse_error(ledger_events, path=name)
-            return {}, None
+            return {}, None, None
         try:
             manifest = _project_manifest(
                 data,
@@ -2699,17 +2699,17 @@ def _parse_manifest(
                 observed=exc.observed,
                 runtime_limit=runtime_limit,
             )
-            return {}, None
+            return {}, None, None
         except _ManifestSchemaError as exc:
             _record_manifest_parse_error(
                 ledger_events,
                 path=name,
                 error_class=type(exc).__name__,
             )
-            return {}, None
+            return {}, None, None
         version = manifest.get("version")
         if version_marks is None or not isinstance(version, str):
-            return manifest, None
+            return manifest, None, name
         key_event, value_start, value_end = version_marks
         key_mark = key_event.start_mark
         snippet = None
@@ -2731,8 +2731,8 @@ def _parse_manifest(
                 snippet = frontmatter[key_mark.index : value_end.index]
         # The YAML input starts after the opening hyphens and retains the
         # opening line break. Its line numbers need only a 1-based offset.
-        return manifest, {"path": name, "line": key_mark.line + 1, "snippet": snippet}
-    return {}, None
+        return manifest, {"path": name, "line": key_mark.line + 1, "snippet": snippet}, name
+    return {}, None, None
 
 
 def _decodes_as_declared_python(
@@ -3816,7 +3816,7 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
     llm_components = sorted(llm_file_cache)
     file_cache = dict(llm_file_cache)
     manifest_events: list[InspectionLedgerEvent] = []
-    manifest, manifest_version_source = _parse_manifest(
+    manifest, manifest_version_source, manifest_path = _parse_manifest(
         skill_dir,
         raw_file_cache=raw_file_cache,
         ledger_events=manifest_events,
@@ -4066,6 +4066,7 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
         "ast_cache": {},
         "python_ast_cache_key": python_ast_cache_key,
         "manifest": manifest,
+        "manifest_path": manifest_path,
         "manifest_version_source": manifest_version_source,
         "previous_manifest": None,
         "model_config": model_config,

@@ -1317,7 +1317,7 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
             llm_cache if isinstance(llm_cache, dict) else state.get("file_cache") or {}
         )
         batch_input_tokens = min(TP4_MAX_BATCH_INPUT_TOKENS, model_input_tokens)
-        workflow_path = "SKILL.md" if file_cache.get("SKILL.md") else "skill.md"
+        workflow_path = state.get("manifest_path")
         # Plan every code batch without the optional excerpt. Only after all code
         # has been planned may the excerpt use spare per-request and scan budget.
         workflow_context = ""

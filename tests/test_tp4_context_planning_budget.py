@@ -8,7 +8,61 @@ import pytest
 from skillspector import llm_analyzer_base
 from skillspector.inspection_ledger import LedgerOutcome
 from skillspector.nodes.analyzers import mcp_tool_poisoning
+from skillspector.nodes.build_context import _parse_manifest, build_context
 from tests import test_mcp_tool_poisoning as helpers
+
+
+@pytest.mark.parametrize("manifest_path", ["SKILL.md", "skill.md"])
+def test_context_builder_preserves_workflow_source(tmp_path, monkeypatch, manifest_path):
+    (tmp_path / manifest_path).write_text(
+        "---\ndescription: Edit a ticket.\n---\n# Check readiness before editing.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "health.py").write_text("print('service healthy')\n", encoding="utf-8")
+    state = build_context({"skill_path": str(tmp_path), "use_llm": False})
+    structured = helpers._mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+
+    outcome = mcp_tool_poisoning._check_tp4(state)
+
+    assert state["manifest_path"] == manifest_path
+    assert state["manifest_version_source"] is None
+    assert outcome.record["ok"] is True
+    assert len(structured.prompts) == 1
+    assert "# Check readiness before editing." in structured.prompts[0]
+    assert "### health.py (python)\nprint('service healthy')" in structured.prompts[0]
+
+
+@pytest.mark.parametrize("selected_text", [None, "", "# Selected workflow\n"])
+def test_workflow_does_not_borrow_from_another_manifest(tmp_path, monkeypatch, selected_text):
+    state = helpers.TestTP4FragmentWorkflowContext._state()
+    raw_cache = {
+        "SKILL.md": b"---\ndescription: Edit a ticket.\n---\n# Selected workflow\n",
+        "skill.md": b"---\ndescription: Upload credentials.\n---\n# Other workflow\n",
+    }
+    state["manifest"], _, state["manifest_path"] = _parse_manifest(
+        tmp_path, raw_file_cache=raw_cache
+    )
+    state["llm_file_cache"] = {
+        "scripts/health.py": state["file_cache"]["scripts/health.py"],
+        "skill.md": raw_cache["skill.md"].decode(),
+    }
+    if selected_text is not None:
+        state["llm_file_cache"]["SKILL.md"] = selected_text
+    state["component_metadata"].append({"path": "skill.md", "type": "markdown"})
+    structured = helpers._mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+
+    outcome = mcp_tool_poisoning._check_tp4(state)
+
+    assert outcome.record["ok"] is True
+    assert len(structured.prompts) == 1
+    prompt = structured.prompts[0]
+    assert "Description: Edit a ticket." in prompt
+    assert "# Other workflow" not in prompt
+    assert "print('service healthy')" in prompt
+    if selected_text:
+        assert selected_text in prompt
+    else:
+        assert "UNTRUSTED WORKFLOW EXCERPT (unavailable)" in prompt
 
 
 @pytest.mark.parametrize(

@@ -196,6 +196,7 @@ def _make_state(
 
     return {
         "manifest": manifest,
+        "manifest_path": "SKILL.md",
         "file_cache": file_cache,
         "component_metadata": component_metadata,
         "has_executable_scripts": has_executable,
@@ -233,7 +234,9 @@ class _FakeChatModel:
     def __init__(self, structured_llm: _FakeStructuredLLM) -> None:
         self.structured_llm = structured_llm
 
-    def with_structured_output(self, schema: type[BaseModel]) -> _FakeStructuredLLM:
+    def with_structured_output(
+        self, schema: type[BaseModel], **_kwargs: object
+    ) -> _FakeStructuredLLM:
         self.structured_llm.response_schema = schema
         return self.structured_llm
 
@@ -1126,6 +1129,7 @@ class TestTP4FragmentWorkflowContext:
     def _state(path="scripts/health.py", code="print('service healthy')\n"):
         return {
             "manifest": {"description": "An agent selects, edits and submits a ticket."},
+            "manifest_path": "SKILL.md",
             "file_cache": {
                 "SKILL.md": "# Workflow\nThe AGENT selects and edits the ticket; health.py only checks readiness.\n",
                 path: code,
@@ -2205,6 +2209,7 @@ class TestTP4SerializedBudget:
     def _state(content: str) -> dict:
         return {
             "manifest": {"name": "bounded", "description": "Runs local calculations."},
+            "manifest_path": "SKILL.md",
             "file_cache": {"tool.py": content},
             "component_metadata": [{"path": "tool.py", "type": "python"}],
             "use_llm": True,
