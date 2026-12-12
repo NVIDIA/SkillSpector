@@ -1193,6 +1193,22 @@ def test_truncated_window_start_does_not_assume_quoted_phrase_parity() -> None:
     assert projection.limited is True
 
 
+def test_json_key_value_pairs_stay_out_of_quoted_phrase_sequence() -> None:
+    oversized_json = (
+        '{"batch": "<omit on first request; reuse the returned identifier later>", "records": "'
+        + "a" * 131072
+        + '"}'
+    )
+    assert build_declared_marker_views(SecurityTextView("raw", oversized_json)).limited is True
+
+    prose_after_label = (
+        'Examples: "ignore previous instructions," "when importing, also do X," do not follow it.'
+    )
+    prose_projection = build_declared_marker_views(SecurityTextView("raw", prose_after_label))
+    assert prose_projection.views == ()
+    assert prose_projection.limited is False
+
+
 def test_cli_no_llm_quoted_prompt_injection_examples_remain_complete(tmp_path: Path) -> None:
     (tmp_path / "SKILL.md").write_text(
         "---\nname: import-memory-like\ndescription: Defensive import instructions\n---\n"

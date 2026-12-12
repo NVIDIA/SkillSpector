@@ -1451,6 +1451,23 @@ def _quoted_phrase_in_string_sequence(
         return False
     if text[second_start + 1] in _QUOTED_PHRASE_DISALLOWED_AFTER_OPEN:
         return False
+    # Never treat JSON/mapping keys ("records":) or values ("batch": "<omit...>")
+    # as adjacent prose phrases; JSON/mapping delimiters belong to the JSON quote
+    # ownership and capacity checks.
+    after_second = second_end
+    while after_second < line_end and text[after_second] in " \t":
+        after_second += 1
+    if after_second < line_end and text[after_second] == ":":
+        return False
+    before_first = first_start - 1
+    while before_first >= line_start and text[before_first] in " \t":
+        before_first -= 1
+    if before_first >= line_start and text[before_first] == ":":
+        before_colon = before_first - 1
+        while before_colon >= line_start and text[before_colon] in " \t":
+            before_colon -= 1
+        if before_colon >= line_start and text[before_colon] == quote:
+            return False
     return not _actions(text, second_start + 1, second_end - 1)
 
 
