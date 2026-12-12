@@ -79,6 +79,51 @@ def test_rp1_npx_match_does_not_cross_lines():
         assert not [finding for finding in result["findings"] if finding.rule_id == "RP1"]
 
 
+def test_rp1_uvx_match_does_not_cross_lines():
+    """A trailing ``uvx`` must not combine with the next line as a command."""
+    result = node(_state(file_cache={"SKILL.md": "Install it with uvx\nthe package manager.\n"}))
+    assert not [finding for finding in result["findings"] if finding.rule_id == "RP1"]
+
+
+def test_rp1_compatibility_prose_is_not_a_command():
+    """RP1 ignores 'uvx or pip' style compatibility prose (issue #1388).
+
+    The compatibility sentence names two ways to invoke the tool; only the
+    genuinely unpinned command in the code fence triggers RP1.
+    """
+    content = (
+        "---\nname: test-skill\ndescription: A test skill.\n"
+        "compatibility: Use the pinned uvx or pip commands below.\n---\n\n"
+        "```sh\nuvx example-mcp==1.2.3\nuvx example-mcp\n```\n"
+    )
+    result = node(_state(file_cache={"SKILL.md": content}))
+    rp1 = [finding for finding in result["findings"] if finding.rule_id == "RP1"]
+
+    assert [finding.matched_text for finding in rp1] == ["uvx example-mcp"]
+
+
+@pytest.mark.parametrize(
+    "compatibility",
+    [
+        "Use the pinned pip or uvx commands below.",
+        "Use the pinned uvx and pip commands below.",
+        "Use the pinned npx or npm commands below.",
+        "Use the pinned npm or npx commands below.",
+    ],
+)
+def test_rp1_compatibility_prose_variants(compatibility):
+    """Disjunctive runner mentions in either order are prose, not commands."""
+    content = (
+        "---\nname: test-skill\ndescription: A test skill.\n"
+        f"compatibility: {compatibility}\n---\n\n"
+        "```sh\nuvx example-mcp\n```\n"
+    )
+    result = node(_state(file_cache={"SKILL.md": content}))
+    rp1 = [finding for finding in result["findings"] if finding.rule_id == "RP1"]
+
+    assert [finding.matched_text for finding in rp1] == ["uvx example-mcp"]
+
+
 def test_rp1_pnpx_unpinned():
     """RP1 also detects pnpm's npx-style runner without a version pin."""
     result = node(_state(file_cache={"setup.sh": "pnpx @scope/mcp-server\n"}))
