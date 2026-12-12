@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(pi): publish `output` reports through the CLI's descriptor-relative writer, bound to the output directory validated before the scan, so a concurrent parent-directory swap cannot redirect the report outside the workspace
 * fix(static): end a shell word that starts inside a string literal of a closed, valid Markdown Python fence at that literal's closing quote, so `return {"error": "username required"}` no longer reports a false `static_parse_limit`; fences with a shell call or unproven syntax stay partial (#694)
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
