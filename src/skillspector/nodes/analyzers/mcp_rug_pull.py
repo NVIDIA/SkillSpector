@@ -150,9 +150,32 @@ _RP1_CONFIG_MAX_LINES = 8
 _RP1_CONFIG_MAX_PHYSICAL_LINES = 256
 _RP1_CONFIG_MAX_ARG_LINES = 128
 _RP1_UVX_CMD = re.compile(
-    r"(?:uvx|uv\s+tool\s+run)\s+(?:-+\w+\s+)*([a-zA-Z][\w.-]*)",
+    r"(?:uvx|uv[ \t]+tool[ \t]+run)[ \t]+(?:-+\w+[ \t]+)*([a-zA-Z][\w.-]*)",
     re.IGNORECASE,
 )
+# A runner name joined to another tool name by a conjunction ("uvx or pip",
+# "pip or uvx") is compatibility prose naming alternatives, not a command
+# invocation. The conjunction may sit on either side of the runner, so both
+# the captured operand and the text before the match are checked.
+_RP1_PROSE_CONJUNCTIONS = frozenset({"or", "and", "nor"})
+_RP1_PRECEDING_CONJUNCTION_RE = re.compile(r"\b(?:or|and|nor)[ \t]+$", re.IGNORECASE)
+
+
+def _is_prose_runner_match(content: str, match: re.Match[str], operand: str) -> bool:
+    """Return whether a free-text runner match is disjunctive prose, not a command.
+
+    "Use the pinned uvx or pip commands below" names two ways to invoke the
+    tool; neither "uvx or" nor "pip or uvx" is an invocation. A genuine shell
+    command is never preceded on its line by the bare word "or", "and", or
+    "nor", and its operand is never one of those words.
+    """
+    if operand.lower() in _RP1_PROSE_CONJUNCTIONS:
+        return True
+    line_start = content.rfind("\n", 0, match.start()) + 1
+    preceding = content[line_start : match.start()]
+    return _RP1_PRECEDING_CONJUNCTION_RE.search(preceding) is not None
+
+
 _RP1_PIP_INSTALL = re.compile(
     r"pip\d?\s+install\s+(?:-+\w+\s+)*([a-zA-Z][\w.-]*)",
     re.IGNORECASE,
@@ -446,6 +469,8 @@ def _check_rp1_npx(
     for match in _RP1_NPX_CMD.finditer(content):
         budget.check_runtime(file_path)
         full_match = match.group(0)
+        if _is_prose_runner_match(content, match, match.group(1)):
+            continue
         line_end = content.find("\n", match.end())
         if line_end == -1:
             line_end = len(content)
@@ -530,6 +555,8 @@ def _check_rp1(
         for m in _RP1_UVX_CMD.finditer(content):
             budget.check_runtime(file_path)
             full_match = m.group(0)
+            if _is_prose_runner_match(content, m, m.group(1)):
+                continue
             line_end = content.find("\n", m.end())
             if line_end == -1:
                 line_end = len(content)
@@ -635,6 +662,8 @@ def _check_rp1(
     manifest_text = str(manifest)
     for m in _RP1_NPX_CMD.finditer(manifest_text):
         budget.check_runtime("SKILL.md")
+        if _is_prose_runner_match(manifest_text, m, m.group(1)):
+            continue
         budget.emit(
             Finding(
                 rule_id="RP1",
