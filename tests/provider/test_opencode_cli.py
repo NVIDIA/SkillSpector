@@ -2199,9 +2199,10 @@ class TestOpencodeSystemSources:
             _opencode_first_raw_substitution_token("// {file:a.txt} {file:b.txt} {file:c.txt}")
             is None
         )
-        assert _opencode_first_raw_substitution_token(
-            "  // {file:a.txt}\n{file:b.txt}"
-        ) == ("file", 18)
+        assert _opencode_first_raw_substitution_token("  // {file:a.txt}\n{file:b.txt}") == (
+            "file",
+            18,
+        )
 
     def test_raw_substitution_env_checked_before_file_exemption(self) -> None:
         # Review round 11 (#1086): pinned substitute() runs the env
@@ -2716,6 +2717,21 @@ class TestOpencodeSystemSources:
         # check) as UnicodeDecodeError.
         (_system_dir / "opencode.json").write_bytes(b'{"policies": [\xff\xfe]}')
         with pytest.raises(AgentCLIError, match="could not be decoded"):
+            _check_opencode_system_sources()
+
+    def test_bom_prefixed_system_config_parses(self, _system_dir: Path) -> None:
+        # Review round 7 (#1086): OpenCode 2.2.6/2.2.7 consume a leading
+        # UTF-8 byte-order mark when reading system config, so a
+        # BOM-prefixed document must parse here too instead of failing
+        # the provider as unparsable.
+        (_system_dir / "opencode.json").write_bytes(b"\xef\xbb\xbf{}")
+        _check_opencode_system_sources()
+
+    def test_double_bom_system_config_fails_closed(self, _system_dir: Path) -> None:
+        # utf-8-sig consumes exactly one leading mark, so a second BOM
+        # still reaches json.loads and refuses, as it should.
+        (_system_dir / "opencode.json").write_bytes(b"\xef\xbb\xbf\xef\xbb\xbf{}")
+        with pytest.raises(AgentCLIError, match="could not be parsed"):
             _check_opencode_system_sources()
 
     @pytest.fixture

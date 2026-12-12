@@ -1099,7 +1099,10 @@ def _load_opencode_system_config(path: str) -> dict[str, Any]:
             "limit; refusing to start a 2.x server"
         )
     try:
-        raw = data.decode("utf-8")
+        # OpenCode 2.2.6/2.2.7 consume a leading UTF-8 byte-order mark
+        # when reading system config, so decode with utf-8-sig: exactly
+        # one leading BOM is consumed and malformed UTF-8 still raises.
+        raw = data.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         # A decode failure is not an OSError, so without this it would
         # escape the auth check and is_llm_available instead of
