@@ -32,7 +32,7 @@ import shlex
 import sys
 import time
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
@@ -88,6 +88,7 @@ from skillspector.python_tokens import (
     python_browser_template_shell_text,
     python_fstring_literal_spans,
     python_literal_field_text,
+    python_nonvalue_string_spans,
     python_string_value_bounds_allowed,
     python_text_assignment_script,
 )
@@ -5091,6 +5092,7 @@ def _has_shell_command_word_exhaustion(
                     and not python_source.allows_isolated_string_values(
                         allow_literal_subprocess_argv=True
                     )
+                    and not python_source.is_isolated_nonvalue_string(start, value_source_range)
                 ):
                     # Native delimiters cannot rule out transformed backticks reaching a shell.
                     return operand_diagnostic
@@ -7634,10 +7636,14 @@ class _PythonSourceOwnership:
         check_runtime: Callable[[], None],
         python_import_check: Callable[[Callable[[], None]], bool] | None = None,
         python_stdlib_check: Callable[[str, Callable[[], None]], bool] | None = None,
+        python_docstring_check: Callable[[Callable[[], None]], bool] | None = None,
     ) -> None:
         self._python_import_check = python_import_check
         self._python_stdlib_check = python_stdlib_check
+        self._python_docstring_check = python_docstring_check
         self._isolated_string_value_proofs: dict[bool, bool] = {}
+        self._nonvalue_spans: PythonLiteralSpans | None = None
+        self._nonvalue_spans_computed = False
         self._constant_fields: tuple[tuple[int, int, str], ...] | None = None
         self._literal_runs: dict[tuple[int, int], PythonLiteralSpans | None] = {}
         self._field_ends: dict[int, int] = {}
@@ -7708,6 +7714,31 @@ class _PythonSourceOwnership:
                 )
             )
         return self._isolated_string_value_proofs[allow_literal_subprocess_argv]
+
+    def is_isolated_nonvalue_string(
+        self, position: int, source_range: Sequence[int] | None = None
+    ) -> bool:
+        """Return whether a string token is a discarded or provably unread statement."""
+        owner = self._owner(position)
+        if owner is None or self._content[owner[0]] == "#":
+            return False
+        if not self._nonvalue_spans_computed:
+            self._nonvalue_spans = python_nonvalue_string_spans(
+                self._content,
+                self._check_runtime,
+                stdlib_check=self._python_stdlib_check,
+                docstring_import_check=self._python_docstring_check,
+            )
+            self._nonvalue_spans_computed = True
+        if self._nonvalue_spans is None:
+            return False
+        starts, ends = self._nonvalue_spans
+        index = bisect_right(starts, owner[0]) - 1
+        if index < 0 or owner[1] > ends[index]:
+            return False
+        if source_range and len(source_range) == 2:
+            return starts[index] <= source_range[0] and source_range[1] <= ends[index]
+        return True
 
     def string_value(
         self,
@@ -13593,6 +13624,7 @@ def has_bounded_parse_exhaustion(
     source_view: SecurityTextView | None = None,
     python_import_check: Callable[[Callable[[], None]], bool] | None = None,
     python_stdlib_check: Callable[[str, Callable[[], None]], bool] | None = None,
+    python_docstring_check: Callable[[Callable[[], None]], bool] | None = None,
 ) -> bool:
     """Return whether the bounded static parser leaves an expression unresolved."""
     return (
@@ -13605,6 +13637,7 @@ def has_bounded_parse_exhaustion(
             source_view=source_view,
             python_import_check=python_import_check,
             python_stdlib_check=python_stdlib_check,
+            python_docstring_check=python_docstring_check,
         )
         is not None
     )
@@ -15004,6 +15037,7 @@ def bounded_parse_diagnostic(
     source_view: SecurityTextView | None = None,
     python_import_check: Callable[[Callable[[], None]], bool] | None = None,
     python_stdlib_check: Callable[[str, Callable[[], None]], bool] | None = None,
+    python_docstring_check: Callable[[Callable[[], None]], bool] | None = None,
 ) -> StaticParserDiagnostic | None:
     """Explain the existing first incomplete parser scope without reparsing it."""
     if file_type == "text" and complete_context:
@@ -15063,6 +15097,7 @@ def bounded_parse_diagnostic(
         source_view=source_view,
         python_import_check=python_import_check,
         python_stdlib_check=python_stdlib_check,
+        python_docstring_check=python_docstring_check,
     )
     if (
         complete_context
@@ -15336,6 +15371,7 @@ def _has_bounded_parse_exhaustion(
     source_view: SecurityTextView | None = None,
     python_import_check: Callable[[Callable[[], None]], bool] | None = None,
     python_stdlib_check: Callable[[str, Callable[[], None]], bool] | None = None,
+    python_docstring_check: Callable[[Callable[[], None]], bool] | None = None,
     native_argument_spans: tuple[tuple[int, int], ...] = (),
     native_argument_work: list[int] | None = None,
     bash_quote_limits: dict[int, int] | None = None,
@@ -15377,7 +15413,11 @@ def _has_bounded_parse_exhaustion(
         # Only a complete module can prove Python token ownership. A fragment
         # may begin inside a string and would invert code and literal bytes.
         python_source = _PythonSourceOwnership(
-            content, check_runtime, python_import_check, python_stdlib_check
+            content,
+            check_runtime,
+            python_import_check,
+            python_stdlib_check,
+            python_docstring_check,
         )
     if file_type in {"javascript", "typescript", "tsx"} and complete_context:
         # Modern host syntax owns literal delimiters only after a bounded,
