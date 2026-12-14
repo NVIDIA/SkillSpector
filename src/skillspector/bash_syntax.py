@@ -616,9 +616,22 @@ def _changes_binding_rules(statement: Node, check_runtime: Callable[[], None]) -
     while pending:
         check_runtime()
         node = pending.pop()
-        if node.type in {"declaration_command", "function_definition"}:
-            return True
         name = node.child_by_field_name("name")
+        if node.type == "declaration_command" or (
+            node.type == "function_definition"
+            and (
+                name is None
+                or name.text
+                in {
+                    b"echo",
+                    b"command",
+                    b"exec",
+                    b"env",
+                    b"builtin",
+                }
+            )
+        ):
+            return True
         if node.type == "variable_assignment" and name is not None and name.text == b"IFS":
             return True
         if node.type == "command" and name is not None:
