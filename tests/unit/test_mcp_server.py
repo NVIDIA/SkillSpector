@@ -1159,6 +1159,24 @@ def _format_recovery_graph_result() -> dict:
     return result
 
 
+async def test_active_critical_blocks_installation_at_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from skillspector.models import Finding
+
+    result = {
+        "risk_score": 50,
+        "risk_recommendation": "CAUTION",
+        "report_body": "{}",
+        "filtered_findings": [Finding(rule_id="C1", message="critical", severity="CRITICAL")],
+    }
+    monkeypatch.setattr(mcp_server.graph, "ainvoke", AsyncMock(return_value=result))
+    verdict = await run_scan("fixture", use_llm=False)
+    assert verdict["safe_to_install"] is False
+    assert verdict["risk_score"] == 50
+    assert verdict["recommendation"] == "DO_NOT_INSTALL"
+
+
 @pytest.mark.parametrize("risk_score, safe_to_install", [(0, True), (51, False)])
 async def test_mcp_format_policy_preserves_incompleteness_and_risk_gate(
     risk_score: int,

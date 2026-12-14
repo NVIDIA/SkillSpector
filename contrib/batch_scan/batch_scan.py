@@ -48,15 +48,6 @@ Usage::
 
 from __future__ import annotations
 
-# -- .env must load BEFORE any skillspector imports, because constants.py
-#    reads SKILLSPECTOR_MODEL / SKILLSPECTOR_PROVIDER at import time.
-try:
-    import dotenv as _dotenv  # noqa: I001
-except ImportError:
-    pass
-else:
-    _dotenv.load_dotenv(_dotenv.find_dotenv(usecwd=True), override=True)
-
 import argparse
 import json
 import multiprocessing

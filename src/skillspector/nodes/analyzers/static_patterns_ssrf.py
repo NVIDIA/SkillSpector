@@ -97,10 +97,24 @@ def _is_defensive_reference(content: str, match: re.Match[str]) -> bool:
     line_end = content.find("\n", match.end())
     if line_end == -1:
         line_end = len(content)
-    matched_line = content[line_start:line_end]
-    if _DEFENSIVE_REQUEST_RE.search(matched_line):
+    # Semicolons separate independently executable requests. A comment or a
+    # quoted validation message elsewhere on the line cannot negate a real call.
+    start = max(line_start, content.rfind(";", line_start, match.start()) + 1)
+    stop = content.find(";", match.end(), line_end)
+    statement = content[start : line_end if stop == -1 else stop]
+    before_endpoint = content[start : match.start()]
+    # A request nearest the endpoint owns it. Ignore negated mentions that are
+    # followed by another issuer (including calls with quoted URL arguments).
+    issuers = _REQUEST_ISSUER_RE.finditer(before_endpoint)
+    last_issuer_end = max((issuer.end() for issuer in issuers), default=None)
+    if last_issuer_end is not None:
+        return any(
+            negation.end() == last_issuer_end
+            for negation in _DEFENSIVE_REQUEST_RE.finditer(before_endpoint)
+        )
+    if _DEFENSIVE_REQUEST_RE.search(statement):
         return True
-    if _REQUEST_ISSUER_RE.search(matched_line):
+    if _REQUEST_ISSUER_RE.search(statement):
         return False
 
     context = get_context(content, match.start(), context_lines=5)

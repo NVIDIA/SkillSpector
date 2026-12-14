@@ -4449,6 +4449,20 @@ def _scan_all_views(
     return findings
 
 
+def _privilege_candidates(content: str, findings: list[Finding]) -> list[Finding]:
+    candidates = [f for f in findings if f.rule_id in {"PE5", "TM4"}]
+    if not candidates or _infer_file_type(candidates[0].file) not in {"markdown", "text"}:
+        return []
+    return (
+        candidates
+        if all(
+            marker in content
+            for marker in ("--privileged", "--pid", "securityContext", "docker", "apiVersion")
+        )
+        else []
+    )
+
+
 def _postprocess_path_findings(
     content: str,
     pattern_modules: list,
@@ -4460,6 +4474,67 @@ def _postprocess_path_findings(
     pattern_limits: list[_StaticResourceLimitError] | None = None,
 ) -> list[Finding]:
     """Let one analyzer family reconcile findings after every view has run."""
+    if candidates := _privilege_candidates(content, findings):
+        begin = time.monotonic() if started_at is None else started_at
+        limit = (
+            MAX_STATIC_ANALYSIS_SECONDS_PER_ARTIFACT if timeout_seconds is None else timeout_seconds
+        )
+        budget = _FindingBudget(len(findings), begin, begin + limit, time.monotonic)
+        try:
+            from skillspector.container_privilege import (
+                PrivilegeInspectionLimitError,
+                mark_privilege_evidence,
+            )
+
+            try:
+                replacements = mark_privilege_evidence(
+                    content,
+                    candidates,
+                    budget.check_runtime,
+                    MAX_FILE_CHARS,
+                    budget.deadline,
+                )
+                if replacements:
+                    from skillspector.nodes.analyzers.static_patterns_privilege_escalation import (
+                        confirmed_privileged_option,
+                    )
+
+                    lines = content.splitlines()
+                    findings = [
+                        confirmed_privileged_option(
+                            f.file,
+                            _infer_file_type(f.file),
+                            lines,
+                            f.start_line,
+                            replacements[f.finding_id],
+                        )
+                        if f.finding_id in replacements
+                        else f
+                        for f in findings
+                    ]
+                budget.check_runtime()
+            except PrivilegeInspectionLimitError as limit_error:
+                if pattern_limits is not None:
+                    pattern_limits.append(
+                        _StaticResourceLimitError(
+                            LedgerReason.STATIC_PARSE_LIMIT, limit_error.metrics
+                        )
+                    )
+        except (ImportError, ValueError, RecursionError, OverflowError):
+            if pattern_limits is not None:
+                pattern_limits.insert(
+                    0, _StaticResourceLimitError(LedgerReason.PRIVILEGE_PARSER_ERROR, {})
+                )
+        except TimeoutError:
+            if pattern_limits is not None:
+                pattern_limits.append(
+                    _StaticResourceLimitError(
+                        LedgerReason.RUNTIME_LIMIT, budget._runtime_metrics(time.monotonic())
+                    )
+                )
+        except _StaticResourceLimitError as runtime_error:
+            if pattern_limits is not None:
+                pattern_limits.append(runtime_error)
     hook = (
         _explicit_module_hook(pattern_modules[0], "postprocess_path_findings")
         if pattern_modules
@@ -4790,6 +4865,7 @@ def run_static_patterns_with_ledger(
                 path_findings: list[Finding] = []
                 resource_limit: LedgerReason | None
                 resource_metrics: dict[str, int | float]
+                pattern_limits: list[_StaticResourceLimitError] = []
                 path_parser_diagnostic: StaticParserDiagnostic | None = None
                 source_classification: PythonSourceClassification | None = None
                 fully_scanned_aggregate_overflow = False
@@ -4913,7 +4989,7 @@ def run_static_patterns_with_ledger(
                                 pattern_modules,
                                 path_findings,
                             )
-                        elif has_postprocessor:
+                        elif has_postprocessor or _privilege_candidates(content, path_findings):
                             path_findings = _postprocess_path_findings(
                                 content,
                                 pattern_modules,
@@ -4996,6 +5072,11 @@ def run_static_patterns_with_ledger(
                     }
                     path_findings = path_findings[:remaining]
                     resource_limit = LedgerReason.OUTPUT_LIMIT
+                if (
+                    pattern_limits
+                    and pattern_limits[0].reason is LedgerReason.PRIVILEGE_PARSER_ERROR
+                ):
+                    resource_limit = LedgerReason.PRIVILEGE_PARSER_ERROR
                 findings.extend(path_findings)
                 oversized_python = (
                     source_classification is not None
