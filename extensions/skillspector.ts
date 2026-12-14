@@ -5,7 +5,7 @@ import { Type, type Static } from "typebox";
 import { existsSync, lstatSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const scanSchema = Type.Object({
@@ -52,7 +52,9 @@ function packageRoot(): string {
 function findSkillSpectorBin(): string {
   const bundledBin = process.platform === "win32" ? ".venv/Scripts/skillspector.exe" : ".venv/bin/skillspector";
   const bin = process.env.SKILLSPECTOR_BIN ?? resolve(packageRoot(), bundledBin);
-  if (!isAbsolute(bin) || !existsSync(bin)) {
+  // A configured Windows executable can itself be a network path. Defer its
+  // existence check until scan inputs are approved; the probe accepts local paths only.
+  if (!isAbsolute(bin) || (!(process.platform === "win32" && process.env.SKILLSPECTOR_BIN) && !existsSync(bin))) {
     throw new Error("Install SkillSpector in the extension's .venv or set SKILLSPECTOR_BIN to an absolute executable path.");
   }
   return bin;
@@ -63,12 +65,47 @@ function isWithin(root: string, path: string): boolean {
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
-function inspectWindowsPath(path: string, directoryIdentity = false): string {
-  // Use the installation's interpreter and helper, never a program adjacent
-  // to a custom CLI override or a command found through the session's PATH.
+function localWindowsExecutable(path: string): boolean {
+  if (!/^[a-z]:\\/i.test(path) || win32.normalize(path) !== path || !/\.exe$/i.test(path)) return false;
+  return path.slice(3).split("\\").every(part => part.length > 0 &&
+    !/[<>:"|?*\x00-\x1f]|[. ]$/.test(part) &&
+    !/^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])(?:[. ].*)?$/i.test(part));
+}
+
+function windowsPathInterpreter(bin: string): string | undefined {
+  if (process.platform !== "win32") return undefined;
   const root = packageRoot();
-  const result = spawnSync(join(root, ".venv", "Scripts", "python.exe"), [
-    "-I", "-S", join(root, "extensions", "windows_path.py"), path, ...(directoryIdentity ? ["--directory-id"] : []),
+  const bundled = join(root, ".venv", "Scripts", "python.exe");
+  if (!process.env.SKILLSPECTOR_BIN || existsSync(bundled)) return bundled;
+  if (!localWindowsExecutable(bin.replaceAll("/", "\\"))) return undefined;
+
+  // Ask only the operator-selected CLI, from the installation directory. The
+  // query contains no scan inputs; the CLI certifies its own local interpreter.
+  const env: NodeJS.ProcessEnv = { PATH: "", PYTHONSAFEPATH: "1" };
+  for (const name of ["SystemRoot", "SystemDrive", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"]) {
+    if (process.env[name]) env[name] = process.env[name];
+  }
+  const result = spawnSync(bin, ["--pi-path-interpreter"], {
+    cwd: root, env,
+    encoding: "utf8", windowsHide: true, timeout: 3000, maxBuffer: 65536,
+  });
+  if (result.status !== 0 || result.error) return undefined;
+  try {
+    const reply: unknown = JSON.parse(result.stdout);
+    if (Array.isArray(reply) && reply.length === 2 && reply[0] === "skillspector.pi.python.v1" &&
+        typeof reply[1] === "string" && localWindowsExecutable(reply[1]) &&
+        /^python(?:[0-9]+(?:\.[0-9]+)*t?)?\.exe$/i.test(win32.basename(reply[1]))) return reply[1];
+  } catch { /* Older wrappers may emit ordinary CLI output. */ }
+  return undefined;
+}
+
+const windowsInspectorHint = "Update the configured SkillSpector CLI or install the extension virtual environment.";
+
+function inspectWindowsPath(python: string | undefined, path: string, directoryIdentity = false): string {
+  if (!python) return "unknown";
+  const root = packageRoot();
+  const result = spawnSync(python, [
+    "-I", "-S", join(root, "src", "skillspector", "windows_path.py"), path, ...(directoryIdentity ? ["--directory-id"] : []),
   ], { cwd: root, encoding: "utf8", windowsHide: true, timeout: 3000, maxBuffer: 1024 });
   return result.status === 0 ? result.stdout.trim() : "unknown";
 }
@@ -92,12 +129,13 @@ function quoteConsentValue(value: string): string {
 async function approveScanInputs(
   params: SkillSpectorScanParams,
   ctx: ExtensionContext,
+  python: string | undefined,
   signal?: AbortSignal,
 ): Promise<SkillSpectorScanParams> {
   signal?.throwIfAborted();
   const cwd = resolve(ctx.cwd);
   const windows = process.platform === "win32";
-  const workspaceKind = windows ? inspectWindowsPath(cwd) : undefined;
+  const workspaceKind = windows ? inspectWindowsPath(python, cwd) : undefined;
   let workspace = windows ? cwd : realpathSync(cwd);
   const prepared = { ...params };
   const localPaths: Array<{ field: "target" | "yaraRulesDir"; input: string; resolved?: string; checkedLocally?: boolean }> = [];
@@ -108,7 +146,10 @@ async function approveScanInputs(
   async function approve(requests: string[]): Promise<void> {
     if (!requests.length) return;
     signal?.throwIfAborted();
-    if (!ctx.hasUI) throw new Error("External scan inputs require user confirmation in an interactive or RPC session.");
+    if (!ctx.hasUI) {
+      const hint = windows && !python ? ` Local Windows paths could not be verified. ${windowsInspectorHint}` : "";
+      throw new Error(`External scan inputs require user confirmation in an interactive or RPC session.${hint}`);
+    }
     const approved = await ctx.ui.confirm(
       "Allow SkillSpector external access?",
       `${requests.join("\n")}\n\nScanned content and matching rule text can appear in the agent conversation.`,
@@ -134,7 +175,7 @@ async function approveScanInputs(
       rejectWindowsDevicePath(value);
       const input = resolve(cwd, value);
       const local = isWithin(cwd, input);
-      const kind = windows && local ? inspectWindowsPath(input) : undefined;
+      const kind = windows && local ? inspectWindowsPath(python, input) : undefined;
       if (kind === "missing") throw new Error(`Could not resolve ${field === "target" ? "scan target" : "YARA rules directory"}.`);
       // Ask before resolving external paths, which can probe the host or access
       // a Windows network share even when the file is never opened.
@@ -177,16 +218,16 @@ async function approveScanInputs(
   await approve(aliasRequests);
   signal?.throwIfAborted();
   const workspaceChanged = windows && workspaceKind === "directory"
-    ? inspectWindowsPath(cwd) !== "directory" : realpathSync(cwd) !== workspace;
+    ? inspectWindowsPath(python, cwd) !== "directory" : realpathSync(cwd) !== workspace;
   if (workspaceChanged || localPaths.some(({ input, resolved, checkedLocally }) =>
-    windows && checkedLocally ? !["file", "directory"].includes(inspectWindowsPath(input)) : realpathSync(input) !== resolved
+    windows && checkedLocally ? !["file", "directory"].includes(inspectWindowsPath(python, input)) : realpathSync(input) !== resolved
   )) {
     throw new Error("Scan input path changed while awaiting confirmation.");
   }
   return prepared;
 }
 
-function reportOutput(cwd: string, value?: string) {
+function reportOutput(cwd: string, python: string | undefined, value?: string) {
   if (!value) return undefined;
   rejectWindowsDevicePath(value);
   const output = resolve(cwd, value);
@@ -194,11 +235,12 @@ function reportOutput(cwd: string, value?: string) {
     throw new Error("Report output must be a file within the current workspace.");
   }
   if (process.platform === "win32") {
-    const identity = /^directory:([0-9]+):([0-9]+)$/.exec(inspectWindowsPath(dirname(output), true));
+    if (!python) throw new Error(`Report output requires a verified directory within the current workspace. ${windowsInspectorHint}`);
+    const identity = /^directory:([0-9]+):([0-9]+)$/.exec(inspectWindowsPath(python, dirname(output), true));
     if (!identity) {
       throw new Error("Report output parent must be an ordinary directory within the current workspace.");
     }
-    if (!["file", "missing"].includes(inspectWindowsPath(output))) {
+    if (!["file", "missing"].includes(inspectWindowsPath(python, output))) {
       throw new Error("Report output must be a regular file, not a symlink or directory.");
     }
     return { path: output, device: BigInt(identity[1]), inode: BigInt(identity[2]) };
@@ -253,9 +295,13 @@ export default function (pi: ExtensionAPI) {
     parameters: scanSchema,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const bin = findSkillSpectorBin();
-      const output = reportOutput(ctx.cwd, params.output);
+      const python = windowsPathInterpreter(bin);
+      const output = reportOutput(ctx.cwd, python, params.output);
       const outputPath = output?.path;
-      const prepared = await approveScanInputs(params, ctx, signal);
+      const prepared = await approveScanInputs(params, ctx, python, signal);
+      if (process.platform === "win32" && process.env.SKILLSPECTOR_BIN && !existsSync(bin)) {
+        throw new Error("The configured SkillSpector executable does not exist.");
+      }
       const reportDir = outputPath ? mkdtempSync(join(tmpdir(), "skillspector-report-")) : undefined;
       const reportPath = reportDir ? join(reportDir, "report") : undefined;
       try {
@@ -287,7 +333,7 @@ export default function (pi: ExtensionAPI) {
           ? lstatSync(reportPath, { throwIfNoEntry: false }) : undefined;
         const hasFailureReport = failureReport?.isFile() && failureReport.size > 0;
         if ((result.code === 0 || result.code === 1 || hasFailureReport) && output && reportPath) {
-          const current = reportOutput(ctx.cwd, params.output);
+          const current = reportOutput(ctx.cwd, python, params.output);
           if (!current || current.path !== output.path || current.device !== output.device || current.inode !== output.inode) {
             throw new Error("Report output directory changed during the scan.");
           }

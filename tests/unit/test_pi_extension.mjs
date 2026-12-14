@@ -42,7 +42,11 @@ async function setup(t, exec, confirm = async () => false, publish) {
   writeFileSync(bin, "unused mocked executable");
   writeFileSync(join(install, "package.json"), '{"type":"module"}');
   copyFileSync(source, join(install, "extensions/skillspector.ts"));
-  copyFileSync(new URL("../../extensions/windows_path.py", import.meta.url), join(install, "extensions/windows_path.py"));
+  mkdirSync(join(install, "src/skillspector"), { recursive: true });
+  copyFileSync(new URL("../../src/skillspector/windows_path.py", import.meta.url), join(install, "src/skillspector/windows_path.py"));
+  if (process.platform === "win32") {
+    childProcess.execFileSync("python", ["-m", "venv", "--without-pip", join(install, ".venv")]);
+  }
   mkdirSync(join(install, ".opencode/tools"), { recursive: true });
   copyFileSync(new URL("../../.opencode/tools/skillspector_scan_lib.ts", import.meta.url), join(install, ".opencode/tools/skillspector_scan_lib.ts"));
   const originalBin = process.env.SKILLSPECTOR_BIN;
@@ -107,10 +111,15 @@ test("uses installed absolute executable and preserves scan arguments without ou
   assert.equal(ctx.calls[0].options.cwd, ctx.workspace);
 });
 
-test("accepts a symlinked workspace without resolving target symlinks below it", async (t) => {
+test("applies platform consent to a symlinked workspace without resolving target symlinks below it", async (t) => {
   const ctx = await setup(t);
   const alias = join(ctx.root, "workspace-alias");
-  symlinkSync(ctx.workspace, alias);
+  symlinkSync(ctx.workspace, alias, "junction");
+  if (process.platform === "win32") {
+    await assert.rejects(ctx.scan({}, { cwd: alias, hasUI: false }), /require user confirmation/);
+    assert.equal(ctx.calls.length, 0);
+    return;
+  }
   symlinkSync(join(ctx.workspace, "SKILL.md"), join(ctx.workspace, "linked.md"));
   for (const [target, expected] of [
     ["./SKILL.md", join(ctx.workspace, "SKILL.md")],
@@ -232,13 +241,14 @@ test("Windows input and report aliases are never resolved before consent", async
   const platform = Object.getOwnPropertyDescriptor(process, "platform");
   let inspector;
   let inspectorUnavailable = false;
-  if (process.platform === "win32") {
-    childProcess.execFileSync("python", ["-m", "venv", "--without-pip", join(ctx.root, "install/.venv")]);
-  } else {
+  if (process.platform !== "win32") {
+    const bundled = join(ctx.root, "install/.venv/Scripts/python.exe");
+    mkdirSync(dirname(bundled), { recursive: true });
+    writeFileSync(bundled, "mock native inspector");
     // Exercise the Pi protocol with inert entries; the Windows CI job uses NtOpenFile.
     inspector = t.mock.method(childProcess, "spawnSync", (exe, args, options) => {
       assert.equal(exe, join(ctx.root, "install/.venv/Scripts/python.exe"));
-      assert.deepEqual(args.slice(0, 3), ["-I", "-S", join(ctx.root, "install/extensions/windows_path.py")]);
+      assert.deepEqual(args.slice(0, 3), ["-I", "-S", join(ctx.root, "install/src/skillspector/windows_path.py")]);
       assert.equal(options.cwd, join(ctx.root, "install"));
       if (inspectorUnavailable) return { status: null };
       const [, , , path, mode] = args;
@@ -341,6 +351,67 @@ test("Windows input and report aliases are never resolved before consent", async
   }
 });
 
+test("Windows standalone CLI supplies its own interpreter for local headless scans", {
+  skip: process.platform !== "win32" || !process.env.SKILLSPECTOR_TEST_STANDALONE_BIN,
+}, async (t) => {
+  let report;
+  const ctx = await setup(t, ({ command, args, options, output }) => {
+    if (output) rmSync(output, { force: true }); // Drop the test harness's placeholder report.
+    const result = childProcess.spawnSync(command, args, { cwd: options.cwd, encoding: "utf8", timeout: options.timeout });
+    if (result.status === 0) report = JSON.parse(result.stdout);
+    return { code: result.status, stdout: result.stdout, stderr: result.stderr };
+  });
+  const bin = process.env.SKILLSPECTOR_TEST_STANDALONE_BIN;
+  process.env.SKILLSPECTOR_BIN = bin.replaceAll("\\", "/");
+  rmSync(join(ctx.root, "install/.venv"), { recursive: true });
+  const result = await ctx.scan({ format: "json" }, { hasUI: false });
+  assert.equal(result.details.code, 0);
+  assert.equal(ctx.calls.at(-1).command, process.env.SKILLSPECTOR_BIN);
+  assert.equal(report.execution_successful, true);
+  assert.ok(report.components.some(component => component.path === "SKILL.md"));
+  assert.equal(ctx.prompts.length, 0);
+  await assert.rejects(ctx.scan({ output: "out.json" }, { hasUI: false }), /Safe file output is unsupported/);
+  assert.equal(ctx.publications.length, 0);
+  assert.equal(existsSync(join(ctx.workspace, "out.json")), false);
+
+  const alias = join(ctx.workspace, "alias");
+  symlinkSync(ctx.root, alias, "junction");
+  await assert.rejects(ctx.scan({ target: alias }, { hasUI: false }), /require user confirmation/);
+  const calls = ctx.calls.length;
+  await assert.rejects(ctx.scan({ output: join(alias, "report") }), /within the current workspace/);
+  assert.equal(ctx.calls.length, calls);
+
+  let reply;
+  const probe = t.mock.method(childProcess, "spawnSync", (exe, args, options) => {
+    assert.equal(exe, process.env.SKILLSPECTOR_BIN);
+    assert.deepEqual(args, ["--pi-path-interpreter"]);
+    assert.equal(options.cwd, join(ctx.root, "install"));
+    assert.equal(options.env.PATH, "");
+    assert.equal(options.env.PYTHONSAFEPATH, "1");
+    assert.equal(options.env.PYTHONPATH, undefined);
+    assert.equal(options.env.SKILLSPECTOR_PI_TEST_SECRET, undefined);
+    return { status: 0, stdout: reply };
+  });
+  syncBuiltinESMExports();
+  const previousSecret = process.env.SKILLSPECTOR_PI_TEST_SECRET;
+  process.env.SKILLSPECTOR_PI_TEST_SECRET = "fixture";
+  try {
+    for (const path of ["relative.exe", "C:\\tmp\\other.exe", "C:\\tmp\\python.exe:stream",
+      "\\\\server\\share\\python.exe", "\\\\?\\C:\\tmp\\python.exe", "C:\\NUL\\python.exe"]) {
+      reply = JSON.stringify(["skillspector.pi.python.v1", path]);
+      await assert.rejects(ctx.scan({}, { hasUI: false }), /Update the configured SkillSpector CLI/);
+    }
+    reply = "unknown CLI option";
+    await assert.rejects(ctx.scan({ output: "out.json" }), /Update the configured SkillSpector CLI/);
+    assert.equal(ctx.calls.length, calls);
+  } finally {
+    if (previousSecret === undefined) delete process.env.SKILLSPECTOR_PI_TEST_SECRET;
+    else process.env.SKILLSPECTOR_PI_TEST_SECRET = previousSecret;
+    probe.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test("requires approval before exposing external targets or YARA rules to the CLI", async (t) => {
   const ctx = await setup(t);
   const secret = join(ctx.root, "private.md");
@@ -365,8 +436,9 @@ test("requires approval before exposing external targets or YARA rules to the CL
   assert.equal(ctx.calls.length, 0);
   assert.equal(ctx.prompts.length, 8);
   assert.equal(readFileSync(secret, "utf8"), "synthetic private content");
-  assert.ok(ctx.prompts[2].message.includes(JSON.stringify(secret)));
-  assert.ok(ctx.prompts[5].message.includes(JSON.stringify(rules)));
+  const windows = process.platform === "win32";
+  assert.ok(ctx.prompts[2].message.includes(JSON.stringify(windows ? join(ctx.workspace, "linked.md") : secret)));
+  assert.ok(ctx.prompts[5].message.includes(JSON.stringify(windows ? join(ctx.workspace, "rules") : rules)));
 });
 
 test("shows directional controls as visible escapes and scans the approved original paths", async (t) => {
@@ -384,9 +456,9 @@ test("shows directional controls as visible escapes and scans the approved origi
   assert.equal(ctx.calls[0].args[1], target);
   assert.equal(ctx.calls[0].args.at(-1), rules);
   assert.equal(ctx.calls[1].args[1], remote);
-  assert.match(ctx.prompts[0].message, /Read external YARA rules:.*בדיקה-/);
+  assert.ok(ctx.prompts.some(({ message }) => /Read external YARA rules:.*בדיקה-/.test(message)));
+  assert.match(ctx.prompts[0].message, /ملف-/);
   for (const {message} of ctx.prompts) {
-    assert.match(message, /ملف-/);
     assert.doesNotMatch(message, /\p{Bidi_Control}/u);
     for (const ch of controls) assert.ok(message.includes("\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0")));
   }
@@ -398,9 +470,9 @@ test("approves canonical external scope and preserves the CLI target symlink pol
   mkdirSync(join(ctx.root, "rules"));
   symlinkSync(ctx.root, join(ctx.workspace, "external"));
   await ctx.scan({ target: "external/private.md", yaraRulesDir: "external/rules" });
-  assert.equal(ctx.prompts.length, 1);
-  assert.match(ctx.prompts[0].message, /Read external scan target:/);
-  assert.match(ctx.prompts[0].message, /Read external YARA rules:/);
+  assert.equal(ctx.prompts.length, process.platform === "win32" ? 2 : 1);
+  assert.match(ctx.prompts.at(-1).message, /Read external scan target:/);
+  assert.match(ctx.prompts.at(-1).message, /Read external YARA rules:/);
   assert.equal(ctx.calls[0].args[1], join(ctx.workspace, "external/private.md"));
   assert.equal(ctx.calls[0].args.at(-1), join(ctx.root, "rules"));
 });
