@@ -192,7 +192,7 @@ fi
         assert detail is not None
         assert detail.cause is ParserCause.RUNTIME_DEPENDENT
         assert detail.check is ParserCheck.COMMAND_STRING_RUNTIME
-        assert text[detail.start : detail.end] == '"$operation"'
+        assert (detail.start, detail.end) == (len("eval"), len(action) - 1)
     else:
         assert detail is None
 
