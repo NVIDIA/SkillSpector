@@ -145,10 +145,10 @@ make docker-build
 # or: docker build -t skillspector .
 ```
 
-**Scan a local directory** by mounting your current directory into `/scan`, the container's working directory:
+**Scan a local directory** by mounting the skill read-only at `/scan`. The image runs as an unprivileged user by default.
 
 ```bash
-docker run --rm -v "$PWD:/scan" skillspector scan ./my-skill/ --no-llm
+docker run --rm -v "$PWD/my-skill:/scan:ro" skillspector scan /scan --no-llm
 ```
 
 **Scan with LLM analysis** by passing credentials with a local `.env` file:
@@ -162,33 +162,35 @@ EOF
 
 ```bash
 docker run --rm \
-  -v "$PWD:/scan" \
+  -v "$PWD/my-skill:/scan:ro" \
   --env-file .env \
-  skillspector scan ./my-skill/
+  skillspector scan /scan
 ```
 
 Or pass credentials directly from your shell environment:
 
 ```bash
 docker run --rm \
-  -v "$PWD:/scan" \
+  -v "$PWD/my-skill:/scan:ro" \
   -e SKILLSPECTOR_PROVIDER=anthropic \
   -e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" \
-  skillspector scan ./my-skill/
+  skillspector scan /scan
 ```
 
-**Write a report to the host filesystem** by writing to the mounted directory:
+**Write a report to the host filesystem** by mounting a separate output directory and using your host user ID:
 
 ```bash
+mkdir -p reports
 docker run --rm --user "$(id -u):$(id -g)" \
-  -v "$PWD:/scan" \
-  skillspector scan ./my-skill/ --no-llm --format json --output report.json
+  -v "$PWD/my-skill:/scan:ro" \
+  -v "$PWD/reports:/reports" \
+  skillspector scan /scan --no-llm --format json --output /reports/report.json
 ```
 
 **Optional alias** for repeated static scans:
 
 ```bash
-alias skillspector-docker='docker run --rm -v "$PWD:/scan" skillspector'
+alias skillspector-docker='docker run --rm -v "$PWD:/scan:ro" skillspector'
 skillspector-docker scan ./my-skill/ --no-llm
 ```
 
@@ -883,6 +885,8 @@ to make an installation decision.
 | 51-80 | HIGH | DO NOT INSTALL |
 | 81-100 | CRITICAL | DO NOT INSTALL |
 
+Any active CRITICAL finding changes the installation recommendation to DO NOT INSTALL, even at an aggregate score of 50 or lower. Baseline-suppressed findings do not trigger this rule. The CLI exits 1 and MCP returns `safe_to_install=false`. A low score without an active CRITICAL still requires the existing execution, coverage, and requested-analysis checks to pass before MCP permits installation.
+
 An incomplete or degraded scan can change a base recommendation of SAFE
 to CAUTION while keeping the score and severity.
 
@@ -950,7 +954,8 @@ Issues (2)
 | `MINIMAX_REGION` | MiniMax regional endpoint: `global_en` (default) or `cn_zh`. | Optional |
 | `MINIMAX_BASE_URL` | Override the selected MiniMax regional endpoint. | Optional |
 | `ANTHROPIC_AUTH_SCHEME` | Set to `bearer` to send `ANTHROPIC_API_KEY` as `Authorization: Bearer` instead of `x-api-key`, for gateways exposing the Messages API. | Optional |
-| `ANTHROPIC_PROXY_ENDPOINT_URL` | Full endpoint URL for the Anthropic proxy provider (Vertex-style raw-predict). | Required when `SKILLSPECTOR_PROVIDER=anthropic_proxy` |
+| `ANTHROPIC_PROXY_ENDPOINT_URL` | Full HTTPS endpoint URL for the Anthropic proxy provider (Vertex-style raw-predict). | Required when `SKILLSPECTOR_PROVIDER=anthropic_proxy` |
+| `SKILLSPECTOR_SSL_VERIFY` | Anthropic proxy certificate verification. Use `true` or a CA bundle path. Replace legacy `false` settings with the CA that signs your proxy certificate. | `true` |
 | `ANTHROPIC_PROXY_API_KEY` | Bearer token for the Anthropic proxy provider. | Required when `SKILLSPECTOR_PROVIDER=anthropic_proxy` |
 | `ANTHROPIC_PROXY_API_VERSION` | `anthropic_version` value sent in the request body (default: `vertex-2023-10-16`). | Optional |
 | `AWS_PROFILE` | Named AWS profile for the Bedrock provider — authenticates via SigV4 through boto3. When unset, the standard boto3 credential chain (env vars, instance metadata, SSO, etc.) resolves. | Optional (used when `SKILLSPECTOR_PROVIDER=bedrock`) |
@@ -1016,8 +1021,8 @@ SkillSpector is built to be driven by other tools (CI pipelines, install gates, 
 
 | Code | Meaning |
 |------|---------|
-| `0` | Scan completed, `risk_score` ≤ 50 (recommendation `SAFE` or `CAUTION`), and no enabled strict gate fired |
-| `1` | Scan completed and either `risk_score` > 50, `--fail-on-findings` found an active finding, `--fail-on-incomplete` found partial/incomplete analysis, or `--min-coverage` found coverage below its threshold |
+| `0` | Scan completed, `risk_score` ≤ 50 (recommendation `SAFE` or `CAUTION`), with no active CRITICAL finding, and no enabled strict gate fired |
+| `1` | Scan completed and either an active CRITICAL finding, `risk_score` > 50, `--fail-on-findings` found an active finding, `--fail-on-incomplete` found partial/incomplete analysis, or `--min-coverage` found coverage below its threshold |
 | `2` | Error (bad input, unreadable source, internal failure) |
 
 > By default, the exit code collapses `SAFE` and `CAUTION` into `0`. Use `--fail-on-findings` to gate on any active finding, `--fail-on-incomplete` to gate on incomplete coverage, `--min-coverage PERCENT` to gate on a coverage floor, or read the JSON `recommendation` field for custom policy.

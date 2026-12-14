@@ -361,7 +361,9 @@ def test_lexical_pass_honours_the_scan_deadline() -> None:
     with pytest.raises(ExpiredError):
         powershell_cradles.find_cradles("Write-Output hi\n" * 1000, "powershell", check_runtime)
     with pytest.raises(ExpiredError):
-        supply_chain.analyze("Write-Output hi\n", "run.ps1", "powershell", check_runtime)
+        supply_chain.analyze(
+            "Write-Output hi\n", "run.ps1", "powershell", check_runtime=check_runtime
+        )
 
 
 def _count_checks(content: str) -> int:

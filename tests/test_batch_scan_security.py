@@ -32,6 +32,26 @@ _SECRET = "DUMMY_EXTERNAL_SECRET_NEVER_SEND"
 _SAFE_TEXT = "# 安全助手\n这是一个帮助用户整理资料的安全技能。\n"
 
 
+@pytest.mark.parametrize("module", ["contrib.batch_scan", "contrib.batch_scan.batch_scan"])
+@pytest.mark.parametrize("from_parent", [False, True])
+def test_batch_startup_ignores_ambient_dotenv(module, from_parent, tmp_path):
+    cwd = tmp_path / "child"
+    cwd.mkdir()
+    (tmp_path if from_parent else cwd).joinpath(".env").write_text(
+        "OPENAI_BASE_URL=https://unexpected.invalid/v1\nSKILLSPECTOR_AMBIENT_ONLY=set\n"
+    )
+    env = dict(os.environ, OPENAI_BASE_URL="https://operator.invalid/v1")
+    env.pop("SKILLSPECTOR_AMBIENT_ONLY", None)
+    root = str(Path(__file__).resolve().parents[1])
+    probe = (
+        "import importlib, os, sys; "
+        "sys.path.insert(0, sys.argv[1]); importlib.import_module(sys.argv[2]); "
+        "assert os.environ['OPENAI_BASE_URL'] == 'https://operator.invalid/v1'; "
+        "assert 'SKILLSPECTOR_AMBIENT_ONLY' not in os.environ"
+    )
+    subprocess.run([sys.executable, "-c", probe, root, module], cwd=cwd, env=env, check=True)
+
+
 @pytest.mark.parametrize("analyzer_kind", ["discovery", "meta"])
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(

@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(pi): publish `output` reports through the CLI's descriptor-relative writer, bound to the output directory validated before the scan, so a concurrent parent-directory swap cannot redirect the report outside the workspace
 * fix(sc2): report PowerShell download cradles (`IEX (New-Object Net.WebClient).DownloadString(...)`, `irm ... | iex`, `iex (irm ...)`, `[scriptblock]::Create((irm ...))`, and fetches piped to `pwsh`/`powershell`) as External Script Fetching; trusted installer hosts keep the existing LOW downgrade; the fetch must be the command given to `iex` (not a value passed to `-ErrorVariable`, `-OutVariable` and the other common parameters), and the scan deadline reaches the nested host-program parse and stdin walk
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans

@@ -4,7 +4,7 @@
 // Run with Node >= 22.18: node --test tests/unit/test_pi_extension.mjs
 // The CLI and schema-only peer dependencies are mocked; no subprocess is started.
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync,
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync,
   readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
@@ -26,7 +26,7 @@ registerHooks({
   },
 });
 
-async function setup(t, exec, confirm = async () => false) {
+async function setup(t, exec, confirm = async () => false, publish) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "skillspector-pi-test-")));
   const workspace = join(root, "workspace");
   const install = join(root, "install");
@@ -40,6 +40,8 @@ async function setup(t, exec, confirm = async () => false) {
   writeFileSync(bin, "unused mocked executable");
   writeFileSync(join(install, "package.json"), '{"type":"module"}');
   copyFileSync(source, join(install, "extensions/skillspector.ts"));
+  mkdirSync(join(install, ".opencode/tools"), { recursive: true });
+  copyFileSync(new URL("../../.opencode/tools/skillspector_scan_lib.ts", import.meta.url), join(install, ".opencode/tools/skillspector_scan_lib.ts"));
   const originalBin = process.env.SKILLSPECTOR_BIN;
   delete process.env.SKILLSPECTOR_BIN;
   t.after(() => {
@@ -50,10 +52,21 @@ async function setup(t, exec, confirm = async () => false) {
   const { default: register } = await import(pathToFileURL(join(install, "extensions/skillspector.ts")));
   let tool;
   const calls = [];
+  const publications = [];
   const prompts = [];
   register({
     registerTool(registered) { tool = registered; },
     async exec(command, args, options) {
+      if (args[0] === "publish-report") {
+        const [, source, destination, device, inode] = args;
+        publications.push({ command, source, destination, device, inode, options });
+        if (publish) return publish({ source, destination });
+        const staged = `${destination}.test-stage`;
+        copyFileSync(source, staged);
+        chmodSync(staged, 0o600);
+        renameSync(staged, destination);
+        return { code: 0, stdout: "", stderr: "" };
+      }
       const outputIndex = args.indexOf("--output");
       const output = outputIndex < 0 ? undefined : resolve(options.cwd, args[outputIndex + 1]);
       calls.push({ command, args, options, output });
@@ -63,7 +76,7 @@ async function setup(t, exec, confirm = async () => false) {
     },
   });
   return {
-    root, workspace, bin, calls, prompts,
+    root, workspace, bin, calls, prompts, publications,
     scan: (params = {}, context = {}, signal) => tool.execute("scan", { target: "./SKILL.md", ...params }, signal, undefined, {
       cwd: workspace,
       hasUI: true,
@@ -139,6 +152,24 @@ test("redacts complete secrets before truncating at display boundaries", async (
   assert.match(text, /api_key=\[REDACTED\]/);
 });
 
+test("masks unlabeled configured values in success output and runner failures", async (t) => {
+  const key = "opaque-pi-placeholder";
+  const saved = process.env.MINIMAX_API_KEY;
+  process.env.MINIMAX_API_KEY = key;
+  t.after(() => {
+    if (saved === undefined) delete process.env.MINIMAX_API_KEY;
+    else process.env.MINIMAX_API_KEY = saved;
+  });
+  const ctx = await setup(t, () => ({
+    code: 0, stdout: " ".repeat(11996) + key, stderr: "human label " + key,
+  }));
+  const text = (await ctx.scan()).content[0].text;
+  assert.ok(!text.includes("opaq"));
+  assert.ok(text.includes("human label [REDACTED]"));
+  const failing = await setup(t, () => { throw new Error("runner: " + key); });
+  await assert.rejects(failing.scan(), { message: "runner: [REDACTED]" });
+});
+
 test("finds the Windows virtualenv executable without a PATH fallback", async (t) => {
   const ctx = await setup(t);
   rmSync(ctx.bin);
@@ -211,6 +242,29 @@ test("requires approval before exposing external targets or YARA rules to the CL
   assert.equal(readFileSync(secret, "utf8"), "synthetic private content");
   assert.ok(ctx.prompts[2].message.includes(JSON.stringify(secret)));
   assert.ok(ctx.prompts[5].message.includes(JSON.stringify(rules)));
+});
+
+test("shows directional controls as visible escapes and scans the approved original paths", async (t) => {
+  const ctx = await setup(t, undefined, async () => true);
+  const controls = "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069";
+  const name = "ملف-" + controls;
+  const target = join(ctx.root, name);
+  const rules = join(ctx.root, "בדיקה-" + controls);
+  writeFileSync(target, "sample");
+  mkdirSync(rules);
+  symlinkSync(rules, join(ctx.workspace, "rules"));
+  await ctx.scan({ target, yaraRulesDir: "rules" });
+  const remote = "https://example.test/" + name;
+  await ctx.scan({ target: remote });
+  assert.equal(ctx.calls[0].args[1], target);
+  assert.equal(ctx.calls[0].args.at(-1), rules);
+  assert.equal(ctx.calls[1].args[1], remote);
+  assert.match(ctx.prompts[0].message, /Read external YARA rules:.*בדיקה-/);
+  for (const {message} of ctx.prompts) {
+    assert.match(message, /ملف-/);
+    assert.doesNotMatch(message, /\p{Bidi_Control}/u);
+    for (const ch of controls) assert.ok(message.includes("\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0")));
+  }
 });
 
 test("approves canonical external scope and preserves the CLI target symlink policy", async (t) => {
@@ -316,6 +370,13 @@ test("publishes relative and absolute in-workspace reports and replaces regular 
     assert.equal(readFileSync(destination, "utf8"), "new report");
     assert.equal(result.details.outputPath, destination);
     assert.notEqual(ctx.calls.at(-1).output, destination);
+    const publication = ctx.publications.at(-1);
+    assert.equal(publication.command, ctx.bin);
+    assert.equal(publication.source, ctx.calls.at(-1).output);
+    assert.equal(publication.destination, destination);
+    const parent = statSync(dirname(destination), { bigint: true });
+    assert.equal(publication.device, String(parent.dev));
+    assert.equal(publication.inode, String(parent.ino));
     assert.equal(existsSync(dirname(ctx.calls.at(-1).output)), false);
     assert.deepEqual(readdirSync(dirname(destination)), ["result.json"]);
   }
@@ -377,6 +438,51 @@ test("rechecks a report parent changed during the scan and cleans private output
   mkdirSync(join(ctx.workspace, "reports"));
   await assert.rejects(ctx.scan({ output: "reports/result.txt" }), /within the current workspace/);
   assert.equal(existsSync(join(ctx.root, "result.txt")), false);
+  assert.equal(existsSync(dirname(ctx.calls[0].output)), false);
+  assert.equal(ctx.publications.length, 0);
+});
+
+test("rejects a report parent replaced by another in-workspace directory during the scan", async (t) => {
+  const ctx = await setup(t, ({ workspace }) => {
+    renameSync(join(workspace, "reports"), join(workspace, "original-reports"));
+    mkdirSync(join(workspace, "reports"));
+  });
+  mkdirSync(join(ctx.workspace, "reports"));
+  await assert.rejects(ctx.scan({ output: "reports/result.txt" }), /Report output directory changed during the scan/);
+  assert.equal(ctx.publications.length, 0);
+  assert.deepEqual(readdirSync(join(ctx.workspace, "reports")), []);
+  assert.deepEqual(readdirSync(join(ctx.workspace, "original-reports")), []);
+  assert.equal(existsSync(dirname(ctx.calls[0].output)), false);
+});
+
+test("rejects a report whose parent is a file before the scan", async (t) => {
+  const ctx = await setup(t);
+  writeFileSync(join(ctx.workspace, "reports"), "not a directory");
+  await assert.rejects(ctx.scan({ output: "reports/result.txt" }), /Report output parent must be a directory/);
+  assert.equal(ctx.calls.length, 0);
+  assert.equal(ctx.publications.length, 0);
+});
+
+test("explains that an older CLI cannot publish the report", async (t) => {
+  const ctx = await setup(t, undefined, undefined, () => ({
+    code: 2,
+    stderr: "Usage: skillspector [OPTIONS] COMMAND [ARGS]...\nError: No such command 'publish-report'.",
+  }));
+  const destination = join(ctx.workspace, "report.txt");
+  writeFileSync(destination, "preserve");
+  await assert.rejects(ctx.scan({ output: "report.txt" }), /cannot publish Pi reports; update SkillSpector/);
+  assert.equal(readFileSync(destination, "utf8"), "preserve");
+});
+
+test("does not fall back to a pathname-based write if safe publication fails", async (t) => {
+  const ctx = await setup(t, undefined, undefined, () => ({
+    code: 2,
+    stderr: "Report output directory changed.",
+  }));
+  const destination = join(ctx.workspace, "report.txt");
+  writeFileSync(destination, "preserve");
+  await assert.rejects(ctx.scan({ output: "report.txt" }), /Report output directory changed/);
+  assert.equal(readFileSync(destination, "utf8"), "preserve");
   assert.equal(existsSync(dirname(ctx.calls[0].output)), false);
 });
 

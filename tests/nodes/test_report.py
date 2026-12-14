@@ -428,6 +428,14 @@ class TestComputeRiskScoreBands:
         assert band == "MEDIUM"
         assert rec == "CAUTION"
 
+    def test_single_active_critical_blocks_at_score_50(self) -> None:
+        finding = _finding("R1", "CRITICAL", confidence=1.0)
+        assert _compute_risk_score([finding], False) == (50, "MEDIUM", "DO_NOT_INSTALL")
+
+    def test_missing_severity_keeps_the_default_low_band(self) -> None:
+        finding = _finding("R1", None, confidence=1.0)
+        assert _compute_risk_score([finding], False) == (5, "LOW", "SAFE")
+
     def test_score_51_to_80_is_high(self) -> None:
         findings = [
             _finding("R1", "CRITICAL", confidence=1.0),
@@ -522,6 +530,15 @@ class TestReportNode:
         assert "report_body" in result
         assert "sarif_report" in result
 
+    @pytest.mark.parametrize("output_format", ["json", "sarif", "markdown", "terminal"])
+    def test_legacy_null_severity_report(self, output_format):
+        finding = _finding("R1", None, confidence=1.0)
+        result = report({"findings": [finding], "output_format": output_format})
+        assert result["risk_score"] == 5
+        assert result["risk_recommendation"] == "SAFE"
+        assert result["filtered_findings"][0].severity == "LOW"
+        assert finding.severity is None
+
     def test_report_critical_finding_medium_band(self) -> None:
         """One CRITICAL finding at confidence 1.0 yields score 50, MEDIUM band."""
         state: SkillspectorState = {
@@ -543,7 +560,7 @@ class TestReportNode:
         result = report(state)
         assert result["risk_score"] == 50
         assert result["risk_severity"] == "MEDIUM"
-        assert result["risk_recommendation"] == "CAUTION"
+        assert result["risk_recommendation"] == "DO_NOT_INSTALL"
 
     def test_report_high_severity_do_not_install(self) -> None:
         """Score >= 51 yields severity HIGH and DO_NOT_INSTALL."""
@@ -3348,3 +3365,75 @@ def test_enclosing_parser_location_does_not_claim_malformed_input_or_lose_zero()
     assert "enclosing expression (exact inner location unavailable)" in message
     assert "characters: observed 0, limit 4096" in message
     assert "not recorded" not in message
+
+
+def test_privileged_deployment_floor_requires_two_active_findings_in_one_source():
+    from dataclasses import replace
+
+    from skillspector import __version__
+    from skillspector.suppression import baseline_from_dict, build_baseline_dict, source_content_key
+
+    docker = Finding(
+        rule_id="PE5",
+        message="Privileged container",
+        file="deploy.md",
+        severity="HIGH",
+        confidence=0.8,
+        evidence={"privileged_docker_host_pid": True},
+        transitive_depth=1,
+        source_identity="external/" + "a" * 64,
+        source_digest="sha256:" + "a" * 64,
+    )
+    workload = replace(
+        docker,
+        rule_id="TM4",
+        message="Privileged workload",
+        confidence=0.7,
+        finding_id="workload",
+        evidence={"privileged_workload_container": True},
+    )
+
+    content = {source_content_key(docker.source_identity, docker.file): "deployment facts"}
+
+    def assess(rows, baseline=None):
+        return report(
+            {
+                "findings": rows,
+                "baseline": baseline,
+                "file_cache": content,
+                "use_llm": False,
+                "output_format": "json",
+            }
+        )["risk_score"]
+
+    assert assess([docker, workload]) == 51
+    for other in (
+        replace(workload, file="elsewhere.md"),
+        replace(workload, source_identity="external/" + "b" * 64),
+        replace(workload, source_digest="sha256:" + "b" * 64),
+        replace(workload, transitive_depth=2),
+        replace(workload, confidence=0.0),
+        replace(workload, severity="LOW"),
+        replace(workload, evidence={}),
+    ):
+        assert assess([docker, other]) < 51
+    legacy = [
+        replace(
+            f, source_identity=None, source_digest=None, source_url="https://example.invalid/repo"
+        )
+        for f in (docker, workload)
+    ]
+    assert assess(legacy) < 51
+    root = [
+        replace(f, source_identity=None, source_digest=None, transitive_depth=0)
+        for f in (docker, workload)
+    ]
+    for finding in (docker, workload):
+        exact = baseline_from_dict(
+            build_baseline_dict([finding], file_cache=content, scanner_version=__version__)
+        )
+        assert assess([docker, workload], exact) < 51
+    for rule in ("PE5", "TM4"):
+        baseline = Baseline(rules=[SuppressionRule(rule_id=rule, reason="accepted")])
+        assert assess(root, baseline) < 51
+        assert assess([docker, workload], baseline) == 51
