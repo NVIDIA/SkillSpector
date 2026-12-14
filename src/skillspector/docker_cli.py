@@ -53,7 +53,7 @@ _DOCKER_OPTIONS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
 # characters, so matching is linear; an unterminated quote ends the word, and so
 # does a redirection operator (alpine>log).
 _SHELL_WORD_RE = re.compile(
-    r"""(?:[^\s"'\\|&;()<>`$]+|\$(?:\([^()\n]*\))?|\\(?:\r?\n|.)|"(?:[^"\\\n]|\\.)*"|'[^'\n]*')+"""
+    r"""(?:[^\s"'\\|&;()<>`$]+|\$(?:\([^()\n]*\))?|\\(?:\r?\n|.)|"(?:[^"\\\n]|\\(?:\r?\n|.))*"|'[^'\n]*')+"""
 )
 _SHELL_WORD_GAP_RE = re.compile(r"(?:[ \t]+|\\\r?\n)+")
 # A redirection operator with its optional file descriptor (2>, >>, 2>&, <<<, {fd}>).

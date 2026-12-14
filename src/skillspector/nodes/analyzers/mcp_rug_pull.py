@@ -29,6 +29,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from packaging.requirements import InvalidRequirement, Requirement
+from packaging.version import InvalidVersion, Version
 from semver import Version as SemverVersion
 
 from skillspector.docker_cli import DOCKER_OPERAND_MAX_CHARS, docker_image_operand
@@ -389,12 +390,16 @@ def _npm_pinned(operand: str) -> bool:
     return bool(name and separator and SemverVersion.is_valid(version.removeprefix("v")))
 
 
-def _python_pinned(operand: str) -> bool:
+def _python_pinned(operand: str, *, uv_tool: bool = False) -> bool:
     try:
-        specifiers = Requirement(operand).specifier
-    except InvalidRequirement:
+        requirement = Requirement(operand)
+        if uv_tool and requirement.url is not None:
+            # uv interprets command@version as an exact PEP 440 version.
+            Version(requirement.url)
+            return True
+    except (InvalidRequirement, InvalidVersion):
         return False
-    return any(spec.operator == "==" and "*" not in spec.version for spec in specifiers)
+    return any(spec.operator == "==" and "*" not in spec.version for spec in requirement.specifier)
 
 
 def _image_pinned(operand: str, *, repository_before_suffix: bool = False) -> bool:
@@ -555,11 +560,11 @@ def _check_rp1(
                 )
             )
 
-        # uvx without ==version
+        # uvx without an exact version
         for m in _RP1_UVX_CMD.finditer(content):
             budget.check_runtime(file_path)
             full_match = m.group(0)
-            if _python_pinned(_matched_operand(m, content)):
+            if _python_pinned(_matched_operand(m, content), uv_tool=True):
                 continue
             line_num = _find_line(content, m.start())
             budget.emit(

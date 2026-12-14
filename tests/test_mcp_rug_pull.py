@@ -689,6 +689,26 @@ def test_rp1_checks_the_matched_ecosystem_operand(command, expected):
     assert any(f.rule_id == "RP1" for f in node(state)["findings"]) is expected
 
 
+@pytest.mark.parametrize("runner", ["uvx", "uv tool run"])
+def test_rp1_uv_version_shorthand(runner):
+    for selector in ("1.2.3", "2!1.4rc1", "1.2+local"):
+        assert not _rp1_matches(f"{runner} my-mcp-server@{selector}")
+    for selector in ("latest", "1.*", "1.2,>=1", "https://example.invalid/tool.whl"):
+        assert _rp1_matches(f"{runner} my-mcp-server@{selector}")
+    assert _rp1_matches("pip install my-mcp-server@1.2.3")
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_rp1_docker_double_quoted_line_continuation(newline):
+    continuation = "\\" + newline
+    assert not _rp1_matches(
+        f'docker run --name "demo{continuation}app" "server:3.{continuation}20"'
+    )
+    assert _rp1_matches(f'docker pull "server:la{continuation}test"') == [
+        "docker pull server:latest"
+    ]
+
+
 def test_rp1_uvx_unpinned():
     """RP1 detects uvx without ==version."""
     result = node(
