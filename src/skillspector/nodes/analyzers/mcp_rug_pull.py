@@ -534,11 +534,20 @@ def _is_docker_argv(owner: _ConfigObject | None, args: list) -> bool:
     )
 
 
+# Adjacent quoted fragments and escaped letters still form a single shell word.
+_SHELL_DOCKER_WORD = re.compile(r"""d['"\\]*o['"\\]*c['"\\]*k['"\\]*e['"\\]*r""")
+_SHELL_DOCKER_VERB = re.compile(r"\b(?:run|pull|create)\b")
+
+
 def _check_container_shell(
     script: str, shell: str, path: str, budget: _RugPullBudget, line: int
 ) -> None:
     """Only literal Docker command positions in the selected shell program may emit."""
-    if "docker" not in script:
+    if "docker" not in script and not (
+        _SHELL_DOCKER_WORD.search(script)
+        or ("$" in script or "`" in script)
+        and _SHELL_DOCKER_VERB.search(script)
+    ):
         return
     from skillspector.bash_syntax import docker_shell_commands
     from skillspector.shell_sources import MAX_SHELL_VALUE_CHARS

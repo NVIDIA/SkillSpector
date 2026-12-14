@@ -1172,7 +1172,7 @@ def _docker_wrapper_target(wrapper: str, args: list[Node], shell: str) -> Node |
     while index < len(args):
         operand = args[index]
         index += 1
-        value = _literal_argument(operand)
+        value = _shell_command_word(operand)
         if value is None:
             raise ValueError("Unresolved shell wrapper operand.")
         if wrapper == "exec" and value.startswith("-") and value != "-" and shell != "bash":
@@ -1184,7 +1184,7 @@ def _docker_wrapper_target(wrapper: str, args: list[Node], shell: str) -> Node |
                 return None
             operand = args[index]
             index += 1
-            value = _literal_argument(operand)
+            value = _shell_command_word(operand)
             if value is None:
                 raise ValueError("Unresolved shell wrapper command.")
         elif value.startswith("-") and value != "-":
@@ -1243,22 +1243,27 @@ def docker_shell_commands(content: str, deadline: float, shell: str) -> Iterator
         name = node.child_by_field_name("name")
         if name is None:
             continue
-        # In the grammar command_name wraps the utility word, including quoted names.
-        executable = _literal_argument(name.named_children[0]) if name.named_children else None
+        executable = _shell_command_word(name)
         if executable in {"command", "exec"}:
             try:
                 target = _docker_wrapper_target(
                     executable, node.children_by_field_name("argument"), shell
                 )
             except ValueError:
-                # Keep independent commands in the same script, then report the local gap.
-                unresolved |= b"docker" in node.text
-                continue
-            if target is None:
-                continue
-            name = target
-            executable = _literal_argument(name)
-        if executable and (
+                executable = None
+            else:
+                if target is None:
+                    continue
+                name = target
+                executable = _shell_command_word(name)
+        if executable is None:
+            # An expansion can select a wrapper or the utility itself. Keep other
+            # independent findings, without certifying Docker from its operands alone.
+            unresolved |= b"docker" in node.text or any(
+                _shell_command_word(arg) in {"run", "pull", "create"}
+                for arg in node.children_by_field_name("argument")
+            )
+        elif (
             executable == "docker" or executable.startswith("/") and executable.endswith("/docker")
         ):
             yield "docker" + raw[name.end_byte : node.end_byte].decode()
