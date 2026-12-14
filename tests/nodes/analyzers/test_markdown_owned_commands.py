@@ -292,7 +292,6 @@ def test_existing_powershell_value_owner_is_retained(body: str, newline: str) ->
 
 def test_long_powershell_inline_delimiters_finish() -> None:
     script = r"""
-from skillspector.models import compute_match_fingerprint
 from skillspector.nodes.analyzers import static_patterns_tool_misuse as tm
 
 ticks = '`' * 32_768
@@ -1054,6 +1053,19 @@ def test_table_headers_keep_native_redirection_option_and_execution_uncertainty(
     diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown")
     assert diagnostic is not None
     assert diagnostic.cause in {ParserCause.BOUNDARY_UNRESOLVED, ParserCause.RUNTIME_DEPENDENT}
+
+
+@pytest.mark.parametrize(
+    ("source", "file_type"),
+    [
+        ('command <"$PAYLOAD"\n', "shell"),
+        ('| command <"$PAYLOAD" | Result |\n|---|---|\n| Local | Data |\n', "markdown"),
+    ],
+)
+def test_redirection_only_command_wrapper_has_no_executable_operand(
+    source: str, file_type: str
+) -> None:
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type=file_type) is None
 
 
 @pytest.mark.parametrize(
