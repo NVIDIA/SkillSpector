@@ -107,6 +107,25 @@ jobs:
       - name: Run Pi extension security tests
         run: node --test tests/unit/test_pi_extension.mjs
 
+  test-pi-windows-paths:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install the standalone scanner wheel
+        run: |
+          $env:UV_PROJECT_ENVIRONMENT = Join-Path $env:RUNNER_TEMP "pi-standalone"
+          uv sync --frozen --no-dev --no-editable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "SKILLSPECTOR_TEST_STANDALONE_BIN=$env:UV_PROJECT_ENVIRONMENT\Scripts\skillspector.exe" >> $env:GITHUB_ENV
+      - run: node --test --test-name-pattern="Windows input and report aliases|Windows standalone CLI|keeps nested local paths local" tests/unit/test_pi_extension.mjs
+
   docker-smoke:
     needs: changes
     if: needs.changes.outputs.docker == 'true'
