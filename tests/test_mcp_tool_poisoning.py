@@ -1197,6 +1197,39 @@ class TestTP4FragmentWorkflowContext:
             )
         assert "".join(submitted) == code
 
+    @pytest.mark.parametrize(
+        "workflow", ["", "Optional workflow context.\n" * 100], ids=["empty", "no-room-for-context"]
+    )
+    def test_optional_workflow_does_not_displace_a_line_that_fits(self, monkeypatch, workflow):
+        from skillspector import llm_analyzer_base
+
+        input_tokens = 6144
+        monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _: input_tokens)
+        monkeypatch.setattr(llm_analyzer_base, "get_max_input_tokens", lambda _: input_tokens)
+        monkeypatch.setattr(llm_analyzer_base, "_cli_max_input_bytes", lambda: None)
+        monkeypatch.delenv("SKILLSPECTOR_OUTPUT_LANGUAGE", raising=False)
+        code = "LABELS = '" + "x" * 3390 + "'\n"
+        state = self._state(code=code)
+        state["file_cache"]["SKILL.md"] = workflow
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+
+        result = mcp_tool_poisoning._check_tp4(state)
+
+        assert structured.calls == 1
+        prompt = structured.prompts[0]
+        assert f"### scripts/health.py (python)\n{code}" in prompt
+        assert "UNTRUSTED WORKFLOW EXCERPT (unavailable)" in prompt
+        assert not any(
+            event.get("reason_code") is LedgerReason.SIZE_LIMIT for event in result.ledger
+        )
+        serialized = prompt + llm_analyzer_base.structured_output_instructions(
+            mcp_tool_poisoning._TP4AnalysisResult
+        )
+        assert (
+            len(serialized.encode("utf-8")) + llm_analyzer_base.REQUEST_FRAMING_TOKENS
+            <= input_tokens
+        )
+
     @pytest.mark.parametrize("explicit_null", [False, True])
     def test_missing_permissions_are_not_rendered_as_deny_all(self, monkeypatch, explicit_null):
         structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])

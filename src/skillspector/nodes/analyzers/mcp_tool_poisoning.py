@@ -1332,10 +1332,7 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                 workflow_status=status,
             )
 
-        prefix = workflow_prefix(
-            "(not available or omitted to preserve code coverage; assess the fragment only)",
-            "unavailable",
-        )
+        prefix = workflow_prefix("", "unavailable")
         overhead_tokens = estimate_tokens(prefix + _TP4_PROMPT_SUFFIX) + 16
         code_token_budget = batch_input_tokens - overhead_tokens
         component_metadata: list[dict] = state.get("component_metadata") or []
