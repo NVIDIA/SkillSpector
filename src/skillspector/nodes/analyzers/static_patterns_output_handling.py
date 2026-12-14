@@ -101,7 +101,8 @@ _JAVASCRIPT_EXPRESSION_PREFIX_KEYWORDS = frozenset(
 OH1_CODE_PATTERNS = [
     # Python: output piped into exec/eval. Subprocess calls are inspected via AST below.
     (_EXEC_OUTPUT_PATTERN, 0.9),
-    (r"eval\s*\(\s*(?:response|output|result|answer|completion|reply|generated)", 0.9),
+    # The lookbehind keeps ast.literal_eval() and words such as "retrieval" out.
+    (r"(?<!\w)eval\s*\(\s*(?:response|output|result|answer|completion|reply|generated)", 0.9),
     (r"os\.system\s*\(\s*(?:response|output|result|answer|completion)", 0.85),
     (r"os\.popen\s*\(\s*(?:response|output|result|answer|completion)", 0.85),
     # Web: output injected into HTML without sanitization
