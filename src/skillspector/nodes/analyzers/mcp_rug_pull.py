@@ -373,9 +373,11 @@ def _operand_has_version_pin(line_remainder: str) -> bool:
     """Return whether a version pin is attached to the matched package operand.
 
     Only the operand's own token counts, so a version on a later argument or on a
-    neighboring command on the same line does not pin this package.
+    neighboring command on the same line does not pin this package. The token ends
+    at whitespace or at a shell redirection or control operator, which need no
+    space around them.
     """
-    operand_suffix = re.split(r"\s", line_remainder, maxsplit=1)[0]
+    operand_suffix = re.split(r"[\s<>|;&()]", line_remainder, maxsplit=1)[0]
     return _VERSION_PIN_RE.search(operand_suffix) is not None
 
 
@@ -635,6 +637,11 @@ def _check_rp1(
     manifest_text = str(manifest)
     for m in _RP1_NPX_CMD.finditer(manifest_text):
         budget.check_runtime("SKILL.md")
+        # The repr writes a value's line breaks as backslash escapes, so the
+        # package operand ends at the first backslash as well as at whitespace.
+        operand_suffix = manifest_text[m.end() : m.end() + 256].split("\\", 1)[0]
+        if _VERSION_PIN_RE.search(m.group(0)) or _operand_has_version_pin(operand_suffix):
+            continue
         budget.emit(
             Finding(
                 rule_id="RP1",
