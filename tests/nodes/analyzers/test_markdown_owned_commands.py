@@ -1619,6 +1619,12 @@ def test_fixed_forwarded_executable_is_rescanned(source: str) -> None:
         'TOOL=rm; TOOL=echo & exec "$TOOL" -rf /',
         'CMD=(rm); CMD=(echo) & exec "${CMD[@]}" -rf /',
         'hash -p /bin/rm tool; TOOL=tool; exec "$TOOL" -rf /',
+        'BASH_CMDS[tool]=/bin/rm; TOOL=tool; exec "$TOOL" -rf /',
+        """printf -v 'BASH_CMDS[tool]' /bin/rm; TOOL=tool; exec "$TOOL" -rf /""",
+        """TOOL=echo; if [[ -v 'arr[TOOL=0]' ]]; then echo ok; fi; exec "$TOOL" -rf /""",
+        "for IFS in X; do echo ok; done; TOOL=echoXfoo; exec $TOOL -rf /",
+        'CMD=(rm "$FLAG" /); exec "${CMD[@]}"',
+        'CMD=(rm); CMD+=("$FLAG" /); exec "${CMD[@]}"',
         'TOOL=echo; . ./settings; exec "$TOOL"',
         'TOOL=echo; eval "$setup"; exec "$TOOL"',
         'TOOL=echo; if [[ -n "$OPT" ]]; then TOOL=rm; fi; exec "$TOOL"',
@@ -1699,3 +1705,17 @@ def test_optional_sensitive_array_flags_keep_the_invocation_partial(
     diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell")
     assert diagnostic is not None
     assert source[diagnostic.start : diagnostic.end] == '"${CMD[@]}"'
+
+
+def test_fixed_forwarding_keeps_native_quote_ownership() -> None:
+    before = """echo "removing rm -rf $ROOT/$CACHE"
+rm -rf "${ROOT:?}/${CACHE:?}"
+"""
+    array = 'CMD=(tool -p "$PROJECT"); CMD+=("$ARG"); exec "${CMD[@]}"'
+    literal = 'CMD=(tool -p "$PROJECT"); CMD+=("$ARG"); exec tool -p "$PROJECT" "$ARG"'
+    assert tm.bounded_parse_diagnostic(before + literal, lambda: None, file_type="shell") is None
+    assert tm.bounded_parse_diagnostic(before + array, lambda: None, file_type="shell") is None
+    findings = tm.analyze(before + array, "run.sh", "shell")
+    assert [(f.rule_id, f.matched_text) for f in findings] == [
+        (f.rule_id, f.matched_text) for f in tm.analyze(before + literal, "run.sh", "shell")
+    ]

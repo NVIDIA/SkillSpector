@@ -632,26 +632,32 @@ def _changes_binding_rules(statement: Node, check_runtime: Callable[[], None]) -
             )
         ):
             return True
-        if node.type == "variable_assignment" and name is not None and name.text == b"IFS":
+        if node.type in {"variable_assignment", "for_statement"}:
+            target = node.child_by_field_name("variable") if node.type == "for_statement" else name
+            if target is not None and target.type == "subscript":
+                target = target.child_by_field_name("name")
+            if target is not None and is_managed_shell_variable(target.text.decode()):
+                return True
+        # Bash may evaluate array subscripts arithmetically even inside quoted
+        # operands of -v/-R. A textually constant argument need not be read-only.
+        if node.type == "test_operator" and node.text in {b"-v", b"-R"}:
             return True
         if node.type == "command" and name is not None:
             literal = _literal_argument(name)
-            if literal is None or literal in {
-                "source",
-                ".",
-                "alias",
-                "eval",
-                "trap",
-                "enable",
-                "shopt",
-                "hash",
-                "declare",
-                "typeset",
-                "readonly",
-                "local",
-                "builtin",
-                "command",
-            }:
+            if (
+                literal is None
+                or literal in _BINDING_COMMANDS
+                or literal
+                in {
+                    "command",
+                    "local",
+                    "printf",
+                    "getopts",
+                    "let",
+                    "test",
+                    "[",
+                }
+            ):
                 return True
         pending.extend(node.named_children)
     return False
@@ -802,12 +808,17 @@ def literal_forwarded_commands(
                     break
                 # Unknown optional tails can introduce an interpreter payload or a
                 # destructive option. Keep those consumers partial until argv is known.
-                if (
-                    optional_tail
-                    or any("$@" in arg or "${" in arg and "[@]" in arg for arg in appended_args)
-                ) and (
-                    executable.rsplit("/", 1)[-1] in _ARGV_CONSUMERS
-                    or re.fullmatch(r"(?:python|perl|ruby)[0-9.]+", executable.rsplit("/", 1)[-1])
+                uncertain_options = optional_tail or (
+                    is_array
+                    and (
+                        any(_literal_argument(arg) is None for arg in args[1:])
+                        or any(re.search(r"[$*?\[\x60]", arg) for arg in appended_args)
+                    )
+                )
+                basename = executable.rsplit("/", 1)[-1]
+                if uncertain_options and (
+                    basename in _ARGV_CONSUMERS
+                    or re.fullmatch(r"(?:python|perl|ruby)[0-9.]+", basename)
                 ):
                     break
                 if is_array and not _append_only(value, name, check_runtime):
