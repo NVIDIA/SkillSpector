@@ -988,3 +988,19 @@ def test_utf8_bom_strip_keeps_a_byte_order_mark_inside_the_manifest(tmp_path, mo
         "BOM-prefixed manifest entry never reached OSV"
     )
     assert ("npm", "lodash", "4.17.20") not in seen, "a U+FEFF inside the manifest was removed"
+
+
+def test_legacy_lock_walk_accepts_deep_decoded_trees_and_keeps_order(monkeypatch):
+    dependencies = {"leaf": {"version": "2"}}
+    for i in reversed(range(1200)):
+        dependencies = {f"p{i}": {"version": "1", "dependencies": dependencies}}
+    dependencies["sibling"] = {"version": "3"}
+    data = {"packages": {"node_modules/p0": {"version": "1"}}, "dependencies": dependencies}
+    monkeypatch.setattr(json, "loads", lambda _: data)
+
+    entries = supply_chain._npm_lock_entries("{}")
+    assert len(entries) == 1202
+    assert entries[:2] == [("p0", "1", 1, 0), ("p1", "1", 1, 1)]
+    assert entries[-2:] == [("leaf", "2", 1, 1200), ("sibling", "3", 1, 0)]
+    assert supply_chain._npm_lock_entries("{}", limit=2) == entries[:2]
+    assert supply_chain._extract_packages_from_npm_lock("{}", limit=1) == [("p0", "1", 1)]
