@@ -2753,22 +2753,22 @@ class TestRunStaticPatternsSSRF:
                 assert len(ssrf1) >= 1
                     assert ssrf1[0].severity == "HIGH"
     
-        def test_ssrf2_internal_host_produces_finding(self):
-            """A request to an internal/loopback host yields SSRF2 (MEDIUM)."""
-            state = {
-                "components": ["fetch.py"],
-                "file_cache": {
-                    "fetch.py": 'import requests\nrequests.get("http://127.0.0.1:8080/admin")\n',
-                },
-            }
-          findings = static_runner.run_static_patterns(state, [ssrf_module])
-          ssrf2 = [f for f in findings if f.rule_id == "SSRF2"]
-          assert len(ssrf2) >= 1
-          assert ssrf2[0].severity == "MEDIUM"
-  
-      def test_ssrf3_dynamic_host_produces_finding(self):
-          """A request whose host is built from a variable yields SSRF3."""
-          state = {
+    def test_ssrf2_internal_host_produces_finding(self):
+        """A request to an internal/loopback host yields SSRF2 (MEDIUM)."""
+        state = {
+            "components": ["fetch.py"],
+            "file_cache": {
+                "fetch.py": 'import requests\nrequests.get("http://127.0.0.1:8080/admin")\n',
+            },
+        }
+      findings = static_runner.run_static_patterns(state, [ssrf_module])
+      ssrf2 = [f for f in findings if f.rule_id == "SSRF2"]
+      assert len(ssrf2) >= 1
+      assert ssrf2[0].severity == "MEDIUM"
+
+  def test_ssrf3_dynamic_host_produces_finding(self):
+      """A request whose host is built from a variable yields SSRF3."""
+      state = {
               "components": ["fetch.py"],
             "file_cache": {
                 "fetch.py": 'import requests\nrequests.get(f"http://{user_host}/internal")\n',
