@@ -1643,6 +1643,7 @@ def test_fixed_forwarded_executable_is_rescanned(source: str) -> None:
         'CMD=(tool); source ./settings; exec "${CMD[@]}"',
         'CMD=(tool); for CMD in "$@"; do echo ok; done; exec "${CMD[@]}"',
         'CMD=(sh); CMD+=("$@"); exec "${CMD[@]}"',
+        'CMD=(sh "$@"); exec "${CMD[@]}"',
         'exec "$@"',
     ],
 )
