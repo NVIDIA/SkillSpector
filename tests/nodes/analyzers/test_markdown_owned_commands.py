@@ -1599,6 +1599,7 @@ def test_prefixed_quote_reference_walk_keeps_runtime_cancellation() -> None:
     [
         'TOOL=echo\ncommand "$TOOL" ok',
         "TOOL=echo; command $TOOL ok",
+        'usage() { echo help; }; CMD=(tool); CMD+=("$ARG"); exec "${CMD[@]}"',
         """TOOL='printf'; exec "${TOOL}" '%s' ok""",
         'TOOL=echo; TOOL=printf; exec "$TOOL" "%s" ok',
         'CMD=(tool -p "$PROJECT"); CMD+=("$ARG"); exec "${CMD[@]}"',
