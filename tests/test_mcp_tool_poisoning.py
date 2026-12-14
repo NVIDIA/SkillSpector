@@ -24,6 +24,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -299,6 +300,49 @@ node = mcp_tool_poisoning.node
 
 
 class TestTP1HiddenInstructions:
+    @pytest.mark.parametrize(
+        ("opener", "closing", "label"),
+        [
+            ("<\\!--", "-->", "HTML comment"),
+            ("[//]: # (", ")", "Markdown comment"),
+            ("data:text/", ";base64,QQ==", "Data URI"),
+        ],
+    )
+    @pytest.mark.parametrize("complete", [False, True])
+    def test_repeated_openers_at_manifest_limit(self, opener, closing, label, complete):
+        text = opener * ((256 * 1024 - len(closing)) // len(opener))
+        if complete:
+            text += closing
+        started = time.process_time()
+        found = mcp_tool_poisoning._check_tp1(text, "description")
+        assert time.process_time() - started < 1
+        matches = [f for f in found if label in f.message]
+        assert len(matches) == int(complete)
+        if matches:
+            assert matches[0].matched_text == text[:4096]
+
+    def test_markdown_opening_whitespace_can_cross_a_rejected_line(self):
+        description = "[//]: # (unclosed [//]: #\n(visible)"
+        found = mcp_tool_poisoning._check_tp1(description, "description")
+        assert [f.matched_text for f in found] == ["[//]: #\n(visible)"]
+
+    def test_expired_comment_search_retains_the_prior_data_uri(self):
+        calls = 0
+
+        def expired():
+            nonlocal calls
+            calls += 1
+            return calls == 3
+
+        with pytest.raises(mcp_tool_poisoning._MCPStaticResourceLimitError) as error:
+            mcp_tool_poisoning._check_tp1(
+                "data:text/plain;base64,QQ== <!-- no closing delimiter",
+                "description",
+                check_runtime=expired,
+            )
+        assert error.value.reason is LedgerReason.RUNTIME_LIMIT
+        assert [f.matched_text for f in error.value.findings] == ["data:text/plain;base64,QQ=="]
+
     def test_data_uris_use_the_complete_token_and_do_not_hide_adjacent_base64(self) -> None:
         """Distinct data-URI payloads and adjacent standalone base64 remain distinct findings."""
         first = "data:text/plain;base64,QUFBQUFBQUE="
