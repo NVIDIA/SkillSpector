@@ -17,7 +17,7 @@ import skillspector.state as state_module
 from skillspector.cli import app
 from skillspector.graph import graph
 from skillspector.mcp_server import run_scan
-from skillspector.models import Finding
+from skillspector.models import Finding, compute_match_fingerprint
 from skillspector.nodes.analyzers import artifact_integrity, static_runner
 from skillspector.nodes.report import _compute_risk_score
 from skillspector.nodes.report import report as render_report
@@ -2276,3 +2276,57 @@ def test_list_deployments_keep_literal_source_coordinates(prefix, indentation, q
 
     assert docker == (set() if quoted else positions("--privileged"))
     assert workload == (set() if quoted else positions("privileged: true"))
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_match"),
+    [
+        (
+            "docker run --cap-add=SYS_ADMIN --privileged --pid=host vendor/collector:1.4",
+            "--cap-add=SYS_ADMIN",
+        ),
+        (
+            "docker run --privileged --pid=host --cap-add SYS_ADMIN vendor/collector:1.4",
+            "--cap-add SYS_ADMIN",
+        ),
+        (
+            "docker run --privileged --pid=host vendor/collector:1.4 --cap-add=SYS_ADMIN",
+            "--privileged",
+        ),
+        (
+            "docker run --privileged --pid=host --label=--cap-add=SYS_ADMIN vendor/collector:1.4",
+            "--privileged",
+        ),
+        (
+            "docker run --privileged --pid=host vendor/collector:1.4; docker run --cap-add=SYS_ADMIN other:1.2",
+            "--privileged",
+        ),
+        ("docker run --privileged=false --pid=host --cap-add=SYS_ADMIN vendor/collector:1.4", None),
+        (
+            "false && docker run --privileged --pid=host vendor/collector:1.4; docker run --cap-add=SYS_ADMIN other:1.2",
+            None,
+        ),
+        ("docker run --help --privileged --pid=host vendor/collector:1.4", None),
+        ("docker run --help=true --privileged --pid=host vendor/collector:1.4", None),
+        ("docker run --help=false --privileged --pid=host vendor/collector:1.4", "--privileged"),
+        ("docker run --privileged --pid=host vendor/collector:1.4 --help", "--privileged"),
+    ],
+)
+def test_privilege_gate_survives_per_line_selection(tmp_path: Path, command, expected_match):
+    _write_referenced_privileged_deployment(tmp_path, "vendor/collector:1.4")
+    file = tmp_path / "references/deploy.md"
+    command_line = "    " + command
+    text = file.read_text().split("    docker run")[0] + command_line + "\n"
+    file.write_text(text)
+    result = _scan(tmp_path)
+    (pe5,) = _assert_rule(result, "PE5", "references/deploy.md")
+    assert not any(f.rule_id == "RP1" for f in result["filtered_findings"])
+    if expected_match:
+        assert pe5.evidence.get("privileged_docker_host_pid") is True
+        assert pe5.matched_text == expected_match
+        assert pe5.match_fingerprint == compute_match_fingerprint("PE5", expected_match)
+        assert pe5.start_column == command_line.index(expected_match)
+        assert result["risk_recommendation"] == "DO_NOT_INSTALL"
+    else:
+        assert not pe5.evidence.get("privileged_docker_host_pid")
+        assert result["risk_score"] <= 50

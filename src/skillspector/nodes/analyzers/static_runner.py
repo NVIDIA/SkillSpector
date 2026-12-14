@@ -4487,13 +4487,31 @@ def _postprocess_path_findings(
             )
 
             try:
-                mark_privilege_evidence(
+                replacements = mark_privilege_evidence(
                     content,
                     candidates,
                     budget.check_runtime,
                     MAX_FILE_CHARS,
                     budget.deadline,
                 )
+                if replacements:
+                    from skillspector.nodes.analyzers.static_patterns_privilege_escalation import (
+                        confirmed_privileged_option,
+                    )
+
+                    lines = content.splitlines()
+                    findings = [
+                        confirmed_privileged_option(
+                            f.file,
+                            _infer_file_type(f.file),
+                            lines,
+                            f.start_line,
+                            replacements[f.finding_id],
+                        )
+                        if f.finding_id in replacements
+                        else f
+                        for f in findings
+                    ]
                 budget.check_runtime()
             except PrivilegeInspectionLimitError as limit_error:
                 if pattern_limits is not None:

@@ -202,14 +202,26 @@ def mark_privilege_evidence(
     check: Callable[[], None],
     max_chars: int,
     deadline: float,
-) -> None:
+) -> dict[str, int]:
     docker, workloads = _privilege_locations(content, check, max_chars, deadline)
+    replacements = {}
+    lines = content.splitlines() if docker and workloads else []
+    # One PE5 wins each physical line. An unrelated stronger lexical match can
+    # displace the true flag; retain that flag with its own suppression identity.
+    privileged_by_line = {
+        row: column
+        for row, column in sorted(docker, reverse=True)
+        if lines and lines[row - 1].startswith("--privileged", column)
+    }
     for finding in findings:
         if finding.rule_id == "PE5" and (finding.start_line, finding.start_column) in docker:
             finding.evidence["privileged_docker_host_pid"] = True
+        elif finding.rule_id == "PE5" and finding.start_line in privileged_by_line:
+            replacements[finding.finding_id] = privileged_by_line[finding.start_line]
         elif (
             finding.rule_id == "TM4"
             and (finding.start_line, finding.start_column) in workloads
             and re.fullmatch(r"privileged\s*:\s*true", finding.matched_text or "", re.I)
         ):
             finding.evidence["privileged_workload_container"] = True
+    return replacements
