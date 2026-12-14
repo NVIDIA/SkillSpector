@@ -95,7 +95,12 @@ from skillspector.semantic_runtime import (
     successful_llm_record,
 )
 from skillspector.state import PreparedReport, SkillspectorState, transitive_remaining_seconds
-from skillspector.suppression import Baseline, SuppressedFinding, partition_findings
+from skillspector.suppression import (
+    Baseline,
+    SuppressedFinding,
+    has_exact_source_provenance,
+    partition_findings,
+)
 from skillspector.terminal_text import visible_terminal_text
 
 logger = get_logger(__name__)
@@ -771,7 +776,9 @@ def _compute_risk_score(
     for f in sorted_findings:
         if f.severity != "HIGH" or not f.confidence > 0 or not f.file:
             continue
-        if f.transitive_depth and not (f.source_identity or f.source_digest or f.source_url):
+        if (
+            f.transitive_depth or f.source_identity or f.source_digest or f.source_url
+        ) and not has_exact_source_provenance(f):
             continue
         scope = (f.file, f.transitive_depth, f.source_identity, f.source_digest, f.source_url)
         if f.rule_id == "PE5" and f.evidence.get("privileged_docker_host_pid") is True:
