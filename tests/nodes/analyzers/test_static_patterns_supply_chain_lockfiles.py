@@ -112,6 +112,47 @@ name = "broken"
     assert supply_chain._extract_packages_from_toml_lock(content) == []
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_toml_lock_locations_skip_multiline_values_and_comments(newline):
+    lines = [
+        "# [[package]]",
+        "[[package]]",
+        "description = '''",
+        "[[package]]",
+        'name = "fake"',
+        "'''",
+        "",
+        'name = "first"',
+        'version = "1"',
+        "values = [",
+        '[["package"]]',
+        "]",
+        "[[ 'package' ]] # final",
+        '\t"name" = "second"',
+        'version = "2"',
+    ]
+    assert supply_chain._extract_packages_from_toml_lock(newline.join(lines)) == [
+        ("first", "1", 8),
+        ("second", "2", 14),
+    ]
+
+
+def test_toml_lock_location_scan_stops_at_the_package_limit(monkeypatch):
+    lines_seen = []
+    original = supply_chain._toml_statement_lines
+
+    def counted(content):
+        for number, line in original(content):
+            lines_seen.append(number)
+            yield number, line
+
+    monkeypatch.setattr(supply_chain, "_toml_statement_lines", counted)
+    padding = " \t" * 48_000
+    source = f'{padding}\n[[package]]\n{padding}\nname="one"\nversion="1"\n[[package]]\nname="two"'
+    assert supply_chain._extract_packages_from_toml_lock(source, limit=1) == [("one", "1", 4)]
+    assert lines_seen == [1, 2, 3, 4]
+
+
 _NPM_LOCK_WITH_TRANSITIVE_RANGES = """{
   "name": "demo",
   "version": "1.0.0",
@@ -988,3 +1029,19 @@ def test_utf8_bom_strip_keeps_a_byte_order_mark_inside_the_manifest(tmp_path, mo
         "BOM-prefixed manifest entry never reached OSV"
     )
     assert ("npm", "lodash", "4.17.20") not in seen, "a U+FEFF inside the manifest was removed"
+
+
+def test_legacy_lock_walk_accepts_deep_decoded_trees_and_keeps_order(monkeypatch):
+    dependencies = {"leaf": {"version": "2"}}
+    for i in reversed(range(1200)):
+        dependencies = {f"p{i}": {"version": "1", "dependencies": dependencies}}
+    dependencies["sibling"] = {"version": "3"}
+    data = {"packages": {"node_modules/p0": {"version": "1"}}, "dependencies": dependencies}
+    monkeypatch.setattr(json, "loads", lambda _: data)
+
+    entries = supply_chain._npm_lock_entries("{}")
+    assert len(entries) == 1202
+    assert entries[:2] == [("p0", "1", 1, 0), ("p1", "1", 1, 1)]
+    assert entries[-2:] == [("leaf", "2", 1, 1200), ("sibling", "3", 1, 0)]
+    assert supply_chain._npm_lock_entries("{}", limit=2) == entries[:2]
+    assert supply_chain._extract_packages_from_npm_lock("{}", limit=1) == [("p0", "1", 1)]
