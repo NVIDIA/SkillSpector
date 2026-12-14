@@ -1056,6 +1056,62 @@ def test_table_headers_keep_native_redirection_option_and_execution_uncertainty(
 
 
 @pytest.mark.parametrize(
+    "wrapper",
+    [
+        'command <"$INPUT"',
+        "command -p --",
+        "exec >f",
+        "exec -a display",
+        "exec -cl",
+        "builtin 2>&1",
+        "builtin",
+        "env FLAG=ok",
+        "command env",
+        "sudo -n",
+        "nice",
+        "nohup",
+        "timeout 3",
+    ],
+)
+@pytest.mark.parametrize("file_type", ["shell", "markdown"])
+def test_runtime_selected_wrapper_command_reports_its_exact_operand(
+    wrapper: str, file_type: str
+) -> None:
+    operand = '"$PAYLOAD"'
+    command = f"{wrapper} {operand} ordinary"
+    source = command if file_type == "shell" else f"| {command} | Result |\n|---|---|\n"
+    diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type=file_type)
+    assert diagnostic is not None
+    assert diagnostic.cause is ParserCause.RUNTIME_DEPENDENT
+    assert diagnostic.check is ParserCheck.COMMAND_IDENTITY
+    start = source.index(operand)
+    assert (diagnostic.start, diagnostic.end) == (start, start + len(operand))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'command -v "$PAYLOAD"',
+        'command -V "$PAYLOAD"',
+        'command -- echo "$PAYLOAD"',
+        'command <"$INPUT" printf "%s" "$PAYLOAD"',
+        "exec >file",
+        'exec -a "$LABEL" echo done',
+    ],
+)
+def test_command_lookup_or_runtime_data_is_not_a_dynamic_command(command: str) -> None:
+    assert tm.bounded_parse_diagnostic(command, lambda: None, file_type="shell") is None
+
+
+def test_forwarded_command_identity_honors_cancellation() -> None:
+    def cancel() -> None:
+        raise TimeoutError("wrapper deadline")
+
+    with pytest.raises(TimeoutError, match="wrapper deadline"):
+        tm.bounded_parse_diagnostic('command <file "$PAYLOAD"', cancel, file_type="shell")
+
+
+@pytest.mark.parametrize(
     ("source", "file_type"),
     [
         ('command <"$PAYLOAD"\n', "shell"),
