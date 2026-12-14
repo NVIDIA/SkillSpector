@@ -2211,3 +2211,21 @@ def test_privilege_workload_ownership_uses_each_yaml_document(kinds, expected):
     block = "```yaml\n" + "---\n\n".join(documents) + "```\n"
     _, rows = _privilege_locations(block, lambda: None, len(block))
     assert {row for row, _ in rows} == expected
+
+
+@pytest.mark.parametrize(
+    ("explicit_yaml", "exceeds_capacity"),
+    [(False, False), (True, False), (False, True), (True, True)],
+)
+def test_mixed_markdown_and_explicit_yaml_inspection_limits(explicit_yaml, exceeds_capacity):
+    from skillspector.container_privilege import PrivilegeInspectionLimitError, _workload_locations
+
+    if exceeds_capacity:
+        workload = "spec: " + "[" * 65 + "true" + "]" * 65
+    else:
+        workload = "apiVersion: v1\nkind: Pod\nspec: {}\n\nfalse && docker run example\n"
+    if explicit_yaml or exceeds_capacity:
+        with pytest.raises(PrivilegeInspectionLimitError):
+            _workload_locations(workload, lambda: None, explicit_yaml=explicit_yaml)
+    else:
+        assert not _workload_locations(workload, lambda: None, explicit_yaml=False)

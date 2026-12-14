@@ -17,7 +17,7 @@ from skillspector.docker_cli import (
     docker_image_operand,
 )
 from skillspector.models import Finding
-from skillspector.yaml_tokens import yaml_source_spans
+from skillspector.yaml_tokens import bounded_yaml_structure
 
 _DOCKER_RUN = re.compile(r"docker[ \t]+run[ \t]+")
 _DOCKER_AFTER_MANIFEST = re.compile(r"(?m)^docker[ \t]+run[ \t]+")
@@ -49,17 +49,22 @@ def _field(node: yaml.Node | None, name: str) -> yaml.Node | None:
     return values[0] if len(values) == 1 else None
 
 
-def _workload_locations(source: str, check: Callable[[], None]) -> set[tuple[int, int]]:
+def _workload_locations(
+    source: str, check: Callable[[], None], *, explicit_yaml: bool
+) -> set[tuple[int, int]]:
     """Inspect bounded YAML documents independently, preserving source marks."""
-    if yaml_source_spans(source, check) is None:
-        raise PrivilegeInspectionLimitError()
     rows = set()
     try:
+        if not bounded_yaml_structure(source, check, reject_references=True):
+            raise PrivilegeInspectionLimitError()
         for document in yaml.compose_all(source, Loader=yaml.SafeLoader):
             check()
             rows.update(_container_locations(document, check))
     except yaml.YAMLError as exc:
-        raise PrivilegeInspectionLimitError() from exc
+        if explicit_yaml:
+            raise PrivilegeInspectionLimitError() from exc
+        # An untyped CommonMark block may mix an example manifest and unrelated shell or prose.
+        return set()
     return rows
 
 
@@ -172,7 +177,7 @@ def _privilege_locations(
             # a shell invocation. Accept the split only after parsing the YAML.
             boundary = _DOCKER_AFTER_MANIFEST.search(source) if not language else None
             manifest = source[: boundary.start()] if boundary else source
-            proven = _workload_locations(manifest, check)
+            proven = _workload_locations(manifest, check, explicit_yaml=bool(language))
             workloads.update(_source_locations(proven, original, first, manifest))
             if not proven or not boundary:
                 continue
