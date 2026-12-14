@@ -586,6 +586,100 @@ def _single_argv_slot(word: Node) -> bool:
     return True
 
 
+def empty_positional_forwarding(
+    content: str, body_start: int, body_end: int, check_runtime: Callable[[], None]
+) -> str | None:
+    """Project a literal child's empty "$@" only at a proven command operand."""
+    if len(content) > 16_384 or not 1 <= body_start < body_end < len(content) or body_start > 512:
+        return None
+    check_runtime()
+    deadline = time.monotonic() + 0.25
+    try:
+        encoded = content.encode()
+        outer = _tree(encoded, deadline)
+    except (UnicodeError, TypeError, ValueError, OverflowError):
+        return None
+    if outer is None or outer.root_node.has_error:
+        return None
+    start = len(content[:body_start].encode())
+    end = len(content[:body_end].encode())
+    body = outer.root_node.named_descendant_for_byte_range(start - 1, end + 1)
+    command = body.parent
+    if body.type != "raw_string" or command is None or command.type != "command":
+        return None
+    args = command.children_by_field_name("argument")
+    name = command.child_by_field_name("name")
+    if (
+        command.parent != outer.root_node
+        or command != next((n for n in outer.root_node.named_children if n.type != "comment"), None)
+        or name is None
+        or name.text not in {b"bash", b"sh", b"/bin/bash", b"/bin/sh"}
+        or len(args) not in {2, 3}
+        or args[0].text != b"-c"
+        or args[1] != body
+        or (len(args) == 3 and not _single_argv_slot(args[2]))
+    ):
+        return None
+    raw = body.text[1:-1]
+    try:
+        tree = _tree(raw, deadline)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if tree is None or tree.root_node.has_error or tree.root_node.descendant_count > 2048:
+        return None
+    # Only simple guards and output/return builtins can precede this forwarding.
+    # Source, eval, functions, substitutions, assignments and loops can change argv.
+    pending = [tree.root_node]
+    spans = []
+    while pending:
+        check_runtime()
+        node = pending.pop()
+        if node.type == "command":
+            name = node.child_by_field_name("name")
+            args = node.children_by_field_name("argument")
+            if name is None:
+                return None
+            if name.text == b"command" and len(args) == 1 and args[0].text == b'"$@"':
+                spans.append((args[0].start_byte, args[0].end_byte))
+            elif not (
+                (name.text == b"return" and all(a.type == "number" for a in args))
+                or (
+                    name.text == b"printf"
+                    and args
+                    and args[0].text.strip(b"'\x22").startswith(b"%s")
+                    and b"%n" not in args[0].text
+                )
+            ):
+                return None
+        elif node.type == "simple_expansion":
+            if not re.fullmatch(rb"\$(?:[0-9]|[@*])", node.text):
+                return None
+        elif node.type not in {
+            "program",
+            "comment",
+            "if_statement",
+            "test_command",
+            "binary_expression",
+            "word",
+            "string",
+            "string_content",
+            "command_name",
+            "number",
+            "special_variable_name",
+            "variable_name",
+            "extglob_pattern",
+            "raw_string",
+        }:
+            return None
+        pending.extend(node.named_children)
+    if not spans:
+        return None
+    result = bytearray(raw)
+    for lo, hi in spans:
+        result[lo:hi] = b" " * (hi - lo)
+    return result.decode()
+
+
 def _forwarding_parameters(command: Node) -> tuple[Node, int, int, str] | None:
     """Recognize a single positional script, optionally behind a fixed timeout."""
     if command.type != "command" or not 3 <= command.named_child_count <= 10:

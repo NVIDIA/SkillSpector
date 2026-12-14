@@ -1066,6 +1066,8 @@ def test_table_headers_keep_native_redirection_option_and_execution_uncertainty(
         "builtin 2>&1",
         "builtin",
         "env FLAG=ok",
+        "env 2>&1",
+        "env 0<input",
         "command env",
         "sudo -n",
         "nice",
@@ -1101,6 +1103,24 @@ def test_runtime_selected_wrapper_command_reports_its_exact_operand(
 )
 def test_command_lookup_or_runtime_data_is_not_a_dynamic_command(command: str) -> None:
     assert tm.bounded_parse_diagnostic(command, lambda: None, file_type="shell") is None
+
+
+@pytest.mark.parametrize(
+    ("program", "arguments", "partial"),
+    [
+        ('command "$@"', "", False),
+        ('command "$@"', " argument-zero", False),
+        ('command "$@"', ' argument-zero "$DYNAMIC"', True),
+        ('set -- "$DYNAMIC"; command "$@"', "", True),
+        ('eval "$SETUP"; command "$@"', "", True),
+        ('command "$@"; command "$DYNAMIC"', "", True),
+    ],
+)
+def test_child_command_forwarding_requires_proven_empty_arguments(
+    program: str, arguments: str, partial: bool
+) -> None:
+    source = f"bash -c '{program}'{arguments}"
+    assert tm.has_bounded_parse_exhaustion(source, lambda: None, file_type="shell") is partial
 
 
 def test_forwarded_command_identity_honors_cancellation() -> None:
