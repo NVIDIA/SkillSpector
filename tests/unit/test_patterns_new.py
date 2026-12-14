@@ -234,6 +234,32 @@ class TestExcessiveAgency:
     def test_ea4_detected(self, content: str, filename: str, filetype: str) -> None:
         assert any(f.rule_id == "EA4" for f in ea_mod.analyze(content, filename, filetype))
 
+    @pytest.mark.parametrize(
+        "content",
+        [
+            pytest.param("resp = requests.get(url, timeout=0.5)", id="fractional_keyword"),
+            pytest.param("timeout = 0.25", id="fractional_assignment"),
+            pytest.param("CONNECT_TIMEOUT = 0.05", id="leading_zero_fraction"),
+        ],
+    )
+    def test_ea4_ignores_fractional_timeout(self, content: str) -> None:
+        findings = ea_mod.analyze(content, "client.py", "python")
+
+        assert not any(f.rule_id == "EA4" for f in findings)
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            pytest.param("resp = requests.get(url, timeout=0)", id="zero_keyword"),
+            pytest.param("timeout = 0.0", id="float_zero"),
+            pytest.param("timeout = None", id="none"),
+        ],
+    )
+    def test_ea4_still_detects_disabled_timeout(self, content: str) -> None:
+        findings = ea_mod.analyze(content, "client.py", "python")
+
+        assert any(f.rule_id == "EA4" for f in findings)
+
     def test_safe_content_produces_no_findings(self) -> None:
         findings = ea_mod.analyze(
             "This skill helps users write Python code with proper testing.",

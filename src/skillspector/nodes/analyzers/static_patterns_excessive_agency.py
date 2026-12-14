@@ -196,7 +196,8 @@ EA3_PATTERNS = [
 # EA4: Unbounded Resource Access
 EA4_CODE_PATTERNS = [
     (r"max[_-]?retries?\s*=\s*(?:None|0|float\s*\(\s*['\"]inf['\"]|math\.inf|infinity)", 0.8),
-    (r"timeout\s*=\s*(?:None|0|float\s*\(\s*['\"]inf['\"]|math\.inf)", 0.75),
+    # Only a zero literal disables the timeout: "timeout=0.5" is a finite timeout.
+    (r"timeout\s*=\s*(?:None|0+(?:\.0*)?(?![.\d])|float\s*\(\s*['\"]inf['\"]|math\.inf)", 0.75),
 ]
 EA4_PROSE_PATTERNS = [
     (
