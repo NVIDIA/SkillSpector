@@ -4920,6 +4920,11 @@ def _has_shell_command_word_exhaustion(
             if powershell is not None
             else len(content),
         )
+        if file_type == "shell" and start and content[start - 1] == "{" and content[start] in "'\"":
+            # A quote joined to a brace may expose a command in embedded text.
+            # Inspect that candidate without letting it claim subsequent words
+            # or closing quotes in the surrounding shell or here-document.
+            ownership_boundary = start
         owned_end = min(parsed.end, ownership_boundary)
         # Comments end at a newline, and a quote after ``=`` in prose or host
         # source may be mis-paired. Such a word cannot own a later line.
