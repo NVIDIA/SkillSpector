@@ -586,6 +586,231 @@ def _single_argv_slot(word: Node) -> bool:
     return True
 
 
+@dataclass(frozen=True, slots=True)
+class ForwardedCommand:
+    start: int
+    end: int
+    command_end: int
+    value: str
+
+
+_FORWARDED_VAR = re.compile(
+    rb'(?P<quote>"?)(?:\$(?P<short>[A-Za-z_][A-Za-z_0-9]*)|'
+    rb"\$\{(?P<long>[A-Za-z_][A-Za-z_0-9]*)(?P<array>\[@\])?\})(?P=quote)"
+)
+
+_FORWARD_PREFIX = re.compile(
+    rb"(?:command(?:[ \t]+-p)?(?:[ \t]+--)?|exec(?:[ \t]+--)?|env(?:[ \t]+--)?|"
+    rb"builtin[ \t]+command(?:[ \t]+-p)?(?:[ \t]+--)?)"
+    rb"[ \t]+"
+)
+_ARGV_CONSUMERS = frozenset(
+    "sh bash ash dash zsh ksh yash eval env exec command builtin sudo xargs find "
+    "rm del erase python python3 perl ruby node pwsh powershell".split()
+)
+
+
+def _changes_binding_rules(statement: Node, check_runtime: Callable[[], None]) -> bool:
+    """Reject constructs that can install persistent traps, functions or variable attributes."""
+    pending = [statement]
+    while pending:
+        check_runtime()
+        node = pending.pop()
+        if node.type in {"declaration_command", "function_definition"}:
+            return True
+        name = node.child_by_field_name("name")
+        if node.type == "variable_assignment" and name is not None and name.text == b"IFS":
+            return True
+        if node.type == "command" and name is not None:
+            literal = _literal_argument(name)
+            if literal is None or literal in {
+                "source",
+                ".",
+                "alias",
+                "eval",
+                "trap",
+                "enable",
+                "shopt",
+                "declare",
+                "typeset",
+                "readonly",
+                "local",
+                "builtin",
+                "command",
+            }:
+                return True
+        pending.extend(node.named_children)
+    return False
+
+
+def _append_only(node: Node, variable: bytes, check_runtime: Callable[[], None]) -> bool:
+    """Only tests, read-only value expansions, and appends may intervene."""
+    pending = [node]
+    while pending:
+        check_runtime()
+        child = pending.pop()
+        if child.type == "variable_assignment":
+            name = child.child_by_field_name("name")
+            value = child.child_by_field_name("value")
+            if (
+                name is None
+                or name.text != variable
+                or value is None
+                or value.type != "array"
+                or child.children[1].type != "+="
+            ):
+                return False
+        elif child.type == "for_statement":
+            loopvar = child.child_by_field_name("variable")
+            if loopvar is None or loopvar.text == variable:
+                return False
+        elif child.type == "array":
+            if re.search(rb"(?:^|[ (\t\n])\[[^\n]{0,128}\]\+?=", child.text):
+                return False
+        elif child.type == "expansion":
+            if any(
+                c.type not in {"${", "}", "variable_name", "subscript", "+", "string"}
+                for c in child.children
+            ):
+                return False
+        elif child.type == "subscript":
+            index = child.child_by_field_name("index")
+            if index is None or index.text not in {b"@", b"*"}:
+                return False
+        elif child.type == "command":
+            name = child.child_by_field_name("name")
+            if name is None or name.text != b"echo":
+                return False
+        elif child.type not in {
+            "comment",
+            "if_statement",
+            "do_group",
+            "test_command",
+            "unary_expression",
+            "test_operator",
+            "variable_name",
+            "array",
+            "word",
+            "string",
+            "string_content",
+            "raw_string",
+            "simple_expansion",
+            "command_name",
+            "number",
+        }:
+            return False
+        if child.type != "comment":
+            pending.extend(child.named_children)
+    return True
+
+
+def literal_forwarded_commands(
+    content: str, check_runtime: Callable[[], None]
+) -> list[ForwardedCommand]:
+    """Trace top-level wrapper operands back to ordinary unconditional assignments."""
+    if (
+        len(content) > 131_072
+        or "=" not in content
+        or "$" not in content
+        or not re.search(r"\b(?:command|exec|env|builtin)\s", content)
+    ):
+        return []
+    check_runtime()
+    deadline = time.monotonic() + 0.35
+    try:
+        raw = content.encode()
+        tree = _tree(raw, deadline)
+    except (UnicodeError, ValueError, TypeError, OverflowError):
+        return []
+    if tree is None or tree.root_node.has_error or tree.root_node.descendant_count > 20_000:
+        return []
+    nodes = tree.root_node.named_children
+    results = []
+    work = 0
+    prior_hazard = False
+    for position, cmd in enumerate(nodes):
+        check_runtime()
+        if position and _changes_binding_rules(nodes[position - 1], check_runtime):
+            prior_hazard = True
+        if prior_hazard:
+            break
+        if cmd.type != "command" or not 2 <= cmd.named_child_count <= 256:
+            continue
+        prefix = _FORWARD_PREFIX.match(raw, cmd.start_byte, cmd.end_byte)
+        if prefix is None:
+            continue
+        operand = next(
+            (
+                arg
+                for arg in cmd.children_by_field_name("argument")
+                if arg.start_byte == prefix.end()
+            ),
+            None,
+        )
+        if operand is None or not (match := _FORWARDED_VAR.fullmatch(operand.text)):
+            continue
+        name = match["short"] or match["long"]
+        is_array = bool(match["array"])
+        if (is_array and not match["quote"]) or is_managed_shell_variable(name.decode()):
+            continue
+        appended = False
+        for i in range(position - 1, -1, -1):
+            check_runtime()
+            statement = nodes[i]
+            work += 1 + statement.descendant_count
+            if work > 40_000 or time.monotonic() >= deadline:
+                return results
+            if statement.type == "comment":
+                continue
+            identifier = statement.child_by_field_name("name")
+            if (
+                statement.type == "variable_assignment"
+                and identifier is not None
+                and identifier.text == name
+                and statement.children[1].type == "="
+            ):
+                value = statement.child_by_field_name("value")
+                if value is None or (value.type == "array") != is_array:
+                    break
+                args = value.named_children if is_array else [value]
+                if (
+                    not args
+                    or (executable := _literal_argument(args[0])) is None
+                    or not re.fullmatch(r"[A-Za-z0-9_./+-]+", executable)
+                    or executable.startswith("-")
+                ):
+                    break
+                # Unknown optional tails can introduce an interpreter payload or a
+                # destructive option. Keep those consumers partial until argv is known.
+                if appended and (
+                    executable.rsplit("/", 1)[-1] in _ARGV_CONSUMERS
+                    or re.fullmatch(r"(?:python|perl|ruby)[0-9.]+", executable.rsplit("/", 1)[-1])
+                ):
+                    break
+                if is_array and not _append_only(value, name, check_runtime):
+                    break
+                resolved = executable
+                if len(args) > 1:
+                    resolved += " " + raw[args[1].start_byte : args[-1].end_byte].decode()
+                if appended:
+                    resolved += ' "$@"'
+                if len(resolved) > 4096:
+                    break
+                results.append(
+                    ForwardedCommand(
+                        len(raw[: operand.start_byte].decode()),
+                        len(raw[: operand.end_byte].decode()),
+                        len(raw[: cmd.end_byte].decode()),
+                        resolved,
+                    )
+                )
+                break
+            if not _append_only(statement, name, check_runtime):
+                break
+            appended |= statement.type != "command"
+    return results
+
+
 def empty_positional_forwarding(
     content: str, body_start: int, body_end: int, check_runtime: Callable[[], None]
 ) -> str | None:

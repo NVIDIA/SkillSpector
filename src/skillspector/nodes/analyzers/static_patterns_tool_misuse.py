@@ -51,6 +51,7 @@ from skillspector.bash_syntax import (
     complete_shell_fences,
     empty_positional_forwarding,
     finite_numeric_operands,
+    literal_forwarded_commands,
     may_have_formatted_loop,
     plain_shell_neighbor,
     positional_shell_callers,
@@ -10879,9 +10880,36 @@ def _tm1_candidates(
         destructive_iterators.append(
             _destructive_command_candidates(shell_content, check_runtime=check_runtime)
         )
+
+    def forwarded_candidates() -> Iterator[
+        tuple[int, int, str, float, bool, int | None, int | None, str | None]
+    ]:
+        if file_type != "shell":
+            return
+        for command in literal_forwarded_commands(content, runtime_check):
+            invocation = command.value + content[command.end : command.command_end]
+            for start, end, _, confidence, _, _, _, _ in _tm1_candidates(
+                invocation, check_runtime=runtime_check
+            ):
+                # The ordinary raw pass already inspected the unchanged arguments.
+                if start >= len(command.value):
+                    continue
+                source_end = command.end + max(0, end - len(command.value))
+                yield (
+                    command.start,
+                    source_end,
+                    content[command.start : source_end],
+                    confidence,
+                    False,
+                    None,
+                    None,
+                    None,
+                )
+
     yield from heapq.merge(
         direct_candidates(),
         ordinary_candidates(),
+        forwarded_candidates(),
         *destructive_iterators,
         key=lambda candidate: candidate[0],
     )
@@ -13575,7 +13603,14 @@ def prepare_parser_analysis(
         if 0 < len(ranges) <= 64 and sum(end - start for start, end in ranges) <= 1_000_000:
             return _FiniteShellSource(content, tuple(ranges), sole_original_shell)
     if file_type == "shell" and (
-        (len(content) <= 131_072 and "-c" in content and "$" in content)
+        (
+            len(content) <= 131_072
+            and "$" in content
+            and (
+                "-c" in content
+                or ("=" in content and re.search(r"\b(?:command|exec|env|builtin)\s", content))
+            )
+        )
         or (len(content) <= 1_000_000 and content.startswith("#!") and "`" in content)
     ):
         return _FiniteShellSource(content, (), sole_original_shell)
@@ -15267,6 +15302,55 @@ def bounded_parse_diagnostic(
         python_import_check=python_import_check,
         python_stdlib_check=python_stdlib_check,
     )
+    if (
+        file_type == "shell"
+        and complete_context
+        and exhausted is not None
+        and exhausted.check is ParserCheck.COMMAND_IDENTITY
+        and (
+            source_view is None
+            or source_view.name == "raw"
+            or (
+                source_view.name == "normalized"
+                and isinstance(prepared_analysis, _FiniteShellSource)
+                and prepared_analysis.content == content
+            )
+        )
+    ):
+        resolved = literal_forwarded_commands(content, check_runtime)
+        if any(c.start == exhausted.start for c in resolved):
+            fragments = []
+            spans = []
+            cursor = delta = 0
+            for command in resolved:
+                fragments.extend((content[cursor : command.start], command.value))
+                virtual_start = command.start + delta
+                spans.append(
+                    (virtual_start, virtual_start + len(command.value), command.start, command.end)
+                )
+                delta += len(command.value) - (command.end - command.start)
+                cursor = command.end
+            fragments.append(content[cursor:])
+            exhausted = _has_bounded_parse_exhaustion(
+                "".join(fragments), check_runtime, file_type="shell"
+            )
+            if exhausted is not None:
+
+                def original_offset(offset: int, *, end: bool) -> int:
+                    delta = 0
+                    for left, right, raw_start, raw_end in spans:
+                        if offset <= left:
+                            break
+                        if offset < right:
+                            return raw_end if end else raw_start
+                        delta = raw_end - right
+                    return offset + delta
+
+                exhausted = replace(
+                    exhausted,
+                    start=original_offset(exhausted.start, end=False),
+                    end=original_offset(exhausted.end, end=True),
+                )
     if (
         complete_context
         and file_type in {"batch", "other", "xml"}

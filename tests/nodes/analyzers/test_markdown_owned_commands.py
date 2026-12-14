@@ -1592,3 +1592,62 @@ def test_prefixed_quote_reference_walk_keeps_runtime_cancellation() -> None:
             _quoted_key_reference_document('"'), expired, file_type="markdown"
         )
     assert calls == 123
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'TOOL=echo\ncommand "$TOOL" ok',
+        "TOOL=echo; command $TOOL ok",
+        """TOOL='printf'; exec "${TOOL}" '%s' ok""",
+        'TOOL=echo; TOOL=printf; exec "$TOOL" "%s" ok',
+        'CMD=(tool -p "$PROJECT"); CMD+=("$ARG"); exec "${CMD[@]}"',
+        'CMD=(tool); for arg in "$@"; do CMD+=("$arg"); done; '
+        'if [[ -n "$OPT" ]]; then CMD+=(-x $OPT); fi; echo "${CMD[*]}"; exec "${CMD[@]}"',
+    ],
+)
+def test_fixed_forwarded_executable_is_rescanned(source: str) -> None:
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell") is None
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'TOOL="${TOOL:-echo}"; exec "$TOOL" ok',
+        'TOOL=echo; read TOOL; exec "$TOOL"',
+        'TOOL=echo; . ./settings; exec "$TOOL"',
+        'TOOL=echo; eval "$setup"; exec "$TOOL"',
+        'TOOL=echo; if [[ -n "$OPT" ]]; then TOOL=rm; fi; exec "$TOOL"',
+        'declare -n TOOL=target; TOOL=echo; target=rm; exec "$TOOL"',
+        'TOOL=sh; exec "$TOOL" -c "$PAYLOAD"',
+        'CMD=(); CMD+=("$RUN"); exec "${CMD[@]}"',
+        'CMD=("$RUN"); exec "${CMD[@]}"',
+        'CMD=(tool); CMD[0]="$RUN"; exec "${CMD[@]}"',
+        'CMD=(tool); CMD+=([0]="$RUN"); exec "${CMD[@]}"',
+        'CMD=(tool); source ./settings; exec "${CMD[@]}"',
+        'CMD=(tool); for CMD in "$@"; do echo ok; done; exec "${CMD[@]}"',
+        'CMD=(sh); CMD+=("$@"); exec "${CMD[@]}"',
+        'exec "$@"',
+    ],
+)
+def test_unproved_forwarded_executable_or_arguments_remain_visible(source: str) -> None:
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell") is not None
+
+
+def test_fixed_destructive_executable_preserves_source_evidence() -> None:
+    raw = '"$TOOL" -rf /'
+    source = "TOOL=rm\ncommand " + raw
+    findings = tm.analyze(source, "scripts/run.sh", "shell")
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell") is None
+    assert [
+        (f.rule_id, f.severity.value, f.location.file, f.location.start_line, f.matched_text)
+        for f in findings
+    ] == [("TM1", "HIGH", "scripts/run.sh", 2, raw)]
+    assert findings[0].evidence[tm.static_runner._VIEW_START_EVIDENCE] == source.index(raw)
+
+
+def test_later_unresolved_forwarding_retains_original_location() -> None:
+    source = 'TOOL=echo; command "$TOOL" ok; exec "$SELECTED"'
+    diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell")
+    assert diagnostic is not None
+    assert source[diagnostic.start : diagnostic.end] == '"$SELECTED"'
