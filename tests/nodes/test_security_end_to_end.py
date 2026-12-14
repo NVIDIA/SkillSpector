@@ -2143,5 +2143,5 @@ def test_privileged_deployment_needs_two_owned_source_facts(command, setting, ex
         "```yaml\napiVersion: v1\nkind: Pod\nspec:\n  containers:\n"
         f"    - securityContext:\n        {setting}\n```\n\n```bash\n{command}\n```\n"
     )
-    docker, workload = _privilege_locations(content, "markdown", lambda: None, 1_000_000)
+    docker, workload = _privilege_locations(content, lambda: None, 1_000_000)
     assert bool(docker and workload) is expected

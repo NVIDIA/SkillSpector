@@ -4449,6 +4449,20 @@ def _scan_all_views(
     return findings
 
 
+def _privilege_candidates(content: str, findings: list[Finding]) -> list[Finding]:
+    candidates = [f for f in findings if f.rule_id in {"PE5", "TM4"}]
+    if not candidates or _infer_file_type(candidates[0].file) not in {"markdown", "text"}:
+        return []
+    return (
+        candidates
+        if all(
+            marker in content
+            for marker in ("--privileged", "--pid", "securityContext", "docker", "apiVersion")
+        )
+        else []
+    )
+
+
 def _postprocess_path_findings(
     content: str,
     pattern_modules: list,
@@ -4460,7 +4474,7 @@ def _postprocess_path_findings(
     pattern_limits: list[_StaticResourceLimitError] | None = None,
 ) -> list[Finding]:
     """Let one analyzer family reconcile findings after every view has run."""
-    if findings and "--privileged" in content and "securityContext" in content:
+    if candidates := _privilege_candidates(content, findings):
         from skillspector.container_privilege import (
             PrivilegeInspectionLimitError,
             mark_privilege_evidence,
@@ -4474,16 +4488,23 @@ def _postprocess_path_findings(
         try:
             mark_privilege_evidence(
                 content,
-                _infer_file_type(findings[0].file),
-                findings,
+                candidates,
                 budget.check_runtime,
                 MAX_FILE_CHARS,
+                budget.deadline,
             )
             budget.check_runtime()
         except PrivilegeInspectionLimitError as limit_error:
             if pattern_limits is not None:
                 pattern_limits.append(
                     _StaticResourceLimitError(LedgerReason.STATIC_PARSE_LIMIT, limit_error.metrics)
+                )
+        except TimeoutError:
+            if pattern_limits is not None:
+                pattern_limits.append(
+                    _StaticResourceLimitError(
+                        LedgerReason.RUNTIME_LIMIT, budget._runtime_metrics(time.monotonic())
+                    )
                 )
         except _StaticResourceLimitError as runtime_error:
             if pattern_limits is not None:
@@ -4941,7 +4962,7 @@ def run_static_patterns_with_ledger(
                                 pattern_modules,
                                 path_findings,
                             )
-                        elif has_postprocessor:
+                        elif has_postprocessor or _privilege_candidates(content, path_findings):
                             path_findings = _postprocess_path_findings(
                                 content,
                                 pattern_modules,

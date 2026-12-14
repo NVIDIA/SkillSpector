@@ -1165,14 +1165,18 @@ def sourced_eval_argument(
     return None
 
 
-def top_level_docker_runs(content: str) -> list[tuple[int, int, str]]:
+def top_level_docker_runs(
+    content: str, deadline: float | None = None
+) -> list[tuple[int, int, str]]:
     """Return literal top-level Docker run statements from a complete shell source."""
     try:
         raw = content.encode("utf-8")
-        tree = _tree(raw, time.monotonic() + 0.1)
+        tree = _tree(raw, deadline if deadline is not None else time.monotonic() + 2.0)
     except (UnicodeError, ValueError, OverflowError):
         return []
-    if tree is None or tree.root_node.has_error or tree.root_node.end_byte != len(raw):
+    if tree is None:
+        raise TimeoutError("Docker command proof exhausted its shell parser budget.")
+    if tree.root_node.has_error or tree.root_node.end_byte != len(raw):
         return []
     runs = []
     for statement in tree.root_node.named_children:

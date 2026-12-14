@@ -86,9 +86,9 @@ def _workload_locations(source: str, check: Callable[[], None]) -> set[tuple[int
     return rows
 
 
-def _docker_locations(source: str) -> set[tuple[int, int]]:
+def _docker_locations(source: str, deadline: float | None) -> set[tuple[int, int]]:
     rows = set()
-    for line, column, command in top_level_docker_runs(source):
+    for line, column, command in top_level_docker_runs(source, deadline):
         start = _DOCKER_RUN.match(command)
         if start is None:
             continue
@@ -132,15 +132,10 @@ def _source_locations(
 
 
 def _privilege_locations(
-    content: str, file_type: str, check: Callable[[], None], max_chars: int
+    content: str, check: Callable[[], None], max_chars: int, deadline: float | None = None
 ) -> tuple[set[tuple[int, int]], set[tuple[int, int]]]:
     """Locate independent, effective Docker and Kubernetes evidence in code blocks."""
     docker, workloads = set(), set()
-    if file_type not in {"markdown", "text"} or not all(
-        marker in content
-        for marker in ("--privileged", "--pid", "securityContext", "docker", "apiVersion")
-    ):
-        return docker, workloads
     if len(content) > max_chars:
         raise PrivilegeInspectionLimitError(len(content), max_chars)
     try:
@@ -174,18 +169,21 @@ def _privilege_locations(
             first += manifest.count("\n")
             source = source[boundary.start() :]
         if language in {"", "sh", "bash", "shell"} and "--privileged" in source:
-            docker.update(_source_locations(_docker_locations(source), original, first, source))
+            docker.update(
+                _source_locations(_docker_locations(source, deadline), original, first, source)
+            )
     return docker, workloads
 
 
 def mark_privilege_evidence(
-    content: str, file_type: str, findings: list[Finding], check: Callable[[], None], max_chars: int
+    content: str,
+    findings: list[Finding],
+    check: Callable[[], None],
+    max_chars: int,
+    deadline: float,
 ) -> None:
-    relevant = [finding for finding in findings if finding.rule_id in {"PE5", "TM4"}]
-    if not relevant:
-        return
-    docker, workloads = _privilege_locations(content, file_type, check, max_chars)
-    for finding in relevant:
+    docker, workloads = _privilege_locations(content, check, max_chars, deadline)
+    for finding in findings:
         if (
             finding.rule_id == "PE5"
             and (finding.start_line, finding.start_column) in docker
