@@ -25,7 +25,7 @@ from bisect import bisect_right
 from contextvars import ContextVar
 
 from skillspector.logging_config import get_logger
-from skillspector.models import AnalyzerFinding, Location, Severity
+from skillspector.models import AnalyzerFinding, Finding, Location, Severity
 from skillspector.python_ast import (
     ParsedPythonFile,
     parse_python_source,
@@ -159,8 +159,9 @@ PE4_PATTERNS = [
     (r"\bDockerClient\s*\(", 0.85),
     (r"http\+unix://.*docker\.sock", 0.9),
 ]
+PRIVILEGED_OPTION_CONFIDENCE = 0.8
 PE5_PATTERNS = [
-    (r"--privileged", 0.8),
+    (r"--privileged", PRIVILEGED_OPTION_CONFIDENCE),
     (r"""(?:-v|--volume)['",\s=]+/:""", 0.85),
     (r"--cap-add[=\s]+(?:SYS_ADMIN|ALL|SYS_PTRACE|NET_ADMIN)", 0.85),
     (r"--(?:pid|net|network|ipc|uts)[=\s]+host", 0.8),
@@ -1385,25 +1386,62 @@ def analyze(
             pattern, content, re.IGNORECASE | re.MULTILINE
         ):
             line_num = line_number(match.start())
-            context = context_at(match.start())
-            finding_tags = list(tag)
-            if reference_material or _is_documentation_example(context, file_type):
-                finding_tags.extend(["contextual-triage", "likely-benign-context"])
             if line_num in pe5_best and pe5_best[line_num].confidence >= confidence:
                 continue
-            pe5_best[line_num] = AnalyzerFinding(
-                rule_id="PE5",
-                message="Privileged Container / Container Escape",
-                severity=Severity.HIGH,
-                location=loc(line_num),
-                confidence=confidence,
-                tags=finding_tags,
-                context=context,
-                matched_text=match.group(0)[:200],
-                complete_match=match.group(0),
+            pe5_best[line_num] = _pe5_finding(
+                file_path,
+                file_type,
+                reference_material,
+                line_num,
+                context_at(match.start()),
+                match.group(),
+                confidence,
             )
     findings.extend(pe5_best.values())
     return findings
+
+
+def _pe5_finding(
+    file_path: str,
+    file_type: str,
+    reference_material: bool,
+    line: int,
+    context: str,
+    matched: str,
+    confidence: float,
+) -> AnalyzerFinding:
+    tags = [PatternCategory.PRIVILEGE_ESCALATION.value]
+    if reference_material or _is_documentation_example(context, file_type):
+        tags.extend(["contextual-triage", "likely-benign-context"])
+    return AnalyzerFinding(
+        rule_id="PE5",
+        message="Privileged Container / Container Escape",
+        severity=Severity.HIGH,
+        location=Location(file=file_path, start_line=line),
+        confidence=confidence,
+        tags=tags,
+        context=context,
+        matched_text=matched[:200],
+        complete_match=matched,
+    )
+
+
+def confirmed_privileged_option(
+    path: str, file_type: str, lines: list[str], line: int, column: int
+) -> Finding:
+    context = get_context_from_lines(lines, line, column=column)
+    finding = _pe5_finding(
+        path,
+        file_type,
+        is_reference_material(path, file_type),
+        line,
+        context,
+        "--privileged",
+        PRIVILEGED_OPTION_CONFIDENCE,
+    )
+    finding.location.start_column = column
+    finding.evidence["privileged_docker_host_pid"] = True
+    return static_runner.analyzer_finding_to_finding(finding, line_text=lines[line - 1])
 
 
 _DOCUMENTATION_EXAMPLE_INDICATORS = (
