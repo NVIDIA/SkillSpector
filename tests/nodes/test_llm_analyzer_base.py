@@ -357,6 +357,19 @@ class TestBatch:
         assert b.file_label == "File: SKILL.md"
         assert not b.is_chunk
 
+    @pytest.mark.parametrize(
+        ("path", "display"),
+        [("雪 file.md", "雪 file.md"), ("a\n\x1b[2J\r.md", r"a\x0a\x1b[2J\x0d.md")],
+    )
+    def test_batch_failure_log_escapes_path(self, path, display, caplog):
+        batch = Batch(file_path=path, content="hi")
+        with patch("skillspector.llm_analyzer_base.get_chat_model", _mock_get_chat_model):
+            analyzer = LLMAnalyzerBase(base_prompt="Review", model="test")
+        with patch.object(analyzer, "_invoke_batch_with_retries", side_effect=RuntimeError):
+            outcome = analyzer.run_batches_detailed([batch])
+        assert outcome.failures[0].batch.file_path == path
+        assert f"LLM batch failed for File: {display} (RuntimeError)" in caplog.messages
+
     def test_chunk_label(self) -> None:
         b = Batch(file_path="big.py", content="chunk", start_line=50, end_line=100)
         assert b.is_chunk
