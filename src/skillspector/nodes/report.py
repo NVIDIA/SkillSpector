@@ -85,6 +85,7 @@ from skillspector.sarif_models import (
     SarifTool,
     validate_sarif_report,
 )
+from skillspector.scan_policy import has_active_critical
 from skillspector.semantic_runtime import (
     all_llm_calls_failed_with_structured_output_rejection,
     has_semantic_runtime_event,
@@ -95,7 +96,12 @@ from skillspector.semantic_runtime import (
     successful_llm_record,
 )
 from skillspector.state import PreparedReport, SkillspectorState, transitive_remaining_seconds
-from skillspector.suppression import Baseline, SuppressedFinding, partition_findings
+from skillspector.suppression import (
+    Baseline,
+    SuppressedFinding,
+    has_exact_source_provenance,
+    partition_findings,
+)
 from skillspector.terminal_text import visible_terminal_text
 
 logger = get_logger(__name__)
@@ -764,10 +770,29 @@ def _compute_risk_score(
 
         score += contribution
 
+    # Corroborate active Docker and workload privileges only within one physical
+    # source. A similarly named artifact in a transitive dependency is independent.
+    docker_scopes = set()
+    workload_scopes = set()
+    for f in sorted_findings:
+        if f.severity != "HIGH" or not f.confidence > 0 or not f.file:
+            continue
+        if (
+            f.transitive_depth or f.source_identity or f.source_digest or f.source_url
+        ) and not has_exact_source_provenance(f):
+            continue
+        scope = (f.file, f.transitive_depth, f.source_identity, f.source_digest, f.source_url)
+        if f.rule_id == "PE5" and f.evidence.get("privileged_docker_host_pid") is True:
+            docker_scopes.add(scope)
+        elif f.rule_id == "TM4" and f.evidence.get("privileged_workload_container") is True:
+            workload_scopes.add(scope)
+
     score_floor = max(
         (_risk_score_floor(f) for f in sorted_findings if max(0.0, min(1.0, f.confidence)) > 0.0),
         default=0,
     )
+    if docker_scopes & workload_scopes:
+        score_floor = max(score_floor, 51)
     if component_metadata and any(
         (
             component.get("excluded_from_analysis") is True
@@ -784,6 +809,8 @@ def _compute_risk_score(
     final_score = min(100, max(score_floor, int(score)))
 
     severity_band, recommendation = risk_severity_and_recommendation(final_score)
+    if has_active_critical(findings):
+        recommendation = "DO_NOT_INSTALL"
     return final_score, severity_band, recommendation
 
 
@@ -2193,6 +2220,11 @@ def prepare_report(state: SkillspectorState) -> PreparedReport:
         file_cache=file_cache,
         scanner_version=skillspector_version,
     )
+    # Match exact suppressions against the original evidence before applying the
+    # established LOW default to legacy findings used in reports and installation gates.
+    for index, finding in enumerate(active_findings):
+        if not finding.severity:
+            active_findings[index] = replace(finding, severity="LOW")
     risk_score, risk_severity, risk_recommendation = _compute_risk_score(
         active_findings, has_executable_scripts, component_metadata
     )

@@ -325,6 +325,35 @@ def test_rule_message_glob_matches_report_finding_text() -> None:
     assert rule.matches(finding)
 
 
+@pytest.mark.parametrize(
+    ("selectors", "matches"),
+    [
+        ({"detector_message": "*PARAMETER abuse"}, True),
+        ({"detector_message": "*shell=True*"}, False),
+        ({"message": "*shell=True*", "detector_message": "*abuse"}, True),
+        ({"id": "SC2", "detector_message": "*abuse"}, False),
+        ({"path": "other.py", "detector_message": "*abuse"}, False),
+    ],
+)
+def test_v3_detector_message(selectors: dict, matches: bool) -> None:
+    baseline = baseline_from_dict({"version": 3, "rules": [{**selectors, "reason": "reviewed"}]})
+    finding = Finding(
+        rule_id="TM1", file="run.py", message="Tool Parameter Abuse", matched_text="shell=True"
+    )
+    assert bool(baseline.reason_for(finding)) is matches
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_detector_message_requires_versioned_reader(version: int) -> None:
+    with pytest.raises(ValueError, match="requires baseline version 3"):
+        baseline_from_dict(
+            {
+                "version": version,
+                "rules": [{"id": "TM1", "detector_message": "*abuse", "reason": "reviewed"}],
+            }
+        )
+
+
 def test_rule_message_glob_still_requires_other_selectors() -> None:
     rule = SuppressionRule(
         path="*flow/scripts/cmd.py",
@@ -521,7 +550,7 @@ def test_baseline_from_dict_rejects_legacy_v1_fingerprints() -> None:
         )
 
 
-@pytest.mark.parametrize("version", [3, "2"])
+@pytest.mark.parametrize("version", [4, "2"])
 def test_baseline_from_dict_rejects_unknown_version(version: object) -> None:
     with pytest.raises(ValueError, match="unsupported baseline version"):
         baseline_from_dict({"version": version, "rules": []})
