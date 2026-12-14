@@ -24,6 +24,7 @@ from __future__ import annotations
 import base64
 import json
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -1555,7 +1556,12 @@ class TestToolMisuse:
         content += "#" + " ordinary" * ((256_000 - len(content)) // 9)
         content = content.ljust(256_000)
         assert len(content) == 256_000
-        with patch.object(tm_mod, "parse_python_source", wraps=tm_mod.parse_python_source) as parse:
+        # Keep coverage overhead out of this parse-reuse check.
+        clock = SimpleNamespace(thread_time=lambda: 0.0, monotonic=time.monotonic)
+        with (
+            patch.object(tm_mod, "time", clock),
+            patch.object(tm_mod, "parse_python_source", wraps=tm_mod.parse_python_source) as parse,
+        ):
             findings = tm_mod.analyze(content, "runner.py", "python")
         assert parse.call_count == 1
         assert len([finding for finding in findings if finding.rule_id == "TM1"]) == 4000
