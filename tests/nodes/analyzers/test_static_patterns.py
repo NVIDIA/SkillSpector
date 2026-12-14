@@ -2732,14 +2732,13 @@ class TestRunStaticPatternsSSRF:
         assert len(ssrf1) >= 1
         assert ssrf1[0].severity == "HIGH"
         assert ssrf1[0].remediation is not None
-
-           @pytest.mark.parametrize(
-                "url",
-                [
-                    "http://169.254.0.23/latest/meta-data/cam/security-credentials/",
-                    "http://metadata.tencentyun.com/latest/meta-data/cam/security-credentials/",
-                ],
-                )
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://169.254.0.23/latest/meta-data/cam/security-credentials/",
+            "http://metadata.tencentyun.com/latest/meta-data/cam/security-credentials/",
+        ],
+    )
                 def test_ssrf1_tencent_cloud_metadata_produces_finding(self, url: str):
                 """A request to a Tencent Cloud metadata endpoint yields SSRF1 (HIGH)."""
                     state = {
