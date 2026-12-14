@@ -49,6 +49,7 @@ from skillspector.baseline_tokens import baseline_rule_scalar_roles
 from skillspector.bash_syntax import (
     bash_syntax,
     complete_shell_fences,
+    empty_positional_forwarding,
     finite_numeric_operands,
     may_have_formatted_loop,
     plain_shell_neighbor,
@@ -5210,6 +5211,12 @@ def _has_shell_command_word_exhaustion(
                     if command.exact_source
                     else diagnostic.enclosed(command.start, command.end)
                 )
+        if command.exact_source and '"$@"' in command_string:
+            projection = empty_positional_forwarding(
+                content, command.start, command.end, check_runtime
+            )
+            if projection is not None:
+                command_string = projection
         command_closers: set[int] = set()
         command_limits = _shell_quoted_candidate_limits(
             command_string, check_runtime, quote_closers=command_closers
@@ -6676,13 +6683,13 @@ def _command_string_from_clause(
         if command == "env":
             wrapper_seen = True
             for _ in range(_SHELL_COMMAND_STRING_ARGUMENTS):
-                option, limited = next_word()
+                option, limited = next_command_word()
                 if limited:
                     return failed()
                 if option is None:
                     return commandless_wrapper()
                 if option == "--":
-                    pending, limited = next_word()
+                    pending, limited = next_command_word()
                     if limited:
                         return failed()
                     if pending is None:
@@ -6696,7 +6703,7 @@ def _command_string_from_clause(
                 ):
                     continue
                 if option in {"-u", "--unset", "-C", "--chdir"}:
-                    operand, limited = next_word()
+                    operand, limited = next_command_word()
                     if limited or operand is None:
                         return failed(
                             ParserCause.BOUNDARY_UNRESOLVED, ParserCheck.COMMAND_WORD_BOUNDARY
