@@ -610,57 +610,102 @@ _ARGV_CONSUMERS = frozenset(
 )
 
 
-def _changes_binding_rules(statement: Node, check_runtime: Callable[[], None]) -> bool:
-    """Reject constructs that can install persistent traps, functions or variable attributes."""
+_READONLY_COMMANDS = frozenset(": echo pwd basename dirname grep sed rm shift exit".split())
+_BINDING_GRAMMAR = frozenset(
+    "comment case_statement case_item while_statement if_statement else_clause do_group "
+    "redirected_statement pipeline command_substitution array unary_expression test_command "
+    "variable_name command_name word number string string_content raw_string simple_expansion "
+    "special_variable_name extglob_pattern".split()
+)
+
+
+def _preserves_binding_rules(
+    statement: Node, helpers: set[str], check_runtime: Callable[[], None]
+) -> bool:
+    """Admit only prelude syntax whose execution cannot change how variables or commands resolve."""
     pending = [statement]
     while pending:
         check_runtime()
         node = pending.pop()
-        name = node.child_by_field_name("name")
-        if node.type == "declaration_command" or (
-            node.type == "function_definition"
-            and (
-                name is None
-                or name.text
-                in {
-                    b"echo",
-                    b"command",
-                    b"exec",
-                    b"env",
-                    b"builtin",
-                }
-            )
-        ):
-            return True
-        if node.type in {"variable_assignment", "for_statement"}:
-            target = node.child_by_field_name("variable") if node.type == "for_statement" else name
-            if target is not None and target.type == "subscript":
-                target = target.child_by_field_name("name")
-            if target is not None and is_managed_shell_variable(target.text.decode()):
-                return True
-        # Bash may evaluate array subscripts arithmetically even inside quoted
-        # operands of -v/-R. A textually constant argument need not be read-only.
-        if node.type == "test_operator" and node.text in {b"-v", b"-R"}:
-            return True
-        if node.type == "command" and name is not None:
-            literal = _literal_argument(name)
+        if node.type == "command":
+            name = node.child_by_field_name("name")
+            command = _literal_argument(name) if name is not None else None
+            if command == "set":
+                if re.fullmatch(rb"set[ \t]+-[eu]+(?:o[ \t]+pipefail)?", node.text) is None:
+                    return False
+            elif command not in _READONLY_COMMANDS and command not in helpers:
+                return False
+        elif node.type == "function_definition":
+            name = node.child_by_field_name("name")
+            helper = _literal_argument(name) if name is not None else None
             if (
-                literal is None
-                or literal in _BINDING_COMMANDS
-                or literal
+                not helper
+                or helper in _READONLY_COMMANDS
+                or helper
                 in {
+                    "set",
                     "command",
-                    "local",
-                    "printf",
-                    "getopts",
-                    "let",
-                    "test",
-                    "[",
+                    "exec",
+                    "env",
+                    "builtin",
                 }
             ):
-                return True
+                return False
+            # Also inspect the entire definition before granting trust to any call.
+            helpers.add(helper)
+        elif node.type in {"variable_assignment", "for_statement"}:
+            field = "name" if node.type == "variable_assignment" else "variable"
+            target = node.child_by_field_name(field)
+            if (
+                target is None
+                or target.type != "variable_name"
+                or is_managed_shell_variable(target.text.decode())
+            ):
+                return False
+        elif node.type == "array":
+            # An explicitly indexed element can evaluate an arithmetic index.
+            if any(element.text.startswith(b"[") for element in node.named_children):
+                return False
+        elif node.type == "subscript":
+            index = node.child_by_field_name("index")
+            if index is None or index.text not in {b"@", b"*"}:
+                return False
+        elif node.type == "expansion":
+            # Assignment, indirection, substring arithmetic and recursive index
+            # evaluations can write to the parent even within a quoted value.
+            if any(
+                c.type not in {"${", "}", "variable_name", "subscript", "+", ":?", "string"}
+                for c in node.children
+            ):
+                return False
+        elif node.type == "test_operator":
+            if node.text in {b"-eq", b"-ne", b"-lt", b"-le", b"-gt", b"-ge"}:
+                parent = node.parent
+                if (
+                    parent is None
+                    or parent.type != "binary_expression"
+                    or any(
+                        v.type != "number" and v.text != b"$#"
+                        for v in parent.named_children
+                        if v != node
+                    )
+                ):
+                    return False
+            elif node.text not in {b"-n", b"-z", b"-f", b"-d", b"-e", b"-r", b"-x"}:
+                return False
+        elif node.type == "binary_expression":
+            if not any(c.type in {"test_operator", "&&", "||", "==", "!="} for c in node.children):
+                return False
+        elif node.type == "compound_statement":
+            if not node.children or node.children[0].type != "{":
+                return False
+        elif node.type == "file_redirect":
+            if re.fullmatch(rb"(?:[12])?>&[12]", node.text) is None:
+                return False
+        elif node.type not in _BINDING_GRAMMAR:
+            return False
         pending.extend(node.named_children)
-    return False
+    return True
 
 
 def _append_only(node: Node, variable: bytes, check_runtime: Callable[[], None]) -> bool:
@@ -731,6 +776,8 @@ def literal_forwarded_commands(
     """Trace top-level wrapper operands back to ordinary unconditional assignments."""
     if (
         len(content) > 131_072
+        or "\0" in content
+        or (content.startswith("#!") and not _SHEBANG.match(content))
         or "=" not in content
         or "$" not in content
         or not re.search(r"\b(?:command|exec|env|builtin)\s", content)
@@ -748,12 +795,10 @@ def literal_forwarded_commands(
     nodes = tree.root_node.named_children
     results = []
     work = 0
-    prior_hazard = False
+    helpers: set[str] = set()
     for position, cmd in enumerate(nodes):
         check_runtime()
-        if position and _changes_binding_rules(nodes[position - 1], check_runtime):
-            prior_hazard = True
-        if prior_hazard:
+        if position and not _preserves_binding_rules(nodes[position - 1], helpers, check_runtime):
             break
         if cmd.type != "command" or not 2 <= cmd.named_child_count <= 256:
             continue
@@ -804,6 +849,7 @@ def literal_forwarded_commands(
                     or (executable := _literal_argument(args[0])) is None
                     or not re.fullmatch(r"[A-Za-z0-9_./+-]+", executable)
                     or executable.startswith("-")
+                    or executable in helpers
                 ):
                     break
                 # Unknown optional tails can introduce an interpreter payload or a
