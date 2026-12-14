@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import asdict
 
 import pytest
@@ -667,6 +668,54 @@ def test_rp1_version_pin_attached_to_package_no_finding():
         assert not [f for f in result["findings"] if f.rule_id == "RP1"], content
 
 
+@pytest.mark.parametrize(
+    "command, expected",
+    [
+        ("docker run --publish=8080:80 server", True),
+        ("docker pull registry.example:5000/team/server", True),
+        ("docker pull registry.example:5000/team/server:1.2.3", False),
+        ("docker pull server:latest", True),
+        ("docker pull server@sha256:" + "a" * 64, False),
+        ("docker pull server@sha256:abc123", True),
+        ("npx @acme/server@1.2", True),
+        ("npx @acme/server@1.2.3-beta.1", False),
+        ("npx @acme/server@1.2.x", True),
+        ("pip install my-mcp-server==1.2.*", True),
+        ("pip install my-mcp-server===1.2.3", False),
+        ("uvx my-mcp-server===2!1.0rc1", False),
+        ("uv tool run my-mcp-server===1.*", True),
+        ("pip install my-mcp-server===", True),
+        ("pip install my-mcp-server===$MCP_VERSION", True),
+        ("uvx my-mcp-server===${MCP_VERSION}", True),
+        ("pip install my-mcp-server===legacy-build", False),
+        ("uvx my-mcp-server==1!2.0rc1", False),
+    ],
+)
+def test_rp1_checks_the_matched_ecosystem_operand(command, expected):
+    state = _state(file_cache={"commands.md": command})
+    assert any(f.rule_id == "RP1" for f in node(state)["findings"]) is expected
+
+
+@pytest.mark.parametrize("runner", ["uvx", "uv tool run"])
+def test_rp1_uv_version_shorthand(runner):
+    for selector in ("1.2.3", "2!1.4rc1", "1.2+local"):
+        assert not _rp1_matches(f"{runner} my-mcp-server@{selector}")
+    for selector in ("latest", "1.*", "1.2,>=1", "https://example.invalid/tool.whl"):
+        assert _rp1_matches(f"{runner} my-mcp-server@{selector}")
+    assert _rp1_matches("pip install my-mcp-server@1.2.3")
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_rp1_docker_double_quoted_line_continuation(newline):
+    continuation = "\\" + newline
+    assert not _rp1_matches(
+        f'docker run --name "demo{continuation}app" "server:3.{continuation}20"'
+    )
+    assert _rp1_matches(f'docker pull "server:la{continuation}test"') == [
+        "docker pull server:latest"
+    ]
+
+
 def test_rp1_uvx_unpinned():
     """RP1 detects uvx without ==version."""
     result = node(
@@ -698,6 +747,562 @@ def test_rp1_docker_unpinned():
     )
     rp1 = [f for f in result2["findings"] if f.rule_id == "RP1"]
     assert len(rp1) >= 1
+
+
+_DIGEST = "sha256:" + "0" * 64
+
+
+def _rp1_matches(content: str) -> list[str]:
+    result = node(_state(file_cache={"setup.sh": content}))
+    return [f.matched_text for f in result["findings"] if f.rule_id == "RP1"]
+
+
+def test_rp1_docker_string_and_argv_use_decoded_json_boundaries():
+    content = r"""{
+        "pinned": {"command": "docker pull alpine:3.20"},
+        "unpinned": {"command": "docker pull alpine"},
+        "argsFirst": {"args": ["run", "--name", "a b", "nginx:1.2"], "command": "/usr/bin/docker"},
+        "mutable": {"command": "docker", "args": ["run", "--env", "X=docker pull PRIVATE", "nginx"]},
+        "escaped": {"command": "docker pull \"alpine:3.20\""},
+        "later": {"command": "docker pull stale", "command": "docker pull alpine:3.20"},
+        "script": ["docker pull latest\ndocker pull repo:1.0"],
+        "unpaired": "docker pull img\ud800"
+    }"""
+    result = node(_state(file_cache={"servers.json": content}))
+    issues = [issue for issue in result["findings"] if issue.rule_id == "RP1"]
+    assert sorted((issue.start_line, issue.matched_text) for issue in issues) == [
+        (3, "docker pull alpine"),
+        (5, "docker run nginx"),
+        (8, "docker pull latest"),
+        (9, r"docker pull img\ud800"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("options", "payload", "expected"),
+    [
+        (["--entrypoint", "sh"], ["-c", "docker pull nginx"], "docker pull nginx"),
+        (["--entrypoint=/bin/bash"], ["-lec", "echo ok; docker pull alpine"], "docker pull alpine"),
+        ([], ["/bin/sh", "-c", "docker pull nginx"], "docker pull nginx"),
+        (["--entrypoint=sh"], ["-c", "true && docker pull nginx"], "docker pull nginx"),
+        (["--entrypoint=sh"], ["-c", "false || docker pull nginx"], "docker pull nginx"),
+        (["--entrypoint=sh"], ["-c", "false && docker pull ignored"], None),
+        (["--entrypoint=sh"], ["-c", "check_it && docker pull nginx"], "docker pull nginx"),
+        (["--entrypoint=sh"], ["-c", "echo ok | docker pull nginx"], "docker pull nginx"),
+        (["--entrypoint=sh"], ["-c", "exec /usr/bin/docker pull nginx"], "docker pull nginx"),
+        (["--entrypoint=sh"], ["-c", "echo ok # docker pull ignored"], None),
+        (["--entrypoint=bash"], ["-o", "pipefail", "-c", "docker pull nginx"], "docker pull nginx"),
+        (
+            ["--entrypoint=bash"],
+            ["-euo", "pipefail", "-c", "docker pull nginx"],
+            "docker pull nginx",
+        ),
+        (["--entrypoint=bash"], ["-O", "extglob", "-c", "docker pull nginx"], "docker pull nginx"),
+        (["--entrypoint=bash"], ["--rcfile", "docker pull secret-rc", "-c", "echo ok"], None),
+        (["--entrypoint=bash"], ["-o", "noexec", "-c", "docker pull ignored"], None),
+        (["--entrypoint=sh"], ["-c", "docker pull nginx:1.27"], None),
+        (["--entrypoint=echo"], ["-c", "docker pull ignored"], None),
+        (["--entrypoint=sh", "--entrypoint", "printf"], ["-c", "docker pull ignored"], None),
+        (["--env", "--entrypoint"], ["-c", "docker pull ignored"], None),
+        (["--entrypoint=sh"], ["-c", "echo 'docker pull ignored'"], None),
+        (["--entrypoint=sh"], ["-c", "printf OK", "docker pull ignored"], None),
+        (["--entrypoint=sh"], ["-nc", "docker pull ignored"], None),
+        (["--help", "--entrypoint=sh"], ["-c", "docker pull ignored"], None),
+    ],
+)
+def test_rp1_json_docker_shell_only_scans_active_script(options, payload, expected):
+    args = ["run", "--env", "PRIVATE=docker pull secret-value", *options, "docker:27-cli", *payload]
+    content = json.dumps({"args": args, "command": "/usr/bin/docker"}, indent=2)
+    result = node(_state(file_cache={"servers.json": content}))
+    issues = [f for f in result["findings"] if f.rule_id == "RP1"]
+    observed = [(f.start_line, f.matched_text) for f in issues]
+    if expected:
+        source_line = next(i for i, line in enumerate(content.splitlines(), 1) if expected in line)
+        assert observed == [(source_line, expected)]
+    else:
+        assert not observed
+
+
+@pytest.mark.parametrize(
+    ("script", "images", "partial"),
+    [
+        ("command -p docker pull alpine", ["alpine"], False),
+        ("com'mand' -p docker pull alpine", ["alpine"], False),
+        ("command -p -- /usr/bin/doc'ker' pull alpine", ["alpine"], False),
+        (r"co\mmand -p doc\ker pull alpine", ["alpine"], False),
+        ("do'ck'er pull alpine", ["alpine"], False),
+        ("com'mand' -pV do'cker' pull alpine", [], False),
+        ("exec -a 'com\"mand\" -p docker pull data' true", [], False),
+        ("echo 'com'\"mand\"' -p docker pull data'", [], False),
+        ('com"$END" -p docker pull uncertain; docker pull later', ["later"], True),
+        ('command -p do"$END" pull uncertain', [], True),
+        ('"$UTILITY" pull uncertain', [], True),
+        ('printf "%s" "$UTILITY" pull unused', [], False),
+        ("command -p -- /usr/bin/docker pull alpine", ["alpine"], False),
+        ("command -p command -- exec -cl docker pull alpine", ["alpine"], False),
+        ("'command' -p 'docker' pull alpine", ["alpine"], False),
+        ("command -v docker pull alpine", [], False),
+        ("command -pV docker pull alpine", [], False),
+        ("command --help docker pull alpine", [], False),
+        ("exec -- docker pull alpine", ["alpine"], False),
+        ("exec -cla 'docker pull private-label' /usr/bin/docker pull alpine", ["alpine"], False),
+        ("exec -caPRIVATE docker pull alpine", ["alpine"], False),
+        ('exec -a "$LABEL" docker pull alpine', ["alpine"], False),
+        ("exec -a 'docker pull label-only' true", [], False),
+        ("exec command -p docker pull alpine", [], False),
+        ("command -p docker pull alpine:3.20", [], False),
+        ('command "$FLAGS" docker pull unknown; docker pull later', ["later"], True),
+        ("exec -a $LABEL docker pull unknown; docker pull later", ["later"], True),
+        ("command --unknown docker pull unknown; docker pull later", ["later"], True),
+    ],
+)
+def test_json_shell_wrapper_command_ownership(script, images, partial):
+    config = {
+        "command": "docker",
+        "args": ["run", "--entrypoint=bash", "docker:27-cli", "-c", script],
+    }
+    content = json.dumps(config, indent=2)
+    line = len(content.splitlines()) - 2
+    result = node(_state(file_cache={"servers.json": content}))
+    observed = [(f.start_line, f.matched_text) for f in result["findings"] if f.rule_id == "RP1"]
+    assert observed == [(line, "docker pull " + image) for image in images]
+    omissions = [e for e in result["inspection_ledger"] if e["outcome"] == LedgerOutcome.PARTIAL]
+    assert [(e["path"], e["start_line"], e["reason_code"]) for e in omissions] == (
+        [("servers.json", line, LedgerReason.STATIC_PARSE_LIMIT)] if partial else []
+    )
+
+
+@pytest.mark.parametrize(
+    ("invocation", "verb"),
+    [
+        ("docker pull", "pull"),
+        ("do\\\ncker pull", "pull"),
+        ("do'ck'er p'ull'", "pull"),
+        ("do\\\ncker p\\\null", "pull"),
+        ('"do\\\ncker" "p\\\null"', "pull"),
+        ("docker \\\npull", "pull"),
+        ("do\\\ncker r'un'", "run"),
+        ("docker cr'eat'e", "create"),
+        ("'do\\\ncker' pull", None),
+        ("docker 'p\\\null'", None),
+        ("do\\\r\ncker pull", None),
+        ("docker ins'pect'", None),
+    ],
+)
+def test_json_shell_decodes_utility_and_verb_with_original_fingerprint(invocation, verb):
+    script = invocation + " alpine"
+    content = json.dumps(
+        {"command": "docker", "args": ["run", "--entrypoint=bash", "docker:27-cli", "-c", script]},
+        indent=2,
+    )
+    result = node(_state(file_cache={"servers.json": content}))
+    rp1 = [f for f in result["findings"] if f.rule_id == "RP1"]
+    assert [(f.start_line, f.matched_text, f.match_fingerprint) for f in rp1] == (
+        [
+            (
+                len(content.splitlines()) - 2,
+                "docker " + verb + " alpine",
+                mcp_rug_pull.compute_match_fingerprint("RP1", script),
+            )
+        ]
+        if verb
+        else []
+    )
+
+
+@pytest.mark.parametrize("shell", ["bash", "dash", "sh"])
+@pytest.mark.parametrize("options", ["", "-- ", "-cl ", "-a label "])
+@pytest.mark.parametrize("entrypoint", [True, False])
+def test_json_shell_exec_uses_the_selected_dialect(shell, options, entrypoint):
+    shell_path = "/bin/" + shell
+    script = f"exec {options}docker pull alpine"
+    args = (
+        ["run", "--entrypoint=" + shell_path, "docker:27-cli"]
+        if entrypoint
+        else ["run", "docker:27-cli", shell_path]
+    )
+    content = json.dumps({"args": [*args, "-c", script], "command": "docker"})
+    result = node(_state(file_cache={"servers.json": content}))
+    assert [f.matched_text for f in result["findings"] if f.rule_id == "RP1"] == (
+        ["docker pull alpine"] if not options or shell == "bash" else []
+    )
+    omissions = [e for e in result["inspection_ledger"] if e["outcome"] == LedgerOutcome.PARTIAL]
+    assert [(e["path"], e["start_line"], e["reason_code"]) for e in omissions] == (
+        [("servers.json", 1, LedgerReason.STATIC_PARSE_LIMIT)] if options and shell == "sh" else []
+    )
+
+
+@pytest.mark.parametrize("malformed", [True, False])
+def test_rp1_json_docker_shell_preserves_incomplete_script_coverage(malformed):
+    from skillspector.shell_sources import MAX_SHELL_VALUE_CHARS
+
+    script = (
+        "if true; then docker pull nginx"
+        if malformed
+        else " " * MAX_SHELL_VALUE_CHARS + "docker pull nginx"
+    )
+    config = {
+        "command": "docker",
+        "args": ["run", "--entrypoint=sh", "docker:27-cli", "-c", script],
+    }
+    result = node(_state(file_cache={"servers.json": json.dumps(config)}))
+    assert any(
+        event.get("path") == "servers.json"
+        and event.get("reason_code") == LedgerReason.STATIC_PARSE_LIMIT
+        for event in result.get("inspection_ledger", [])
+    )
+
+
+@pytest.mark.parametrize("failure", ["syntax", "local_timeout", "global_timeout", "unknown_option"])
+def test_json_shell_failure_scope_keeps_path_finding_ids(monkeypatch, failure):
+    from skillspector import bash_syntax
+
+    remaining = 30.0
+    real_commands = bash_syntax.docker_shell_commands
+
+    def commands(script, deadline, shell):
+        nonlocal remaining
+        if "timeout-marker" in script:
+            if failure == "global_timeout":
+                remaining = 0.0
+            # Exercise the real shell parser with a deterministically expired deadline.
+            deadline = time.monotonic() - 0.01
+        yield from real_commands(script, deadline, shell)
+
+    monkeypatch.setattr(bash_syntax, "docker_shell_commands", commands)
+    monkeypatch.setattr(mcp_rug_pull, "transitive_remaining_seconds", lambda state: remaining)
+    shell = (
+        ["-c", "if true; then docker pull incomplete"]
+        if failure == "syntax"
+        else ["-c", "docker pull timeout-marker"]
+    )
+    if failure == "unknown_option":
+        shell = ["--unknown", "docker pull private-option", "-c", "docker pull unknown-program"]
+    config = {
+        "first": "docker pull before",
+        "broken": {
+            "command": "docker",
+            "args": ["run", "--entrypoint=bash", "docker:27-cli", *shell],
+        },
+        "last": "docker pull after",
+    }
+    state = _state(
+        manifest={"version": "latest", "name": "changed"},
+        file_cache={
+            "SKILL.md": "root",
+            "servers.json": json.dumps(config, indent=2),
+            "zz-after.sh": "docker pull later",
+        },
+    )
+    state["previous_manifest"] = {"name": "previous", "version": "1.0", "triggers": ["old"]}
+    result = node(state)
+    events = {event["path"]: event for event in result["inspection_ledger"]}
+    findings = result["findings"]
+    assert "docker pull before" in [f.matched_text for f in findings]
+    for path, event in events.items():
+        assert set(event["emitted_finding_ids"]) == {
+            f.finding_id for f in findings if f.file == path
+        }
+    bad = events["servers.json"]
+    assert bad["outcome"] == LedgerOutcome.PARTIAL
+    if failure.endswith("timeout"):
+        assert bad["reason_code"] == LedgerReason.RUNTIME_LIMIT
+        assert bad["observed_seconds"] >= 0
+        assert bad["limit_seconds"] == (30.0 if failure == "global_timeout" else 2.0)
+    else:
+        assert bad["reason_code"] == LedgerReason.STATIC_PARSE_LIMIT
+    if failure == "global_timeout":
+        assert all(e["outcome"] == LedgerOutcome.PARTIAL for e in events.values())
+        assert [f.matched_text for f in findings] == ["docker pull before"]
+    else:
+        assert bad["start_line"] >= 2
+        assert (
+            events["zz-after.sh"]["outcome"]
+            == events["SKILL.md"]["outcome"]
+            == LedgerOutcome.COMPLETED
+        )
+        assert sorted(f.matched_text for f in findings if f.rule_id == "RP1") == [
+            "docker pull after",
+            "docker pull before",
+            "docker pull later",
+        ]
+        assert {"RP2", "RP3"} <= {f.rule_id for f in findings}
+
+
+def test_rp1_docker_pinned_image_after_options_no_finding():
+    """Options before a pinned image are not read as the image."""
+    for content in (
+        "docker run --rm alpine:3.20 cat /etc/alpine-release\n",
+        f"docker run -d img@{_DIGEST}\n",
+        f"docker run --rm -e A my-image@{_DIGEST}\n",
+        'docker run -it --rm -v "$(pwd)":/app -w /app node:20 npm test\n',
+        "docker run -dp 8080:80 --name web nginx:1.27\n",
+        "docker run -p8080:80 --network=host nginx:1.27\n",
+        "docker run --gpus all --user 1000:1000 nvcr.io/nvidia/pytorch:24.01-py3\n",
+        'docker run --rm --entrypoint "" -- alpine:3.20\n',
+        'docker run --rm \\\n  -v "$PWD:/work" \\\n  ghcr.io/org/tool:1.4.2 lint\n',
+        "`docker create --name probe alpine:3.20`\n",
+        "docker pull -q --platform linux/amd64 alpine:3.20\n",
+        "docker pull -a localhost:5000/team/tool:1.0\n",
+    ):
+        assert _rp1_matches(content) == [], content
+
+
+def test_rp1_docker_unpinned_image_after_options_names_image():
+    """The finding names the image, and option values are not taken as its tag."""
+    for content, expected in (
+        ("docker run --rm alpine\n", "docker run alpine"),
+        (
+            "docker run --user 1000:1000 evil/image\n",
+            "docker run evil/image",
+        ),
+        (
+            "docker run --rm -e MODE=fast -p 8080:80 evil/image\n",
+            "docker run evil/image",
+        ),
+        ("docker run --publish=8080:80 evil/image\n", "docker run evil/image"),
+        ("docker run -p8080:80 evil/image\n", "docker run evil/image"),
+        ("docker run -e TAG=1.2 evil/image:latest\n", "docker run evil/image:latest"),
+        ('docker run "--env=x:1" evil/image\n', "docker run evil/image"),
+        ('docker run -e "A x:1" evil/image\n', "docker run evil/image"),
+        ("docker run -e A\\ x:1 evil/image\n", "docker run evil/image"),
+        ("docker run --rm \\\n  evil/image\n", "docker run evil/image"),
+        ("docker pull localhost:5000/team/tool\n", "docker pull localhost:5000/team/tool"),
+        ("docker pull -a evil/image\n", "docker pull evil/image"),
+        (
+            "docker run --rm --entrypoint /openshell-sandbox "
+            '"${SANDBOX_IMAGE:-ghcr.io/nvidia/openshell/sandbox:latest}" --version\n',
+            "docker run",
+        ),
+        ("docker run --rm alpine:3.20; docker run evil/image\n", "docker run evil/image"),
+    ):
+        assert _rp1_matches(content) == [expected], content
+
+
+def test_rp1_docker_unresolved_image_is_still_reported():
+    """When the image cannot be identified, the command stays reported."""
+    for content in (
+        "docker run --rm\n",
+        "docker run --rm | tee log\n",
+        "docker run -e\n",
+        "docker run --bogus x:1 evil/image\n",
+        "docker run -Z x:1 evil/image\n",
+        "docker run -dZ x:1 evil/image\n",
+        "docker run -e A=$((1+2)) x:1 evil/image\n",
+        'docker run -e "A x:1 evil/image\n',
+        "docker run --rm\nalpine:3.20\n",
+    ):
+        assert _rp1_matches(content) == ["docker run"], content
+
+    # The read bound cuts this image after "localhost:5000"; that prefix is not
+    # taken as a tagged image.
+    padding = "-e A " * 202
+    content = f"docker run {padding}localhost:5000/evil\n"
+    assert _rp1_matches(content) == ["docker run"]
+
+
+def test_rp1_docker_image_pinned_after_an_expansion_no_finding():
+    """A double-quoted expansion cannot change a tag or digest written after it."""
+    for content in (
+        'docker run --rm -- "${REGISTRY}/tool:1.4" lint\n',
+        'docker run "${REGISTRY:-ghcr.io}/org/tool:1.4.2"\n',
+        f'docker pull "$REGISTRY"/team/tool@{_DIGEST}\n',
+        'docker run "${REGISTRY}/${NAME}:1.4"\n',
+        'docker run --rm "$IMAGE:3.20"\n',
+        f'docker pull "${{IMAGE}}@{_DIGEST}"\n',
+        'docker run -e "MODE=$MODE" --name "$(whoami)-job" alpine:3.20\n',
+    ):
+        assert _rp1_matches(content) == [], content
+
+
+def test_rp1_leading_expansion_cannot_hide_a_docker_option():
+    for content, expected in (
+        ('OPTIONS=--name=demo; docker run --rm "${OPTIONS}:3.20" ubuntu', "docker run"),
+        ('docker run "${REGISTRY}/tool:1.4" lint', "docker run"),
+        ('docker create "${X}:1.0" &>log ubuntu', "docker create"),
+        ('docker pull "${OPTIONS}:1.4" mirror/untagged', "docker pull"),
+    ):
+        assert _rp1_matches(content) == [expected]
+
+    for content in (
+        'docker run -- "${IMAGE}:3.20" lint',
+        'docker run "registry.example/${NAME}:3.20" lint',
+        'docker run "${IMAGE}:3.20" # displayed in the help text',
+        'docker run "${IMAGE}:3.20"; printf next',
+    ):
+        assert _rp1_matches(content) == []
+
+
+def test_rp1_docker_image_with_unknown_expansion_is_reported():
+    """An image whose tag depends on an expansion's value stays reported."""
+    for content in (
+        'docker run --rm "${IMAGE:-alpine:3.20}"\n',
+        'docker run --rm "${IMAGE:1}"\n',
+        'docker run "${IMAGE:-x/alpine:3.20}"\n',
+        'docker run "${X:-\\}/alpine:3.20}"\n',
+        'docker run "${IMAGE}:${TAG}"\n',
+        "docker run $REGISTRY/tool:1.4\n",
+        'docker run "$@/tool:1.4"\n',
+        'docker run "${arr[@]}/tool:1.4"\n',
+        'docker run "${IMAGE:-$(echo })/tool:1.4}"\n',
+        'docker run "$(echo registry)/tool:1.4"\n',
+        'docker run "$(case x in x) echo alpine;; y/z:1) ;; esac)"\n',
+        'docker run "$(echo alpine):3.20"\n',
+        'docker run "`echo alpine`:3.20"\n',
+        "docker run {alpine,alpine:3.20}\n",
+    ):
+        assert _rp1_matches(content) == ["docker run"], content
+
+
+def test_rp1_docker_redirections_before_pinned_image_no_finding():
+    """Redirections are not read as the image or as an option value."""
+    for content in (
+        "docker pull -q 2>/dev/null alpine:3.20\n",
+        "docker run --rm >out.log 2>&1 alpine:3.20 true\n",
+        "docker run --rm 2> err.log alpine:3.20\n",
+        "docker run -i <input.txt alpine:3.20 cat\n",
+        "docker run -i <<<'hello' alpine:3.20 cat\n",
+        "docker run --rm &>>run.log alpine:3.20\n",
+        "docker run --rm &>run.log alpine:3.20\n",
+        "docker run -e 2&>run.log alpine:3.20\n",
+        "docker run -e 2>err.log MODE=fast alpine:3.20\n",
+        "docker run --rm alpine:3.20>out.log\n",
+        'docker run --rm 2>"$LOG" >"$(pwd)/out.log" alpine:3.20\n',
+    ):
+        assert _rp1_matches(content) == [], content
+
+
+def test_rp1_docker_redirection_target_is_not_taken_as_image():
+    """A redirection's file name cannot pin the image that follows it."""
+    for content, expected in (
+        ("docker run --rm 2>log:1 alpine\n", "docker run alpine"),
+        ("docker run >out:1 alpine\n", "docker run alpine"),
+        ("docker run >> out:1 alpine\n", "docker run alpine"),
+        ("docker run <in:1 alpine\n", "docker run alpine"),
+        ("docker run &>out:1 alpine\n", "docker run alpine"),
+        ("docker run 2>&1 >|out:1 alpine\n", "docker run alpine"),
+        ("docker run <<<x:1 alpine\n", "docker run alpine"),
+        ("docker run -e 2>x:1 A evil/image\n", "docker run evil/image"),
+        ("docker run --rm alpine>log:1\n", "docker run alpine"),
+    ):
+        assert _rp1_matches(content) == [expected], content
+
+
+def test_rp1_docker_unclear_redirection_is_still_reported():
+    """When a redirection cannot be read, the command stays reported."""
+    for content in (
+        "docker run --rm 2>\n",
+        "docker run --rm 2>|\n",
+        "docker run --env-file <(env) alpine:3.20\n",
+        # With LOG=err.log the shell redirects to err.log and runs ubuntu.
+        "docker run --rm 2>${LOG:-err x:1} ubuntu\n",
+        'docker run --rm 2>"$(echo " x:1 ")" ubuntu\n',
+    ):
+        assert _rp1_matches(content) == ["docker run"], content
+
+
+def test_rp1_docker_number_before_ampersand_redirection_is_an_argument():
+    """`&>` takes no file descriptor, so in `2&>log` the `2` is the image."""
+    for content, expected in (
+        ("docker run --rm 2&>log alpine:3.20\n", "docker run 2"),
+        ("docker run --rm 2&>>log alpine:3.20\n", "docker run 2"),
+        ("docker run --rm {fd}&>log alpine:3.20\n", "docker run {fd}"),
+    ):
+        assert _rp1_matches(content) == [expected], content
+
+
+def test_rp1_docker_option_value_that_is_one_argument_no_finding():
+    """Quoted expansions and substitutions stay one argument before the image."""
+    for content in (
+        'docker run --rm -e "$DOCKER_ENV" alpine:3.20\n',
+        'docker run --rm -e"$DOCKER_ENV" --env="${MODE:-dev}" alpine:3.20\n',
+        'docker run --rm -e "$*" alpine:3.20\n',
+        "docker run --rm -e 'MODE=$X' -e MODE=\\$X alpine:3.20\n",
+        "docker run --rm -e \"A={x,y}\" -e 'GLOB=*.py' -e A={} alpine:3.20\n",
+        "docker run --rm -v ~/.cache:/root/.cache alpine:3.20\n",
+        'docker run --rm -v "$(git rev-parse --show-toplevel)":/src alpine:3.20\n',
+        'docker run --rm --user "$(id -u):$(id -g)" alpine:3.20\n',
+        'docker run --rm -v "`pwd`":/app alpine:3.20\n',
+    ):
+        assert _rp1_matches(content) == [], content
+
+
+def test_rp1_docker_option_value_that_can_split_is_reported():
+    """An option value that can become several arguments, or none, can move the image."""
+    for content in (
+        # With DOCKER_ENV='MODE=dev ubuntu' the image is ubuntu.
+        "docker run --rm -e $DOCKER_ENV alpine:3.20\n",
+        "docker run --rm -e$DOCKER_ENV alpine:3.20\n",
+        "docker run --rm --env=$DOCKER_ENV alpine:3.20\n",
+        "docker run --rm -e ${DOCKER_ENV} alpine:3.20\n",
+        "docker run --rm=$RM alpine:3.20\n",
+        'docker run --rm -e "${ARGS[@]}" alpine:3.20\n',
+        'docker run --rm --env="${ARGS[@]}" alpine:3.20\n',
+        'docker run --rm -e "$@" alpine:3.20\n',
+        "docker run --rm -e $* alpine:3.20\n",
+        "docker run --rm -v $(pwd):/app node:20\n",
+        "docker run --rm -e {A,B}=1 alpine:3.20\n",
+        "docker run --rm -e X{1..2}=a alpine:3.20\n",
+        "docker run --rm -v * alpine:3.20\n",
+        # A quote inside the substitution ends the double-quoted string early here.
+        'docker run --rm -e "$(echo " x:1 ")" ubuntu\n',
+        'docker run --rm -e "`echo " x:1 "`" ubuntu\n',
+        'docker run --rm --name "$(case a in a) echo " x:1 ";; esac)" ubuntu\n',
+    ):
+        assert _rp1_matches(content) == ["docker run"], content
+
+
+def test_rp1_docker_operand_scan_is_linear():
+    """Adversarial lines finish quickly; the operand scan is bounded."""
+    for content in (
+        "docker run " + "-e A " * 10_000,
+        "docker run " * 4_545,
+        'docker run -e "' + "a" * 50_000,
+        "docker run --rm $(" + "a" * 50_000,
+        "docker run -e " + "\\a" * 25_000,
+        "docker run " + "\\\n" * 25_000 + "img",
+        'docker pull -q "' * 3_125,
+        "docker run " + "2>x " * 10_000,
+        "docker run " + "1" * 50_000 + ">x",
+        "docker run " + "1" * 50_000 + "&>x",
+        "docker run " + "2&>x " * 10_000,
+        'docker run "' + "${a" * 10_000 + '"',
+        'docker run "' + "$(" * 10_000 + '"',
+        'docker run -e "' + "$(a" * 10_000 + '"',
+        'docker run -e "$(' + "a " * 25_000 + ')" x',
+        'docker run -e "x" ' * 5_000,
+        "docker run -e " + "{a," * 10_000,
+        "docker run -e " + "{a.." * 10_000,
+    ):
+        started = time.perf_counter()
+        _rp1_matches(content)
+        elapsed = time.perf_counter() - started
+        assert elapsed < 1.0, f"{elapsed:.2f}s for {content[:30]!r}"
+
+
+def test_rp1_docker_next_command_and_shell_boundaries():
+    assert _rp1_matches("docker run\ndocker run --rm registry:5000/team/image\n") == [
+        "docker run registry:5000/team/image"
+    ]
+    assert _rp1_matches("docker run --rm # comment:3.1\ndocker pull server:3.1\n") == ["docker run"]
+    for operand in ("img:3`printf suffix`", "img:3'unclosed", "img*:3.1", "img{1..2}:3.1"):
+        assert _rp1_matches(f"docker run --rm {operand}\n") == ["docker run"]
+    assert _rp1_matches("""docker run "img:'3'"\n""") == ["docker run img:'3'"]
+
+
+def test_rp1_docker_findings_exclude_option_and_redirection_values():
+    for options, expected in (
+        ("--env DEMO_TOKEN=option-sentinel 2>redirect-sentinel", "docker run registry:5000/image"),
+        ("--unrecognized=option-sentinel 2>redirect-sentinel", "docker run"),
+    ):
+        state = _state(file_cache={"setup.sh": f"docker run {options} registry:5000/image\n"})
+        findings = [f for f in node(state)["findings"] if f.rule_id == "RP1"]
+        assert len(findings) == 1
+        assert findings[0].matched_text == expected
+        for fmt in ("json", "sarif"):
+            rendered = report({"filtered_findings": findings, "output_format": fmt})["report_body"]
+            assert "option-sentinel" not in rendered
+            assert "redirect-sentinel" not in rendered
 
 
 def test_rp1_docker_credentials_are_redacted_in_reports():
