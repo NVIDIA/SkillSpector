@@ -35,6 +35,7 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterator, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from hashlib import sha256
 from itertools import pairwise
 
@@ -10725,6 +10726,7 @@ def _tm1_candidates(
     content: str,
     *,
     direct_shell_only: bool = False,
+    include_prose: bool = True,
     shell_content: str | None = None,
     variable_matches: list[re.Match[str]] | None = None,
     check_runtime: Callable[[], None] | None,
@@ -10862,7 +10864,9 @@ def _tm1_candidates(
         ordinary_iterators = (
             ordinary_matches(pattern_index, pattern, confidence)
             for pattern_index, (pattern, confidence) in enumerate(
-                TM1_PATTERNS[len(DIRECT_SHELL_TRUE_PATTERNS) :]
+                (TM1_PATTERNS if include_prose else TM1_CODE_PATTERNS)[
+                    len(DIRECT_SHELL_TRUE_PATTERNS) :
+                ]
             )
         )
         for _, _, match, confidence in heapq.merge(
@@ -10886,38 +10890,49 @@ def _tm1_candidates(
             _destructive_command_candidates(shell_content, check_runtime=check_runtime)
         )
 
-    def forwarded_candidates() -> Iterator[
-        tuple[int, int, str, float, bool, int | None, int | None, str | None]
-    ]:
-        if file_type != "shell":
-            return
-        for command in literal_forwarded_commands(content, runtime_check):
-            invocation = command.value + content[command.end : command.command_end]
-            for start, end, _, confidence, _, _, _, _ in _tm1_candidates(
-                invocation, check_runtime=runtime_check
-            ):
-                # The ordinary raw pass already inspected the unchanged arguments.
-                if start >= len(command.value):
-                    continue
-                source_end = command.end + max(0, end - len(command.value))
-                yield (
-                    command.start,
-                    source_end,
-                    content[command.start : source_end],
-                    confidence,
-                    False,
-                    None,
-                    None,
-                    None,
-                )
-
     yield from heapq.merge(
         direct_candidates(),
         ordinary_candidates(),
-        forwarded_candidates(),
         *destructive_iterators,
         key=lambda candidate: candidate[0],
     )
+
+
+# A projection represents shell argv. Natural-language and Python-only assignment
+# patterns do not establish that an executable consumes security-sensitive flags.
+_SHELL_ARGV_POLICIES = tuple(
+    source
+    for source, _ in (
+        *TM1_CODE_PATTERNS,
+        *TM2_CODE_PATTERNS,
+        *(entry for entry in _TM3_SHELL_PATTERNS if entry not in TM3_PROSE_PATTERNS),
+        *TM4_PATTERNS,
+    )
+    if source != _VARIABLE_SHELL_FLAG_PATTERN
+)
+
+
+@lru_cache(maxsize=1024)
+def _matches_command_prefix(basename: str, pattern: str) -> bool:
+    compiled = static_runner._timed_pattern(pattern, re.IGNORECASE | re.MULTILINE, True)
+    try:
+        match = compiled.search(basename + " ", partial=True, timeout=0.02)
+        # Every regex can partially match the empty suffix. Require the match
+        # to consume part of the executable itself.
+        return match is not None and match.start() < len(basename)
+    except TimeoutError:
+        return True
+
+
+def _policy_checks_command_arguments(basename: str, check_runtime: Callable[[], None]) -> bool:
+    """Can extending this executable prefix complete an actual tool-misuse rule?"""
+    if len(basename) > 128:
+        return True
+    for pattern in _SHELL_ARGV_POLICIES:
+        check_runtime()
+        if _matches_command_prefix(basename, pattern):
+            return True
+    return False
 
 
 def _markdown_block_separator(line: str, check_runtime: Callable[[], None]) -> bool:
@@ -15324,7 +15339,9 @@ def bounded_parse_diagnostic(
             )
         )
     ):
-        resolved = literal_forwarded_commands(content, check_runtime)
+        resolved = literal_forwarded_commands(
+            content, check_runtime, argument_policy=_policy_checks_command_arguments
+        )
         if any(c.start == exhausted.start for c in resolved):
             fragments = []
             spans = []
@@ -16443,6 +16460,40 @@ def analyze(
     shell_content = (
         _perl_literal_print_shell_text(content, runtime_check) if file_type == "perl" else None
     )
+    forwarded = (
+        [
+            (command, command.value + content[command.end : command.command_end])
+            for command in literal_forwarded_commands(
+                content, runtime_check, argument_policy=_policy_checks_command_arguments
+            )
+        ]
+        if file_type == "shell" and not _direct_shell_only
+        else []
+    )
+
+    def forwarded_tm1():
+        for command, invocation in forwarded:
+            for start, end, text, confidence, _, _, _, _ in _tm1_candidates(
+                invocation, check_runtime=runtime_check, file_type="shell", include_prose=False
+            ):
+                if start >= len(command.value):
+                    continue
+                source_end = command.end + max(0, end - len(command.value))
+                raw = content[command.start : source_end]
+                yield (
+                    (command.start, source_end, raw, confidence, False, None, None, None),
+                    text,
+                    invocation,
+                )
+
+    ordinary = _tm1_candidates(
+        content,
+        direct_shell_only=_direct_shell_only,
+        shell_content=shell_content,
+        variable_matches=[match for _, match in variable_matches.values()],
+        check_runtime=check_runtime,
+        file_type=file_type,
+    )
     for (
         match_start,
         match_end,
@@ -16452,13 +16503,10 @@ def analyze(
         direct_shell_anchor,
         alternate_start,
         alternate_matched_text,
-    ) in _tm1_candidates(
-        content,
-        direct_shell_only=_direct_shell_only,
-        shell_content=shell_content,
-        variable_matches=[match for _, match in variable_matches.values()],
-        check_runtime=check_runtime,
-        file_type=file_type,
+    ), resolved_match, resolved_line in heapq.merge(
+        ((candidate, None, None) for candidate in ordinary),
+        forwarded_tm1(),
+        key=lambda item: item[0][0],
     ):
         runtime_check()
         variable_match = variable_matches.get((match_start, match_end))
@@ -16472,9 +16520,11 @@ def analyze(
             else classification_context
         )
         matched = matched_text[:200]
-        matched_line = _line_containing(content, match_start, match_end)
+        matched_line = resolved_line or _line_containing(content, match_start, match_end)
 
-        if not is_direct_shell_true and _is_rest_route(matched_text, matched_line):
+        if not is_direct_shell_true and _is_rest_route(
+            resolved_match or matched_text, matched_line
+        ):
             continue
 
         if is_direct_shell_true:
@@ -16498,7 +16548,7 @@ def analyze(
         else:
             sev, adj = _classify_tm1(
                 classification_context,
-                matched,
+                resolved_match or matched,
                 matched_line,
                 confidence,
                 file_type,
@@ -16602,17 +16652,33 @@ def analyze(
     if _direct_shell_only:
         return findings
 
+    def rule_matches(matches, pattern: str) -> Iterator[tuple[int, str, dict[str, object]]]:
+        for match in matches(pattern, content, re.IGNORECASE | re.MULTILINE):
+            yield match.start(), match.group(0), {}
+        if matches is static_runner.iter_paragraph_matches:
+            return
+        for command, invocation in forwarded:
+            for match in matches(pattern, invocation, re.IGNORECASE | re.MULTILINE):
+                runtime_check()
+                if match.start() < len(command.value):
+                    source_end = command.end + max(0, match.end() - len(command.value))
+                    yield (
+                        command.start,
+                        content[command.start : source_end],
+                        {static_runner._VIEW_START_EVIDENCE: command.start},
+                    )
+
     for pattern, confidence in TM2_PATTERNS:
         matches = (
             static_runner.iter_paragraph_matches
             if (pattern, confidence) in TM2_PROSE_PATTERNS
             else static_runner.iter_pattern_matches
         )
-        for match in matches(pattern, content, re.IGNORECASE | re.MULTILINE):
+        for match_start, raw_match, source_evidence in rule_matches(matches, pattern):
             runtime_check()
-            line_num = line_number(match.start())
-            context_text = ctx(match.start())
-            matched = match.group(0)[:200]
+            line_num = line_number(match_start)
+            context_text = ctx(match_start)
+            matched = raw_match[:200]
 
             if _is_safe_dockerfile_idiom(context_text, matched):
                 adj = min(confidence, 0.15)
@@ -16630,7 +16696,8 @@ def analyze(
                     tags=tag,
                     context=context_text,
                     matched_text=matched,
-                    complete_match=match.group(0),
+                    complete_match=raw_match,
+                    evidence=source_evidence,
                 )
             )
     for pattern, confidence in _TM3_SHELL_PATTERNS if file_type == "shell" else TM3_PATTERNS:
@@ -16640,11 +16707,11 @@ def analyze(
             else static_runner.iter_pattern_matches
         )
         skip_assigned = (pattern, confidence) == _TM3_UMASK_CALL
-        for match in matches(pattern, content, re.IGNORECASE | re.MULTILINE):
+        for match_start, raw_match, source_evidence in rule_matches(matches, pattern):
             runtime_check()
-            if skip_assigned and _is_assigned_value(content, match.start()):
+            if skip_assigned and _is_assigned_value(content, match_start):
                 continue
-            line_num = line_number(match.start())
+            line_num = line_number(match_start)
             findings.append(
                 AnalyzerFinding(
                     rule_id="TM3",
@@ -16653,9 +16720,10 @@ def analyze(
                     location=loc(line_num),
                     confidence=confidence,
                     tags=tag,
-                    context=ctx(match.start()),
-                    matched_text=match.group(0)[:200],
-                    complete_match=match.group(0),
+                    context=ctx(match_start),
+                    matched_text=raw_match[:200],
+                    complete_match=raw_match,
+                    evidence=source_evidence,
                 )
             )
     # TM4: privileged K8s workload. Example filtering is delegated to the runner,
@@ -16665,11 +16733,11 @@ def analyze(
     reference_material = is_reference_material(file_path, file_type)
     tm4_tags = [*tag, "contextual-triage", "likely-benign-context"] if reference_material else tag
     for pattern, confidence in TM4_PATTERNS:
-        for match in static_runner.iter_pattern_matches(
-            pattern, content, re.IGNORECASE | re.MULTILINE
+        for match_start, raw_match, source_evidence in rule_matches(
+            static_runner.iter_pattern_matches, pattern
         ):
             runtime_check()
-            line_num = line_number(match.start())
+            line_num = line_number(match_start)
             findings.append(
                 AnalyzerFinding(
                     rule_id="TM4",
@@ -16678,9 +16746,10 @@ def analyze(
                     location=loc(line_num),
                     confidence=confidence,
                     tags=tm4_tags,
-                    context=ctx(match.start()),
-                    matched_text=match.group(0)[:200],
-                    complete_match=match.group(0),
+                    context=ctx(match_start),
+                    matched_text=raw_match[:200],
+                    complete_match=raw_match,
+                    evidence=source_evidence,
                 )
             )
     if variable_limits:
