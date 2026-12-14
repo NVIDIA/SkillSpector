@@ -2395,7 +2395,7 @@ def _project_manifest(
     started_at: float,
     deadline: float,
     clock: Callable[[], float] = monotonic,
-) -> dict[str, object]:
+) -> tuple[dict[str, object], bool]:
     """Project only the supported manifest schema under output/runtime ceilings."""
     records = 0
     characters = 0
@@ -2505,20 +2505,27 @@ def _project_manifest(
         # scalar declarations without converting arbitrary containers.
         manifest["allowed-tools"] = []
 
-    raw_parameters = data.get("parameters", [])
-    if not isinstance(raw_parameters, list):
-        raw_parameters = []
+    raw_parameters = data.get("parameters")
     parameters: list[dict[str, object]] = []
-    for raw_parameter in raw_parameters:
-        if not isinstance(raw_parameter, Mapping):
-            continue
-        parameter = _clone_bounded(raw_parameter, depth=0, active=set())
-        if not isinstance(parameter, dict):  # defensive narrowing
-            raise _ManifestSchemaError(type(parameter).__name__)
-        parameters.append(parameter)
+    omitted_parameters = False
+    if raw_parameters is None:
+        pass
+    elif not isinstance(raw_parameters, list):
+        _check()
+        omitted_parameters = True
+    else:
+        for raw_parameter in raw_parameters:
+            _check()
+            if not isinstance(raw_parameter, Mapping):
+                omitted_parameters = True
+                continue
+            parameter = _clone_bounded(raw_parameter, depth=0, active=set())
+            if not isinstance(parameter, dict):  # defensive narrowing
+                raise _ManifestSchemaError(type(parameter).__name__)
+            parameters.append(parameter)
     manifest["parameters"] = parameters
     _check()
-    return manifest
+    return manifest, omitted_parameters
 
 
 def _parse_manifest(
@@ -2683,7 +2690,7 @@ def _parse_manifest(
             _record_manifest_parse_error(ledger_events, path=name)
             return {}, None
         try:
-            manifest = _project_manifest(
+            manifest, omitted_parameters = _project_manifest(
                 data,
                 started_at=started_at,
                 deadline=effective_deadline,
@@ -2705,6 +2712,8 @@ def _parse_manifest(
                 error_class=type(exc).__name__,
             )
             return {}, None
+        if omitted_parameters:
+            _record_manifest_parse_error(ledger_events, path=name)
         version = manifest.get("version")
         if version_marks is None or not isinstance(version, str):
             return manifest, None

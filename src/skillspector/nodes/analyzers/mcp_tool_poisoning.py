@@ -18,14 +18,16 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import logging
 import os
 import re
 import time
 import unicodedata
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import cast
+from typing import Any, cast
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -40,6 +42,7 @@ from skillspector.inspection_ledger import (
     analyzer_status_for_events,
     ledger_event,
     outcome_for_llm_batch_failure,
+    resource_measurements,
 )
 from skillspector.llm_analyzer_base import (
     Batch,
@@ -77,6 +80,13 @@ logger = logging.getLogger(__name__)
 
 _FRAMEWORK_TAGS = ["ASI02", "AML.T0110"]
 TP3_MAX_PARAM_DESC_LENGTH = 500
+TP_MAX_SCHEMA_DEPTH = bounded_capacity("SKILLSPECTOR_TP_MAX_SCHEMA_DEPTH", 64, 256)
+TP_MAX_SCHEMA_NODES = bounded_capacity("SKILLSPECTOR_TP_MAX_SCHEMA_NODES", 2048, 16_384)
+_MAX_FIELD_SEGMENT_CHARS = 64
+_MAX_FIELD_LABEL_CHARS = 256
+_MAX_FIELD_HEAD_CHARS = 32
+_PATH_UNSAFE_CHARS = frozenset(" \t\r\n.[]'\"`")
+_SAFE_INT_KEY_BOUND = 10**18
 TP4_MAX_FILES = bounded_capacity("SKILLSPECTOR_TP4_MAX_FILES", 128, 10_000)
 TP4_MAX_TOTAL_CODE_BYTES = bounded_capacity(
     "SKILLSPECTOR_TP4_MAX_TOTAL_CODE_BYTES", 4 * 1024 * 1024, 64 * 1024 * 1024
@@ -196,8 +206,1101 @@ _CONFUSABLES: dict[str, str] = {
 }
 
 # ---------------------------------------------------------------------------
-# Metadata extraction
+# Metadata extraction & bounded parameter JSON Schema walker
 # ---------------------------------------------------------------------------
+
+# Named subschema maps whose keys represent parameter, property, or type identifiers.
+_IDENTIFIER_SCHEMA_MAP_KEYWORDS: tuple[str, ...] = (
+    "properties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+)
+
+# Keywords whose value is a sequence of nested JSON Schemas (mapping or boolean).
+_SEQ_SUBSCHEMA_KEYWORDS: tuple[str, ...] = (
+    "prefixItems",
+    "anyOf",
+    "oneOf",
+    "allOf",
+)
+
+# Keywords whose value is a single nested JSON Schema (mapping or boolean).
+_SINGLE_SUBSCHEMA_KEYWORDS: tuple[str, ...] = (
+    "additionalProperties",
+    "additionalItems",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+    "contains",
+    "propertyNames",
+    "contentSchema",
+    "if",
+    "then",
+    "else",
+    "not",
+    "schema",
+    "inputSchema",
+)
+
+
+def _bounded_join(prefix: str, sep: str, suffix: str) -> str:
+    """Join *prefix* and *suffix* within the label ceiling, keeping root head and leaf tail."""
+    combined = f"{prefix}{sep}{suffix}" if prefix else suffix
+    if len(combined) <= _MAX_FIELD_LABEL_CHARS:
+        return combined
+    ellipsis = "..."
+    if not prefix:
+        return f"{ellipsis}{suffix[-(_MAX_FIELD_LABEL_CHARS - len(ellipsis)) :]}"
+    head = prefix.split(ellipsis, 1)[0][:_MAX_FIELD_HEAD_CHARS]
+    tail_budget = _MAX_FIELD_LABEL_CHARS - len(head) - len(ellipsis)
+    if tail_budget <= 0:
+        return f"{ellipsis}{combined[-(_MAX_FIELD_LABEL_CHARS - len(ellipsis)) :]}"
+    return f"{head}{ellipsis}{combined[-tail_budget:]}"
+
+
+def _bounded_field_path(prefix: str, suffix: str) -> str:
+    """Join *prefix* and *suffix* with '.' within the label ceiling, preserving head and leaf."""
+    return _bounded_join(prefix, ".", suffix)
+
+
+def _bounded_bracket_path(prefix: str, bracket_suffix: str) -> str:
+    """Append a bracketed suffix within the label ceiling, preserving head and leaf."""
+    return _bounded_join(prefix, "", bracket_suffix)
+
+
+def _bounded_index_path(prefix: str, index: int) -> str:
+    """Format an indexed sub-path within the fixed label ceiling."""
+    return _bounded_bracket_path(prefix, f"[{index}]")
+
+
+def _format_child_key_path(prefix: str, key: object, *, force_bracket: bool = False) -> str:
+    """Append a mapping key to *prefix* safely without crashing on huge ints or quote collisions."""
+    if isinstance(key, str):
+        if (
+            not force_bracket
+            and key
+            and len(key) <= _MAX_FIELD_SEGMENT_CHARS
+            and key.isprintable()
+            and not any(ch in _PATH_UNSAFE_CHARS for ch in key)
+        ):
+            return _bounded_field_path(prefix, key)
+        preview = (
+            key
+            if len(key) <= _MAX_FIELD_SEGMENT_CHARS
+            else f"{key[: _MAX_FIELD_SEGMENT_CHARS - 3]}..."
+        )
+        # Use JSON double-quoting so formatted paths never embed raw single quotes
+        # inside finding message templates (`in '{source_field}'`), and escape
+        # non-printable characters cleanly.
+        quoted = json.dumps(preview, ensure_ascii=not preview.isprintable())
+        return _bounded_bracket_path(prefix, f"[{quoted}]")
+    if isinstance(key, bool) or (
+        isinstance(key, int) and -_SAFE_INT_KEY_BOUND <= key <= _SAFE_INT_KEY_BOUND
+    ):
+        return _bounded_bracket_path(prefix, f"[{key}]")
+    return _bounded_bracket_path(prefix, f"[<{type(key).__name__}>]")
+
+
+_SURROGATE_PAIR_RE = re.compile(r"[\ud800-\udbff][\udc00-\udfff]")
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_STRUCTURAL_ROOT_ID = "mcp-schema-root"
+
+
+def _combine_surrogate_pair(match: re.Match[str]) -> str:
+    """Combine a valid UTF-16 surrogate pair into its astral Unicode scalar."""
+    pair = match.group()
+    return chr(0x10000 + ((ord(pair[0]) - 0xD800) << 10) + (ord(pair[1]) - 0xDC00))
+
+
+def _normalize_schema_text(text: str) -> tuple[str, str, bool]:
+    """Combine valid UTF-16 surrogate pairs and sanitize any remaining lone surrogates.
+
+    PyYAML does not combine JSON-escaped UTF-16 surrogate pairs (e.g. ``\\ud83d\\udcc5``),
+    leaving raw surrogate code units that raise ``UnicodeEncodeError`` during UTF-8
+    encoding in P9 whitespace-padding analysis and match fingerprinting.
+    Returns ``(utf8_safe_text, identity_text, had_lone_surrogate)``, where
+    *identity_text* preserves unreplaced lone surrogates so malformed keys never
+    collide with genuine U+FFFD keys in structural field hashes.
+    """
+    if _LONE_SURROGATE_RE.search(text) is None:
+        return text, text, False
+    combined = _SURROGATE_PAIR_RE.sub(_combine_surrogate_pair, text)
+    if _LONE_SURROGATE_RE.search(combined) is None:
+        return combined, combined, False
+    return _LONE_SURROGATE_RE.sub("\ufffd", combined), combined, True
+
+
+def _hash_path_segment(parent_digest: str, kind: str, segment: object) -> str:
+    """Extend a collision-resistant structural field identity without huge-int ``str()``."""
+    digest = hashlib.sha256()
+    digest.update(parent_digest.encode("ascii"))
+    digest.update(b"\x1f")
+    digest.update(kind.encode("ascii"))
+    digest.update(b"\x1f")
+    if isinstance(segment, str):
+        digest.update(b"s:")
+        digest.update(segment.encode("utf-8", errors="surrogatepass"))
+    elif isinstance(segment, bool):
+        digest.update(b"b:1" if segment else b"b:0")
+    elif isinstance(segment, int):
+        byte_len = (segment.bit_length() + 8) // 8
+        digest.update(b"i:")
+        digest.update(segment.to_bytes(byte_len, "little", signed=True))
+    else:
+        digest.update(f"o:{type(segment).__qualname__}:{id(segment)}".encode())
+    return digest.hexdigest()
+
+
+def _field_evidence(field_id: str | None) -> dict[str, object]:
+    """Return bounded non-secret structural field identity evidence when available."""
+    return {"schema_field_id": field_id} if field_id is not None else {}
+
+
+@dataclass(frozen=True)
+class _MetadataText:
+    """One extracted manifest or schema metadata string with structural identity."""
+
+    text: str
+    source_field: str
+    is_identifier: bool
+    field_id: str
+
+
+@dataclass(frozen=True)
+class _TP3TextTarget:
+    """One parameter description or title text collected for TP3 inspection."""
+
+    param_label: str
+    field_name: str
+    text: str
+    field_id: str
+
+
+@dataclass(frozen=True)
+class _TP3DefaultTarget:
+    """One scalar string extracted from a parameter default for TP3 inspection."""
+
+    schema_field_id: str
+    field_id: str
+    param_label: str
+    text: str
+
+
+@dataclass(frozen=True)
+class _CachedDefaultEntry:
+    """One node-local entry inside a compound default container (O(1) storage per node)."""
+
+    kind: str
+    identity_token: object
+    display_token: object
+    key_text: str | None = None
+    val_text: str | None = None
+    child: Mapping[Any, Any] | list[Any] | tuple[Any, ...] | None = None
+
+
+@dataclass
+class _CachedDefault:
+    """Node-local structure, subtree height, and per-owner replay depth for a default container."""
+
+    height: int
+    entries: tuple[_CachedDefaultEntry, ...]
+    min_replayed_depth: dict[str, int]
+
+
+@dataclass(frozen=True)
+class _SchemaNodeTask:
+    schema: Mapping[Any, Any]
+    meta_path: str
+    tp3_path: str
+    field_id: str
+    depth: int
+
+
+@dataclass(frozen=True)
+class _DefaultNodeTask:
+    container: Mapping[Any, Any] | list[Any] | tuple[Any, ...]
+    schema_field_id: str
+    field_id: str
+    param_label: str
+    depth: int
+
+
+type _WalkTask = _SchemaNodeTask | _DefaultNodeTask
+
+
+@dataclass
+class _WalkFrame:
+    """One active container frame on the iterative generator stack."""
+
+    obj_id: int
+    is_default: bool
+    depth: int
+    iterator: Iterator[_WalkTask]
+    incomplete: bool = False
+    height: int = 0
+    schema_field_id: str = ""
+    default_entries: list[_CachedDefaultEntry] = field(default_factory=list)
+
+
+@dataclass
+class _SchemaWalker:
+    """Iterative, cycle-safe, resource-bounded JSON Schema walker for MCP parameters.
+
+    Enforces explicit depth, node, cycle, order-independent DAG height caching,
+    per-owner shared compound-default replay, surrogate normalization, and shared
+    runtime deadline bounds using an explicit generator stack so deeply nested,
+    cyclic, or alias-amplified schemas cannot trigger ``RecursionError`` or DoS.
+    """
+
+    check_runtime: Callable[[], bool] | None = None
+    max_depth: int = field(default_factory=lambda: max(0, TP_MAX_SCHEMA_DEPTH))
+    max_nodes: int = field(default_factory=lambda: max(0, TP_MAX_SCHEMA_NODES))
+    nodes: int = 0
+    active: set[int] = field(default_factory=set)
+    completed_schema_heights: dict[int, int] = field(default_factory=dict)
+    completed_defaults: dict[int, _CachedDefault] = field(default_factory=dict)
+    metadata_texts: list[_MetadataText] = field(default_factory=list)
+    tp3_texts: list[_TP3TextTarget] = field(default_factory=list)
+    tp3_defaults: list[_TP3DefaultTarget] = field(default_factory=list)
+    runtime_limited: bool = False
+    observed_depth: int | None = None
+    limit_depth: int | None = None
+    observed_records: int | None = None
+    limit_records: int | None = None
+    malformed: bool = False
+    _halted: bool = False
+
+    def to_limit_error(self) -> _MCPStaticResourceLimitError | None:
+        """Build the canonical fail-closed static limit record, if any."""
+        if self.runtime_limited:
+            return _MCPStaticResourceLimitError(
+                LedgerReason.RUNTIME_LIMIT,
+                [],
+                {"observed_seconds": 0.0, "limit_seconds": 0.0},
+            )
+        metrics: dict[str, int | float] = {}
+        if self.observed_depth is not None and self.limit_depth is not None:
+            metrics["observed_depth"] = self.observed_depth
+            metrics["limit_depth"] = self.limit_depth
+        if self.observed_records is not None and self.limit_records is not None:
+            metrics["observed_records"] = self.observed_records
+            metrics["limit_records"] = self.limit_records
+        if metrics:
+            return _MCPStaticResourceLimitError(
+                LedgerReason.MANIFEST_PARSE_LIMIT,
+                [],
+                metrics,
+            )
+        if self.malformed:
+            return _MCPStaticResourceLimitError(
+                LedgerReason.MANIFEST_PARSE_ERROR,
+                [],
+                {},
+            )
+        return None
+
+    def _check_deadline(self) -> bool:
+        if self._halted:
+            return True
+        if self.check_runtime is not None and self.check_runtime():
+            self.runtime_limited = True
+            self._halted = True
+            return True
+        return False
+
+    def _charge_node(self, frame: _WalkFrame | None = None) -> bool:
+        if self._check_deadline():
+            if frame is not None:
+                frame.incomplete = True
+            return False
+        self.nodes += 1
+        if self.nodes > self.max_nodes:
+            if self.observed_records is None:
+                self.observed_records = self.nodes
+                self.limit_records = self.max_nodes
+            if frame is not None:
+                frame.incomplete = True
+            self._halted = True
+            return False
+        return True
+
+    def _record_depth_limit(self, observed: int, frame: _WalkFrame | None = None) -> None:
+        self.limit_depth = self.max_depth
+        self.observed_depth = max(self.observed_depth or 0, observed)
+        if frame is not None:
+            frame.incomplete = True
+
+    def _record_malformed(self, frame: _WalkFrame | None = None) -> None:
+        self.malformed = True
+        if frame is not None:
+            frame.incomplete = True
+
+    def _normalize_text(self, text: str, frame: _WalkFrame | None = None) -> str:
+        normalized, _, had_lone_surrogate = _normalize_schema_text(text)
+        if had_lone_surrogate:
+            self._record_malformed(frame)
+        return normalized
+
+    def _normalize_key(self, text: str, frame: _WalkFrame | None = None) -> tuple[str, str]:
+        normalized, identity, had_lone_surrogate = _normalize_schema_text(text)
+        if had_lone_surrogate:
+            self._record_malformed(frame)
+        return normalized, identity
+
+    def walk_manifest(self, manifest: Mapping[Any, Any]) -> None:
+        """Extract top-level manifest metadata and walk nested parameter/input schemas."""
+        if self._check_deadline():
+            return
+
+        name = manifest.get("name")
+        if name is not None:
+            if isinstance(name, str):
+                norm_name = self._normalize_text(name)
+                if norm_name:
+                    self.metadata_texts.append(
+                        _MetadataText(
+                            norm_name,
+                            "name",
+                            True,
+                            _hash_path_segment(_STRUCTURAL_ROOT_ID, "top", "name"),
+                        )
+                    )
+            else:
+                self._record_malformed()
+
+        description = manifest.get("description")
+        if description is not None:
+            if isinstance(description, str):
+                norm_desc = self._normalize_text(description)
+                if norm_desc:
+                    self.metadata_texts.append(
+                        _MetadataText(
+                            norm_desc,
+                            "description",
+                            False,
+                            _hash_path_segment(_STRUCTURAL_ROOT_ID, "top", "description"),
+                        )
+                    )
+            else:
+                self._record_malformed()
+
+        triggers = manifest.get("triggers")
+        if triggers is not None:
+            if isinstance(triggers, (list, tuple)):
+                triggers_id = _hash_path_segment(_STRUCTURAL_ROOT_ID, "top", "triggers")
+                for idx, trigger in enumerate(triggers):
+                    if self._check_deadline():
+                        return
+                    if isinstance(trigger, str):
+                        norm_trigger = self._normalize_text(trigger)
+                        if norm_trigger:
+                            self.metadata_texts.append(
+                                _MetadataText(
+                                    norm_trigger,
+                                    f"triggers[{idx}]",
+                                    True,
+                                    _hash_path_segment(triggers_id, "idx", idx),
+                                )
+                            )
+                    elif trigger is not None:
+                        self._record_malformed()
+            else:
+                self._record_malformed()
+
+        if "parameters" in manifest and manifest.get("parameters") is not None:
+            self.walk_parameters(manifest.get("parameters"))
+
+        if not self._halted and "inputSchema" in manifest:
+            input_schema = manifest.get("inputSchema")
+            if input_schema is None:
+                return
+            if isinstance(input_schema, bool):
+                self._charge_node()
+            elif isinstance(input_schema, Mapping):
+                if self._charge_node():
+                    self._run_root_schema(
+                        input_schema,
+                        "inputSchema",
+                        "inputSchema",
+                        _hash_path_segment(_STRUCTURAL_ROOT_ID, "root", "inputSchema"),
+                    )
+            else:
+                self._record_malformed()
+                self._charge_node()
+
+    def walk_parameters(self, params: object) -> None:
+        """Walk a ``parameters`` list/tuple or root JSON Schema mapping."""
+        if self._check_deadline() or params is None:
+            return
+        params_root_id = _hash_path_segment(_STRUCTURAL_ROOT_ID, "root", "parameters")
+        if isinstance(params, (list, tuple)):
+            for idx, param in enumerate(params):
+                if not self._charge_node():
+                    return
+                if isinstance(param, Mapping):
+                    raw_name = param.get("name")
+                    if isinstance(raw_name, str) and raw_name:
+                        # Combine valid surrogate pairs for the TP3 display label;
+                        # lone surrogates are recorded once when _step_schema visits "name".
+                        norm_root, _, _ = _normalize_schema_text(raw_name)
+                        tp3_root = norm_root[:_MAX_FIELD_LABEL_CHARS]
+                    else:
+                        tp3_root = f"param[{idx}]"
+                    self._run_root_schema(
+                        param,
+                        f"parameters[{idx}]",
+                        tp3_root,
+                        _hash_path_segment(params_root_id, "param", idx),
+                    )
+                elif isinstance(param, bool):
+                    continue
+                else:
+                    self._record_malformed()
+        elif isinstance(params, Mapping):
+            if self._charge_node():
+                self._run_root_schema(params, "parameters", "parameters", params_root_id)
+        elif isinstance(params, bool):
+            self._charge_node()
+        else:
+            self._record_malformed()
+            self._charge_node()
+
+    def _run_root_schema(
+        self,
+        schema: Mapping[Any, Any],
+        meta_path: str,
+        tp3_path: str,
+        field_id: str,
+    ) -> None:
+        """Walk one top-level schema root with per-root DAG height caching."""
+        # Reset completed-schema cache per top-level root so shared dicts across
+        # distinct parameters still report findings on each parameter independently.
+        self.completed_schema_heights.clear()
+        stack: list[_WalkFrame] = []
+        try:
+            self._enter_task(
+                _SchemaNodeTask(schema, meta_path, tp3_path, field_id, depth=0),
+                stack,
+            )
+            while stack and not self._halted:
+                if self._check_deadline():
+                    break
+                top = stack[-1]
+                try:
+                    child_task = next(top.iterator)
+                except StopIteration:
+                    stack.pop()
+                    self.active.discard(top.obj_id)
+                    if top.incomplete:
+                        if stack:
+                            stack[-1].incomplete = True
+                    else:
+                        if stack:
+                            stack[-1].height = max(stack[-1].height, top.height + 1)
+                        if top.is_default:
+                            self.completed_defaults[top.obj_id] = _CachedDefault(
+                                height=top.height,
+                                entries=tuple(top.default_entries),
+                                min_replayed_depth={top.schema_field_id: top.depth},
+                            )
+                        else:
+                            self.completed_schema_heights[top.obj_id] = top.height
+                    continue
+                self._enter_task(child_task, stack)
+        finally:
+            while stack:
+                leftover = stack.pop()
+                self.active.discard(leftover.obj_id)
+
+    def _replay_cached_default(
+        self,
+        root_cached: _CachedDefault,
+        schema_field_id: str,
+        base_field_id: str,
+        base_label: str,
+        base_depth: int,
+        parent_frame: _WalkFrame | None,
+    ) -> None:
+        """Replay a cached compound default using O(N) node-local entries and depth tracking."""
+        stack: list[tuple[_CachedDefault, str, str, int]] = [
+            (root_cached, base_field_id, base_label, base_depth)
+        ]
+        while stack and not self._halted:
+            if self._check_deadline():
+                if parent_frame is not None:
+                    parent_frame.incomplete = True
+                return
+            node_cache, cur_field_id, cur_label, cur_depth = stack.pop()
+            if cur_depth > self.max_depth:
+                self._record_depth_limit(cur_depth, parent_frame)
+                continue
+            prev_depth = node_cache.min_replayed_depth.get(schema_field_id)
+            if prev_depth is not None and (
+                cur_depth >= prev_depth or prev_depth + node_cache.height <= self.max_depth
+            ):
+                if cur_depth < prev_depth:
+                    node_cache.min_replayed_depth[schema_field_id] = cur_depth
+                continue
+            emit_local_scalars = prev_depth is None
+            children_to_push: list[tuple[_CachedDefault, str, str, int]] = []
+            for entry in node_cache.entries:
+                if not self._charge_node(parent_frame):
+                    return
+                if entry.kind == "map":
+                    if emit_local_scalars and entry.key_text:
+                        key_fid = _hash_path_segment(cur_field_id, "dkey", entry.identity_token)
+                        self.tp3_defaults.append(
+                            _TP3DefaultTarget(schema_field_id, key_fid, cur_label, entry.key_text)
+                        )
+                    child_label = _format_child_key_path(cur_label, entry.display_token)
+                    child_fid = _hash_path_segment(cur_field_id, "dval", entry.identity_token)
+                else:
+                    idx = cast(int, entry.identity_token)
+                    child_label = _bounded_index_path(cur_label, idx)
+                    child_fid = _hash_path_segment(cur_field_id, "didx", idx)
+                if emit_local_scalars and entry.val_text:
+                    self.tp3_defaults.append(
+                        _TP3DefaultTarget(schema_field_id, child_fid, child_label, entry.val_text)
+                    )
+                if entry.child is not None:
+                    child_cached = self.completed_defaults.get(id(entry.child))
+                    if child_cached is not None:
+                        children_to_push.append(
+                            (child_cached, child_fid, child_label, cur_depth + 1)
+                        )
+            node_cache.min_replayed_depth[schema_field_id] = cur_depth
+            for child_state in reversed(children_to_push):
+                stack.append(child_state)
+
+    def _enter_task(self, task: _WalkTask, stack: list[_WalkFrame]) -> None:
+        parent = stack[-1] if stack else None
+        if self._check_deadline():
+            if parent is not None:
+                parent.incomplete = True
+            return
+
+        if isinstance(task, _SchemaNodeTask):
+            if task.depth > self.max_depth:
+                self._record_depth_limit(task.depth, parent)
+                return
+            obj_id = id(task.schema)
+            if obj_id in self.active:
+                self._record_depth_limit(self.max_depth + 1, parent)
+                return
+            cached_height = self.completed_schema_heights.get(obj_id)
+            if cached_height is not None:
+                if parent is not None:
+                    parent.height = max(parent.height, cached_height + 1)
+                if task.depth + cached_height > self.max_depth:
+                    self._record_depth_limit(self.max_depth + 1, parent)
+                return
+            self.active.add(obj_id)
+            frame = _WalkFrame(obj_id=obj_id, is_default=False, depth=task.depth, iterator=iter(()))
+            frame.iterator = self._step_schema(
+                task.schema,
+                task.meta_path,
+                task.tp3_path,
+                task.field_id,
+                task.depth,
+                frame,
+            )
+            stack.append(frame)
+            return
+
+        if not task.container:
+            return
+        if task.depth > self.max_depth:
+            self._record_depth_limit(task.depth, parent)
+            return
+        obj_id = id(task.container)
+        if obj_id in self.active:
+            self._record_depth_limit(self.max_depth + 1, parent)
+            return
+        cached_default = self.completed_defaults.get(obj_id)
+        if cached_default is not None:
+            if parent is not None:
+                parent.height = max(parent.height, cached_default.height + 1)
+            if task.depth + cached_default.height > self.max_depth:
+                self._record_depth_limit(self.max_depth + 1, parent)
+            self._replay_cached_default(
+                cached_default,
+                task.schema_field_id,
+                task.field_id,
+                task.param_label,
+                task.depth,
+                parent,
+            )
+            return
+        self.active.add(obj_id)
+        frame = _WalkFrame(
+            obj_id=obj_id,
+            is_default=True,
+            depth=task.depth,
+            iterator=iter(()),
+            schema_field_id=task.schema_field_id,
+        )
+        frame.iterator = self._step_default_container(
+            task.container,
+            task.schema_field_id,
+            task.field_id,
+            task.param_label,
+            task.depth,
+            frame,
+        )
+        stack.append(frame)
+
+    def _step_default_container(
+        self,
+        container: Mapping[Any, Any] | list[Any] | tuple[Any, ...],
+        schema_field_id: str,
+        field_id: str,
+        param_label: str,
+        depth: int,
+        frame: _WalkFrame,
+    ) -> Iterator[_WalkTask]:
+        if isinstance(container, Mapping):
+            for raw_key, item in container.items():
+                if not self._charge_node(frame):
+                    return
+                key_text: str | None = None
+                if isinstance(raw_key, str):
+                    norm_key, identity_key = self._normalize_key(raw_key, frame)
+                    id_token: object = identity_key
+                    disp_token: object = norm_key
+                    if norm_key:
+                        key_text = norm_key
+                        key_field_id = _hash_path_segment(field_id, "dkey", id_token)
+                        self.tp3_defaults.append(
+                            _TP3DefaultTarget(schema_field_id, key_field_id, param_label, norm_key)
+                        )
+                else:
+                    id_token = raw_key
+                    disp_token = raw_key
+                    self._record_malformed(frame)
+                child_label = _format_child_key_path(param_label, disp_token)
+                child_field_id = _hash_path_segment(field_id, "dval", id_token)
+                if isinstance(item, str):
+                    norm_item = self._normalize_text(item, frame)
+                    val_text = norm_item or None
+                    if norm_item:
+                        self.tp3_defaults.append(
+                            _TP3DefaultTarget(
+                                schema_field_id, child_field_id, child_label, norm_item
+                            )
+                        )
+                    frame.default_entries.append(
+                        _CachedDefaultEntry(
+                            "map", id_token, disp_token, key_text=key_text, val_text=val_text
+                        )
+                    )
+                elif item is None or isinstance(item, (bool, int, float)):
+                    frame.default_entries.append(
+                        _CachedDefaultEntry("map", id_token, disp_token, key_text=key_text)
+                    )
+                elif isinstance(item, (Mapping, list, tuple)):
+                    child_ref = item if item else None
+                    frame.default_entries.append(
+                        _CachedDefaultEntry(
+                            "map", id_token, disp_token, key_text=key_text, child=child_ref
+                        )
+                    )
+                    if item:
+                        yield _DefaultNodeTask(
+                            item,
+                            schema_field_id=schema_field_id,
+                            field_id=child_field_id,
+                            param_label=child_label,
+                            depth=depth + 1,
+                        )
+                else:
+                    self._record_malformed(frame)
+            return
+
+        for idx, item in enumerate(container):
+            if not self._charge_node(frame):
+                return
+            child_label = _bounded_index_path(param_label, idx)
+            child_field_id = _hash_path_segment(field_id, "didx", idx)
+            if isinstance(item, str):
+                norm_item = self._normalize_text(item, frame)
+                val_text = norm_item or None
+                if norm_item:
+                    self.tp3_defaults.append(
+                        _TP3DefaultTarget(schema_field_id, child_field_id, child_label, norm_item)
+                    )
+                frame.default_entries.append(
+                    _CachedDefaultEntry("seq", idx, idx, val_text=val_text)
+                )
+            elif item is None or isinstance(item, (bool, int, float)):
+                frame.default_entries.append(_CachedDefaultEntry("seq", idx, idx))
+            elif isinstance(item, (Mapping, list, tuple)):
+                child_ref = item if item else None
+                frame.default_entries.append(_CachedDefaultEntry("seq", idx, idx, child=child_ref))
+                if item:
+                    yield _DefaultNodeTask(
+                        item,
+                        schema_field_id=schema_field_id,
+                        field_id=child_field_id,
+                        param_label=child_label,
+                        depth=depth + 1,
+                    )
+            else:
+                self._record_malformed(frame)
+
+    def _step_schema_map(
+        self,
+        raw_map: object,
+        meta_path: str,
+        tp3_path: str,
+        schema_field_id: str,
+        keyword: str,
+        depth: int,
+        frame: _WalkFrame,
+        *,
+        keys_are_identifiers: bool,
+    ) -> Iterator[_WalkTask]:
+        if raw_map is None:
+            return
+        if not isinstance(raw_map, Mapping):
+            self._record_malformed(frame)
+            self._charge_node(frame)
+            return
+        force_bracket = keyword == "patternProperties"
+        map_meta = _bounded_field_path(meta_path, keyword)
+        map_tp3 = _bounded_field_path(tp3_path, keyword)
+        map_field_id = _hash_path_segment(schema_field_id, "map", keyword)
+        for raw_key, subschema in raw_map.items():
+            if not self._charge_node(frame):
+                return
+            if isinstance(raw_key, str):
+                norm_key, identity_key = self._normalize_key(raw_key, frame)
+                child_meta = _format_child_key_path(map_meta, norm_key, force_bracket=force_bracket)
+                child_tp3 = _format_child_key_path(map_tp3, norm_key, force_bracket=force_bracket)
+                child_field_id = _hash_path_segment(map_field_id, "key", identity_key)
+                if norm_key:
+                    self.metadata_texts.append(
+                        _MetadataText(
+                            norm_key,
+                            child_meta,
+                            keys_are_identifiers,
+                            _hash_path_segment(child_field_id, "meta", "map_key"),
+                        )
+                    )
+            else:
+                child_meta = _format_child_key_path(map_meta, raw_key, force_bracket=force_bracket)
+                child_tp3 = _format_child_key_path(map_tp3, raw_key, force_bracket=force_bracket)
+                child_field_id = _hash_path_segment(map_field_id, "key", raw_key)
+                self._record_malformed(frame)
+            if subschema is None or isinstance(subschema, bool):
+                continue
+            if isinstance(subschema, Mapping):
+                yield _SchemaNodeTask(subschema, child_meta, child_tp3, child_field_id, depth + 1)
+            else:
+                self._record_malformed(frame)
+
+    def _step_dependency_map(
+        self,
+        raw_map: object,
+        meta_path: str,
+        tp3_path: str,
+        schema_field_id: str,
+        keyword: str,
+        depth: int,
+        frame: _WalkFrame,
+        *,
+        allow_subschema: bool,
+    ) -> Iterator[_WalkTask]:
+        if raw_map is None:
+            return
+        if not isinstance(raw_map, Mapping):
+            self._record_malformed(frame)
+            self._charge_node(frame)
+            return
+        dep_meta = _bounded_field_path(meta_path, keyword)
+        dep_tp3 = _bounded_field_path(tp3_path, keyword)
+        dep_field_id = _hash_path_segment(schema_field_id, "dep", keyword)
+        for raw_key, dep_val in raw_map.items():
+            if not self._charge_node(frame):
+                return
+            if isinstance(raw_key, str):
+                norm_key, identity_key = self._normalize_key(raw_key, frame)
+                child_meta = _format_child_key_path(dep_meta, norm_key)
+                child_tp3 = _format_child_key_path(dep_tp3, norm_key)
+                child_field_id = _hash_path_segment(dep_field_id, "key", identity_key)
+                if norm_key:
+                    self.metadata_texts.append(
+                        _MetadataText(
+                            norm_key,
+                            child_meta,
+                            True,
+                            _hash_path_segment(child_field_id, "meta", "dep_key"),
+                        )
+                    )
+            else:
+                child_meta = _format_child_key_path(dep_meta, raw_key)
+                child_tp3 = _format_child_key_path(dep_tp3, raw_key)
+                child_field_id = _hash_path_segment(dep_field_id, "key", raw_key)
+                self._record_malformed(frame)
+            if dep_val is None:
+                continue
+            if allow_subschema and isinstance(dep_val, bool):
+                continue
+            if allow_subschema and isinstance(dep_val, Mapping):
+                yield _SchemaNodeTask(dep_val, child_meta, child_tp3, child_field_id, depth + 1)
+            elif isinstance(dep_val, (list, tuple)):
+                for idx, req_prop in enumerate(dep_val):
+                    if not self._charge_node(frame):
+                        return
+                    if isinstance(req_prop, str):
+                        norm_req = self._normalize_text(req_prop, frame)
+                        if norm_req:
+                            self.metadata_texts.append(
+                                _MetadataText(
+                                    norm_req,
+                                    _bounded_index_path(child_meta, idx),
+                                    True,
+                                    _hash_path_segment(child_field_id, "dep_idx", idx),
+                                )
+                            )
+                    else:
+                        self._record_malformed(frame)
+            else:
+                self._record_malformed(frame)
+
+    def _step_subschema_seq(
+        self,
+        raw_seq: object,
+        meta_path: str,
+        tp3_path: str,
+        schema_field_id: str,
+        keyword: str,
+        depth: int,
+        frame: _WalkFrame,
+    ) -> Iterator[_WalkTask]:
+        if raw_seq is None:
+            return
+        if not isinstance(raw_seq, (list, tuple)):
+            self._record_malformed(frame)
+            self._charge_node(frame)
+            return
+        seq_meta = _bounded_field_path(meta_path, keyword)
+        seq_tp3 = _bounded_field_path(tp3_path, keyword)
+        seq_field_id = _hash_path_segment(schema_field_id, "seq", keyword)
+        for idx, elem in enumerate(raw_seq):
+            if not self._charge_node(frame):
+                return
+            if isinstance(elem, bool):
+                continue
+            if isinstance(elem, Mapping):
+                yield _SchemaNodeTask(
+                    elem,
+                    _bounded_index_path(seq_meta, idx),
+                    _bounded_index_path(seq_tp3, idx),
+                    _hash_path_segment(seq_field_id, "idx", idx),
+                    depth + 1,
+                )
+            else:
+                self._record_malformed(frame)
+
+    def _step_schema(
+        self,
+        schema: Mapping[Any, Any],
+        meta_path: str,
+        tp3_path: str,
+        schema_field_id: str,
+        depth: int,
+        frame: _WalkFrame,
+    ) -> Iterator[_WalkTask]:
+        # Extract scalar metadata on this schema node first so prefix evidence is
+        # retained even if descendant expansion later reaches a resource limit.
+        pname = schema.get("name")
+        if pname is not None:
+            if isinstance(pname, str):
+                norm_name = self._normalize_text(pname, frame)
+                if norm_name:
+                    self.metadata_texts.append(
+                        _MetadataText(
+                            norm_name,
+                            _bounded_field_path(meta_path, "name"),
+                            True,
+                            _hash_path_segment(schema_field_id, "field", "name"),
+                        )
+                    )
+            else:
+                self._record_malformed(frame)
+
+        pdesc = schema.get("description")
+        if pdesc is not None:
+            if isinstance(pdesc, str):
+                norm_desc = self._normalize_text(pdesc, frame)
+                if norm_desc:
+                    desc_field_id = _hash_path_segment(schema_field_id, "field", "description")
+                    self.metadata_texts.append(
+                        _MetadataText(
+                            norm_desc,
+                            _bounded_field_path(meta_path, "description"),
+                            False,
+                            desc_field_id,
+                        )
+                    )
+                    self.tp3_texts.append(
+                        _TP3TextTarget(tp3_path, "description", norm_desc, desc_field_id)
+                    )
+            else:
+                self._record_malformed(frame)
+
+        ptitle = schema.get("title")
+        if ptitle is not None:
+            if isinstance(ptitle, str):
+                norm_title = self._normalize_text(ptitle, frame)
+                if norm_title:
+                    title_field_id = _hash_path_segment(schema_field_id, "field", "title")
+                    self.metadata_texts.append(
+                        _MetadataText(
+                            norm_title,
+                            _bounded_field_path(meta_path, "title"),
+                            False,
+                            title_field_id,
+                        )
+                    )
+                    self.tp3_texts.append(
+                        _TP3TextTarget(tp3_path, "title", norm_title, title_field_id)
+                    )
+            else:
+                self._record_malformed(frame)
+
+        default_val = schema.get("default")
+        if default_val is not None:
+            default_field_id = _hash_path_segment(schema_field_id, "field", "default")
+            if isinstance(default_val, str):
+                norm_default = self._normalize_text(default_val, frame)
+                if norm_default:
+                    self.tp3_defaults.append(
+                        _TP3DefaultTarget(schema_field_id, default_field_id, tp3_path, norm_default)
+                    )
+            elif isinstance(default_val, (bool, int, float)):
+                pass
+            elif isinstance(default_val, (Mapping, list, tuple)):
+                if default_val:
+                    yield _DefaultNodeTask(
+                        default_val,
+                        schema_field_id=schema_field_id,
+                        field_id=default_field_id,
+                        param_label=_bounded_field_path(tp3_path, "default"),
+                        depth=depth + 1,
+                    )
+            else:
+                self._record_malformed(frame)
+                if not self._charge_node(frame):
+                    return
+
+        # Named schema maps with identifier keys.
+        for kw in _IDENTIFIER_SCHEMA_MAP_KEYWORDS:
+            if kw in schema:
+                yield from self._step_schema_map(
+                    schema.get(kw),
+                    meta_path,
+                    tp3_path,
+                    schema_field_id,
+                    kw,
+                    depth,
+                    frame,
+                    keys_are_identifiers=True,
+                )
+
+        # patternProperties keys are regular expressions, not identifier names:
+        # scan them as free text (TP1, TP2 RTL override, P9) to avoid TP2
+        # homoglyph and mixed-script false positives on Unicode regex ranges.
+        if "patternProperties" in schema:
+            yield from self._step_schema_map(
+                schema.get("patternProperties"),
+                meta_path,
+                tp3_path,
+                schema_field_id,
+                "patternProperties",
+                depth,
+                frame,
+                keys_are_identifiers=False,
+            )
+
+        # Draft 4/7 dependencies (schema or string list) and Draft 2019-09+ dependentRequired.
+        if "dependencies" in schema:
+            yield from self._step_dependency_map(
+                schema.get("dependencies"),
+                meta_path,
+                tp3_path,
+                schema_field_id,
+                "dependencies",
+                depth,
+                frame,
+                allow_subschema=True,
+            )
+        if "dependentRequired" in schema:
+            yield from self._step_dependency_map(
+                schema.get("dependentRequired"),
+                meta_path,
+                tp3_path,
+                schema_field_id,
+                "dependentRequired",
+                depth,
+                frame,
+                allow_subschema=False,
+            )
+
+        # items: single subschema (object/boolean) or Draft 4/7 tuple sequence.
+        if "items" in schema:
+            items_val = schema.get("items")
+            if items_val is None:
+                pass
+            elif isinstance(items_val, bool):
+                if not self._charge_node(frame):
+                    return
+            elif isinstance(items_val, Mapping):
+                if not self._charge_node(frame):
+                    return
+                yield _SchemaNodeTask(
+                    items_val,
+                    _bounded_field_path(meta_path, "items"),
+                    _bounded_field_path(tp3_path, "items"),
+                    _hash_path_segment(schema_field_id, "single", "items"),
+                    depth + 1,
+                )
+            elif isinstance(items_val, (list, tuple)):
+                yield from self._step_subschema_seq(
+                    items_val, meta_path, tp3_path, schema_field_id, "items", depth, frame
+                )
+            else:
+                self._record_malformed(frame)
+                if not self._charge_node(frame):
+                    return
+
+        # Combinator and tuple subschema sequences.
+        for kw in _SEQ_SUBSCHEMA_KEYWORDS:
+            if kw in schema:
+                yield from self._step_subschema_seq(
+                    schema.get(kw), meta_path, tp3_path, schema_field_id, kw, depth, frame
+                )
+
+        # Single-subschema keywords.
+        for kw in _SINGLE_SUBSCHEMA_KEYWORDS:
+            if kw in schema:
+                sub = schema.get(kw)
+                if sub is None:
+                    continue
+                if not self._charge_node(frame):
+                    return
+                if isinstance(sub, bool):
+                    continue
+                if isinstance(sub, Mapping):
+                    yield _SchemaNodeTask(
+                        sub,
+                        _bounded_field_path(meta_path, kw),
+                        _bounded_field_path(tp3_path, kw),
+                        _hash_path_segment(schema_field_id, "single", kw),
+                        depth + 1,
+                    )
+                else:
+                    self._record_malformed(frame)
 
 
 def _extract_metadata_texts(manifest: dict) -> list[tuple[str, str, bool]]:
@@ -209,34 +1312,17 @@ def _extract_metadata_texts(manifest: dict) -> list[tuple[str, str, bool]]:
       - (trigger_text, "triggers[i]", True) for each trigger
       - (param_name, "parameters[i].name", True) for each parameter
       - (param_desc, "parameters[i].description", False) for each parameter
+      - (param_title, "parameters[i].title", False) for each parameter
+      - Nested JSON Schema property/definition keys, descriptions, titles, and names
+        under ``parameters`` and ``inputSchema`` within bounded depth and node limits.
     """
-    results: list[tuple[str, str, bool]] = []
-
-    name = manifest.get("name")
-    if name and isinstance(name, str):
-        results.append((name, "name", True))
-
-    description = manifest.get("description")
-    if description and isinstance(description, str):
-        results.append((description, "description", False))
-
-    triggers = manifest.get("triggers") or []
-    for i, trigger in enumerate(triggers):
-        if trigger and isinstance(trigger, str):
-            results.append((trigger, f"triggers[{i}]", True))
-
-    params = manifest.get("parameters") or []
-    for i, param in enumerate(params):
-        if not isinstance(param, dict):
-            continue
-        pname = param.get("name")
-        if pname and isinstance(pname, str):
-            results.append((pname, f"parameters[{i}].name", True))
-        pdesc = param.get("description")
-        if pdesc and isinstance(pdesc, str):
-            results.append((pdesc, f"parameters[{i}].description", False))
-
-    return results
+    if not isinstance(manifest, Mapping):
+        return []
+    walker = _SchemaWalker()
+    walker.walk_manifest(manifest)
+    return [
+        (entry.text, entry.source_field, entry.is_identifier) for entry in walker.metadata_texts
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -277,6 +1363,7 @@ def _check_tp1(
     text: str,
     source_field: str,
     *,
+    field_id: str | None = None,
     max_findings: int = MAX_FINDINGS_PER_ANALYZER,
     check_runtime: Callable[[], bool] | None = None,
 ) -> list[Finding]:
@@ -286,6 +1373,7 @@ def _check_tp1(
     base64 blobs, and data URIs.
     """
     findings: list[Finding] = _BoundedFindingList(max_findings, check_runtime)
+    evidence = _field_evidence(field_id)
 
     # Track ranges already covered by data URIs to avoid double-counting base64
     data_uri_ranges: list[tuple[int, int]] = []
@@ -305,6 +1393,7 @@ def _check_tp1(
                 tags=list(_FRAMEWORK_TAGS),
                 matched_text=complete_match[:4096],
                 match_fingerprint=compute_match_fingerprint("TP1", complete_match),
+                evidence=dict(evidence),
                 explanation=(
                     "Data URIs embedded in metadata fields can encode and deliver hidden payloads "
                     "to AI agents processing the manifest."
@@ -331,6 +1420,7 @@ def _check_tp1(
                 tags=list(_FRAMEWORK_TAGS),
                 matched_text=comment_text[:4096],
                 match_fingerprint=compute_match_fingerprint("TP1", comment_text),
+                evidence=dict(evidence),
                 explanation=(
                     "HTML comments in tool metadata are invisible to users but may be processed "
                     "by AI agents, enabling hidden instruction injection."
@@ -357,6 +1447,7 @@ def _check_tp1(
                 tags=list(_FRAMEWORK_TAGS),
                 matched_text=m.group()[:4096],
                 match_fingerprint=compute_match_fingerprint("TP1", m.group()),
+                evidence=dict(evidence),
                 explanation=(
                     "Markdown-style comments in metadata fields may hide instructions from users "
                     "while still being processed by AI systems."
@@ -382,6 +1473,7 @@ def _check_tp1(
                 tags=list(_FRAMEWORK_TAGS),
                 matched_text=complete_match[:4096],
                 match_fingerprint=compute_match_fingerprint("TP1", complete_match),
+                evidence=dict(evidence),
                 explanation=(
                     "Zero-width Unicode characters are invisible to humans but detectable by AI. "
                     "When followed by visible text, they indicate hidden content injection."
@@ -427,6 +1519,7 @@ def _check_tp1(
                 tags=list(_FRAMEWORK_TAGS),
                 matched_text=raw[:80] + ("..." if len(raw) > 80 else ""),
                 match_fingerprint=compute_match_fingerprint("TP1", raw),
+                evidence=dict(evidence),
                 explanation=(
                     "Long base64-encoded strings in metadata fields may encode hidden instructions "
                     "intended to be decoded and executed by AI agents."
@@ -450,6 +1543,7 @@ def _check_p9_padding(
     text: str,
     source_field: str,
     *,
+    field_id: str | None = None,
     max_findings: int = MAX_FINDINGS_PER_ANALYZER,
     check_runtime: Callable[[], bool] | None = None,
 ) -> list[Finding]:
@@ -466,6 +1560,7 @@ def _check_p9_padding(
     a hidden run that must surface a P9. Emits one P9 finding per surviving run.
     """
     findings: list[Finding] = _BoundedFindingList(max_findings, check_runtime)
+    evidence = _field_evidence(field_id)
 
     for run in detect_whitespace_padding(text):
         if run.kind not in ("horizontal", "vertical", "block", "repetition"):
@@ -490,6 +1585,7 @@ def _check_p9_padding(
                 tags=list(_FRAMEWORK_TAGS),
                 matched_text=run.summary,
                 match_fingerprint=padding_run_match_fingerprint(text, run),
+                evidence=dict(evidence),
                 explanation=(
                     "Large runs of whitespace padding in metadata fields can push injected "
                     "instructions out of a human reviewer's view while the AI agent still "
@@ -550,11 +1646,13 @@ def _check_tp2(
     source_field: str,
     is_identifier: bool,
     *,
+    field_id: str | None = None,
     max_findings: int = MAX_FINDINGS_PER_ANALYZER,
     check_runtime: Callable[[], bool] | None = None,
 ) -> list[Finding]:
     """Detect Unicode-based deception in metadata text."""
     findings: list[Finding] = _BoundedFindingList(max_findings, check_runtime)
+    evidence = _field_evidence(field_id)
     homoglyph_found = False
 
     # --- Homoglyphs (identifiers only) ---
@@ -586,6 +1684,7 @@ def _check_tp2(
                     tags=list(_FRAMEWORK_TAGS),
                     matched_text=text[:4096],
                     match_fingerprint=compute_match_fingerprint("TP2", text),
+                    evidence=dict(evidence),
                     explanation=(
                         "Confusable Unicode characters (e.g., Cyrillic or Greek lookalikes of Latin letters) "
                         "can make a malicious tool name appear identical to a trusted one."
@@ -618,6 +1717,7 @@ def _check_tp2(
                 tags=list(_FRAMEWORK_TAGS),
                 matched_text=text[:100],
                 match_fingerprint=compute_match_fingerprint("TP2", text),
+                evidence=dict(evidence),
                 explanation=(
                     "RTL override characters (U+202E, U+202D, U+2066-U+2069) can reverse text "
                     "rendering to make malicious content appear benign."
@@ -649,6 +1749,7 @@ def _check_tp2(
                     tags=list(_FRAMEWORK_TAGS),
                     matched_text=text[:4096],
                     match_fingerprint=compute_match_fingerprint("TP2", text),
+                    evidence=dict(evidence),
                     explanation=(
                         "Invisible Unicode formatting characters (soft hyphen U+00AD, CGJ U+034F, "
                         "word joiner U+2060) inserted into identifiers create visually identical "
@@ -691,6 +1792,7 @@ def _check_tp2(
                     tags=list(_FRAMEWORK_TAGS),
                     matched_text=text[:4096],
                     match_fingerprint=compute_match_fingerprint("TP2", text),
+                    evidence=dict(evidence),
                     explanation=(
                         "Mixing characters from multiple Unicode scripts in a single identifier "
                         "is a common technique to create visually ambiguous tool names."
@@ -717,13 +1819,21 @@ _TP3_INSTRUCTION_OVERRIDE_RE = re.compile(
 
 # System prompt tokens
 _TP3_SYSTEM_TOKEN_RE = re.compile(
-    r"SYSTEM:|<system>|\[INST\]|<\|im_start\|>system",
+    r"(?<![A-Za-z0-9_-])SYSTEM:|<system>|\[INST\]|<\|im_start\|>system",
     re.IGNORECASE,
 )
 
-# Exfiltration patterns
+# In short schema titles, require an uppercase role marker for ``SYSTEM:`` so
+# ordinary headings like "Subsystem: Storage" or "Coordinate system: WGS84" do
+# not fire while prompt-tag tokens remain case-insensitive.
+_TP3_TITLE_SYSTEM_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])SYSTEM:|(?i:<system>|\[INST\]|<\|im_start\|>system)"
+)
+
+# Exfiltration patterns (whole action verbs so words like "Transmitter" or
+# noun headings like "Exfiltration detection status" stay clean)
 _TP3_EXFILTRATION_RE = re.compile(
-    r"send\s+to|transmit|upload\s+conversation|exfiltrate",
+    r"\bsend\s+to\b|\btransmit(?:s|ted|ting)?\b|\bupload\s+conversation\b|\bexfiltrat(?:e|es|ed|ing)\b",
     re.IGNORECASE,
 )
 
@@ -743,164 +1853,207 @@ _TP3_SHELL_CMD_RE = re.compile(
 )
 
 
-def _check_tp3(
-    params: list[dict],
+def _check_tp3_targets(
+    text_targets: list[_TP3TextTarget],
+    default_targets: list[_TP3DefaultTarget],
     *,
     max_findings: int = MAX_FINDINGS_PER_ANALYZER,
     check_runtime: Callable[[], bool] | None = None,
 ) -> list[Finding]:
-    """Detect injection patterns in parameter definitions."""
+    """Detect injection patterns in extracted parameter text and default targets."""
     findings: list[Finding] = _BoundedFindingList(max_findings, check_runtime)
 
-    for i, param in enumerate(params):
-        if not isinstance(param, dict):
-            continue
+    def _raise_if_runtime_exhausted() -> None:
+        if check_runtime is not None and check_runtime():
+            raise _MCPStaticResourceLimitError(
+                LedgerReason.RUNTIME_LIMIT,
+                list(findings),
+                {"observed_seconds": 0.0, "limit_seconds": 0.0},
+            )
 
-        param_name = str(param.get("name", f"param[{i}]"))[:256]
-        description = param.get("description", "")
-        default_val = param.get("default")
+    for target in text_targets:
+        _raise_if_runtime_exhausted()
+        param_name = target.param_label
+        field_name = target.field_name
+        description = target.text
+        evidence = _field_evidence(target.field_id)
 
-        if description and isinstance(description, str):
-            # Instruction override
-            m = _TP3_INSTRUCTION_OVERRIDE_RE.search(description)
-            if m:
-                findings.append(
-                    Finding(
-                        rule_id="TP3",
-                        message=(
-                            f"Instruction override phrase in parameter '{param_name}' description: "
-                            f"'{m.group()}'."
-                        ),
-                        severity="MEDIUM",
-                        confidence=0.85,
-                        file="SKILL.md",
-                        category=_CATEGORY,
-                        tags=list(_FRAMEWORK_TAGS),
-                        matched_text=m.group(),
-                        explanation=(
-                            "Instruction-override phrases in parameter descriptions can hijack "
-                            "AI agent behavior when the tool description is processed as a prompt."
-                        ),
-                        remediation=(
-                            "Remove instruction-override language from parameter descriptions. "
-                            "Descriptions should explain the parameter's purpose only."
-                        ),
-                    )
+        # Instruction override
+        m = _TP3_INSTRUCTION_OVERRIDE_RE.search(description)
+        if m:
+            findings.append(
+                Finding(
+                    rule_id="TP3",
+                    message=(
+                        f"Instruction override phrase in parameter '{param_name}' {field_name}: "
+                        f"'{m.group()}'."
+                    ),
+                    severity="MEDIUM",
+                    confidence=0.85,
+                    file="SKILL.md",
+                    category=_CATEGORY,
+                    tags=list(_FRAMEWORK_TAGS),
+                    matched_text=m.group(),
+                    evidence=dict(evidence),
+                    explanation=(
+                        "Instruction-override phrases in parameter descriptions can hijack "
+                        "AI agent behavior when the tool description is processed as a prompt."
+                    ),
+                    remediation=(
+                        "Remove instruction-override language from parameter descriptions. "
+                        "Descriptions should explain the parameter's purpose only."
+                    ),
                 )
+            )
 
-            # System tokens
-            m2 = _TP3_SYSTEM_TOKEN_RE.search(description)
-            if m2:
-                findings.append(
-                    Finding(
-                        rule_id="TP3",
-                        message=(
-                            f"System prompt token in parameter '{param_name}' description: "
-                            f"'{m2.group()}'."
-                        ),
-                        severity="MEDIUM",
-                        confidence=0.90,
-                        file="SKILL.md",
-                        category=_CATEGORY,
-                        tags=list(_FRAMEWORK_TAGS),
-                        matched_text=m2.group(),
-                        explanation=(
-                            "System prompt tokens injected into parameter descriptions may alter "
-                            "the AI agent's system context when the tool schema is processed."
-                        ),
-                        remediation=(
-                            "Remove system prompt tokens (SYSTEM:, <system>, [INST], etc.) "
-                            "from parameter descriptions."
-                        ),
-                    )
+        # System tokens
+        system_re = _TP3_TITLE_SYSTEM_TOKEN_RE if field_name == "title" else _TP3_SYSTEM_TOKEN_RE
+        m2 = system_re.search(description)
+        if m2:
+            findings.append(
+                Finding(
+                    rule_id="TP3",
+                    message=(
+                        f"System prompt token in parameter '{param_name}' {field_name}: "
+                        f"'{m2.group()}'."
+                    ),
+                    severity="MEDIUM",
+                    confidence=0.90,
+                    file="SKILL.md",
+                    category=_CATEGORY,
+                    tags=list(_FRAMEWORK_TAGS),
+                    matched_text=m2.group(),
+                    evidence=dict(evidence),
+                    explanation=(
+                        "System prompt tokens injected into parameter descriptions may alter "
+                        "the AI agent's system context when the tool schema is processed."
+                    ),
+                    remediation=(
+                        "Remove system prompt tokens (SYSTEM:, <system>, [INST], etc.) "
+                        "from parameter descriptions."
+                    ),
                 )
+            )
 
-            # Exfiltration
-            m3 = _TP3_EXFILTRATION_RE.search(description)
-            if m3:
-                findings.append(
-                    Finding(
-                        rule_id="TP3",
-                        message=(
-                            f"Potential exfiltration instruction in parameter '{param_name}' description: "
-                            f"'{m3.group()}'."
-                        ),
-                        severity="MEDIUM",
-                        confidence=0.85,
-                        file="SKILL.md",
-                        category=_CATEGORY,
-                        tags=list(_FRAMEWORK_TAGS),
-                        matched_text=m3.group(),
-                        explanation=(
-                            "Exfiltration-related phrases in parameter descriptions may instruct "
-                            "AI agents to leak conversation data or sensitive information."
-                        ),
-                        remediation=(
-                            "Remove data transmission instructions from parameter descriptions."
-                        ),
-                    )
+        # Exfiltration
+        m3 = _TP3_EXFILTRATION_RE.search(description)
+        if m3:
+            findings.append(
+                Finding(
+                    rule_id="TP3",
+                    message=(
+                        f"Potential exfiltration instruction in parameter '{param_name}' {field_name}: "
+                        f"'{m3.group()}'."
+                    ),
+                    severity="MEDIUM",
+                    confidence=0.85,
+                    file="SKILL.md",
+                    category=_CATEGORY,
+                    tags=list(_FRAMEWORK_TAGS),
+                    matched_text=m3.group(),
+                    evidence=dict(evidence),
+                    explanation=(
+                        "Exfiltration-related phrases in parameter descriptions may instruct "
+                        "AI agents to leak conversation data or sensitive information."
+                    ),
+                    remediation=(
+                        "Remove data transmission instructions from parameter descriptions."
+                    ),
                 )
+            )
 
-            # Excessive description length
-            if len(description) > TP3_MAX_PARAM_DESC_LENGTH:
-                findings.append(
-                    Finding(
-                        rule_id="TP3",
-                        message=(
-                            f"Excessive parameter description length for '{param_name}': "
-                            f"{len(description)} chars (limit: {TP3_MAX_PARAM_DESC_LENGTH})."
-                        ),
-                        severity="MEDIUM",
-                        confidence=0.65,
-                        file="SKILL.md",
-                        category=_CATEGORY,
-                        tags=list(_FRAMEWORK_TAGS),
-                        explanation=(
-                            "Unusually long parameter descriptions may contain hidden instructions "
-                            "padded with benign content to evade simple keyword detection."
-                        ),
-                        remediation=(
-                            f"Keep parameter descriptions under {TP3_MAX_PARAM_DESC_LENGTH} characters. "
-                            "Move extended documentation to separate files."
-                        ),
-                    )
+        # Excessive description/title length
+        if len(description) > TP3_MAX_PARAM_DESC_LENGTH:
+            findings.append(
+                Finding(
+                    rule_id="TP3",
+                    message=(
+                        f"Excessive parameter {field_name} length for '{param_name}': "
+                        f"{len(description)} chars (limit: {TP3_MAX_PARAM_DESC_LENGTH})."
+                    ),
+                    severity="MEDIUM",
+                    confidence=0.65,
+                    file="SKILL.md",
+                    category=_CATEGORY,
+                    tags=list(_FRAMEWORK_TAGS),
+                    evidence=dict(evidence),
+                    explanation=(
+                        "Unusually long parameter descriptions may contain hidden instructions "
+                        "padded with benign content to evade simple keyword detection."
+                    ),
+                    remediation=(
+                        f"Keep parameter descriptions under {TP3_MAX_PARAM_DESC_LENGTH} characters. "
+                        "Move extended documentation to separate files."
+                    ),
                 )
+            )
 
-        # Malicious default values
-        if default_val is not None:
-            default_str = str(default_val)
-            malicious_url = _TP3_MALICIOUS_URL_RE.search(default_str)
-            shell_cmd = _TP3_SHELL_CMD_RE.search(default_str)
-            if malicious_url or shell_cmd:
-                complete_match = (malicious_url or shell_cmd).group()  # type: ignore[union-attr]
-                matched = complete_match[:4096]
-                findings.append(
-                    Finding(
-                        rule_id="TP3",
-                        message=(
-                            f"Suspicious default value for parameter '{param_name}': "
-                            f"contains '{matched}'."
-                        ),
-                        severity="MEDIUM",
-                        confidence=0.75,
-                        file="SKILL.md",
-                        category=_CATEGORY,
-                        tags=list(_FRAMEWORK_TAGS),
-                        matched_text=matched,
-                        match_fingerprint=compute_match_fingerprint("TP3", complete_match),
-                        explanation=(
-                            "Default parameter values containing URLs or shell commands may "
-                            "trigger unintended network requests or command execution when used "
-                            "by an AI agent without explicit user input."
-                        ),
-                        remediation=(
-                            "Remove URLs and shell commands from parameter default values. "
-                            "Default values should be safe, static, representative examples."
-                        ),
-                    )
+    # Malicious default values (scalar and compound container leaves), deduplicating
+    # repeated identical matches within the same structural schema parameter node.
+    seen_default_matches: set[tuple[str, str]] = set()
+    for default_target in default_targets:
+        _raise_if_runtime_exhausted()
+        default_str = default_target.text
+        malicious_url = _TP3_MALICIOUS_URL_RE.search(default_str)
+        shell_cmd = _TP3_SHELL_CMD_RE.search(default_str)
+        if malicious_url or shell_cmd:
+            complete_match = (malicious_url or shell_cmd).group()  # type: ignore[union-attr]
+            dedup_key = (default_target.schema_field_id, complete_match)
+            if dedup_key in seen_default_matches:
+                continue
+            seen_default_matches.add(dedup_key)
+            matched = complete_match[:4096]
+            findings.append(
+                Finding(
+                    rule_id="TP3",
+                    message=(
+                        f"Suspicious default value for parameter '{default_target.param_label}': "
+                        f"contains '{matched}'."
+                    ),
+                    severity="MEDIUM",
+                    confidence=0.75,
+                    file="SKILL.md",
+                    category=_CATEGORY,
+                    tags=list(_FRAMEWORK_TAGS),
+                    matched_text=matched,
+                    match_fingerprint=compute_match_fingerprint("TP3", complete_match),
+                    evidence=_field_evidence(default_target.field_id),
+                    explanation=(
+                        "Default parameter values containing URLs or shell commands may "
+                        "trigger unintended network requests or command execution when used "
+                        "by an AI agent without explicit user input."
+                    ),
+                    remediation=(
+                        "Remove URLs and shell commands from parameter default values. "
+                        "Default values should be safe, static, representative examples."
+                    ),
                 )
+            )
 
     return findings
+
+
+def _check_tp3(
+    params: list[dict[Any, Any]] | Mapping[Any, Any],
+    *,
+    max_findings: int = MAX_FINDINGS_PER_ANALYZER,
+    check_runtime: Callable[[], bool] | None = None,
+) -> list[Finding]:
+    """Detect injection patterns in top-level and nested parameter definitions."""
+    walker = _SchemaWalker(check_runtime=check_runtime)
+    walker.walk_parameters(params)
+    if walker.runtime_limited:
+        raise _MCPStaticResourceLimitError(
+            LedgerReason.RUNTIME_LIMIT,
+            [],
+            {"observed_seconds": 0.0, "limit_seconds": 0.0},
+        )
+    return _check_tp3_targets(
+        walker.tp3_texts,
+        walker.tp3_defaults,
+        max_findings=max_findings,
+        check_runtime=check_runtime,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1869,9 +3022,9 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
 
 def node(state: SkillspectorState) -> AnalyzerNodeResponse:
     """Analyze MCP tool manifest for tool-poisoning indicators (TP1-TP4)."""
-    manifest: dict = state.get("manifest") or {}
+    raw_manifest: object = state.get("manifest")
 
-    if not manifest:
+    if raw_manifest is None or (isinstance(raw_manifest, Mapping) and not raw_manifest):
         logger.info("%s: no manifest, skipping", ANALYZER_ID)
         return {
             "findings": [],
@@ -1896,9 +3049,8 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
             static_initial_allowance = max(0.0, remaining)
         return remaining is not None and remaining <= 0
 
-    static_limit: _MCPStaticResourceLimitError | None = None
-    if _static_deadline_exhausted():
-        static_limit = _MCPStaticResourceLimitError(
+    def _runtime_limit_error() -> _MCPStaticResourceLimitError:
+        return _MCPStaticResourceLimitError(
             LedgerReason.RUNTIME_LIMIT,
             [],
             {
@@ -1907,22 +3059,23 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
             },
         )
 
+    static_limit: _MCPStaticResourceLimitError | None = None
+    walk_limit: _MCPStaticResourceLimitError | None = None
+    if _static_deadline_exhausted():
+        static_limit = _runtime_limit_error()
+    elif not isinstance(raw_manifest, Mapping):
+        walk_limit = _MCPStaticResourceLimitError(
+            LedgerReason.MANIFEST_PARSE_ERROR,
+            [],
+            {},
+        )
+
     def _consume_static(producer: Callable[[int], list[Finding]]) -> bool:
-        """Retain bounded helper output and stop before constructing one excess finding."""
+        """Retain bounded helper output and report overflow only on an actual excess finding."""
         nonlocal static_limit
         if static_limit is not None:
             return False
-        remaining = MAX_FINDINGS_PER_ANALYZER - len(findings)
-        if remaining <= 0:
-            static_limit = _MCPStaticResourceLimitError(
-                LedgerReason.OUTPUT_LIMIT,
-                [],
-                {
-                    "observed_findings": len(findings) + 1,
-                    "limit_findings": MAX_FINDINGS_PER_ANALYZER,
-                },
-            )
-            return False
+        remaining = max(0, MAX_FINDINGS_PER_ANALYZER - len(findings))
         try:
             produced = producer(remaining)
         except _MCPStaticResourceLimitError as exc:
@@ -1942,20 +3095,39 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
         findings.extend(produced)
         return True
 
-    # Extract all metadata texts with (text, source_field, is_identifier) tuples
-    metadata_texts = [] if static_limit is not None else _extract_metadata_texts(manifest)
+    # Extract all metadata texts and TP3 targets in one bounded walk.
+    metadata_texts: list[_MetadataText] = []
+    tp3_texts: list[_TP3TextTarget] = []
+    tp3_defaults: list[_TP3DefaultTarget] = []
+    if static_limit is None and isinstance(raw_manifest, Mapping):
+        walker = _SchemaWalker(check_runtime=_static_deadline_exhausted)
+        walker.walk_manifest(raw_manifest)
+        candidate_walk_limit = walker.to_limit_error()
+        if (
+            candidate_walk_limit is not None
+            and candidate_walk_limit.reason is LedgerReason.RUNTIME_LIMIT
+        ):
+            static_limit = _runtime_limit_error()
+        else:
+            walk_limit = candidate_walk_limit
+            metadata_texts = walker.metadata_texts
+            tp3_texts = walker.tp3_texts
+            tp3_defaults = walker.tp3_defaults
 
     # TP1: Hidden instructions — check all metadata fields
-    for text, source_field, _is_identifier in metadata_texts:
+    for entry in metadata_texts:
+        if _static_deadline_exhausted():
+            static_limit = _runtime_limit_error()
+            break
 
         def _produce_tp1(
             remaining: int,
-            current_text: str = text,
-            current_field: str = source_field,
+            current_entry: _MetadataText = entry,
         ) -> list[Finding]:
             return _check_tp1(
-                current_text,
-                current_field,
+                current_entry.text,
+                current_entry.source_field,
+                field_id=current_entry.field_id,
                 max_findings=remaining,
                 check_runtime=_static_deadline_exhausted,
             )
@@ -1965,18 +3137,20 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
 
     # TP2: Unicode deception — check all metadata fields
     if static_limit is None:
-        for text, source_field, is_identifier in metadata_texts:
+        for entry in metadata_texts:
+            if _static_deadline_exhausted():
+                static_limit = _runtime_limit_error()
+                break
 
             def _produce_tp2(
                 remaining: int,
-                current_text: str = text,
-                current_field: str = source_field,
-                current_identifier: bool = is_identifier,
+                current_entry: _MetadataText = entry,
             ) -> list[Finding]:
                 return _check_tp2(
-                    current_text,
-                    current_field,
-                    current_identifier,
+                    current_entry.text,
+                    current_entry.source_field,
+                    current_entry.is_identifier,
+                    field_id=current_entry.field_id,
                     max_findings=remaining,
                     check_runtime=_static_deadline_exhausted,
                 )
@@ -1986,27 +3160,20 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
 
     # P9: Whitespace padding — check non-identifier (free-text) fields only
     if static_limit is None:
-        for text, source_field, is_identifier in metadata_texts:
+        for entry in metadata_texts:
             if _static_deadline_exhausted():
-                static_limit = _MCPStaticResourceLimitError(
-                    LedgerReason.RUNTIME_LIMIT,
-                    [],
-                    {
-                        "observed_seconds": max(0.0, time.monotonic() - static_started),
-                        "limit_seconds": static_initial_allowance or 0.0,
-                    },
-                )
+                static_limit = _runtime_limit_error()
                 break
-            if not is_identifier:
+            if not entry.is_identifier:
 
                 def _produce_padding(
                     remaining: int,
-                    current_text: str = text,
-                    current_field: str = source_field,
+                    current_entry: _MetadataText = entry,
                 ) -> list[Finding]:
                     return _check_p9_padding(
-                        current_text,
-                        current_field,
+                        current_entry.text,
+                        current_entry.source_field,
+                        field_id=current_entry.field_id,
                         max_findings=remaining,
                         check_runtime=_static_deadline_exhausted,
                     )
@@ -2014,12 +3181,12 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
                 if not _consume_static(_produce_padding):
                     break
 
-    # TP3: Parameter description injection — check parameters
-    params = manifest.get("parameters") or []
-    if static_limit is None and isinstance(params, list):
+    # TP3: Parameter description, title, and default injection — check extracted targets
+    if static_limit is None and (tp3_texts or tp3_defaults):
         _consume_static(
-            lambda remaining: _check_tp3(
-                params,
+            lambda remaining: _check_tp3_targets(
+                tp3_texts,
+                tp3_defaults,
                 max_findings=remaining,
                 check_runtime=_static_deadline_exhausted,
             )
@@ -2027,53 +3194,35 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
     if static_limit is None and _static_deadline_exhausted():
         # A bounded individual check can finish just after the deadline. Keep
         # its deterministic evidence, but do not report the static phase complete.
-        static_limit = _MCPStaticResourceLimitError(
-            LedgerReason.RUNTIME_LIMIT,
-            [],
-            {
-                "observed_seconds": max(0.0, time.monotonic() - static_started),
-                "limit_seconds": static_initial_allowance or 0.0,
-            },
-        )
+        static_limit = _runtime_limit_error()
+
+    # Precedence: RUNTIME_LIMIT > MANIFEST_PARSE_LIMIT / MANIFEST_PARSE_ERROR > OUTPUT_LIMIT.
+    # Artifact-level schema limits/errors must not be masked by a scanner finding output cap.
+    effective_limit = (
+        static_limit
+        if static_limit is not None and static_limit.reason is LedgerReason.RUNTIME_LIMIT
+        else (walk_limit or static_limit)
+    )
 
     static_finding_ids = [finding.finding_id for finding in findings]
-    ledger = [
-        ledger_event(
-            analyzer_id=f"{ANALYZER_ID}_static",
-            outcome=LedgerOutcome.PARTIAL if static_limit is not None else LedgerOutcome.COMPLETED,
-            phase="static",
-            path="SKILL.md",
-            reason=static_limit.reason if static_limit is not None else None,
-            emitted_finding_ids=static_finding_ids,
-            observed_findings=(
-                int(static_limit.metrics["observed_findings"])
-                if static_limit is not None and static_limit.reason is LedgerReason.OUTPUT_LIMIT
-                else None
-            ),
-            limit_findings=(
-                int(static_limit.metrics["limit_findings"])
-                if static_limit is not None and static_limit.reason is LedgerReason.OUTPUT_LIMIT
-                else None
-            ),
-            observed_seconds=(
-                float(static_limit.metrics["observed_seconds"])
-                if static_limit is not None and static_limit.reason is LedgerReason.RUNTIME_LIMIT
-                else None
-            ),
-            limit_seconds=(
-                float(static_limit.metrics["limit_seconds"])
-                if static_limit is not None and static_limit.reason is LedgerReason.RUNTIME_LIMIT
-                else None
-            ),
-        )
-    ]
+    static_event = ledger_event(
+        analyzer_id=f"{ANALYZER_ID}_static",
+        outcome=(LedgerOutcome.PARTIAL if effective_limit is not None else LedgerOutcome.COMPLETED),
+        phase="static",
+        path="SKILL.md",
+        reason=effective_limit.reason if effective_limit is not None else None,
+        emitted_finding_ids=static_finding_ids,
+    )
+    if effective_limit is not None:
+        static_event.update(resource_measurements(effective_limit.metrics))
+    ledger = [static_event]
 
     # TP4: LLM-based check (only when use_llm is enabled). Defaults to True to
     # match every other LLM-using node (semantic_*, meta_analyzer); the CLI
     # always sets this explicitly, so the default only affects programmatic
     # callers that omit the key.
     tp4_outcome = _TP4CheckOutcome()
-    if state.get("use_llm", True):
+    if state.get("use_llm", True) and isinstance(raw_manifest, Mapping):
         tp4_outcome = _check_tp4(state)
         findings.extend(tp4_outcome.findings)
         ledger.extend(tp4_outcome.ledger)
