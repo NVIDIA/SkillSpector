@@ -1431,6 +1431,23 @@ def test_cli_fail_on_incomplete_rejects_missing_semantic_telemetry(
     )
 
 
+@pytest.mark.parametrize(("severity", "code"), [("CRITICAL", 1), ("HIGH", 0)])
+def test_cli_active_severity_gate_at_score_threshold(monkeypatch, tmp_path, severity, code):
+    (tmp_path / "SKILL.md").write_text("# Example")
+    finding = Finding(rule_id="C1", message="observed", severity=severity)
+    monkeypatch.setattr(
+        "skillspector.cli._scan_skill",
+        lambda **_: {
+            "report_body": "{}",
+            "risk_score": 50,
+            "filtered_findings": [finding.to_dict()],
+            "analysis_completeness": {"is_complete": True},
+        },
+    )
+    result = runner.invoke(app, ["scan", str(tmp_path), "-f", "json", "--no-llm"])
+    assert result.exit_code == code
+
+
 def test_cli_fail_on_findings_exits_one_below_risk_threshold(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

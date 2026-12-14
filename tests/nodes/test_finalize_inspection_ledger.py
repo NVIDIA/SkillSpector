@@ -757,6 +757,28 @@ def test_workflow_ledger_reducer_caps_all_producers_with_partial_evidence(
     assert completeness["execution_successful"] is True
 
 
+@pytest.mark.parametrize("failed_index", [0, 1, 2, 3])
+def test_workflow_ledger_retains_failure_at_every_overflow_position(monkeypatch, failed_index):
+    monkeypatch.setattr(state_module, "MAX_INSPECTION_LEDGER_EVENTS", 2)
+    bounded = []
+    for index in range(5):
+        failed = index == failed_index
+        event = ledger_event(
+            outcome=LedgerOutcome.FAILED if failed else LedgerOutcome.COMPLETED,
+            reason=LedgerReason.READ_ERROR if failed else None,
+            phase="static",
+            path=f"input-{index}.py",
+            analyzer_id="example",
+        )
+        bounded = state_module.merge_inspection_ledger(bounded, [event])
+    assert len(bounded) == 2
+    assert bounded[-1]["reason_code"] == LedgerReason.OUTPUT_LIMIT
+    assert bounded[-1]["observed_records"] == 5
+    completeness, _ = finalize_ledger({"inspection_ledger": bounded})
+    assert completeness["status"] == "failed"
+    assert completeness["execution_successful"] is False
+
+
 def test_workflow_ledger_reducer_recaps_oversized_preloaded_sentinel_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
