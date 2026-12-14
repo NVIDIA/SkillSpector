@@ -3365,3 +3365,75 @@ def test_enclosing_parser_location_does_not_claim_malformed_input_or_lose_zero()
     assert "enclosing expression (exact inner location unavailable)" in message
     assert "characters: observed 0, limit 4096" in message
     assert "not recorded" not in message
+
+
+def test_privileged_deployment_floor_requires_two_active_findings_in_one_source():
+    from dataclasses import replace
+
+    from skillspector import __version__
+    from skillspector.suppression import baseline_from_dict, build_baseline_dict, source_content_key
+
+    docker = Finding(
+        rule_id="PE5",
+        message="Privileged container",
+        file="deploy.md",
+        severity="HIGH",
+        confidence=0.8,
+        evidence={"privileged_docker_host_pid": True},
+        transitive_depth=1,
+        source_identity="external/" + "a" * 64,
+        source_digest="sha256:" + "a" * 64,
+    )
+    workload = replace(
+        docker,
+        rule_id="TM4",
+        message="Privileged workload",
+        confidence=0.7,
+        finding_id="workload",
+        evidence={"privileged_workload_container": True},
+    )
+
+    content = {source_content_key(docker.source_identity, docker.file): "deployment facts"}
+
+    def assess(rows, baseline=None):
+        return report(
+            {
+                "findings": rows,
+                "baseline": baseline,
+                "file_cache": content,
+                "use_llm": False,
+                "output_format": "json",
+            }
+        )["risk_score"]
+
+    assert assess([docker, workload]) == 51
+    for other in (
+        replace(workload, file="elsewhere.md"),
+        replace(workload, source_identity="external/" + "b" * 64),
+        replace(workload, source_digest="sha256:" + "b" * 64),
+        replace(workload, transitive_depth=2),
+        replace(workload, confidence=0.0),
+        replace(workload, severity="LOW"),
+        replace(workload, evidence={}),
+    ):
+        assert assess([docker, other]) < 51
+    legacy = [
+        replace(
+            f, source_identity=None, source_digest=None, source_url="https://example.invalid/repo"
+        )
+        for f in (docker, workload)
+    ]
+    assert assess(legacy) < 51
+    root = [
+        replace(f, source_identity=None, source_digest=None, transitive_depth=0)
+        for f in (docker, workload)
+    ]
+    for finding in (docker, workload):
+        exact = baseline_from_dict(
+            build_baseline_dict([finding], file_cache=content, scanner_version=__version__)
+        )
+        assert assess([docker, workload], exact) < 51
+    for rule in ("PE5", "TM4"):
+        baseline = Baseline(rules=[SuppressionRule(rule_id=rule, reason="accepted")])
+        assert assess(root, baseline) < 51
+        assert assess([docker, workload], baseline) == 51
