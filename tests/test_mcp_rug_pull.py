@@ -750,6 +750,27 @@ def _rp1_matches(content: str) -> list[str]:
     return [f.matched_text for f in result["findings"] if f.rule_id == "RP1"]
 
 
+def test_rp1_docker_string_and_argv_use_decoded_json_boundaries():
+    content = r"""{
+        "pinned": {"command": "docker pull alpine:3.20"},
+        "unpinned": {"command": "docker pull alpine"},
+        "argsFirst": {"args": ["run", "--name", "a b", "nginx:1.2"], "command": "/usr/bin/docker"},
+        "mutable": {"command": "docker", "args": ["run", "--env", "X=docker pull PRIVATE", "nginx"]},
+        "escaped": {"command": "docker pull \"alpine:3.20\""},
+        "later": {"command": "docker pull stale", "command": "docker pull alpine:3.20"},
+        "script": ["docker pull latest\ndocker pull repo:1.0"],
+        "unpaired": "docker pull img\ud800"
+    }"""
+    result = node(_state(file_cache={"servers.json": content}))
+    issues = [issue for issue in result["findings"] if issue.rule_id == "RP1"]
+    assert sorted((issue.start_line, issue.matched_text) for issue in issues) == [
+        (3, "docker pull alpine"),
+        (5, "docker run nginx"),
+        (8, "docker pull latest"),
+        (9, r"docker pull img\ud800"),
+    ]
+
+
 def test_rp1_docker_pinned_image_after_options_no_finding():
     """Options before a pinned image are not read as the image."""
     for content in (

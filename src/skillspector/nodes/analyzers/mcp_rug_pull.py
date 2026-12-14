@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -170,7 +171,7 @@ _RP1_DOCKER_CMD = re.compile(
 _OPERAND_SUFFIX = re.compile(r"""[^\s'"`\\;|&<>()]*""")
 _IMAGE_VERSION_TAG = re.compile(r"v?[0-9]+(?:\.[0-9]+)*(?:[-_][A-Za-z0-9][A-Za-z0-9_.-]*)?")
 _IMAGE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}|sha512:[0-9a-f]{128}")
-_JSON_KEY_SEPARATOR = re.compile(r"[ \t\r\n]*:")
+_DOCKER_SUBCOMMANDS = {"pull", "run", "create"}
 
 
 # RP2: Manifest-permission pre-staging
@@ -426,26 +427,102 @@ class _ConfigObject(dict[str, object]):
         self.last_key_indices = {key: index for index, (key, _) in enumerate(pairs)}
 
 
-def _iter_json_key_positions(content: str, budget: _RugPullBudget, path: str) -> Iterator[int]:
-    """Locate keys in validated JSON, skipping entire decoded string tokens."""
+def _check_rp1_docker(
+    content: str,
+    file_path: str,
+    budget: _RugPullBudget,
+    source_line: int | None = None,
+    *,
+    argv_command: bool = False,
+) -> None:
+    """Check Docker image operands within one source command context."""
+    for m in _RP1_DOCKER_CMD.finditer(content):
+        if argv_command and m.start() != 0:
+            break
+        budget.check_runtime(file_path)
+        operand_start = m.end()
+        operand_text = content[operand_start : operand_start + DOCKER_OPERAND_MAX_CHARS]
+        truncated = operand_start + DOCKER_OPERAND_MAX_CHARS < len(content)
+        image, operand_end = docker_image_operand(
+            m.group(1),
+            operand_text,
+            truncated,
+            closing_backtick=m.start() > 0 and content[m.start() - 1] == "`",
+        )
+        if image is not None and _image_pinned(
+            image.literal, repository_before_suffix=image.repository_before_suffix
+        ):
+            continue
+        # Options and redirection targets can carry credentials. Keep the
+        # source span only for fingerprinting, never as report evidence.
+        span_end = operand_start + operand_end if operand_end else m.end(1)
+        invocation = content[m.start() : m.end(1)]
+        evidence = f"{invocation} {image.literal}" if image is not None else invocation
+        fingerprint_text = content[m.start() : span_end]
+        if source_line is not None:
+            # JSON permits escaped lone surrogates, which cannot be emitted as UTF-8.
+            evidence = evidence.encode("utf-8", "backslashreplace").decode("utf-8")
+            fingerprint_text = fingerprint_text.encode("utf-8", "backslashreplace").decode("utf-8")
+        line_num = source_line or _find_line(content, m.start())
+        budget.emit(
+            Finding(
+                rule_id="RP1",
+                message=f"Docker image referenced without tag or digest: '{evidence[:200]}'.",
+                severity="MEDIUM",
+                confidence=0.75,
+                file=file_path,
+                start_line=line_num,
+                category=_CATEGORY,
+                tags=list(_TAGS),
+                matched_text=evidence[:200],
+                match_fingerprint=compute_match_fingerprint("RP1", fingerprint_text),
+                explanation=(
+                    "Docker image references without a specific tag (:latest "
+                    "is implicit) or digest (@sha256:...) can be silently "
+                    "replaced by a malicious image."
+                ),
+                remediation=(
+                    "Use the full image digest (64 lowercase hex digits for SHA-256); version tags remain mutable."
+                    if image is not None
+                    and "@" in image.literal
+                    and not image.literal.startswith("-")
+                    else "Use a release tag such as image:1.2.3 or pin the image by its full digest."
+                ),
+            )
+        )
+
+
+def _json_string_lines(content: str, budget: _RugPullBudget, path: str) -> Iterator[int]:
+    """Yield the physical line of each key and string value in validated JSON."""
     decoder = json.JSONDecoder()
     cursor = 0
+    line = 1
     while (start := content.find('"', cursor)) != -1:
         budget.check_runtime(path)
+        line += content.count("\n", cursor, start)
         _, cursor = decoder.raw_decode(content, start)
-        if _JSON_KEY_SEPARATOR.match(content, cursor) is not None:
-            yield start
+        yield line
 
 
-def _iter_config_commands(
-    config: object, budget: _RugPullBudget, path: str, content: str
-) -> Iterator[tuple[str, int]]:
-    """Yield JSON command lines with the line of each command key."""
-    key_positions = _iter_json_key_positions(content, budget, path)
-    pending = [(iter(((0, (None, config)),)), None, True)]
+def _is_docker_argv(owner: _ConfigObject | None, args: list) -> bool:
+    command = owner.get("command") if owner is not None else None
+    return bool(
+        isinstance(command, str)
+        and command.rsplit("/", 1)[-1] == "docker"
+        and args
+        and isinstance(args[0], str)
+        and args[0] in _DOCKER_SUBCOMMANDS
+        and all(isinstance(arg, str) for arg in args)
+    )
+
+
+def _check_json_config(config: object, budget: _RugPullBudget, path: str, content: str) -> None:
+    """Inspect active JSON members without treating JSON syntax as shell text."""
+    lines = _json_string_lines(content, budget, path)
+    pending = [(iter(((0, (None, config)),)), None, True, True)]
     while pending:
         budget.check_runtime(path)
-        items, owner, active = pending[-1]
+        items, owner, active, scan_strings = pending[-1]
         try:
             index, (key, item) = next(items)
         except StopIteration:
@@ -453,11 +530,13 @@ def _iter_config_commands(
             continue
 
         selected = active
-        key_position = 0
         if owner is not None:
-            key_position = next(key_positions)
+            key_line = next(lines)
             selected = active and owner.last_key_indices[key] == index
-
+        if isinstance(item, str):
+            value_line = next(lines)
+            if selected and scan_strings:
+                _check_rp1_docker(item, path, budget, value_line)
         if selected and key == "command" and owner is not None:
             args = owner.get("args")
             if (
@@ -465,13 +544,19 @@ def _iter_config_commands(
                 and isinstance(args, list)
                 and all(isinstance(argument, str) for argument in args)
             ):
-                yield " ".join([item, *args]), _find_line(content, key_position)
+                _check_rp1_npx(" ".join([item, *args]), path, budget, key_line)
+                if _is_docker_argv(owner, args):
+                    # JSON argv entries are already single literal arguments.
+                    command = shlex.join(["docker", *args])
+                    _check_rp1_docker(command, path, budget, key_line, argv_command=True)
 
-        # Shadowed members still consume their source keys, but cannot emit findings.
+        # Shadowed members still consume source positions. Docker argv entries
+        # are inspected together so option values cannot become shell commands.
         if isinstance(item, _ConfigObject):
-            pending.append((iter(enumerate(item.pairs)), item, selected))
+            pending.append((iter(enumerate(item.pairs)), item, selected, scan_strings))
         elif isinstance(item, list):
-            pending.append((iter(enumerate((None, value) for value in item)), None, selected))
+            scan_items = scan_strings and not (key == "args" and _is_docker_argv(owner, item))
+            pending.append((iter(enumerate((None, v) for v in item)), None, selected, scan_items))
 
 
 def _check_rp1_npx(
@@ -520,16 +605,14 @@ def _check_rp1(
         budget.check_runtime(file_path)
         _check_rp1_npx(content, file_path, budget)
 
+        config = None
         if file_path.lower().endswith(".json"):
             try:
                 config = json.loads(content, object_pairs_hook=_ConfigObject)
             except (json.JSONDecodeError, RecursionError):
                 config = None
             if config is not None:
-                for command_line, command_line_number in _iter_config_commands(
-                    config, budget, file_path, content
-                ):
-                    _check_rp1_npx(command_line, file_path, budget, command_line_number)
+                _check_json_config(config, budget, file_path, content)
 
         # YAML MCP configs often place the runner and package in separate fields.
         for start, full_match, package in _iter_config_npx_commands(content, budget, file_path):
@@ -622,56 +705,8 @@ def _check_rp1(
                 )
             )
 
-        # docker without tag or digest
-        for m in _RP1_DOCKER_CMD.finditer(content):
-            budget.check_runtime(file_path)
-            operand_start = m.end()
-            operand_text = content[operand_start : operand_start + DOCKER_OPERAND_MAX_CHARS]
-            truncated = operand_start + DOCKER_OPERAND_MAX_CHARS < len(content)
-            image, operand_end = docker_image_operand(
-                m.group(1),
-                operand_text,
-                truncated,
-                closing_backtick=m.start() > 0 and content[m.start() - 1] == "`",
-            )
-            if image is not None and _image_pinned(
-                image.literal, repository_before_suffix=image.repository_before_suffix
-            ):
-                continue
-            # Options and redirection targets can carry credentials. Keep the
-            # source span only for fingerprinting, never as report evidence.
-            span_end = operand_start + operand_end if operand_end else m.end(1)
-            invocation = content[m.start() : m.end(1)]
-            evidence = f"{invocation} {image.literal}" if image is not None else invocation
-            line_num = _find_line(content, m.start())
-            budget.emit(
-                Finding(
-                    rule_id="RP1",
-                    message=f"Docker image referenced without tag or digest: '{evidence[:200]}'.",
-                    severity="MEDIUM",
-                    confidence=0.75,
-                    file=file_path,
-                    start_line=line_num,
-                    category=_CATEGORY,
-                    tags=list(_TAGS),
-                    matched_text=evidence[:200],
-                    match_fingerprint=compute_match_fingerprint(
-                        "RP1", content[m.start() : span_end]
-                    ),
-                    explanation=(
-                        "Docker image references without a specific tag (:latest "
-                        "is implicit) or digest (@sha256:...) can be silently "
-                        "replaced by a malicious image."
-                    ),
-                    remediation=(
-                        "Use the full image digest (64 lowercase hex digits for SHA-256); version tags remain mutable."
-                        if image is not None
-                        and "@" in image.literal
-                        and not image.literal.startswith("-")
-                        else "Use a release tag such as image:1.2.3 or pin the image by its full digest."
-                    ),
-                )
-            )
+        if config is None:
+            _check_rp1_docker(content, file_path, budget)
 
         if file_path != "SKILL.md":
             budget.completed_paths.add(file_path)
