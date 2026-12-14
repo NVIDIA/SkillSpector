@@ -1166,6 +1166,49 @@ def sourced_eval_argument(
     return None
 
 
+def _docker_wrapper_target(wrapper: str, args: list[Node]) -> Node | None:
+    """Find the executed operand of command/exec, consuming known options and their values."""
+    index = 0
+    while index < len(args):
+        operand = args[index]
+        index += 1
+        value = _literal_argument(operand)
+        if value is None:
+            raise ValueError("Unresolved shell wrapper operand.")
+        if value == "--":
+            if index == len(args):
+                return None
+            operand = args[index]
+            index += 1
+            value = _literal_argument(operand)
+            if value is None:
+                raise ValueError("Unresolved shell wrapper command.")
+        elif value.startswith("-") and value != "-":
+            if value == "--help":
+                return None
+            flags = value[1:]
+            if wrapper == "command" and re.fullmatch(r"[pvV]+", flags):
+                if "v" in flags or "V" in flags:
+                    return None  # These modes report the command's identity.
+                continue
+            if wrapper == "exec":
+                # Bash accepts clustered -c/-l and an attached or separate argv[0] for -a.
+                match = re.fullmatch(r"[cl]*(?:a(.*))?", flags, re.DOTALL)
+                if match:
+                    if match[1] == "" and index < len(args):
+                        if not _single_argv_slot(args[index]):
+                            raise ValueError("Unresolved exec argument boundary.")
+                        index += 1
+                    continue
+            raise ValueError("Unrecognized shell wrapper option.")
+        if wrapper == "command" and value in {"command", "exec"}:
+            # command can dispatch another builtin. exec itself selects an external program.
+            wrapper = value
+            continue
+        return operand
+    return None
+
+
 def docker_shell_commands(content: str, deadline: float) -> Iterator[str]:
     """Locate Docker command references, including pipelines and conditional shell branches."""
     raw = content.encode("utf-8")
@@ -1177,6 +1220,7 @@ def docker_shell_commands(content: str, deadline: float) -> Iterator[str]:
         raise ValueError("Incomplete Docker shell command syntax.")
     pending = [root]
     first = len(raw) - len(raw.lstrip())
+    unresolved = False
     while pending:
         if time.monotonic() >= deadline:
             raise TimeoutError("Docker command inspection reached its shell parser deadline.")
@@ -1195,16 +1239,25 @@ def docker_shell_commands(content: str, deadline: float) -> Iterator[str]:
         name = node.child_by_field_name("name")
         if name is None:
             continue
-        if name.text in {b"exec", b"command"}:
-            args = node.children_by_field_name("argument")
-            if not args:
+        # In the grammar command_name wraps the utility word, including quoted names.
+        executable = _literal_argument(name.named_children[0]) if name.named_children else None
+        if executable in {"command", "exec"}:
+            try:
+                target = _docker_wrapper_target(executable, node.children_by_field_name("argument"))
+            except ValueError:
+                # Keep independent commands in the same script, then report the local gap.
+                unresolved |= b"docker" in node.text
                 continue
-            name = args[1] if args[0].text == b"--" and len(args) > 1 else args[0]
-        executable = _literal_argument(name)
+            if target is None:
+                continue
+            name = target
+            executable = _literal_argument(name)
         if executable and (
             executable == "docker" or executable.startswith("/") and executable.endswith("/docker")
         ):
             yield "docker" + raw[name.end_byte : node.end_byte].decode()
+    if unresolved:
+        raise ValueError("Incomplete Docker shell wrapper inspection.")
 
 
 _SHELL_BARRIERS = {b"eval", b"source", b".", b"exit", b"return", b"exec"}

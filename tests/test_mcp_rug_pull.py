@@ -823,6 +823,44 @@ def test_rp1_json_docker_shell_only_scans_active_script(options, payload, expect
         assert not observed
 
 
+@pytest.mark.parametrize(
+    ("script", "images", "partial"),
+    [
+        ("command -p docker pull alpine", ["alpine"], False),
+        ("command -p -- /usr/bin/docker pull alpine", ["alpine"], False),
+        ("command -p command -- exec -cl docker pull alpine", ["alpine"], False),
+        ("'command' -p 'docker' pull alpine", ["alpine"], False),
+        ("command -v docker pull alpine", [], False),
+        ("command -pV docker pull alpine", [], False),
+        ("command --help docker pull alpine", [], False),
+        ("exec -- docker pull alpine", ["alpine"], False),
+        ("exec -cla 'docker pull private-label' /usr/bin/docker pull alpine", ["alpine"], False),
+        ("exec -caPRIVATE docker pull alpine", ["alpine"], False),
+        ('exec -a "$LABEL" docker pull alpine', ["alpine"], False),
+        ("exec -a 'docker pull label-only' true", [], False),
+        ("exec command -p docker pull alpine", [], False),
+        ("command -p docker pull alpine:3.20", [], False),
+        ('command "$FLAGS" docker pull unknown; docker pull later', ["later"], True),
+        ("exec -a $LABEL docker pull unknown; docker pull later", ["later"], True),
+        ("command --unknown docker pull unknown; docker pull later", ["later"], True),
+    ],
+)
+def test_json_shell_wrapper_command_ownership(script, images, partial):
+    config = {
+        "command": "docker",
+        "args": ["run", "--entrypoint=bash", "docker:27-cli", "-c", script],
+    }
+    content = json.dumps(config, indent=2)
+    line = len(content.splitlines()) - 2
+    result = node(_state(file_cache={"servers.json": content}))
+    observed = [(f.start_line, f.matched_text) for f in result["findings"] if f.rule_id == "RP1"]
+    assert observed == [(line, "docker pull " + image) for image in images]
+    omissions = [e for e in result["inspection_ledger"] if e["outcome"] == LedgerOutcome.PARTIAL]
+    assert [(e["path"], e["start_line"], e["reason_code"]) for e in omissions] == (
+        [("servers.json", line, LedgerReason.STATIC_PARSE_LIMIT)] if partial else []
+    )
+
+
 @pytest.mark.parametrize("malformed", [True, False])
 def test_rp1_json_docker_shell_preserves_incomplete_script_coverage(malformed):
     from skillspector.shell_sources import MAX_SHELL_VALUE_CHARS
