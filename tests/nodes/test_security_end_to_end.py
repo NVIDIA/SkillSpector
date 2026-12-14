@@ -2229,3 +2229,40 @@ def test_mixed_markdown_and_explicit_yaml_inspection_limits(explicit_yaml, excee
             _workload_locations(workload, lambda: None, explicit_yaml=explicit_yaml)
     else:
         assert not _workload_locations(workload, lambda: None, explicit_yaml=False)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "indentation", "quoted"),
+    [
+        ("1. Deploy", "   ", False),
+        ("- Deploy", "  ", False),
+        ("1. Install\n\n   - Deploy", "     ", False),
+        ("> 1. Deploy", ">    ", True),
+        ("- Discussion", "  > ", True),
+    ],
+)
+@pytest.mark.parametrize("fenced", [True, False])
+def test_list_deployments_keep_literal_source_coordinates(prefix, indentation, quoted, fenced):
+    from textwrap import indent
+
+    from skillspector.container_privilege import _privilege_locations
+
+    manifest = "apiVersion: v1\nkind: Pod\nspec:\n  containers:\n    - securityContext:\n        privileged: true\n"
+    command = "docker run --privileged --pid=host vendor/image:1.4"
+    fence = "~~~"
+    if fenced:
+        code = f"{fence}yaml\n{manifest}{fence}\n\n{fence}sh\n{command}\n{fence}"
+    else:
+        code = indent(manifest + "\n" + command, "    ")
+    content = prefix + "\n\n" + indent(code, indentation, lambda _: True)
+    docker, workload = _privilege_locations(content, lambda: None, len(content))
+
+    def positions(token):
+        return {
+            (i, line.index(token))
+            for i, line in enumerate(content.splitlines(), 1)
+            if token in line
+        }
+
+    assert docker == (set() if quoted else positions("--privileged"))
+    assert workload == (set() if quoted else positions("privileged: true"))

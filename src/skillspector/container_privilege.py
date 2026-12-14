@@ -165,9 +165,14 @@ def _privilege_locations(
     if len(blocks) > 16_384:
         raise PrivilegeInspectionLimitError(len(blocks), 16_384)
     original = content.splitlines()
+    list_depth = 0
     for block in blocks:
         check()
-        if block.type not in {"code_block", "fence"} or block.level or not block.map:
+        if block.tag in {"ol", "ul", "li"}:
+            list_depth += block.nesting
+        # Lists can contain deployment steps. A quote or another container
+        # increases the block level without adding an executable list ancestor.
+        if block.type not in {"code_block", "fence"} or block.level != list_depth or not block.map:
             continue
         language = block.info.strip().lower()
         first = block.map[0] + (2 if block.type == "fence" else 1)
