@@ -1838,15 +1838,27 @@ def test_scalar_operand_forwards_only_element_zero(bindings: str, operand: str) 
         assert f.match_fingerprint == compute_match_fingerprint("TM1", raw)
 
 
-def test_scalar_initialized_whole_array_includes_known_appends() -> None:
+@pytest.mark.parametrize(
+    "prelude",
+    [
+        "",
+        "# TOOL=()",
+        "echo TOOL",
+        'echo "$TOOL"',
+        'echo "${TOOL[@]}"',
+        "TOOL_extra=(ignored flags)",
+        "TOOL=previous",
+    ],
+)
+def test_scalar_initialized_whole_array_includes_known_appends(prelude: str) -> None:
     raw = '"${TOOL[@]}"'
-    source = f"TOOL=rm; TOOL+=(-rf); TOOL+=(/)\nexec {raw}"
+    source = f"{prelude}\nTOOL=rm; TOOL+=(-rf); TOOL+=(/)\nexec {raw}"
     assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell") is None
     findings = [f for f in tm.analyze(source, "run.sh", "shell") if f.rule_id == "TM1"]
     assert len(findings) == 1
     f = findings[0]
-    assert (f.severity.value, f.location.start_line, f.matched_text) == ("HIGH", 2, raw)
-    assert f.evidence[static_runner._VIEW_START_EVIDENCE] == source.index(raw)
+    assert (f.severity.value, f.location.start_line, f.matched_text) == ("HIGH", 3, raw)
+    assert f.evidence[static_runner._VIEW_START_EVIDENCE] == source.rindex(raw)
     assert f.match_fingerprint == compute_match_fingerprint("TM1", raw)
 
 
@@ -1855,6 +1867,9 @@ def test_scalar_initialized_whole_array_includes_known_appends() -> None:
     [
         'TOOL=rm; if [[ -n "$flag" ]]; then TOOL+=(-rf /); fi',
         "TOOL=(echo -rf /); TOOL=rm",
+        "TOOL[3]=prior; TOOL=rm",
+        'if [[ -n "$flag" ]]; then TOOL+=(prior); fi; TOOL=rm',
+        "set_tail() { TOOL=(prior extra); }; set_tail; TOOL=rm",
         "TOOL=rm; TOOL+=([0]=echo)",
     ],
 )

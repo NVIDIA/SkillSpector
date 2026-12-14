@@ -620,7 +620,10 @@ _BINDING_GRAMMAR = frozenset(
 
 
 def _preserves_binding_rules(
-    statement: Node, helpers: set[str], check_runtime: Callable[[], None]
+    statement: Node,
+    helpers: set[str],
+    first_array_write: dict[bytes, int],
+    check_runtime: Callable[[], None],
 ) -> bool:
     """Admit only prelude syntax whose execution cannot change how variables or commands resolve."""
     pending = [statement]
@@ -662,6 +665,10 @@ def _preserves_binding_rules(
                 or is_managed_shell_variable(target.text.decode())
             ):
                 return False
+            value = node.child_by_field_name("value")
+            if node.type == "variable_assignment" and value is not None and value.type == "array":
+                # Nested or conditional writes can also leave indexed elements.
+                first_array_write.setdefault(target.text, statement.start_byte)
         elif node.type == "array":
             # An explicitly indexed element can evaluate an arithmetic index.
             if any(element.text.startswith(b"[") for element in node.named_children):
@@ -799,9 +806,12 @@ def literal_forwarded_commands(
     results = []
     work = 0
     helpers: set[str] = set()
+    first_array_write: dict[bytes, int] = {}
     for position, cmd in enumerate(nodes):
         check_runtime()
-        if position and not _preserves_binding_rules(nodes[position - 1], helpers, check_runtime):
+        if position and not _preserves_binding_rules(
+            nodes[position - 1], helpers, first_array_write, check_runtime
+        ):
             break
         if cmd.type != "command" or not 2 <= cmd.named_child_count <= 256:
             continue
@@ -856,7 +866,10 @@ def literal_forwarded_commands(
                 else:
                     # Assigning a scalar replaces index zero, but need not clear
                     # older indices. Without their history, do not project all argv.
-                    if is_array and raw.find(name, 0, statement.start_byte) != -1:
+                    if (
+                        is_array
+                        and first_array_write.get(name, statement.start_byte) < statement.start_byte
+                    ):
                         break
                     args = [value]
                 if (
