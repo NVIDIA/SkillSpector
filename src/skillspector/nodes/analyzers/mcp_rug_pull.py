@@ -668,7 +668,7 @@ def _check_rp1(
                         if image is not None
                         and "@" in image.literal
                         and not image.literal.startswith("-")
-                        else "Pin the image: image:tag or image@sha256:abc123"
+                        else "Use a release tag such as image:1.2.3 or pin the image by its full digest."
                     ),
                 )
             )
