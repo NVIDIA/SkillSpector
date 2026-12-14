@@ -21,7 +21,8 @@ to drop before scoring and reporting. It supports two complementary mechanisms:
 * ``rules`` — human-authored, glob-based suppressions for the root scan. A finding is suppressed
   when every field a rule specifies (``id``, ``path``, ``message``) glob-matches
   the finding. ``message`` covers both the analyzer description and the matched
-  text surfaced as ``finding`` in reports. Unspecified fields match anything.
+  text surfaced as ``finding`` in reports. Version 3 also supports
+  ``detector_message``, which only matches the analyzer message. Unspecified fields match anything.
   This covers both global pattern suppression (e.g. ``id: "SQP-1"``) and
   skill/file-scoped suppression (e.g. ``id: "SSD-2"`` +
   ``path: "deploy-topology-execute-scripts/SKILL.md"``).
@@ -78,7 +79,8 @@ from skillspector.models import Finding
 
 logger = get_logger(__name__)
 
-BASELINE_VERSION = 2
+BASELINE_VERSION = 2  # Fingerprint-only exports remain readable by v2 scanners.
+_DETECTOR_MESSAGE_VERSION = 3
 MAX_BASELINE_BYTES = 2 * 1024 * 1024
 MAX_BASELINE_NODES = 100_000
 MAX_BASELINE_DEPTH = 64
@@ -290,14 +292,22 @@ class SuppressionRule:
     path: str | None = None
     message: str | None = None
     reason: str = ""
+    detector_message: str | None = None
 
     def matches(self, finding: Finding) -> bool:
         """True when every field this rule specifies glob-matches *finding*."""
-        if self.rule_id is None and self.path is None and self.message is None:
+        if all(
+            value is None
+            for value in (self.rule_id, self.path, self.message, self.detector_message)
+        ):
             return False  # guard: an all-wildcard rule would suppress everything
         if self.rule_id is not None and not _match_glob(finding.rule_id or "", self.rule_id):
             return False
         if self.path is not None and not _match_glob(finding.file or "", self.path):
+            return False
+        if self.detector_message is not None and not (
+            finding.message and _match_glob(finding.message, self.detector_message)
+        ):
             return False
         if self.message is not None:
             message_candidates = (
@@ -394,7 +404,7 @@ def baseline_from_dict(data: dict[str, Any]) -> Baseline:
     if len(raw_rules) + len(raw_fingerprints) > MAX_BASELINE_RECORDS:
         raise ValueError(f"baseline exceeds record limit ({MAX_BASELINE_RECORDS})")
     is_legacy_rule_only = version in (None, 1) and not raw_fingerprints
-    if version != BASELINE_VERSION and not is_legacy_rule_only:
+    if version not in (BASELINE_VERSION, _DETECTOR_MESSAGE_VERSION) and not is_legacy_rule_only:
         migration = (
             " Version 1 fingerprints cannot be trusted because they did not bind to finding "
             "evidence; rescan and re-triage with `skillspector baseline`."
@@ -402,7 +412,7 @@ def baseline_from_dict(data: dict[str, Any]) -> Baseline:
             else ""
         )
         raise ValueError(
-            f"unsupported baseline version {version!r}; expected {BASELINE_VERSION}.{migration}"
+            f"unsupported baseline version {version!r}; expected version 2 or 3.{migration}"
         )
     if is_legacy_rule_only:
         logger.warning(
@@ -416,9 +426,11 @@ def baseline_from_dict(data: dict[str, Any]) -> Baseline:
         if not isinstance(raw, dict):
             raise ValueError(f"each baseline rule must be a mapping, got: {raw!r}")
         reason = raw.get("reason", "")
-        if version == BASELINE_VERSION and (not isinstance(reason, str) or not reason.strip()):
-            raise ValueError("each v2 suppression rule must have a non-empty reason")
-        for key in ("id", "rule_id", "path", "file", "message"):
+        if not is_legacy_rule_only and (not isinstance(reason, str) or not reason.strip()):
+            raise ValueError("each suppression rule must have a non-empty reason")
+        if "detector_message" in raw and version != _DETECTOR_MESSAGE_VERSION:
+            raise ValueError("detector_message requires baseline version 3")
+        for key in ("id", "rule_id", "path", "file", "message", "detector_message"):
             value = raw.get(key)
             if value is not None and not isinstance(value, str):
                 raise ValueError(f"baseline rule {key} must be a string, got: {value!r}")
@@ -426,11 +438,15 @@ def baseline_from_dict(data: dict[str, Any]) -> Baseline:
             rule_id=raw.get("id") or raw.get("rule_id"),
             path=raw.get("path") or raw.get("file"),
             message=raw.get("message"),
+            detector_message=raw.get("detector_message"),
             reason=reason.strip() if isinstance(reason, str) else "",
         )
-        if rule.rule_id is None and rule.path is None and rule.message is None:
+        if all(
+            value is None
+            for value in (rule.rule_id, rule.path, rule.message, rule.detector_message)
+        ):
             raise ValueError(
-                "a baseline rule must set at least one of: id, path, message "
+                "a baseline rule must set at least one of: id, path, message, detector_message "
                 f"(offending rule: {raw!r})"
             )
         rules.append(rule)
