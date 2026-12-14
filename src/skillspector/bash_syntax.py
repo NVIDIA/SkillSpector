@@ -9,7 +9,7 @@ import re
 import time
 from array import array
 from bisect import bisect_left
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 
 import tree_sitter_bash
@@ -1163,6 +1163,47 @@ def sourced_eval_argument(
         # An intervening function may change the current shell's bindings.
         return None
     return None
+
+
+def docker_shell_commands(content: str, deadline: float) -> Iterator[str]:
+    """Locate Docker command references, including pipelines and conditional shell branches."""
+    raw = content.encode("utf-8")
+    tree = _tree(raw, deadline)
+    if tree is None:
+        raise TimeoutError("Docker command inspection reached its shell parser deadline.")
+    root = tree.root_node
+    if root.has_error or root.end_byte != len(raw) or root.descendant_count > 65_536:
+        raise ValueError("Incomplete Docker shell command syntax.")
+    pending = [root]
+    first = len(raw) - len(raw.lstrip())
+    while pending:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Docker command inspection reached its shell parser deadline.")
+        node = pending.pop()
+        if node.type == "list" and node.child_count == 3:
+            left, operator, _ = node.children
+            # A literal initial builtin has no preceding shell definition that
+            # could change its status. Unknown guards retain both possible paths.
+            if left.start_byte == first and left.end_byte - first <= 5:
+                if (left.text, operator.type) in {(b"false", "&&"), (b"true", "||"), (b":", "||")}:
+                    pending.append(left)
+                    continue
+        pending.extend(reversed(node.named_children))
+        if node.type != "command":
+            continue
+        name = node.child_by_field_name("name")
+        if name is None:
+            continue
+        if name.text in {b"exec", b"command"}:
+            args = node.children_by_field_name("argument")
+            if not args:
+                continue
+            name = args[1] if args[0].text == b"--" and len(args) > 1 else args[0]
+        executable = _literal_argument(name)
+        if executable and (
+            executable == "docker" or executable.startswith("/") and executable.endswith("/docker")
+        ):
+            yield "docker" + raw[name.end_byte : node.end_byte].decode()
 
 
 def top_level_docker_runs(

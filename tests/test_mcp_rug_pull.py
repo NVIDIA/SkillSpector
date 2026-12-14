@@ -778,6 +778,63 @@ def test_rp1_docker_string_and_argv_use_decoded_json_boundaries():
     ]
 
 
+@pytest.mark.parametrize(
+    ("options", "payload", "expected"),
+    [
+        (["--entrypoint", "sh"], ["-c", "docker pull nginx"], "docker pull nginx"),
+        (["--entrypoint=/bin/bash"], ["-lec", "echo ok; docker pull alpine"], "docker pull alpine"),
+        ([], ["/bin/sh", "-c", "docker pull nginx"], "docker pull nginx"),
+        (["--entrypoint=sh"], ["-c", "true && docker pull nginx"], "docker pull nginx"),
+        (["--entrypoint=sh"], ["-c", "false || docker pull nginx"], "docker pull nginx"),
+        (["--entrypoint=sh"], ["-c", "false && docker pull ignored"], None),
+        (["--entrypoint=sh"], ["-c", "check_it && docker pull nginx"], "docker pull nginx"),
+        (["--entrypoint=sh"], ["-c", "echo ok | docker pull nginx"], "docker pull nginx"),
+        (["--entrypoint=sh"], ["-c", "exec /usr/bin/docker pull nginx"], "docker pull nginx"),
+        (["--entrypoint=sh"], ["-c", "echo ok # docker pull ignored"], None),
+        (["--entrypoint=sh"], ["-c", "docker pull nginx:1.27"], None),
+        (["--entrypoint=echo"], ["-c", "docker pull ignored"], None),
+        (["--entrypoint=sh", "--entrypoint", "printf"], ["-c", "docker pull ignored"], None),
+        (["--env", "--entrypoint"], ["-c", "docker pull ignored"], None),
+        (["--entrypoint=sh"], ["-c", "echo 'docker pull ignored'"], None),
+        (["--entrypoint=sh"], ["-c", "printf OK", "docker pull ignored"], None),
+        (["--entrypoint=sh"], ["-nc", "docker pull ignored"], None),
+        (["--help", "--entrypoint=sh"], ["-c", "docker pull ignored"], None),
+    ],
+)
+def test_rp1_json_docker_shell_only_scans_active_script(options, payload, expected):
+    args = ["run", "--env", "PRIVATE=docker pull secret-value", *options, "docker:27-cli", *payload]
+    content = json.dumps({"args": args, "command": "/usr/bin/docker"}, indent=2)
+    result = node(_state(file_cache={"servers.json": content}))
+    issues = [f for f in result["findings"] if f.rule_id == "RP1"]
+    observed = [(f.start_line, f.matched_text) for f in issues]
+    if expected:
+        source_line = next(i for i, line in enumerate(content.splitlines(), 1) if expected in line)
+        assert observed == [(source_line, expected)]
+    else:
+        assert not observed
+
+
+@pytest.mark.parametrize("malformed", [True, False])
+def test_rp1_json_docker_shell_preserves_incomplete_script_coverage(malformed):
+    from skillspector.shell_sources import MAX_SHELL_VALUE_CHARS
+
+    script = (
+        "if true; then docker pull nginx"
+        if malformed
+        else " " * MAX_SHELL_VALUE_CHARS + "docker pull nginx"
+    )
+    config = {
+        "command": "docker",
+        "args": ["run", "--entrypoint=sh", "docker:27-cli", "-c", script],
+    }
+    result = node(_state(file_cache={"servers.json": json.dumps(config)}))
+    assert any(
+        event.get("path") == "servers.json"
+        and event.get("reason_code") == LedgerReason.STATIC_PARSE_LIMIT
+        for event in result.get("inspection_ledger", [])
+    )
+
+
 def test_rp1_docker_pinned_image_after_options_no_finding():
     """Options before a pinned image are not read as the image."""
     for content in (

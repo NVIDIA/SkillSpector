@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 from dataclasses import dataclass, field
 
 # Options that take a separate value and boolean options, from docker/cli
@@ -269,12 +270,13 @@ def _shell_word_is_one_argument(word: str) -> bool:
 
 
 @dataclass
-class DockerRunPrivileges:
+class DockerRunOptions:
     """Effective Docker options, without recording user-supplied values."""
 
     privileged: bool = False
     host_pid: bool = False
     help_requested: bool = False
+    shell_entrypoint: bool | None = None
     privileged_offsets: set[int] = field(default_factory=set)
     coalesced_offsets: set[int] = field(default_factory=set)
 
@@ -292,6 +294,8 @@ class DockerRunPrivileges:
         elif name == "--help":
             # Only an explicit false value permits the container to run.
             self.help_requested = value not in {"0", "f", "F", "FALSE", "false", "False"}
+        elif name == "--entrypoint":
+            self.shell_entrypoint = value in _CONTAINER_SHELLS if value else None
         elif name == "--pid":
             self.host_pid = value == "host"
         elif (
@@ -315,13 +319,82 @@ class DockerRunPrivileges:
             self.coalesced_offsets.add(offset)
 
 
+# Existing privilege corroboration callers use the same option reader.
+DockerRunPrivileges = DockerRunOptions
+
+
+_CONTAINER_SHELLS = {
+    prefix + shell
+    for shell in ("sh", "bash", "dash", "ash", "ksh", "zsh")
+    for prefix in ("", "/bin/", "/usr/bin/")
+}
+
+
+def docker_shell_script_index(args: list[str]) -> int | None:
+    """Find a shell -c payload in Docker argv, preserving literal Docker option values."""
+    if not args or args[0] not in {"run", "create"}:
+        return None
+    words = []
+    ends = {}
+    size = 0
+    truncated = False
+    for index in range(1, len(args)):
+        arg = args[index]
+        if len(arg) > DOCKER_OPERAND_MAX_CHARS:
+            truncated = True
+            break
+        word = shlex.quote(arg)
+        size += len(word) + bool(words)
+        if size > DOCKER_OPERAND_MAX_CHARS:
+            truncated = True
+            break
+        words.append(word)
+        ends[size] = index
+    options = DockerRunOptions()
+    # A space after the final captured argument certifies that it ended before
+    # the omitted argv entry. A large script after the image need not fit here.
+    text = " ".join(words) + (" " if truncated else "")
+    image, end = docker_image_operand(
+        args[0], text, truncated, closing_backtick=False, privileges=options
+    )
+    if (
+        image is None
+        or end not in ends
+        or options.help_requested
+        or options.shell_entrypoint is False
+    ):
+        return None
+    index = ends[end] + 1
+    if options.shell_entrypoint is None:
+        if index >= len(args) or args[index] not in _CONTAINER_SHELLS:
+            return None
+        index += 1
+    command_option = False
+    shell_option_chars = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            index += 1
+            break
+        if not arg.startswith("-"):
+            break
+        shell_option_chars += len(arg)
+        if shell_option_chars > DOCKER_OPERAND_MAX_CHARS or not re.fullmatch(
+            r"-[cefluxivCE]+", arg
+        ):
+            return None
+        command_option |= "c" in arg
+        index += 1
+    return index if command_option and index < len(args) else None
+
+
 def docker_image_operand(
     subcommand: str,
     text: str,
     truncated: bool,
     *,
     closing_backtick: bool,
-    privileges: DockerRunPrivileges | None = None,
+    privileges: DockerRunOptions | None = None,
 ) -> tuple[_DockerImage | None, int]:
     """Return the image operand of a docker command and where reading stopped.
 

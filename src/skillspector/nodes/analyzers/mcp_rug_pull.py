@@ -33,7 +33,11 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.version import InvalidVersion, Version
 from semver import Version as SemverVersion
 
-from skillspector.docker_cli import DOCKER_OPERAND_MAX_CHARS, docker_image_operand
+from skillspector.docker_cli import (
+    DOCKER_OPERAND_MAX_CHARS,
+    docker_image_operand,
+    docker_shell_script_index,
+)
 from skillspector.inspection_ledger import (
     InspectionLedgerEvent,
     LedgerOutcome,
@@ -520,13 +524,38 @@ def _is_docker_argv(owner: _ConfigObject | None, args: list) -> bool:
     )
 
 
+def _check_container_shell(script: str, path: str, budget: _RugPullBudget, line: int) -> None:
+    """Only literal Docker command positions in the selected shell program may emit."""
+    if "docker" not in script:
+        return
+    from skillspector.bash_syntax import docker_shell_commands
+    from skillspector.shell_sources import MAX_SHELL_VALUE_CHARS
+
+    budget.check_runtime(path)
+    if len(script) > MAX_SHELL_VALUE_CHARS:
+        raise _RugPullResourceLimitError(
+            LedgerReason.STATIC_PARSE_LIMIT,
+            {"observed_characters": len(script), "limit_characters": MAX_SHELL_VALUE_CHARS},
+        )
+    remaining = transitive_remaining_seconds(budget.state)
+    deadline = time.monotonic() + min(2.0, remaining if remaining is not None else 2.0)
+    try:
+        # Escaped newlines do not move the physical JSON source location.
+        for command in docker_shell_commands(script, deadline):
+            _check_rp1_docker(command, path, budget, line, argv_command=True)
+    except TimeoutError as exc:
+        raise _RugPullResourceLimitError(LedgerReason.RUNTIME_LIMIT, {}) from exc
+    except ValueError as exc:
+        raise _RugPullResourceLimitError(LedgerReason.STATIC_PARSE_LIMIT, {}) from exc
+
+
 def _check_json_config(config: object, budget: _RugPullBudget, path: str, content: str) -> None:
     """Inspect active JSON members without treating JSON syntax as shell text."""
     lines = _json_string_lines(content, budget, path)
-    pending = [(iter(((0, (None, config)),)), None, True, True)]
+    pending = [(iter(((0, (None, config)),)), None, True, True, None)]
     while pending:
         budget.check_runtime(path)
-        items, owner, active, scan_strings = pending[-1]
+        items, owner, active, scan_strings, shell_script = pending[-1]
         try:
             index, (key, item) = next(items)
         except StopIteration:
@@ -541,6 +570,8 @@ def _check_json_config(config: object, budget: _RugPullBudget, path: str, conten
             value_line = next(lines)
             if selected and scan_strings:
                 _check_rp1_docker(item, path, budget, value_line)
+            elif selected and index == shell_script:
+                _check_container_shell(item, path, budget, value_line)
         if selected and key == "command" and owner is not None:
             args = owner.get("args")
             if (
@@ -557,10 +588,19 @@ def _check_json_config(config: object, budget: _RugPullBudget, path: str, conten
         # Shadowed members still consume source positions. Docker argv entries
         # are inspected together so option values cannot become shell commands.
         if isinstance(item, _ConfigObject):
-            pending.append((iter(enumerate(item.pairs)), item, selected, scan_strings))
+            pending.append((iter(enumerate(item.pairs)), item, selected, scan_strings, None))
         elif isinstance(item, list):
-            scan_items = scan_strings and not (key == "args" and _is_docker_argv(owner, item))
-            pending.append((iter(enumerate((None, v) for v in item)), None, selected, scan_items))
+            docker_args = key == "args" and _is_docker_argv(owner, item)
+            script = docker_shell_script_index(item) if selected and docker_args else None
+            pending.append(
+                (
+                    iter(enumerate((None, v) for v in item)),
+                    None,
+                    selected,
+                    scan_strings and not docker_args,
+                    script,
+                )
+            )
 
 
 def _check_rp1_npx(
