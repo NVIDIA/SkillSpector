@@ -37,7 +37,7 @@ from skillspector.docker_cli import (
     DOCKER_OPERAND_MAX_CHARS,
     DockerShellOptionsError,
     docker_image_operand,
-    docker_shell_script_index,
+    docker_shell_script,
 )
 from skillspector.inspection_ledger import (
     InspectionLedgerEvent,
@@ -534,7 +534,9 @@ def _is_docker_argv(owner: _ConfigObject | None, args: list) -> bool:
     )
 
 
-def _check_container_shell(script: str, path: str, budget: _RugPullBudget, line: int) -> None:
+def _check_container_shell(
+    script: str, shell: str, path: str, budget: _RugPullBudget, line: int
+) -> None:
     """Only literal Docker command positions in the selected shell program may emit."""
     if "docker" not in script:
         return
@@ -556,7 +558,7 @@ def _check_container_shell(script: str, path: str, budget: _RugPullBudget, line:
     started = time.monotonic()
     try:
         # Escaped newlines do not move the physical JSON source location.
-        for command in docker_shell_commands(script, started + allowance):
+        for command in docker_shell_commands(script, started + allowance, shell):
             _check_rp1_docker(command, path, budget, line, argv_command=True)
     except TimeoutError:
         # Expiration of the workflow still stops this analyzer. A parser's own
@@ -594,8 +596,8 @@ def _check_json_config(config: object, budget: _RugPullBudget, path: str, conten
             value_line = next(lines)
             if selected and scan_strings:
                 _check_rp1_docker(item, path, budget, value_line)
-            elif selected and index == shell_script:
-                _check_container_shell(item, path, budget, value_line)
+            elif selected and shell_script is not None and index == shell_script[0]:
+                _check_container_shell(item, shell_script[1], path, budget, value_line)
         if selected and key == "command" and owner is not None:
             args = owner.get("args")
             if (
@@ -618,7 +620,7 @@ def _check_json_config(config: object, budget: _RugPullBudget, path: str, conten
             script = None
             if selected and docker_args:
                 try:
-                    script = docker_shell_script_index(item)
+                    script = docker_shell_script(item)
                 except DockerShellOptionsError:
                     budget.record_local_limit(path, key_line, LedgerReason.STATIC_PARSE_LIMIT)
             pending.append(

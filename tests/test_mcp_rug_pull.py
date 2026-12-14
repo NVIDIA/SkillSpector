@@ -861,6 +861,28 @@ def test_json_shell_wrapper_command_ownership(script, images, partial):
     )
 
 
+@pytest.mark.parametrize("shell", ["bash", "dash", "sh"])
+@pytest.mark.parametrize("options", ["", "-- ", "-cl ", "-a label "])
+@pytest.mark.parametrize("entrypoint", [True, False])
+def test_json_shell_exec_uses_the_selected_dialect(shell, options, entrypoint):
+    shell_path = "/bin/" + shell
+    script = f"exec {options}docker pull alpine"
+    args = (
+        ["run", "--entrypoint=" + shell_path, "docker:27-cli"]
+        if entrypoint
+        else ["run", "docker:27-cli", shell_path]
+    )
+    content = json.dumps({"args": [*args, "-c", script], "command": "docker"})
+    result = node(_state(file_cache={"servers.json": content}))
+    assert [f.matched_text for f in result["findings"] if f.rule_id == "RP1"] == (
+        ["docker pull alpine"] if not options or shell == "bash" else []
+    )
+    omissions = [e for e in result["inspection_ledger"] if e["outcome"] == LedgerOutcome.PARTIAL]
+    assert [(e["path"], e["start_line"], e["reason_code"]) for e in omissions] == (
+        [("servers.json", 1, LedgerReason.STATIC_PARSE_LIMIT)] if options and shell == "sh" else []
+    )
+
+
 @pytest.mark.parametrize("malformed", [True, False])
 def test_rp1_json_docker_shell_preserves_incomplete_script_coverage(malformed):
     from skillspector.shell_sources import MAX_SHELL_VALUE_CHARS
@@ -889,14 +911,14 @@ def test_json_shell_failure_scope_keeps_path_finding_ids(monkeypatch, failure):
     remaining = 30.0
     real_commands = bash_syntax.docker_shell_commands
 
-    def commands(script, deadline):
+    def commands(script, deadline, shell):
         nonlocal remaining
         if "timeout-marker" in script:
             if failure == "global_timeout":
                 remaining = 0.0
             # Exercise the real shell parser with a deterministically expired deadline.
             deadline = time.monotonic() - 0.01
-        yield from real_commands(script, deadline)
+        yield from real_commands(script, deadline, shell)
 
     monkeypatch.setattr(bash_syntax, "docker_shell_commands", commands)
     monkeypatch.setattr(mcp_rug_pull, "transitive_remaining_seconds", lambda state: remaining)

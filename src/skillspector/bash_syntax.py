@@ -1166,7 +1166,7 @@ def sourced_eval_argument(
     return None
 
 
-def _docker_wrapper_target(wrapper: str, args: list[Node]) -> Node | None:
+def _docker_wrapper_target(wrapper: str, args: list[Node], shell: str) -> Node | None:
     """Find the executed operand of command/exec, consuming known options and their values."""
     index = 0
     while index < len(args):
@@ -1175,6 +1175,10 @@ def _docker_wrapper_target(wrapper: str, args: list[Node]) -> Node | None:
         value = _literal_argument(operand)
         if value is None:
             raise ValueError("Unresolved shell wrapper operand.")
+        if wrapper == "exec" and value.startswith("-") and value != "-" and shell != "bash":
+            if shell == "dash":
+                return None  # dash selects this literal as the executable, even for "--".
+            raise ValueError("Shell-specific exec option in an unresolved dialect.")
         if value == "--":
             if index == len(args):
                 return None
@@ -1209,7 +1213,7 @@ def _docker_wrapper_target(wrapper: str, args: list[Node]) -> Node | None:
     return None
 
 
-def docker_shell_commands(content: str, deadline: float) -> Iterator[str]:
+def docker_shell_commands(content: str, deadline: float, shell: str) -> Iterator[str]:
     """Locate Docker command references, including pipelines and conditional shell branches."""
     raw = content.encode("utf-8")
     tree = _tree(raw, deadline)
@@ -1243,7 +1247,9 @@ def docker_shell_commands(content: str, deadline: float) -> Iterator[str]:
         executable = _literal_argument(name.named_children[0]) if name.named_children else None
         if executable in {"command", "exec"}:
             try:
-                target = _docker_wrapper_target(executable, node.children_by_field_name("argument"))
+                target = _docker_wrapper_target(
+                    executable, node.children_by_field_name("argument"), shell
+                )
             except ValueError:
                 # Keep independent commands in the same script, then report the local gap.
                 unresolved |= b"docker" in node.text

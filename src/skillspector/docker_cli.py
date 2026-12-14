@@ -276,7 +276,8 @@ class DockerRunOptions:
     privileged: bool = False
     host_pid: bool = False
     help_requested: bool = False
-    shell_entrypoint: bool | None = None
+    # None means no override, an empty string means a non-shell entrypoint.
+    shell_entrypoint: str | None = None
     privileged_offsets: set[int] = field(default_factory=set)
     coalesced_offsets: set[int] = field(default_factory=set)
 
@@ -295,7 +296,7 @@ class DockerRunOptions:
             # Only an explicit false value permits the container to run.
             self.help_requested = value not in {"0", "f", "F", "FALSE", "false", "False"}
         elif name == "--entrypoint":
-            self.shell_entrypoint = value in _CONTAINER_SHELLS if value else None
+            self.shell_entrypoint = _CONTAINER_SHELLS.get(value, "") if value else None
         elif name == "--pid":
             self.host_pid = value == "host"
         elif (
@@ -324,7 +325,7 @@ DockerRunPrivileges = DockerRunOptions
 
 
 _CONTAINER_SHELLS = {
-    prefix + shell
+    prefix + shell: shell
     for shell in ("sh", "bash", "dash", "ash", "ksh", "zsh")
     for prefix in ("", "/bin/", "/usr/bin/")
 }
@@ -334,8 +335,8 @@ class DockerShellOptionsError(ValueError):
     """The selected shell has an option whose script operand cannot be located."""
 
 
-def docker_shell_script_index(args: list[str]) -> int | None:
-    """Find a shell -c payload in Docker argv, preserving literal Docker option values."""
+def docker_shell_script(args: list[str]) -> tuple[int, str] | None:
+    """Return the selected -c operand and its shell without retaining Docker option data."""
     if not args or args[0] not in {"run", "create"}:
         return None
     words = []
@@ -361,17 +362,14 @@ def docker_shell_script_index(args: list[str]) -> int | None:
     image, end = docker_image_operand(
         args[0], text, truncated, closing_backtick=False, privileges=options
     )
-    if (
-        image is None
-        or end not in ends
-        or options.help_requested
-        or options.shell_entrypoint is False
-    ):
+    if image is None or end not in ends or options.help_requested or options.shell_entrypoint == "":
         return None
     index = ends[end] + 1
-    if options.shell_entrypoint is None:
+    shell = options.shell_entrypoint
+    if shell is None:
         if index >= len(args) or args[index] not in _CONTAINER_SHELLS:
             return None
+        shell = _CONTAINER_SHELLS[args[index]]
         index += 1
     command_option = False
     noexec = False
@@ -413,7 +411,7 @@ def docker_shell_script_index(args: list[str]) -> int | None:
             if option == "o" and args[index] == "noexec":
                 noexec = arg.startswith("-")
             index += 1
-    return index if command_option and not noexec and index < len(args) else None
+    return (index, shell) if command_option and not noexec and index < len(args) else None
 
 
 def docker_image_operand(
