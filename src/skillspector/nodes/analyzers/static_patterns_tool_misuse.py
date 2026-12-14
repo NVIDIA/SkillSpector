@@ -15243,6 +15243,7 @@ def bounded_parse_diagnostic(
     *,
     file_type: str = "shell",
     complete_context: bool = True,
+    _resolve_forwarded: bool = True,
     prepared_analysis: object | None = None,
     source_view: SecurityTextView | None = None,
     python_import_check: Callable[[Callable[[], None]], bool] | None = None,
@@ -15311,6 +15312,7 @@ def bounded_parse_diagnostic(
         file_type == "shell"
         and complete_context
         and exhausted is not None
+        and _resolve_forwarded
         and exhausted.check is ParserCheck.COMMAND_IDENTITY
         and (
             source_view is None
@@ -15336,8 +15338,10 @@ def bounded_parse_diagnostic(
                 delta += len(command.value) - (command.end - command.start)
                 cursor = command.end
             fragments.append(content[cursor:])
-            exhausted = _has_bounded_parse_exhaustion(
-                "".join(fragments), check_runtime, file_type="shell"
+            # Keep the proven invocation through all native shell passes, including
+            # Bash quote ownership for earlier output and unrelated later commands.
+            exhausted = bounded_parse_diagnostic(
+                "".join(fragments), check_runtime, file_type="shell", _resolve_forwarded=False
             )
             if exhausted is not None:
 
@@ -15356,6 +15360,7 @@ def bounded_parse_diagnostic(
                     start=original_offset(exhausted.start, end=False),
                     end=original_offset(exhausted.end, end=True),
                 )
+            return exhausted
     if (
         complete_context
         and file_type in {"batch", "other", "xml"}
