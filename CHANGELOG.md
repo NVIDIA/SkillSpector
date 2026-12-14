@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(pi): publish `output` reports through the CLI's descriptor-relative writer, bound to the output directory validated before the scan, so a concurrent parent-directory swap cannot redirect the report outside the workspace
 * fix(ra2): report Windows persistence through `schtasks /create`, `Register-ScheduledTask`, `New-Service` and logon `Run` registry values; `/create` must be an argument of the `schtasks` command itself (not a later command on the line or another operation such as `/query`), and a Run-key write needs a registry path (`HKCU:`, `HKEY_...`, `Registry::`) in the same command, so `Set-ItemProperty -Path C:\Work\CurrentVersion\Run` is not reported
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans

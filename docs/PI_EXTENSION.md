@@ -43,7 +43,10 @@ Equivalent CLI:
 
 - `target`: path, URL, zip, Git repo, or `SKILL.md` to scan.
 - `format`: `terminal`, `json`, `markdown`, or `sarif`. Default: `terminal`.
-- `output`: optional report path.
+- `output`: optional report path within the session workspace. Run `uv sync`
+  in the extension checkout after updating it so the bundled CLI can publish
+  reports securely. If you set `SKILLSPECTOR_BIN`, update that CLI alongside
+  the extension. On platforms without secure file output, omit this parameter.
 - `noLlm`: default `true`.
 - `provider`: optional `openai`, `anthropic`, `anthropic_proxy`, `nv_build`, `nv_inference`, or `gemini`.
 - `model`: optional model override.
@@ -74,7 +77,7 @@ Example:
 Use skillspector_scan on ./my-skill with noLlm=false and provider=anthropic.
 ```
 
-The extension does not read `.env` and redacts secret-looking output.
+Pi masks configured provider credentials (including MiniMax), AWS and LangChain credential values, token-shaped strings and labelled key or token assignments in scanner stdout, stderr and subprocess errors before truncation. Report files written through `output` contain the original CLI report.
 
 ## Remove
 
