@@ -752,29 +752,28 @@ def test_rp1_docker_pinned_image_after_options_no_finding():
 def test_rp1_docker_unpinned_image_after_options_names_image():
     """The finding names the image, and option values are not taken as its tag."""
     for content, expected in (
-        ("docker run --rm alpine\n", "docker run --rm alpine"),
+        ("docker run --rm alpine\n", "docker run alpine"),
         (
             "docker run --user 1000:1000 evil/image\n",
-            "docker run --user 1000:1000 evil/image",
+            "docker run evil/image",
         ),
         (
             "docker run --rm -e MODE=fast -p 8080:80 evil/image\n",
-            "docker run --rm -e MODE=fast -p 8080:80 evil/image",
+            "docker run evil/image",
         ),
-        ("docker run --publish=8080:80 evil/image\n", "docker run --publish=8080:80 evil/image"),
-        ("docker run -p8080:80 evil/image\n", "docker run -p8080:80 evil/image"),
-        ("docker run -e TAG=1.2 evil/image:latest\n", "docker run -e TAG=1.2 evil/image:latest"),
-        ('docker run "--env=x:1" evil/image\n', 'docker run "--env=x:1" evil/image'),
-        ('docker run -e "A x:1" evil/image\n', 'docker run -e "A x:1" evil/image'),
-        ("docker run -e A\\ x:1 evil/image\n", "docker run -e A\\ x:1 evil/image"),
-        ("docker run --rm \\\n  evil/image\n", "docker run --rm \\\n  evil/image"),
+        ("docker run --publish=8080:80 evil/image\n", "docker run evil/image"),
+        ("docker run -p8080:80 evil/image\n", "docker run evil/image"),
+        ("docker run -e TAG=1.2 evil/image:latest\n", "docker run evil/image:latest"),
+        ('docker run "--env=x:1" evil/image\n', "docker run evil/image"),
+        ('docker run -e "A x:1" evil/image\n', "docker run evil/image"),
+        ("docker run -e A\\ x:1 evil/image\n", "docker run evil/image"),
+        ("docker run --rm \\\n  evil/image\n", "docker run evil/image"),
         ("docker pull localhost:5000/team/tool\n", "docker pull localhost:5000/team/tool"),
-        ("docker pull -a evil/image\n", "docker pull -a evil/image"),
+        ("docker pull -a evil/image\n", "docker pull evil/image"),
         (
             "docker run --rm --entrypoint /openshell-sandbox "
             '"${SANDBOX_IMAGE:-ghcr.io/nvidia/openshell/sandbox:latest}" --version\n',
-            "docker run --rm --entrypoint /openshell-sandbox "
-            '"${SANDBOX_IMAGE:-ghcr.io/nvidia/openshell/sandbox:latest}"',
+            "docker run",
         ),
         ("docker run --rm alpine:3.20; docker run evil/image\n", "docker run evil/image"),
     ):
@@ -783,24 +782,24 @@ def test_rp1_docker_unpinned_image_after_options_names_image():
 
 def test_rp1_docker_unresolved_image_is_still_reported():
     """When the image cannot be identified, the command stays reported."""
-    for content, expected in (
-        ("docker run --rm\n", "docker run --rm"),
-        ("docker run --rm | tee log\n", "docker run --rm"),
-        ("docker run -e\n", "docker run -e"),
-        ("docker run --bogus x:1 evil/image\n", "docker run --bogus"),
-        ("docker run -Z x:1 evil/image\n", "docker run -Z"),
-        ("docker run -dZ x:1 evil/image\n", "docker run -dZ"),
-        ("docker run -e A=$((1+2)) x:1 evil/image\n", "docker run -e A=$"),
-        ('docker run -e "A x:1 evil/image\n', "docker run -e"),
-        ("docker run --rm\nalpine:3.20\n", "docker run --rm"),
+    for content in (
+        "docker run --rm\n",
+        "docker run --rm | tee log\n",
+        "docker run -e\n",
+        "docker run --bogus x:1 evil/image\n",
+        "docker run -Z x:1 evil/image\n",
+        "docker run -dZ x:1 evil/image\n",
+        "docker run -e A=$((1+2)) x:1 evil/image\n",
+        'docker run -e "A x:1 evil/image\n',
+        "docker run --rm\nalpine:3.20\n",
     ):
-        assert _rp1_matches(content) == [expected], content
+        assert _rp1_matches(content) == ["docker run"], content
 
     # The read bound cuts this image after "localhost:5000"; that prefix is not
     # taken as a tagged image.
     padding = "-e A " * 202
     content = f"docker run {padding}localhost:5000/evil\n"
-    assert _rp1_matches(content) == [f"docker run {padding.rstrip()}"[:200]]
+    assert _rp1_matches(content) == ["docker run"]
 
 
 def test_rp1_docker_image_pinned_after_an_expansion_no_finding():
@@ -819,29 +818,23 @@ def test_rp1_docker_image_pinned_after_an_expansion_no_finding():
 
 def test_rp1_docker_image_with_unknown_expansion_is_reported():
     """An image whose tag depends on an expansion's value stays reported."""
-    for content, expected in (
-        ('docker run --rm "${IMAGE:-alpine:3.20}"\n', 'docker run --rm "${IMAGE:-alpine:3.20}"'),
-        ('docker run --rm "${IMAGE:1}"\n', 'docker run --rm "${IMAGE:1}"'),
-        ('docker run "${IMAGE:-x/alpine:3.20}"\n', 'docker run "${IMAGE:-x/alpine:3.20}"'),
-        ('docker run "${X:-\\}/alpine:3.20}"\n', 'docker run "${X:-\\}/alpine:3.20}"'),
-        ('docker run "${IMAGE}:${TAG}"\n', 'docker run "${IMAGE}:${TAG}"'),
-        ("docker run $REGISTRY/tool:1.4\n", "docker run $REGISTRY/tool:1.4"),
-        ('docker run "$@/tool:1.4"\n', 'docker run "$@/tool:1.4"'),
-        ('docker run "${arr[@]}/tool:1.4"\n', 'docker run "${arr[@]}/tool:1.4"'),
-        (
-            'docker run "${IMAGE:-$(echo })/tool:1.4}"\n',
-            'docker run "${IMAGE:-$(echo })/tool:1.4}"',
-        ),
-        ('docker run "$(echo registry)/tool:1.4"\n', 'docker run "$(echo registry)/tool:1.4"'),
-        (
-            'docker run "$(case x in x) echo alpine;; y/z:1) ;; esac)"\n',
-            'docker run "$(case x in x) echo alpine;; y/z:1) ;; esac)"',
-        ),
-        ('docker run "$(echo alpine):3.20"\n', 'docker run "$(echo alpine):3.20"'),
-        ('docker run "`echo alpine`:3.20"\n', 'docker run "`echo alpine`:3.20"'),
-        ("docker run {alpine,alpine:3.20}\n", "docker run {alpine,alpine:3.20}"),
+    for content in (
+        'docker run --rm "${IMAGE:-alpine:3.20}"\n',
+        'docker run --rm "${IMAGE:1}"\n',
+        'docker run "${IMAGE:-x/alpine:3.20}"\n',
+        'docker run "${X:-\\}/alpine:3.20}"\n',
+        'docker run "${IMAGE}:${TAG}"\n',
+        "docker run $REGISTRY/tool:1.4\n",
+        'docker run "$@/tool:1.4"\n',
+        'docker run "${arr[@]}/tool:1.4"\n',
+        'docker run "${IMAGE:-$(echo })/tool:1.4}"\n',
+        'docker run "$(echo registry)/tool:1.4"\n',
+        'docker run "$(case x in x) echo alpine;; y/z:1) ;; esac)"\n',
+        'docker run "$(echo alpine):3.20"\n',
+        'docker run "`echo alpine`:3.20"\n',
+        "docker run {alpine,alpine:3.20}\n",
     ):
-        assert _rp1_matches(content) == [expected], content
+        assert _rp1_matches(content) == ["docker run"], content
 
 
 def test_rp1_docker_redirections_before_pinned_image_no_finding():
@@ -865,38 +858,38 @@ def test_rp1_docker_redirections_before_pinned_image_no_finding():
 def test_rp1_docker_redirection_target_is_not_taken_as_image():
     """A redirection's file name cannot pin the image that follows it."""
     for content, expected in (
-        ("docker run --rm 2>log:1 alpine\n", "docker run --rm 2>log:1 alpine"),
-        ("docker run >out:1 alpine\n", "docker run >out:1 alpine"),
-        ("docker run >> out:1 alpine\n", "docker run >> out:1 alpine"),
-        ("docker run <in:1 alpine\n", "docker run <in:1 alpine"),
-        ("docker run &>out:1 alpine\n", "docker run &>out:1 alpine"),
-        ("docker run 2>&1 >|out:1 alpine\n", "docker run 2>&1 >|out:1 alpine"),
-        ("docker run <<<x:1 alpine\n", "docker run <<<x:1 alpine"),
-        ("docker run -e 2>x:1 A evil/image\n", "docker run -e 2>x:1 A evil/image"),
-        ("docker run --rm alpine>log:1\n", "docker run --rm alpine"),
+        ("docker run --rm 2>log:1 alpine\n", "docker run alpine"),
+        ("docker run >out:1 alpine\n", "docker run alpine"),
+        ("docker run >> out:1 alpine\n", "docker run alpine"),
+        ("docker run <in:1 alpine\n", "docker run alpine"),
+        ("docker run &>out:1 alpine\n", "docker run alpine"),
+        ("docker run 2>&1 >|out:1 alpine\n", "docker run alpine"),
+        ("docker run <<<x:1 alpine\n", "docker run alpine"),
+        ("docker run -e 2>x:1 A evil/image\n", "docker run evil/image"),
+        ("docker run --rm alpine>log:1\n", "docker run alpine"),
     ):
         assert _rp1_matches(content) == [expected], content
 
 
 def test_rp1_docker_unclear_redirection_is_still_reported():
     """When a redirection cannot be read, the command stays reported."""
-    for content, expected in (
-        ("docker run --rm 2>\n", "docker run --rm 2>"),
-        ("docker run --rm 2>|\n", "docker run --rm 2>|"),
-        ("docker run --env-file <(env) alpine:3.20\n", "docker run --env-file <"),
+    for content in (
+        "docker run --rm 2>\n",
+        "docker run --rm 2>|\n",
+        "docker run --env-file <(env) alpine:3.20\n",
         # With LOG=err.log the shell redirects to err.log and runs ubuntu.
-        ("docker run --rm 2>${LOG:-err x:1} ubuntu\n", "docker run --rm 2>${LOG:-err"),
-        ('docker run --rm 2>"$(echo " x:1 ")" ubuntu\n', 'docker run --rm 2>"$(echo "'),
+        "docker run --rm 2>${LOG:-err x:1} ubuntu\n",
+        'docker run --rm 2>"$(echo " x:1 ")" ubuntu\n',
     ):
-        assert _rp1_matches(content) == [expected], content
+        assert _rp1_matches(content) == ["docker run"], content
 
 
 def test_rp1_docker_number_before_ampersand_redirection_is_an_argument():
     """`&>` takes no file descriptor, so in `2&>log` the `2` is the image."""
     for content, expected in (
-        ("docker run --rm 2&>log alpine:3.20\n", "docker run --rm 2"),
-        ("docker run --rm 2&>>log alpine:3.20\n", "docker run --rm 2"),
-        ("docker run --rm {fd}&>log alpine:3.20\n", "docker run --rm {fd}"),
+        ("docker run --rm 2&>log alpine:3.20\n", "docker run 2"),
+        ("docker run --rm 2&>>log alpine:3.20\n", "docker run 2"),
+        ("docker run --rm {fd}&>log alpine:3.20\n", "docker run {fd}"),
     ):
         assert _rp1_matches(content) == [expected], content
 
@@ -919,30 +912,27 @@ def test_rp1_docker_option_value_that_is_one_argument_no_finding():
 
 def test_rp1_docker_option_value_that_can_split_is_reported():
     """An option value that can become several arguments, or none, can move the image."""
-    for content, expected in (
+    for content in (
         # With DOCKER_ENV='MODE=dev ubuntu' the image is ubuntu.
-        ("docker run --rm -e $DOCKER_ENV alpine:3.20\n", "docker run --rm -e $DOCKER_ENV"),
-        ("docker run --rm -e$DOCKER_ENV alpine:3.20\n", "docker run --rm -e$DOCKER_ENV"),
-        ("docker run --rm --env=$DOCKER_ENV alpine:3.20\n", "docker run --rm --env=$DOCKER_ENV"),
-        ("docker run --rm -e ${DOCKER_ENV} alpine:3.20\n", "docker run --rm -e ${DOCKER_ENV}"),
-        ("docker run --rm=$RM alpine:3.20\n", "docker run --rm=$RM"),
-        ('docker run --rm -e "${ARGS[@]}" alpine:3.20\n', 'docker run --rm -e "${ARGS[@]}"'),
-        ('docker run --rm --env="${ARGS[@]}" alpine:3.20\n', 'docker run --rm --env="${ARGS[@]}"'),
-        ('docker run --rm -e "$@" alpine:3.20\n', 'docker run --rm -e "$@"'),
-        ("docker run --rm -e $* alpine:3.20\n", "docker run --rm -e $*"),
-        ("docker run --rm -v $(pwd):/app node:20\n", "docker run --rm -v $(pwd):/app"),
-        ("docker run --rm -e {A,B}=1 alpine:3.20\n", "docker run --rm -e {A,B}=1"),
-        ("docker run --rm -e X{1..2}=a alpine:3.20\n", "docker run --rm -e X{1..2}=a"),
-        ("docker run --rm -v * alpine:3.20\n", "docker run --rm -v *"),
+        "docker run --rm -e $DOCKER_ENV alpine:3.20\n",
+        "docker run --rm -e$DOCKER_ENV alpine:3.20\n",
+        "docker run --rm --env=$DOCKER_ENV alpine:3.20\n",
+        "docker run --rm -e ${DOCKER_ENV} alpine:3.20\n",
+        "docker run --rm=$RM alpine:3.20\n",
+        'docker run --rm -e "${ARGS[@]}" alpine:3.20\n',
+        'docker run --rm --env="${ARGS[@]}" alpine:3.20\n',
+        'docker run --rm -e "$@" alpine:3.20\n',
+        "docker run --rm -e $* alpine:3.20\n",
+        "docker run --rm -v $(pwd):/app node:20\n",
+        "docker run --rm -e {A,B}=1 alpine:3.20\n",
+        "docker run --rm -e X{1..2}=a alpine:3.20\n",
+        "docker run --rm -v * alpine:3.20\n",
         # A quote inside the substitution ends the double-quoted string early here.
-        ('docker run --rm -e "$(echo " x:1 ")" ubuntu\n', 'docker run --rm -e "$(echo "'),
-        ('docker run --rm -e "`echo " x:1 "`" ubuntu\n', 'docker run --rm -e "`echo "'),
-        (
-            'docker run --rm --name "$(case a in a) echo " x:1 ";; esac)" ubuntu\n',
-            'docker run --rm --name "$(case a in a) echo "',
-        ),
+        'docker run --rm -e "$(echo " x:1 ")" ubuntu\n',
+        'docker run --rm -e "`echo " x:1 "`" ubuntu\n',
+        'docker run --rm --name "$(case a in a) echo " x:1 ";; esac)" ubuntu\n',
     ):
-        assert _rp1_matches(content) == [expected], content
+        assert _rp1_matches(content) == ["docker run"], content
 
 
 def test_rp1_docker_operand_scan_is_linear():
@@ -971,6 +961,31 @@ def test_rp1_docker_operand_scan_is_linear():
         _rp1_matches(content)
         elapsed = time.perf_counter() - started
         assert elapsed < 1.0, f"{elapsed:.2f}s for {content[:30]!r}"
+
+
+def test_rp1_docker_next_command_and_shell_boundaries():
+    assert _rp1_matches("docker run\ndocker run --rm registry:5000/team/image\n") == [
+        "docker run registry:5000/team/image"
+    ]
+    assert _rp1_matches("docker run --rm # comment:3.1\ndocker pull server:3.1\n") == ["docker run"]
+    for operand in ("img:3`printf suffix`", "img:3'unclosed", "img*:3.1", "img{1..2}:3.1"):
+        assert _rp1_matches(f"docker run --rm {operand}\n") == ["docker run"]
+    assert _rp1_matches("""docker run "img:'3'"\n""") == ["docker run img:'3'"]
+
+
+def test_rp1_docker_findings_exclude_option_and_redirection_values():
+    for options, expected in (
+        ("--env DEMO_TOKEN=option-sentinel 2>redirect-sentinel", "docker run registry:5000/image"),
+        ("--unrecognized=option-sentinel 2>redirect-sentinel", "docker run"),
+    ):
+        state = _state(file_cache={"setup.sh": f"docker run {options} registry:5000/image\n"})
+        findings = [f for f in node(state)["findings"] if f.rule_id == "RP1"]
+        assert len(findings) == 1
+        assert findings[0].matched_text == expected
+        for fmt in ("json", "sarif"):
+            rendered = report({"filtered_findings": findings, "output_format": fmt})["report_body"]
+            assert "option-sentinel" not in rendered
+            assert "redirect-sentinel" not in rendered
 
 
 def test_rp1_docker_credentials_are_redacted_in_reports():

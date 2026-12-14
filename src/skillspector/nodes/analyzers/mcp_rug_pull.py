@@ -161,7 +161,7 @@ _RP1_PIP_INSTALL = re.compile(
     re.IGNORECASE,
 )
 _RP1_DOCKER_CMD = re.compile(
-    r"docker\s+(pull|run|create)\s+(\S+)",
+    r"docker[ \t]+(pull|run|create)[ \t]+(?=\S)",
     re.IGNORECASE,
 )
 
@@ -218,7 +218,6 @@ _SHELL_WORD_RE = re.compile(
     r"""(?:[^\s"'\\|&;()<>`$]+|\$(?:\([^()\n]*\))?|\\(?:\r?\n|.)|"(?:[^"\\\n]|\\.)*"|'[^'\n]*')+"""
 )
 _SHELL_WORD_GAP_RE = re.compile(r"(?:[ \t]+|\\\r?\n)+")
-_SHELL_QUOTING_RE = re.compile(r"""\\(.)|["']""", re.DOTALL)
 # A redirection operator with its optional file descriptor (2>, >>, 2>&, <<<, {fd}>).
 # `&>` and `&>>` take none: in `2&>log` the shell passes `2` as an argument. The
 # shell removes a redirection and its target word wherever they appear in the command.
@@ -438,17 +437,53 @@ def _get_parameters_map(
 # ---------------------------------------------------------------------------
 
 
-def _next_shell_word(text: str, pos: int, truncated: bool) -> re.Match[str] | None:
-    """Return the shell word after *pos*.
-
-    None at the end of the command or when the word may be cut off by the read
-    bound.
-    """
+def _next_shell_word(
+    text: str, pos: int, truncated: bool, closing_backtick: bool
+) -> re.Match[str] | None:
+    """Read one complete word, stopping at comments and unresolved suffixes."""
     gap = _SHELL_WORD_GAP_RE.match(text, pos)
-    word_match = _SHELL_WORD_RE.match(text, gap.end() if gap else pos)
-    if word_match is None or (truncated and word_match.end() == len(text)):
+    start = gap.end() if gap else pos
+    if text.startswith("#", start):
         return None
-    return word_match
+    word = _SHELL_WORD_RE.match(text, start)
+    if word is None:
+        return None
+    end = word.end()
+    if truncated and end == len(text):
+        return None
+    if end < len(text) and (
+        text[end] in ("'", '"', "\\") or (text[end] == "`" and not closing_backtick)
+    ):
+        return None
+    return word
+
+
+def _unquote_word(word: str, *, in_double_quotes: bool = False) -> str:
+    """Remove shell syntax while retaining literal quote and backslash characters."""
+    quote = '"' if in_double_quotes else ""
+    literal = []
+    index = 0
+    while index < len(word):
+        char = word[index]
+        if char == quote:
+            quote = ""
+        elif not quote and char in ("'", '"'):
+            quote = char
+        elif char == "\\" and quote != "'" and index + 1 < len(word):
+            following = word[index + 1]
+            if following == "\r" and word[index + 2 : index + 3] == "\n":
+                index += 2
+            elif following == "\n":
+                index += 1
+            elif not quote or following in '\\"$`':
+                literal.append(following)
+                index += 1
+            else:
+                literal.append(char)
+        else:
+            literal.append(char)
+        index += 1
+    return "".join(literal)
 
 
 def _expansion_end(word: str, start: int) -> int | None:
@@ -531,10 +566,12 @@ def _docker_image_known_text(word: str) -> _DockerImage | None:
             brace_depth += 1
         elif not in_double_quotes and char == "}" and brace_depth:
             brace_depth -= 1
-        elif not in_double_quotes and char == "," and brace_depth:
+        elif not in_double_quotes and char in "*?[":
+            return None
+        elif not in_double_quotes and brace_depth and (char == "," or word.startswith("..", index)):
             return None
         index += 1
-    known = _SHELL_QUOTING_RE.sub(r"\1", word[known_from:])
+    known = _unquote_word(word[known_from:], in_double_quotes=bool(known_from))
     if known_from and "/" not in known and not known.startswith((":", "@")):
         return None
     return _DockerImage(known, bool(known_from) and known.startswith((":", "@")))
@@ -591,7 +628,7 @@ def _shell_word_is_one_argument(word: str) -> bool:
 
 
 def _docker_image_operand(
-    subcommand: str, text: str, truncated: bool
+    subcommand: str, text: str, truncated: bool, *, closing_backtick: bool
 ) -> tuple[_DockerImage | None, int]:
     """Return the image operand of a docker command and where reading stopped.
 
@@ -612,18 +649,18 @@ def _docker_image_operand(
         gap = _SHELL_WORD_GAP_RE.match(text, pos)
         redirection = _SHELL_REDIRECTION_RE.match(text, gap.end() if gap else pos)
         if redirection is not None:
-            target = _next_shell_word(text, redirection.end(), truncated)
+            target = _next_shell_word(text, redirection.end(), truncated, closing_backtick)
             # A target that may not be one argument can also end later than the
             # word read here (2>${LOG:-a b}).
             if target is None or not _shell_word_is_one_argument(target.group(0)):
                 return None, target.end() if target else redirection.end()
             pos = target.end()
             continue
-        word_match = _next_shell_word(text, pos, truncated)
+        word_match = _next_shell_word(text, pos, truncated, closing_backtick)
         if word_match is None:
             return None, pos
         pos = word_match.end()
-        word = _SHELL_QUOTING_RE.sub(r"\1", word_match.group(0))
+        word = _unquote_word(word_match.group(0))
         if not expect_value and (end_of_options or not word.startswith("-") or word == "-"):
             return _docker_image_known_text(word_match.group(0)), pos
         # An option or value that splits into several arguments, or none, moves the
@@ -638,7 +675,7 @@ def _docker_image_operand(
             name, has_value, _ = word.partition("=")
             if name in value_options and not has_value:
                 expect_value = True
-            elif name not in flag_options and not has_value:
+            elif name not in flag_options and name not in value_options:
                 return None, pos
         else:
             # Short options combine (-it). The first one that takes a value uses
@@ -895,31 +932,39 @@ def _check_rp1(
         # docker without tag or digest
         for m in _RP1_DOCKER_CMD.finditer(content):
             budget.check_runtime(file_path)
-            operand_start = m.start(2)
+            operand_start = m.end()
             operand_text = content[operand_start : operand_start + _DOCKER_OPERAND_MAX_CHARS]
             truncated = operand_start + _DOCKER_OPERAND_MAX_CHARS < len(content)
-            image, operand_end = _docker_image_operand(m.group(1), operand_text, truncated)
+            image, operand_end = _docker_image_operand(
+                m.group(1),
+                operand_text,
+                truncated,
+                closing_backtick=m.start() > 0 and content[m.start() - 1] == "`",
+            )
             if image is not None and _image_pinned(
                 image.literal, repository_before_suffix=image.repository_before_suffix
             ):
                 continue
-            # Report through the image, or through the last word read when the image
-            # could not be identified.
+            # Options and redirection targets can carry credentials. Keep the
+            # source span only for fingerprinting, never as report evidence.
             span_end = operand_start + operand_end if operand_end else m.end(1)
-            full_match = content[m.start() : span_end]
+            invocation = content[m.start() : m.end(1)]
+            evidence = f"{invocation} {image.literal}" if image is not None else invocation
             line_num = _find_line(content, m.start())
             budget.emit(
                 Finding(
                     rule_id="RP1",
-                    message=f"Docker image referenced without tag or digest: '{full_match[:200]}'.",
+                    message=f"Docker image referenced without tag or digest: '{evidence[:200]}'.",
                     severity="MEDIUM",
                     confidence=0.75,
                     file=file_path,
                     start_line=line_num,
                     category=_CATEGORY,
                     tags=list(_TAGS),
-                    matched_text=full_match[:200],
-                    match_fingerprint=compute_match_fingerprint("RP1", full_match),
+                    matched_text=evidence[:200],
+                    match_fingerprint=compute_match_fingerprint(
+                        "RP1", content[m.start() : span_end]
+                    ),
                     explanation=(
                         "Docker image references without a specific tag (:latest "
                         "is implicit) or digest (@sha256:...) can be silently "
