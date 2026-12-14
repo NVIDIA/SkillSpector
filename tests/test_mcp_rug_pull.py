@@ -681,6 +681,10 @@ def test_rp1_version_pin_attached_to_package_no_finding():
         ("npx @acme/server@1.2.3-beta.1", False),
         ("npx @acme/server@1.2.x", True),
         ("pip install my-mcp-server==1.2.*", True),
+        ("pip install my-mcp-server===1.2.3", False),
+        ("uvx my-mcp-server===2!1.0rc1", False),
+        ("uv tool run my-mcp-server===1.*", True),
+        ("pip install my-mcp-server===", True),
         ("uvx my-mcp-server==1!2.0rc1", False),
     ],
 )

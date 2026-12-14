@@ -400,7 +400,10 @@ def _python_pinned(operand: str, *, uv_tool: bool = False) -> bool:
             return True
     except (InvalidRequirement, InvalidVersion):
         return False
-    return any(spec.operator == "==" and "*" not in spec.version for spec in requirement.specifier)
+    return any(
+        spec.operator in {"==", "==="} and spec.version and "*" not in spec.version
+        for spec in requirement.specifier
+    )
 
 
 def _image_pinned(operand: str, *, repository_before_suffix: bool = False) -> bool:
