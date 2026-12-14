@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(pi): publish `output` reports through the CLI's descriptor-relative writer, bound to the output directory validated before the scan, so a concurrent parent-directory swap cannot redirect the report outside the workspace
 * fix(pe2): report a sudoers rule or a write to sudoers configuration that grants `NOPASSWD: ALL`; a rule limited to named commands and a read-only search of the policy (`grep -q "NOPASSWD: ALL" /etc/sudoers`) are not reported
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans

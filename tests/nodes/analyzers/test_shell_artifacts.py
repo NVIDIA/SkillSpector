@@ -607,6 +607,22 @@ def test_producer_capture_never_retains_discarded_stdout(invocation: str, expect
     assert store.read("/tmp/result/output.sh").value.text == expected
 
 
+@pytest.mark.parametrize("limit", [1, 2])
+def test_nested_capture_refuses_only_the_optional_proof_at_its_limit(monkeypatch, limit):
+    monkeypatch.setattr(ShellProducer, "MAX_CAPTURE_DEPTH", limit)
+    program = (
+        'set -euo pipefail\nouter="$(inner=$(printf %s ready); printf %s "$inner")"\n'
+        'printf %s "$outer" > "$1"\n'
+    )
+    result, store = _inspect_producer(program)
+    if limit == 1:
+        assert result is None
+        assert store.read("/tmp/result/package.tgz") is None
+    else:
+        assert result is not None
+        assert store.read("/tmp/result/package.tgz").value.text == "ready"
+
+
 @pytest.mark.parametrize(
     "redirects", [">/dev/null > /tmp/result/extra", "> /tmp/result/extra >/dev/null"]
 )

@@ -33,6 +33,7 @@ export const CREDENTIAL_ENV_NAMES = [
   "AZURE_OPENAI_API_KEY",
   "LANGCHAIN_API_KEY",
   "LANGSMITH_API_KEY",
+  "MINIMAX_API_KEY",
   "NVIDIA_INFERENCE_KEY",
   "NVIDIA_INFERENCE_METADATA_KEY",
   "OPENAI_API_KEY",
@@ -44,9 +45,9 @@ export function truncate(text: string, max: number): string {
   return text.slice(0, max) + `\n...[truncated ${text.length - max} chars]`
 }
 
-export function redact(text: string, env: Env = process.env): string {
+export function redact(text: string, env: Env = process.env, extraNames: readonly string[] = []): string {
   const credentialValues = [...new Set(
-    CREDENTIAL_ENV_NAMES.map((name) => env[name]?.trim()).filter(
+    [...CREDENTIAL_ENV_NAMES, ...extraNames].map((name) => env[name]?.trim()).filter(
       (value): value is string => Boolean(value),
     ),
   )].sort((left, right) => right.length - left.length)
