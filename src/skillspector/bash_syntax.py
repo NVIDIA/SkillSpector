@@ -606,7 +606,7 @@ _FORWARD_PREFIX = re.compile(
 )
 _ARGV_CONSUMERS = frozenset(
     "sh bash ash dash zsh ksh yash eval env exec command builtin sudo xargs find "
-    "rm del erase python python3 perl ruby node pwsh powershell curl wget ssh scp rsync openssl".split()
+    "python python3 perl ruby node pwsh powershell ssh scp rsync openssl".split()
 )
 
 
@@ -771,7 +771,10 @@ def _append_only(node: Node, variable: bytes, check_runtime: Callable[[], None])
 
 
 def literal_forwarded_commands(
-    content: str, check_runtime: Callable[[], None]
+    content: str,
+    check_runtime: Callable[[], None],
+    *,
+    argument_policy: Callable[[str, Callable[[], None]], bool],
 ) -> list[ForwardedCommand]:
     """Trace top-level wrapper operands back to ordinary unconditional assignments."""
     if (
@@ -864,6 +867,7 @@ def literal_forwarded_commands(
                 basename = executable.rsplit("/", 1)[-1]
                 if uncertain_options and (
                     basename in _ARGV_CONSUMERS
+                    or argument_policy(basename, check_runtime)
                     or re.fullmatch(r"(?:python|perl|ruby)[0-9.]+", basename)
                 ):
                     break

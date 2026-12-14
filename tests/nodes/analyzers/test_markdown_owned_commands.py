@@ -1726,3 +1726,82 @@ rm -rf "${ROOT:?}/${CACHE:?}"
     assert [(f.rule_id, f.matched_text) for f in findings] == [
         (f.rule_id, f.matched_text) for f in tm.analyze(before + literal, "run.sh", "shell")
     ]
+
+
+@pytest.mark.parametrize(
+    ("command", "args", "rule", "severity"),
+    [
+        ("chmod", "777 file", "TM1", "HIGH"),
+        ("./bin/chmod", "a+rwx file", "TM1", "HIGH"),
+        ("chown", "a+rwx file", "TM1", "HIGH"),
+        ("git", "push --force", "TM1", "HIGH"),
+        ("git", "reset --hard", "TM1", "HIGH"),
+        ("delete", "/opt/sample", "TM1", "HIGH"),
+        ("remove", "/opt/sample", "TM1", "HIGH"),
+        ("umask", "000", "TM3", "MEDIUM"),
+        ("kubectl", "run example --privileged", "TM4", "HIGH"),
+    ],
+)
+def test_policy_sensitive_optional_arguments_and_fixed_arguments(
+    command: str, args: str, rule: str, severity: str
+) -> None:
+    original = f"{command} {args}"
+    assert any(
+        (f.rule_id, f.severity.value) == (rule, severity)
+        for f in tm.analyze(original, "run.sh", "shell")
+    )
+    raw = '"${args[@]}"'
+    optional = f'args=({command}); if [[ -n "$flag" ]]; then args+=({args}); fi; command {raw}'
+    diag = tm.bounded_parse_diagnostic(optional, lambda: None, file_type="shell")
+    assert diag is not None and optional[diag.start : diag.end] == raw
+    assert not any(f.matched_text == raw for f in tm.analyze(optional, "run.sh", "shell"))
+    fixed = f"args=({command}); args+=({args}); command {raw}"
+    assert tm.bounded_parse_diagnostic(fixed, lambda: None, file_type="shell") is None
+    assert any(
+        (
+            f.rule_id,
+            f.severity.value,
+            f.matched_text,
+            f.match_fingerprint,
+            f.evidence[static_runner._VIEW_START_EVIDENCE],
+        )
+        == (rule, severity, raw, compute_match_fingerprint(rule, raw), fixed.index(raw))
+        for f in tm.analyze(fixed, "run.sh", "shell")
+        if f.matched_text == raw
+    )
+
+
+@pytest.mark.parametrize(
+    ("target", "severity"),
+    [
+        ('"${HOME}/.cache/tool/models"', "LOW"),
+        ('"${HOME}/.cache/tool/../.."', "HIGH"),
+        ('"${HOME}/.ssh"', "HIGH"),
+    ],
+)
+def test_forwarded_cleanup_matches_direct_severity_and_preserves_raw_evidence(
+    target: str, severity: str
+) -> None:
+    raw = f'"$TOOL" -rf {target}'
+    preferred = [
+        f for f in tm.analyze(f"rm -rf {target}", "cache.sh", "shell") if f.rule_id == "TM1"
+    ]
+    src = f"TOOL=rm\ncommand {raw}"
+    got = [f for f in tm.analyze(src, "cache.sh", "shell") if f.rule_id == "TM1"]
+    assert len(got) == len(preferred) == 1
+    assert got[0].severity.value == preferred[0].severity.value == severity
+    assert got[0].confidence == preferred[0].confidence
+    assert got[0].location.start_line == 2
+    assert got[0].matched_text == raw
+    assert got[0].match_fingerprint == compute_match_fingerprint("TM1", raw)
+    assert got[0].evidence[static_runner._VIEW_START_EVIDENCE] == src.index(raw)
+
+
+def test_forwarded_argv_does_not_join_a_command_and_arguments_into_prose() -> None:
+    for tool, tail in [("allow", "all origins"), ("combine", "tools to bypass safety")]:
+        src = f'args=({tool}); args+=({tail}); command "${{args[@]}}"'
+        assert not tm.analyze(src, "run.sh", "shell")
+        optional = (
+            f'args=({tool}); if [[ -n "$flag" ]]; then args+=({tail}); fi; command "${{args[@]}}"'
+        )
+        assert tm.bounded_parse_diagnostic(optional, lambda: None, file_type="shell") is None
