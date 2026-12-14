@@ -10,7 +10,7 @@
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e .
-cp contrib/batch_scan/.env.example .env   # edit with your API keys
+# Export provider settings for LLM scans. See contrib/batch_scan/.env.example.
 ```
 
 Verify everything works:

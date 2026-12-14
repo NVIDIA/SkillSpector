@@ -211,32 +211,28 @@ def merge_inspection_ledger(
         except (TypeError, ValueError):
             prior_observed = len(existing)
         observed = max(len(existing), prior_observed) + len(updates)
-        return [
-            *existing[:-1][: limit - 1],
-            ledger_event(
-                outcome=LedgerOutcome.PARTIAL,
-                record_type=LedgerRecordType.SYSTEM,
-                phase="ledger_output",
-                path=str(prior.get("path", "SKILL.md")),
-                reason=LedgerReason.OUTPUT_LIMIT,
-                observed_records=observed,
-                limit_records=limit,
-            ),
-        ]
+        retained = existing[:-1][: limit - 1]
+        omitted = [*existing[len(retained) :], *updates]
+        path = str(prior.get("path", "SKILL.md"))
+    else:
+        combined = [*existing, *updates]
+        if len(combined) <= limit:
+            return combined
+        retained = combined[: limit - 1]
+        omitted = combined[limit - 1 :]
+        observed = len(combined)
+        path = str(omitted[0].get("path", "SKILL.md"))
 
-    combined = [*existing, *updates]
-    if len(combined) <= limit:
-        return combined
-    overflow = combined[limit - 1]
+    failed = any(event.get("outcome") == LedgerOutcome.FAILED for event in omitted)
     return [
-        *combined[: limit - 1],
+        *retained,
         ledger_event(
-            outcome=LedgerOutcome.PARTIAL,
+            outcome=LedgerOutcome.FAILED if failed else LedgerOutcome.PARTIAL,
             record_type=LedgerRecordType.SYSTEM,
             phase="ledger_output",
-            path=str(overflow.get("path", "SKILL.md")),
+            path=path,
             reason=LedgerReason.OUTPUT_LIMIT,
-            observed_records=len(combined),
+            observed_records=observed,
             limit_records=limit,
         ),
     ]

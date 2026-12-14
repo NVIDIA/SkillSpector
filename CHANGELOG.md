@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(pi): publish `output` reports through the CLI's descriptor-relative writer, bound to the output directory validated before the scan, so a concurrent parent-directory swap cannot redirect the report outside the workspace
 * fix(sc2): read the whole name of the program that receives a download: `curl ... | sha256sum`, `shasum`, `shuf` and `shellcheck` are no longer External Script Fetching, while `| /bin/sh`, `| dash`, `| zsh`, `| env bash`, `| sudo -E bash` and `| python3.12` are now reported; the program word must end at whitespace, an operator, a quote or a bracket, so `| sh.check`, `| sh/check` and `| python3.12.check` are not read as a shell or interpreter; the chained `; curl ... | sh` Chaining Abuse (TM2) pattern and its runner-table copy end the shell word the same way, so `| sh.check`, `| bashful` and `| sha256sum` are not read as a shell
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans

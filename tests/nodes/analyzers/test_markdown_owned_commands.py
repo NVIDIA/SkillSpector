@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 
 import pytest
 
@@ -285,6 +287,21 @@ def test_effective_command_identity_is_an_optional_executed_context_contract() -
 def test_existing_powershell_value_owner_is_retained(body: str, newline: str) -> None:
     source = ("# 比較\n\nPowerShell example: ``" + body + "``.\n").replace("\n", newline)
     assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown") is None
+
+
+def test_long_powershell_inline_delimiters_finish() -> None:
+    script = r"""
+from skillspector.nodes.analyzers import static_patterns_tool_misuse as tm
+
+ticks = '`' * 32_768
+inner = "$text -replace 'old', 'new'"
+for close in (ticks, ticks[:-1], ''):
+    source = f'PowerShell example: {ticks}Write-Output "$({inner})"{close}.'
+    start = source.index('$(')
+    end = start + len(inner) + 3
+    assert tm._is_powershell_replace_value_context(source, start, end, inner) == (close == ticks)
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=15)
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])

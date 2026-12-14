@@ -80,6 +80,21 @@ describe("redact", () => {
     assert.ok(out.includes("[REDACTED]"))
   })
 
+  it("masks the MiniMax provider credential before truncating success and failure output", () => {
+    const env = { MINIMAX_API_KEY: "synthetic-minimax-value", UNRELATED: "public-label" }
+    const stdout = "public-label " + ".".repeat(MAX_STDOUT - 15) + env.MINIMAX_API_KEY
+    const stderr = ".".repeat(MAX_STDERR - 4) + env.MINIMAX_API_KEY
+    for (const result of [
+      formatSuccess(undefined, stdout, stderr, env),
+      formatExecError("skillspector", { code: 2, stdout, stderr }, env),
+      formatExecError("skillspector", { message: "public-label " + env.MINIMAX_API_KEY }, env),
+    ]) {
+      assert.ok(result.includes("public-label"))
+      assert.ok(!result.includes("synt"))
+      assert.ok(result.includes("[RED"))
+    }
+  })
+
   it("redacts values for every supported credential environment name", () => {
     const env = Object.fromEntries(
       CREDENTIAL_ENV_NAMES.map((name, index) => [name, `credential-value-${index}`]),
