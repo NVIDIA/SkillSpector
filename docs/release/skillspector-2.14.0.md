@@ -4,6 +4,7 @@ This release brings the 2.13 maintenance fixes onto the same release line as the
 
 ## Scanning skills
 
+- Detect commands in closed Markdown examples and nested lists while treating table header labels as documentation. Preserve the location of a security finding when a quoted command follows an opening brace.
 - Inspect extensionless Python scripts and distinguish literal Markdown examples from commands. The scanner also handles long quoted fences, shell output, and PowerShell expressions with bounded processing.
 - Report when content inside an archive could not be inspected. CLI gates that require complete inspection account for limits reached during the scan.
 - Installation checks consider active critical findings. Dependency analysis distinguishes pinned packages and container images and prioritizes findings from transitive dependencies.
