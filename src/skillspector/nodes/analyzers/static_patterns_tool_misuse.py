@@ -150,6 +150,12 @@ _SHELL_FUNCTION_BODY_RE = re.compile(r"[ \t]*\([ \t]*\)[ \t]*(?:\r?\n[ \t]*)?\{"
 
 _SHELL_COMMAND_WORD_START_RE = re.compile(r"[rRdDeE$'\"`\\]")
 _SHELL_COMMAND_WORD_CHARS = 4096
+# A quoted name with an attached colon cannot be an executable word. Skip only
+# that literal key. Expansions, operands, and later commands remain candidates.
+_SHELL_WORD_START_OR_LITERAL_KEY_RE = re.compile(
+    rf"""\{{(?P<key_quote>["'])[\w.-]{{1,{_SHELL_COMMAND_WORD_CHARS - 3}}}(?P=key_quote):|"""
+    + _SHELL_COMMAND_WORD_START_RE.pattern
+)
 _ROOT_GLOB_COMMAND_CHARS = 8192
 _SHELL_HORIZONTAL_OR_CONTINUED_GAP = r"(?>(?:\\\r?\n)*[ \t](?:[ \t]|\\\r?\n)*)"
 _BOUNDED_SHELL_CLAUSE_ATOM = r"(?:\\(?:\r?\n|[^\n])|[^\\\n|;&])"
@@ -4568,8 +4574,15 @@ def _has_shell_command_word_exhaustion(
         and (len(content) > _SHELL_COMMAND_WORD_CHARS or "$" in content or "`" in content)
         else None
     )
-    for candidate in _SHELL_COMMAND_WORD_START_RE.finditer(content):
+    candidate_pattern = (
+        _SHELL_WORD_START_OR_LITERAL_KEY_RE
+        if file_type == "shell" and complete_context
+        else _SHELL_COMMAND_WORD_START_RE
+    )
+    for candidate in candidate_pattern.finditer(content):
         check_runtime()
+        if candidate.lastindex is not None:
+            continue
         start = candidate.start()
         if start < native_argument_through:
             continue
