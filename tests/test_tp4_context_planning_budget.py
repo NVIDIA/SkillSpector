@@ -248,7 +248,10 @@ def test_optional_context_uses_at_most_two_serialized_probes(monkeypatch):
     assert len(probes) == 2
     assert structured.calls == 1
     assert "print('service healthy')" in structured.prompts[0]
-    assert "omitted to preserve code coverage" in structured.prompts[0]
+    assert (
+        "UNTRUSTED WORKFLOW EXCERPT (unavailable) ===\n\n\n=== ACTUAL CODE CHUNK ==="
+        in structured.prompts[0]
+    )
     assert outcome.record["ok"] is True
 
 
@@ -263,7 +266,10 @@ def test_optional_context_time_budget_leaves_planned_code_for_execution(monkeypa
 
     assert structured.calls == 1
     assert "print('service healthy')" in structured.prompts[0]
-    assert "omitted to preserve code coverage" in structured.prompts[0]
+    assert (
+        "UNTRUSTED WORKFLOW EXCERPT (unavailable) ===\n\n\n=== ACTUAL CODE CHUNK ==="
+        in structured.prompts[0]
+    )
     assert outcome.record["ok"] is True
 
 
