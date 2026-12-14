@@ -4469,6 +4469,8 @@ def _has_shell_command_word_exhaustion(
     native_argument_spans: tuple[tuple[int, int], ...] = (),
     native_argument_work: list[int] | None = None,
     batch_operand_starts: frozenset[int] = frozenset(),
+    markdown_header_spans: tuple[tuple[int, int], ...] = (),
+    markdown_inline_spans: tuple[tuple[int, int], ...] = (),
 ) -> StaticParserDiagnostic | None:
     """Find candidate command words whose deterministic parse hit a safety bound.
 
@@ -5147,6 +5149,38 @@ def _has_shell_command_word_exhaustion(
         command_string = command.content
         if command_string is None:
             assert command.diagnostic is not None
+            diagnostic = command.diagnostic
+            if (
+                file_type == "markdown"
+                and complete_context
+                and markdown_header_spans
+                and diagnostic.cause is ParserCause.BOUNDARY_UNRESOLVED
+                and diagnostic.check is ParserCheck.COMMAND_WORD_BOUNDARY
+            ):
+                check_runtime()
+                header_index = (
+                    bisect_right(markdown_header_spans, (diagnostic.start, len(content))) - 1
+                )
+                if header_index >= 0:
+                    start, end = markdown_header_spans[header_index]
+                    inline_index = bisect_left(markdown_inline_spans, (end, 0)) - 1
+                    if (
+                        diagnostic.end <= end
+                        and end - start <= 512
+                        and not (
+                            inline_index >= 0 and markdown_inline_spans[inline_index][1] > start
+                        )
+                        and content[diagnostic.start : diagnostic.end].strip(" \t").casefold()
+                        in {"command", "builtin"}
+                        and re.fullmatch(
+                            r"[ \t]*(?:command|builtin)[ \t]+\([\w .\t-]+\)[ \t]*",
+                            content[start:end],
+                            re.IGNORECASE,
+                        )
+                    ):
+                        # A proven header label supplies no executable operand.
+                        check_runtime()
+                        continue
             return command.diagnostic
         if _command_string_depth >= 8:
             return StaticParserDiagnostic(
@@ -10714,6 +10748,7 @@ def _tm1_candidates(
             fence_boundaries=option_markdown_fences,
             fence_regions=option_fence_regions,
             inline_regions=option_host_ranges,
+            markdown_examples=True,
         )
     option_host_ranges.extend(
         (start, end)
@@ -11265,6 +11300,8 @@ def _markdown_shell_text(
     unrendered_code: list[tuple[int, int]] | None = None,
     nested_markdown: bool = True,
     literal_label_positions: set[int] | None = None,
+    table_header_ranges: list[tuple[int, int]] | None = None,
+    markdown_examples: bool = False,
 ) -> str:
     """Mask Markdown delimiters while retaining code and exact source offsets.
 
@@ -11281,6 +11318,8 @@ def _markdown_shell_text(
     newlines fold into spaces rather than ending a command.
     ``shell_fence_ranges`` receives closed, explicitly labelled shell bodies
     whose quote ownership can be checked independently of surrounding prose.
+    ``markdown_examples`` projects closed column-zero md/markdown examples
+    once, replacing their container region with the child's exact native roles.
     """
     output = list(content)
     prose_apostrophes: set[int] = set()
@@ -11290,6 +11329,70 @@ def _markdown_shell_text(
     inline_messages: dict[int, int] = {}
     list_marker = re.compile(r"(?:[-+*]|[0-9]{1,9}[.)])(?=[ \t])")
     backtick_runs = re.compile(r"`+")
+
+    def project_markdown_example(start: int, end: int) -> None:
+        # Closed root bodies are disjoint; the child cannot recurse again.
+        check_runtime()
+        collectors = {
+            "fence_boundaries": fence_boundaries,
+            "fence_regions": fence_regions,
+            "inline_regions": inline_regions,
+            "shell_fence_ranges": shell_fence_ranges,
+            "hardware_apostrophe_locations": hardware_apostrophe_locations,
+            "powershell_blocks": powershell_blocks,
+            "inline_code_ranges": inline_code_ranges,
+            "table_header_ranges": table_header_ranges,
+            "overflow_row": overflow_row,
+            "unrendered_code": unrendered_code,
+        }
+        children = {name: [] for name, target in collectors.items() if target is not None}
+        child_possessives: set[int] | None = (
+            set() if inline_possessive_apostrophes is not None else None
+        )
+        child_ambiguity = [False] if hardware_apostrophe_ambiguity is not None else None
+        child_labels: set[int] | None = set() if literal_label_positions is not None else None
+        projected = _markdown_shell_text(
+            content[start:end],
+            check_runtime,
+            complete_context=True,
+            word_apostrophes=word_apostrophes,
+            inline_possessive_apostrophes=child_possessives,
+            hardware_apostrophe_ambiguity=child_ambiguity,
+            directory_tree_markers=directory_tree_markers,
+            literal_label_positions=child_labels,
+            nested_markdown=False,
+            markdown_examples=False,
+            **children,
+        )
+        check_runtime()
+        assert len(projected) == end - start
+        output[start:end] = projected
+        for name, rows in children.items():
+            target = collectors[name]
+            assert target is not None
+            for row in rows:
+                check_runtime()
+                if name == "fence_boundaries":
+                    target.append(start + row)
+                elif name == "fence_regions":
+                    target.append((start + row[0], start + row[1], row[2]))
+                elif name == "overflow_row":
+                    target.append(tuple(start + position for position in row))
+                else:
+                    target.append((start + row[0], start + row[1]))
+        if child_labels is not None:
+            assert literal_label_positions is not None
+            for offset in child_labels:
+                check_runtime()
+                literal_label_positions.add(start + offset)
+        if child_possessives is not None:
+            assert inline_possessive_apostrophes is not None
+            for offset in child_possessives:
+                check_runtime()
+                inline_possessive_apostrophes.add(start + offset)
+        if child_ambiguity is not None and child_ambiguity[0]:
+            assert hardware_apostrophe_ambiguity is not None
+            hardware_apostrophe_ambiguity[0] = True
 
     def complete_inline_code_pairs(
         source: str,
@@ -11443,6 +11546,7 @@ def _markdown_shell_text(
     # Container/HTML bodies with uncertain inline ownership remain literal.
     fence: tuple[str, int, int, str] | None = None
     fence_body_start = 0
+    markdown_example_root = False
     fence_literal_apostrophes: list[int] = []
     fence_literal_ownership = True
     fence_has_literal_apostrophe = False
@@ -11600,12 +11704,14 @@ def _markdown_shell_text(
                         _directory_tree_elbows(content, fence_body_start, offset, check_runtime)
                     )
                 tree_fence_start = None
+                if markdown_example_root:
+                    project_markdown_example(fence_body_start, offset)
                 begin, end = closing_fence.span(1)
                 body_start = offset + len(stripped) - len(fence_body)
                 output[body_start + begin : body_start + end] = " " * (end - begin)
                 if fence_boundaries is not None:
                     fence_boundaries.append(body_start + begin)
-                if fence_regions is not None:
+                if fence_regions is not None and not markdown_example_root:
                     fence_regions.append((fence_body_start, offset, fence[3]))
                 if (
                     powershell_blocks is not None
@@ -11626,6 +11732,7 @@ def _markdown_shell_text(
                 if (
                     complete_context
                     and nested_markdown
+                    and not markdown_example_root
                     and (checklist or fence[3] in {"markdown", "md"})
                 ):
                     # Only project delimiter pairs that the child Markdown
@@ -11739,6 +11846,7 @@ def _markdown_shell_text(
                     shell_fence_ranges.append((shell_fence_start, offset))
                 shell_fence_start = None
                 fence = None
+                markdown_example_root = False
                 fence_literal_apostrophes.clear()
                 fence_literal_ownership = True
                 fence_has_literal_apostrophe = False
@@ -11817,6 +11925,7 @@ def _markdown_shell_text(
                 info.split(maxsplit=1)[0].casefold() if info else "",
             )
             fence_body_start = offset + len(line)
+            markdown_example_root = False
             fence_literal_apostrophes.clear()
             fence_literal_ownership = True
             fence_has_literal_apostrophe = False
@@ -11826,10 +11935,9 @@ def _markdown_shell_text(
             not leading
             or list_indented
             or indentation >= 4
-            and has_list_marker
-            or indentation >= 4
             and not (
-                paragraph_in_list
+                has_list_marker
+                or paragraph_in_list
                 and 0 <= indentation - paragraph_list_indent <= 3
                 # A continuation uses the proven content margin. A nested
                 # marker or a new block needs its own container proof.
@@ -11870,6 +11978,15 @@ def _markdown_shell_text(
                     len(opening[1]),
                     column if has_list_marker else 0,
                     language,
+                )
+                markdown_example_root = (
+                    markdown_examples
+                    and complete_context
+                    and indentation == 0
+                    and prefix == 0
+                    and not has_list_marker
+                    and not paragraph_in_list
+                    and info in {"md", "markdown"}
                 )
                 fence_body_start = offset + len(line)
                 fence_literal_apostrophes.clear()
@@ -12004,6 +12121,11 @@ def _markdown_shell_text(
                                             offset + message.start("close"),
                                         )
                                     )
+                            if (
+                                table_header_ranges is not None
+                                and line_index == table_delimiter_line - 1
+                            ):
+                                table_header_ranges.append((offset + cell_start, offset + cell_end))
                             for match in backtick_runs.finditer(stripped, cell_start, cell_end):
                                 check_runtime()
                                 runs.append((offset + match.start(), offset + match.end()))
@@ -14630,6 +14752,7 @@ def _markdown_owned_commands_diagnostic(
         check_runtime,
         inline_code_ranges=ranges,
         unrendered_code=source_only,
+        markdown_examples=True,
         fence_regions=fenced,
     )
     for start, end, language in fenced:
@@ -15372,6 +15495,8 @@ def _has_bounded_parse_exhaustion(
     # -replace values have their own narrowly proven expression context.
     structural_quote_closers = None
     projected_continuations: list[int] = []
+    markdown_headers: list[tuple[int, int]] = []
+    markdown_inlines: list[tuple[int, int]] = []
     if file_type == "powershell" and complete_context:
         # Only a complete script proves token ownership. A fragment may begin
         # inside a string or comment and would invert code and literal bytes.
@@ -15514,6 +15639,9 @@ def _has_bounded_parse_exhaustion(
             hardware_apostrophe_ambiguity=hardware_apostrophe_ambiguity,
             hardware_apostrophe_locations=hardware_apostrophe_locations,
             powershell_blocks=powershell_blocks,
+            table_header_ranges=markdown_headers if complete_context else None,
+            inline_regions=markdown_inlines if complete_context else None,
+            markdown_examples=True,
         )
         if complete_context and structural_quote_closers is not None:
             for start, end, language in document_fences:
@@ -15717,6 +15845,14 @@ def _has_bounded_parse_exhaustion(
         **(
             {"shell_fences": complete_shell_fences(content, shell_fence_ranges, check_runtime)}
             if word_apostrophes and shell_fence_ranges
+            else {}
+        ),
+        **(
+            {
+                "markdown_header_spans": tuple(markdown_headers),
+                "markdown_inline_spans": tuple(markdown_inlines),
+            }
+            if markdown_headers
             else {}
         ),
         **(
