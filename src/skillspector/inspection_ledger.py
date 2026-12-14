@@ -160,6 +160,7 @@ class LedgerReason(StrEnum):
     OUTPUT_LIMIT = "output_limit"
     TRANSITIVE_CHILD_SCAN_FAILED = "transitive_child_scan_failed"
     STATIC_PARSE_LIMIT = "static_parse_limit"
+    PRIVILEGE_PARSER_ERROR = "privilege_parser_error"
     JSON_QUOTE_OWNERSHIP_LIMIT = "json_quote_ownership_limit"
     PYTHON_SOURCE_AMBIGUOUS = "python_source_ambiguous"
     PYTHON_SOURCE_DECODE_ERROR = "python_source_decode_error"
@@ -561,6 +562,7 @@ REASON_MESSAGES: Final[dict[LedgerReason, str]] = {
     LedgerReason.TRANSITIVE_CHILD_SCAN_FAILED: (
         "A transitive child scan failed before complete inspection."
     ),
+    LedgerReason.PRIVILEGE_PARSER_ERROR: "The required privileged workload parser could not load or run.",
     LedgerReason.STATIC_PARSE_LIMIT: (
         "A security-relevant expression could not be fully resolved by the bounded static parser."
     ),
@@ -1559,7 +1561,12 @@ def finalize_ledger(state: Mapping[str, object]) -> tuple[AnalysisCompleteness, 
         if event.get("outcome") == LedgerOutcome.OUT_OF_SCOPE
     ]
     exceptional_rows = [
-        _exception_from_event(event, fatal=event.get("outcome") == LedgerOutcome.FAILED)
+        _exception_from_event(
+            event,
+            # The producer can retain earlier findings even if a required parser failed.
+            fatal=event.get("outcome") == LedgerOutcome.FAILED
+            or event.get("reason_code") == LedgerReason.PRIVILEGE_PARSER_ERROR,
+        )
         for event in events
         if event.get("outcome")
         in (LedgerOutcome.PARTIAL, LedgerOutcome.SKIPPED, LedgerOutcome.FAILED)
