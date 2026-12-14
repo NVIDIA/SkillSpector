@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 import time
 from array import array
 from bisect import bisect_left
@@ -1206,18 +1207,119 @@ def docker_shell_commands(content: str, deadline: float) -> Iterator[str]:
             yield "docker" + raw[name.end_byte : node.end_byte].decode()
 
 
+def _update_docker_bindings(
+    statement: Node, bindings: set[str], functions: dict[bytes, Node], deadline: float
+) -> None:
+    """Track local definitions that can shadow bare docker before the next statement."""
+    pending: list[tuple[Node, bool, tuple[bytes, ...]]] = [(statement, True, ())]
+    while pending:
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        node, certain, calls = pending.pop()
+        if node.type == "function_definition":
+            name = node.child_by_field_name("name")
+            body = node.child_by_field_name("body")
+            if name is not None and body is not None:
+                if name.text == b"docker":
+                    bindings.add("function")
+                else:
+                    functions[name.text] = body
+            continue  # A definition alone does not execute its body.
+        if node.type == "subshell":
+            continue
+        if node.type not in {"command", "unset_command"}:
+            if node.type in {
+                "compound_statement",
+                "redirected_statement",
+                "if_statement",
+                "list",
+                "while_statement",
+                "for_statement",
+                "case_statement",
+                "case_item",
+                "elif_clause",
+                "else_clause",
+            }:
+                certain = certain and node.type in {"compound_statement", "redirected_statement"}
+                pending.extend((n, certain, calls) for n in reversed(node.named_children))
+            continue
+        name = (
+            node.children[0] if node.type == "unset_command" else node.child_by_field_name("name")
+        )
+        if name is None:
+            continue
+        head = name.text
+        if head in functions:
+            if head in calls or len(calls) >= 32:
+                bindings.update({"function", "alias:docker"})
+            else:
+                pending.append((functions[head], certain, (*calls, head)))
+            continue
+        if head not in {b"alias", b"unalias", b"unset", b"shopt"}:
+            continue
+        if "aliases-disabled" not in bindings and "alias:" + head.decode() in bindings:
+            continue  # A shadowed builtin cannot certify that an earlier binding was cleared.
+        args = [n for n in node.named_children if n.start_byte >= name.end_byte]
+        if head == b"alias":
+            for arg in args:
+                # shlex only removes shell quoting. A dynamic assignment name
+                # could name docker; a literal unrelated alias value cannot.
+                if arg.end_byte - arg.start_byte > 2048:
+                    bindings.add("alias:docker")
+                    continue
+                try:
+                    words = shlex.split(arg.text.decode())
+                except ValueError:
+                    bindings.add("alias:docker")
+                    continue
+                for word in words:
+                    key, sep, _ = word.partition("=")
+                    if sep and key in {"docker", "alias", "unalias", "unset", "shopt"}:
+                        bindings.add("alias:" + key)
+                    elif "$" in key or "`" in key:
+                        bindings.add("alias:docker")
+        else:
+            words = [
+                arg.text.decode() if arg.type == "variable_name" else _literal_argument(arg)
+                for arg in args
+            ]
+            if head == b"shopt" and words == ["-s", "expand_aliases"]:
+                bindings.discard("aliases-disabled")
+            if not certain:
+                continue
+            if head == b"shopt" and words == ["-u", "expand_aliases"]:
+                bindings.add("aliases-disabled")
+            elif head == b"unalias":
+                for word in words:
+                    if word == "-a":
+                        bindings.difference_update({b for b in bindings if b.startswith("alias:")})
+                    elif word:
+                        bindings.discard("alias:" + word)
+            elif head == b"unset" and words in (["-f", "docker"], ["-f", "--", "docker"]):
+                bindings.discard("function")
+
+
 def top_level_docker_runs(
     content: str, deadline: float | None = None
 ) -> list[tuple[int, int, str]]:
     """Return literal top-level Docker run statements from a complete shell source."""
     raw = content.encode("utf-8")
-    tree = _tree(raw, deadline if deadline is not None else time.monotonic() + 2.0)
+    deadline = deadline if deadline is not None else time.monotonic() + 2.0
+    tree = _tree(raw, deadline)
     if tree is None:
         raise TimeoutError("Docker command proof exhausted its shell parser budget.")
     if tree.root_node.has_error or tree.root_node.end_byte != len(raw):
         return []
     runs = []
+    bindings: set[str] = set()
+    functions: dict[bytes, Node] = {}
     for statement in tree.root_node.named_children:
+        shadowed = "function" in bindings or (
+            "alias:docker" in bindings and "aliases-disabled" not in bindings
+        )
+        _update_docker_bindings(statement, bindings, functions, deadline)
+        if shadowed:
+            continue
         # Only the leftmost command in a top-level &&/|| chain always runs.
         # A command after an unresolved guard must not supply this proof.
         while statement.type == "list" and statement.named_children:

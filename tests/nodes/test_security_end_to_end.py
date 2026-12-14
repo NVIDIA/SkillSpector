@@ -2330,3 +2330,61 @@ def test_privilege_gate_survives_per_line_selection(tmp_path: Path, command, exp
     else:
         assert not pe5.evidence.get("privileged_docker_host_pid")
         assert result["risk_score"] <= 50
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "proven"),
+    [
+        ("docker() { :; }", "", False),
+        ("function docker { :; }", "", False),
+        ("", "docker() { :; }", True),
+        ("setup() { docker() { :; }; }", "", True),
+        ("setup() { docker() { :; }; }\nsetup", "", False),
+        ('if test "$MODE" = demo; then docker() { :; }; fi', "", False),
+        ("( docker() { :; } )", "", True),
+        ("docker() { :; }\nunset -f docker", "", True),
+        ("shopt -s expand_aliases\nalias docker=':'", "", False),
+        ("alias another='printf docker'", "", True),
+        ("alias docker=':'\nshopt -u expand_aliases", "", True),
+        ("alias docker=':'\nshopt -u expand_aliases\nshopt -s expand_aliases", "", False),
+        ("docker() { :; }\nalias unset=':'\nunset -f docker", "", False),
+        ("alias docker=':'\nunalias docker", "", True),
+        ("alias docker=':'\ndocker() { :; }\nunset -f docker", "", False),
+    ],
+)
+def test_docker_privilege_gate_requires_unshadowed_shell_command(tmp_path, before, after, proven):
+    from textwrap import dedent
+
+    _write_referenced_privileged_deployment(tmp_path, "vendor/collector:1.4")
+    path = tmp_path / "references/deploy.md"
+    raw = path.read_text()
+    manifest, invocation = dedent(raw.split("# Deploy\n\n", 1)[1]).split("\n\ndocker run")
+    path.write_text(
+        f"~~~yaml\n{manifest}\n~~~\n\n~~~bash\n{before}\ndocker run{invocation}{after}\n~~~\n"
+    )
+    result = _scan(tmp_path)
+    rows = _assert_rule(result, "PE5", "references/deploy.md")
+    assert any(f.evidence.get("privileged_docker_host_pid") for f in rows) == proven
+    assert (result["risk_score"] > 50) == proven
+
+
+@pytest.mark.parametrize(
+    ("manifest_info", "shell_info", "expected"),
+    [
+        ("yaml filename=deploy.yaml", "bash title=Deploy", True),
+        ("YML\tdeployment", "SH\tcommand", True),
+        ("", "", True),
+        ("text yaml", "bash title=Deploy", False),
+        ("yaml filename=deploy.yaml", "text bash", False),
+    ],
+)
+def test_privilege_fences_use_first_info_token(tmp_path, manifest_info, shell_info, expected):
+    from textwrap import dedent
+
+    _write_referenced_privileged_deployment(tmp_path, "vendor/collector:1.4")
+    path = tmp_path / "references/deploy.md"
+    manifest, cmd = dedent(path.read_text().split("# Deploy\n\n", 1)[1]).split("\n\ndocker run")
+    path.write_text(f"~~~{manifest_info}\n{manifest}\n~~~\n\n~~~{shell_info}\ndocker run{cmd}~~~\n")
+    result = _scan(tmp_path)
+    assert (result["risk_score"] > 50) == expected
+    assert not any(f.rule_id == "RP1" for f in result["filtered_findings"])

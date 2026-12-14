@@ -175,7 +175,8 @@ def _privilege_locations(
         # increases the block level without adding an executable list ancestor.
         if block.type not in {"code_block", "fence"} or block.level != list_depth or not block.map:
             continue
-        language = block.info.strip().lower()
+        info = block.info.split(maxsplit=1)
+        language = info[0].lower() if info else ""
         first = block.map[0] + (2 if block.type == "fence" else 1)
         source = block.content
         if language in {"", "yaml", "yml"} and "securityContext" in source:
