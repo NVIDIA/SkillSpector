@@ -49,7 +49,11 @@ from skillspector.cleanup import TempDirTracker, cleanup_result
 from skillspector.cli_entry import create_app
 from skillspector.cli_entry import main as main
 from skillspector.cli_entry import version_callback as version_callback
-from skillspector.file_output import require_secure_file_output, write_text_no_follow
+from skillspector.file_output import (
+    copy_report_no_follow,
+    require_secure_file_output,
+    write_text_no_follow,
+)
 from skillspector.graph_proxy import GraphLoadError, graph
 from skillspector.input_handler import _normalize_root_owned_alias, validate_local_input_path
 from skillspector.inspection_ledger import (
@@ -618,6 +622,16 @@ def _multi_skill_limitation_events(
             )
         )
     return events
+
+
+@app.command(hidden=True)
+def publish_report(source: Path, destination: Path, device: int, inode: int) -> None:
+    """Publish a staged report for the Pi extension."""
+    try:
+        copy_report_no_follow(source, destination, (device, inode))
+    except (OSError, ValueError) as exc:
+        err_console.print(_error_line(exc))
+        raise typer.Exit(code=2) from exc
 
 
 @app.command()
