@@ -150,8 +150,8 @@ _SHELL_FUNCTION_BODY_RE = re.compile(r"[ \t]*\([ \t]*\)[ \t]*(?:\r?\n[ \t]*)?\{"
 
 _SHELL_COMMAND_WORD_START_RE = re.compile(r"[rRdDeE$'\"`\\]")
 _SHELL_COMMAND_WORD_CHARS = 4096
-# A quoted name with an attached colon cannot be an executable word. Skip only
-# that literal key. Expansions, operands, and later commands remain candidates.
+# The attached colon makes the inner name part of a larger shell word. Skip
+# only that literal key. Expansions, operands, and later commands remain candidates.
 _SHELL_WORD_START_OR_LITERAL_KEY_RE = re.compile(
     rf"""\{{(?P<key_quote>["'])[\w.-]{{1,{_SHELL_COMMAND_WORD_CHARS - 3}}}(?P=key_quote):|"""
     + _SHELL_COMMAND_WORD_START_RE.pattern
