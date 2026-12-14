@@ -274,7 +274,45 @@ class DockerRunPrivileges:
 
     privileged: bool = False
     host_pid: bool = False
-    privileged_offsets: list[int] = field(default_factory=list)
+    help_requested: bool = False
+    privileged_offsets: set[int] = field(default_factory=set)
+    coalesced_offsets: set[int] = field(default_factory=set)
+
+    def observe(self, name: str, value: str | None, option: re.Match[str]) -> None:
+        """Retain literal positions of actual Docker options that can own the PE5 finding."""
+        raw = option.group()
+        prefix = len(raw) - len(raw.lstrip("\"'"))
+        offset = option.start() + prefix if raw.startswith(name, prefix) else None
+        if name == "--privileged":
+            self.privileged = value is None or value in {"1", "t", "T", "TRUE", "true", "True"}
+            if not self.privileged:
+                self.privileged_offsets.clear()
+            elif offset is not None:
+                self.privileged_offsets.add(offset)
+        elif name == "--help":
+            # Only an explicit false value permits the container to run.
+            self.help_requested = value not in {"0", "f", "F", "FALSE", "false", "False"}
+        elif name == "--pid":
+            self.host_pid = value == "host"
+        elif (
+            offset is not None
+            and value
+            and (
+                name == "--cap-add"
+                and value.upper() in {"SYS_ADMIN", "ALL", "SYS_PTRACE", "NET_ADMIN"}
+                or name in {"-v", "--volume"}
+                and value.startswith("/:")
+                or name == "--security-opt"
+                and value
+                in {
+                    "seccomp=unconfined",
+                    "apparmor=unconfined",
+                    "systempaths=unconfined",
+                    "seccomp:unconfined",
+                }
+            )
+        ):
+            self.coalesced_offsets.add(offset)
 
 
 def docker_image_operand(
@@ -299,6 +337,7 @@ def docker_image_operand(
     value_options, flag_options = _DOCKER_OPTIONS[subcommand.lower()]
     pos = 0
     value_for = ""
+    option_match = None
     end_of_options = False
     while True:
         gap = _SHELL_WORD_GAP_RE.match(text, pos)
@@ -337,30 +376,18 @@ def docker_image_operand(
         if not _shell_word_is_one_argument(word_match.group(0)):
             return None, pos
         if value_for:
-            if privileges is not None and value_for == "--pid":
-                privileges.host_pid = word == "host"
+            if privileges is not None and option_match is not None:
+                privileges.observe(value_for, word, option_match)
             value_for = ""
         elif word == "--":
             end_of_options = True
         elif word.startswith("--"):
             name, has_value, value = word.partition("=")
-            if privileges is not None:
-                if name == "--privileged":
-                    offset = word_match.group(0).find("--privileged")
-                    if offset >= 0:
-                        privileges.privileged_offsets.append(word_match.start() + offset)
-                    privileges.privileged = not has_value or value in {
-                        "1",
-                        "t",
-                        "T",
-                        "TRUE",
-                        "true",
-                        "True",
-                    }
-                elif name == "--pid":
-                    privileges.host_pid = value == "host"
             if name in value_options and not has_value:
                 value_for = name
+                option_match = word_match
+            elif privileges is not None and (name in value_options or name in flag_options):
+                privileges.observe(name, value if has_value else None, word_match)
             elif name not in flag_options and name not in value_options:
                 return None, pos
         else:
@@ -369,6 +396,11 @@ def docker_image_operand(
             for index, letter in enumerate(word[1:], start=1):
                 if "-" + letter in value_options:
                     value_for = "-" + letter if index == len(word) - 1 else ""
+                    option_match = word_match
+                    if privileges is not None and not value_for:
+                        privileges.observe(
+                            "-" + letter, word[index + 1 :].removeprefix("="), word_match
+                        )
                     break
                 if "-" + letter not in flag_options:
                     return None, pos

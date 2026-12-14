@@ -125,8 +125,9 @@ def _docker_locations(source: str, deadline: float | None) -> set[tuple[int, int
             and image.literal
             and privileges.privileged
             and privileges.host_pid
+            and not privileges.help_requested
         ):
-            for option_offset in privileges.privileged_offsets:
+            for option_offset in privileges.privileged_offsets | privileges.coalesced_offsets:
                 offset = start.end() + option_offset
                 row = command.count("\n", 0, offset)
                 col = offset - command.rfind("\n", 0, offset) - 1
@@ -204,11 +205,7 @@ def mark_privilege_evidence(
 ) -> None:
     docker, workloads = _privilege_locations(content, check, max_chars, deadline)
     for finding in findings:
-        if (
-            finding.rule_id == "PE5"
-            and (finding.start_line, finding.start_column) in docker
-            and finding.matched_text == "--privileged"
-        ):
+        if finding.rule_id == "PE5" and (finding.start_line, finding.start_column) in docker:
             finding.evidence["privileged_docker_host_pid"] = True
         elif (
             finding.rule_id == "TM4"
