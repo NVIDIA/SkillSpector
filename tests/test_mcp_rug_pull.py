@@ -685,6 +685,9 @@ def test_rp1_version_pin_attached_to_package_no_finding():
         ("uvx my-mcp-server===2!1.0rc1", False),
         ("uv tool run my-mcp-server===1.*", True),
         ("pip install my-mcp-server===", True),
+        ("pip install my-mcp-server===$MCP_VERSION", True),
+        ("uvx my-mcp-server===${MCP_VERSION}", True),
+        ("pip install my-mcp-server===legacy-build", False),
         ("uvx my-mcp-server==1!2.0rc1", False),
     ],
 )

@@ -401,7 +401,8 @@ def _python_pinned(operand: str, *, uv_tool: bool = False) -> bool:
     except (InvalidRequirement, InvalidVersion):
         return False
     return any(
-        spec.operator in {"==", "==="} and spec.version and "*" not in spec.version
+        (spec.operator == "==" and "*" not in spec.version)
+        or (spec.operator == "===" and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+!-]*", spec.version))
         for spec in requirement.specifier
     )
 
