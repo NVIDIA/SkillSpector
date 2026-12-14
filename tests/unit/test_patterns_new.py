@@ -1861,6 +1861,34 @@ guidance = "Set the flag to --no-verify to skip deterministic result verificatio
     ) -> None:
         assert any(f.rule_id == "TM1" for f in tm_mod.analyze(content, filename, filetype))
 
+    @pytest.mark.parametrize(
+        "prefix, route",
+        [
+            ("", True),
+            (" \t", True),
+            (" \t> | - `", True),
+            ("#\u00a0", True),
+            ("\u00a0", False),
+            ("+ ", False),
+            ("-- prose ", False),
+        ],
+    )
+    def test_tm1_route_decoration(self, prefix: str, route: bool) -> None:
+        content = "Entries\n" + prefix + "DELETE /widgets/old"
+        findings = tm_mod.analyze(content, "SKILL.md", "markdown")
+        assert [f.location.start_line for f in findings if f.rule_id == "TM1"] == (
+            [] if route else [2]
+        )
+
+    @pytest.mark.parametrize("separator, route", [("", True), ("x ", False)])
+    def test_tm1_long_route_decoration(self, separator: str, route: bool) -> None:
+        matched = "DELETE /widgets/old"
+        suffix = ">" * 24 + separator + matched
+        line = " " * (static_runner.SECURITY_VIEW_WINDOW_CHARS - len(suffix)) + suffix
+        started = time.process_time()
+        assert tm_mod._is_rest_route(matched, line) is route
+        assert time.process_time() - started < 0.25
+
     # -- TM2: Chaining Abuse --
 
     @pytest.mark.parametrize(
