@@ -9,7 +9,21 @@ import sys
 from ctypes import wintypes
 
 
-def classify(path: str) -> str:
+def _directory_result(kernel, handle, identity: bool) -> str:
+    if not identity:
+        return "directory"
+
+    # FileIdInfo queries the already-open directory, without resolving its path again.
+    class FileIdInfo(ctypes.Structure):
+        _fields_ = [("volume_serial", ctypes.c_uint64), ("file_id", ctypes.c_ubyte * 16)]
+
+    info = FileIdInfo()
+    if not kernel.GetFileInformationByHandleEx(handle, 18, ctypes.byref(info), ctypes.sizeof(info)):
+        return "unknown"
+    return f"directory:{info.volume_serial}:{int.from_bytes(info.file_id, 'little')}"
+
+
+def classify(path: str, *, directory_identity: bool = False) -> str:
     drive, tail = ntpath.splitdrive(path)
     if not re.fullmatch(r"[A-Za-z]:", drive) or not tail.startswith("\\"):
         return "unknown"
@@ -63,7 +77,7 @@ def classify(path: str) -> str:
     try:
         relative = tail.lstrip("\\")
         if not relative:
-            return "directory"
+            return _directory_result(kernel, wintypes.HANDLE(root), directory_identity)
         length = len(relative.encode("utf-16-le", errors="surrogatepass"))
         if length > 65532:
             return "unknown"
@@ -89,7 +103,9 @@ def classify(path: str) -> str:
                 return "unknown"
             if info.attributes & (0x400 | 0x40):  # REPARSE_POINT or DEVICE
                 return "unknown"
-            return "directory" if info.attributes & 0x10 else "file"
+            if info.attributes & 0x10:
+                return _directory_result(kernel, handle, directory_identity)
+            return "file"
         finally:
             kernel.CloseHandle(handle)
     finally:
@@ -97,4 +113,4 @@ def classify(path: str) -> str:
 
 
 if __name__ == "__main__":
-    print(classify(sys.argv[1]))
+    print(classify(sys.argv[1], directory_identity=sys.argv[2:] == ["--directory-id"]))

@@ -11069,6 +11069,9 @@ _MARKDOWN_RECORD_MESSAGE = re.compile(
 _OBJECT_FIELD = r"(?:[a-zA-Z_][a-zA-Z0-9_]*|<[a-zA-Z_][a-zA-Z0-9_]*>)"
 _OBJECT_MEMBER = rf'"{_OBJECT_FIELD}" *: *(?:"{_OBJECT_FIELD}"|<[a-zA-Z_][a-zA-Z0-9_]*>)'
 _OBJECT_TEMPLATE = re.compile(rf"\{{ *{_OBJECT_MEMBER}(?: *, *{_OBJECT_MEMBER})* *\}}")
+_HTTP_JSON_RESPONSE_PREFIX = re.compile(
+    r"\breturns?[ \t]+(?:true[ \t]+)?HTTP[ \t]+(`+)[1-5][0-9]{2}\1[ \t]+plus[ \t]+`+\Z"
+)
 
 
 def _documented_clause_start(content: str, start: int, end: int) -> bool:
@@ -11149,16 +11152,32 @@ _MARKDOWN_TEXT_FORMAT_LIST = re.compile(
     re.I,
 )
 _MARKDOWN_INLINE_CODE_LABEL = re.compile(r"- `[A-Za-z][A-Za-z0-9_-]*` [A-Za-z]+ → inline code \(")
+_MARKDOWN_FENCE_TABLE_CELL = re.compile(r"(?:\A|\n) {0,3}\|[ \t]*`+\Z")
+_MARKDOWN_WIKI_CODE_EQUIVALENT = re.compile(
+    r"`+[ \t]*\|[ \t]*`\{code\}\.\.\.\{code\}`[ \t]*\|[ \t]*\r?(?:\n|\Z)"
+)
 
 
 def _markdown_syntax_example(content: str, start: int, end: int) -> bool:
     """Identify Markdown syntax demonstrated inside a paired code span."""
-    if end - start > 80 or content[start - 2 : start] != "``" or content[end : end + 2] != "``":
+    if end - start > 80:
         return False
     body = content[start:end]
+    fence_placeholder = re.fullmatch(r" (`{3,})code\1 ", body) is not None
+    if fence_placeholder and _MARKDOWN_FENCE_TABLE_CELL.search(content, max(0, start - 32), start):
+        # The adjacent wiki-format cell establishes what the backticks show.
+        # Limit the proof to the complete two-cell formatting example.
+        line_end = content.find("\n", end, end + 64)
+        if line_end >= 0 or len(content) - end < 64:
+            if _MARKDOWN_WIKI_CODE_EQUIVALENT.fullmatch(
+                content, end, line_end + 1 if line_end >= 0 else len(content)
+            ):
+                return True
+    if content[start - 2 : start] != "``" or content[end : end + 2] != "``":
+        return False
     if re.fullmatch(r" +`{3,} +", body):
         return True
-    if re.fullmatch(r" (`{3,})code\1 ", body):
+    if fence_placeholder:
         # The placeholder alone can resemble a command. Require prose that
         # explicitly describes its inline Markdown rendering.
         return bool(
@@ -11314,8 +11333,11 @@ def _markdown_shell_text(
             if (
                 content.startswith("{", end)
                 and close_start - end <= 512
-                and re.search(r"\b(?:as|example:) +`$", content[max(0, end - 20) : end])
                 and _OBJECT_TEMPLATE.fullmatch(content, end, close_start)
+                and (
+                    re.search(r"\b(?:as|example:) +`$", content[max(0, end - 20) : end])
+                    or _HTTP_JSON_RESPONSE_PREFIX.search(content, max(0, end - 64), end)
+                )
             ):
                 # These rigid data templates have identifier keys and values
                 # only. Braces and matching quotes carry no shell state.

@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
-import { chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdtempSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -62,12 +62,12 @@ function isWithin(root: string, path: string): boolean {
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
-function windowsPathKind(path: string): string {
+function inspectWindowsPath(path: string, directoryIdentity = false): string {
   // Use the installation's interpreter and helper, never a program adjacent
   // to a custom CLI override or a command found through the session's PATH.
   const root = packageRoot();
   const result = spawnSync(join(root, ".venv", "Scripts", "python.exe"), [
-    "-I", "-S", join(root, "extensions", "windows_path.py"), path,
+    "-I", "-S", join(root, "extensions", "windows_path.py"), path, ...(directoryIdentity ? ["--directory-id"] : []),
   ], { cwd: root, encoding: "utf8", windowsHide: true, timeout: 3000, maxBuffer: 1024 });
   return result.status === 0 ? result.stdout.trim() : "unknown";
 }
@@ -91,7 +91,7 @@ async function approveScanInputs(
   signal?.throwIfAborted();
   const cwd = resolve(ctx.cwd);
   const windows = process.platform === "win32";
-  const workspaceKind = windows ? windowsPathKind(cwd) : undefined;
+  const workspaceKind = windows ? inspectWindowsPath(cwd) : undefined;
   let workspace = windows ? cwd : realpathSync(cwd);
   const prepared = { ...params };
   const localPaths: Array<{ field: "target" | "yaraRulesDir"; input: string; resolved?: string; checkedLocally?: boolean }> = [];
@@ -128,7 +128,7 @@ async function approveScanInputs(
       rejectWindowsDevicePath(value);
       const input = resolve(cwd, value);
       const local = isWithin(cwd, input);
-      const kind = windows && local ? windowsPathKind(input) : undefined;
+      const kind = windows && local ? inspectWindowsPath(input) : undefined;
       if (kind === "missing") throw new Error(`Could not resolve ${field === "target" ? "scan target" : "YARA rules directory"}.`);
       // Ask before resolving external paths, which can probe the host or access
       // a Windows network share even when the file is never opened.
@@ -171,16 +171,16 @@ async function approveScanInputs(
   await approve(aliasRequests);
   signal?.throwIfAborted();
   const workspaceChanged = windows && workspaceKind === "directory"
-    ? windowsPathKind(cwd) !== "directory" : realpathSync(cwd) !== workspace;
+    ? inspectWindowsPath(cwd) !== "directory" : realpathSync(cwd) !== workspace;
   if (workspaceChanged || localPaths.some(({ input, resolved, checkedLocally }) =>
-    windows && checkedLocally ? !["file", "directory"].includes(windowsPathKind(input)) : realpathSync(input) !== resolved
+    windows && checkedLocally ? !["file", "directory"].includes(inspectWindowsPath(input)) : realpathSync(input) !== resolved
   )) {
     throw new Error("Scan input path changed while awaiting confirmation.");
   }
   return prepared;
 }
 
-function reportOutputPath(cwd: string, value?: string): string | undefined {
+function reportOutput(cwd: string, value?: string) {
   if (!value) return undefined;
   rejectWindowsDevicePath(value);
   const output = resolve(cwd, value);
@@ -188,37 +188,35 @@ function reportOutputPath(cwd: string, value?: string): string | undefined {
     throw new Error("Report output must be a file within the current workspace.");
   }
   if (process.platform === "win32") {
-    if (windowsPathKind(dirname(output)) !== "directory") {
+    const identity = /^directory:([0-9]+):([0-9]+)$/.exec(inspectWindowsPath(dirname(output), true));
+    if (!identity) {
       throw new Error("Report output parent must be an ordinary directory within the current workspace.");
     }
-    if (!["file", "missing"].includes(windowsPathKind(output))) {
+    if (!["file", "missing"].includes(inspectWindowsPath(output))) {
       throw new Error("Report output must be a regular file, not a symlink or directory.");
     }
-    return output;
+    return { path: output, device: BigInt(identity[1]), inode: BigInt(identity[2]) };
   }
   const parent = realpathSync(dirname(output));
   if (!isWithin(realpathSync(cwd), parent)) {
     throw new Error("Report output must be a file within the current workspace.");
+  }
+  const directory = lstatSync(parent, { bigint: true });
+  if (!directory.isDirectory()) {
+    throw new Error("Report output parent must be a directory.");
   }
   const destination = join(parent, basename(output));
   const existing = lstatSync(destination, { throwIfNoEntry: false });
   if (existing && !existing.isFile()) {
     throw new Error("Report output must be a regular file, not a symlink or directory.");
   }
-  return destination;
-}
-
-function publishReport(source: string, destination: string): void {
-  const staging = mkdtempSync(join(dirname(destination), ".skillspector-report-"));
-  try {
-    const report = join(staging, "report");
-    copyFileSync(source, report, constants.COPYFILE_EXCL);
-    chmodSync(report, 0o600);
-    // Replacing the directory entry never follows an existing hard link.
-    renameSync(report, destination);
-  } finally {
-    rmSync(staging, { recursive: true, force: true });
-  }
+  // Node reports bigint stats as signed 64-bit values; Python reports them
+  // unsigned. Pass the unsigned form so the CLI compares the same identity.
+  return {
+    path: destination,
+    device: BigInt.asUintN(64, directory.dev),
+    inode: BigInt.asUintN(64, directory.ino),
+  };
 }
 
 function buildScanArgs(params: SkillSpectorScanParams, output?: string): string[] {
@@ -249,7 +247,8 @@ export default function (pi: ExtensionAPI) {
     parameters: scanSchema,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const bin = findSkillSpectorBin();
-      const outputPath = reportOutputPath(ctx.cwd, params.output);
+      const output = reportOutput(ctx.cwd, params.output);
+      const outputPath = output?.path;
       const prepared = await approveScanInputs(params, ctx, signal);
       const reportDir = outputPath ? mkdtempSync(join(tmpdir(), "skillspector-report-")) : undefined;
       const reportPath = reportDir ? join(reportDir, "report") : undefined;
@@ -277,11 +276,25 @@ export default function (pi: ExtensionAPI) {
         const failureReport = result.code === 2 && reportPath
           ? lstatSync(reportPath, { throwIfNoEntry: false }) : undefined;
         const hasFailureReport = failureReport?.isFile() && failureReport.size > 0;
-        if ((result.code === 0 || result.code === 1 || hasFailureReport) && outputPath && reportPath) {
-          if (reportOutputPath(ctx.cwd, params.output) !== outputPath) {
+        if ((result.code === 0 || result.code === 1 || hasFailureReport) && output && reportPath) {
+          const current = reportOutput(ctx.cwd, params.output);
+          if (!current || current.path !== output.path || current.device !== output.device || current.inode !== output.inode) {
             throw new Error("Report output directory changed during the scan.");
           }
-          publishReport(reportPath, outputPath);
+          // Bind final publication to the approved directory in the CLI's
+          // descriptor-relative writer, even if a local process swaps the path.
+          const publication = await pi.exec(
+            bin,
+            ["publish-report", reportPath, output.path, String(output.device), String(output.inode)],
+            { cwd: ctx.cwd, signal, timeout: 120000 },
+          );
+          if (publication.code !== 0) {
+            const error = truncateText(redactSecrets(publication.stderr ?? ""), 6000);
+            const hint = /No such command ['"]?publish-report/.test(publication.stderr ?? "")
+              ? "\nThis SkillSpector CLI cannot publish Pi reports; update SkillSpector."
+              : "";
+            throw new Error(`SkillSpector could not publish the report.${hint}\n${error.text}`);
+          }
         }
         if (result.code !== 0) {
           throw new Error(`SkillSpector failed with exit code ${result.code}.\n${stderr.text}`);
