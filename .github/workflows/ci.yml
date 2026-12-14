@@ -136,6 +136,11 @@ jobs:
           fetch-depth: 0
 
       - name: Verify DCO sign-off on all commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_BRANCH: ${{ github.base_ref }}
+          HEAD_BRANCH: ${{ github.head_ref }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           BASE=${{ github.event.pull_request.base.sha }}
           HEAD=${{ github.event.pull_request.head.sha }}
@@ -144,9 +149,29 @@ jobs:
           # so a read-loop silently skips the last commit — and for a one-commit
           # PR (the common case) the body never runs at all, letting an unsigned
           # commit pass. A for-loop over the SHA list checks every commit.
+          # A branch update may only combine code already covered by the individual
+          # commit checks. Verify the platform signature and reproduce the exact tree.
+          verified_branch_update() {
+            local sha=$1 first second extra expected_tree verified_oid
+            [[ "$HEAD_REPOSITORY" == "$GITHUB_REPOSITORY" ]] || return 1
+            read -r first second extra <<< "$(git show -s --format=%P "$sha")"
+            [[ -n "$second" && -z "$extra" ]] || return 1
+            git merge-base --is-ancestor "$second" "$BASE" || return 1
+            [[ "$(git show -s --format=%s "$sha")" == "Merge branch '$BASE_BRANCH' into $HEAD_BRANCH" ]] || return 1
+            expected_tree=$(git merge-tree --write-tree "$first" "$second") || return 1
+            [[ "$expected_tree" == "$(git rev-parse "$sha^{tree}")" ]] || return 1
+            verified_oid=$(gh api graphql -F owner="${GITHUB_REPOSITORY%%/*}" -F repo="${GITHUB_REPOSITORY#*/}" -F oid="$sha" \
+              -f query='query($owner:String!, $repo:String!, $oid:GitObjectID!) {
+                repository(owner:$owner, name:$repo) { object(oid:$oid) { ... on Commit {
+                  oid author { user { login } } signature { isValid wasSignedByGitHub signer { login } }
+                } } }
+              }' --jq '.data.repository.object | select(.author.user.login == "github-actions[bot]" and
+                .signature.isValid and .signature.wasSignedByGitHub and .signature.signer.login == "web-flow") | .oid') || return 1
+            [[ "$verified_oid" == "$sha" ]]
+          }
           status=0
           for sha in $(git log --format=%H "${BASE}..${HEAD}"); do
-            if ! git log -1 --format="%B" "$sha" | grep -q "^Signed-off-by:"; then
+            if ! git log -1 --format="%B" "$sha" | grep -q "^Signed-off-by:" && ! verified_branch_update "$sha"; then
               echo "  missing Signed-off-by: $sha $(git log -1 --format=%s "$sha")"
               status=1
             fi
@@ -156,4 +181,4 @@ jobs:
             echo "Please add a DCO sign-off (git commit -s) to all commits."
             exit 1
           fi
-          echo "All commits have DCO sign-off."
+          echo "All contributor commits have DCO sign-off."
