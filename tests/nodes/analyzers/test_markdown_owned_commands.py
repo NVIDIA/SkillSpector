@@ -1805,3 +1805,62 @@ def test_forwarded_argv_does_not_join_a_command_and_arguments_into_prose() -> No
             f'args=({tool}); if [[ -n "$flag" ]]; then args+=({tail}); fi; command "${{args[@]}}"'
         )
         assert tm.bounded_parse_diagnostic(optional, lambda: None, file_type="shell") is None
+
+
+@pytest.mark.parametrize("operand", ['"$TOOL"', '"${TOOL}"', "$TOOL"])
+@pytest.mark.parametrize(
+    "bindings",
+    [
+        "TOOL=rm; TOOL+=(-rf /)",
+        "TOOL=(rm); TOOL+=(-rf /)",
+        'TOOL=rm; if [[ -n "$flag" ]]; then TOOL+=(-rf /); fi',
+        "TOOL=(rm); TOOL+=(-rf); TOOL+=(/)",
+    ],
+)
+def test_scalar_operand_forwards_only_element_zero(bindings: str, operand: str) -> None:
+    for tail in ("", " -rf /"):
+        source = f"{bindings}\nexec {operand}{tail}"
+        assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell") is None
+        sightings = [f for f in tm.analyze(source, "run.sh", "shell") if f.rule_id == "TM1"]
+        if not tail:
+            assert not sightings
+            continue
+        raw = operand + tail
+        assert len(sightings) == 1
+        f = sightings[0]
+        assert (f.severity.value, f.location.file, f.location.start_line, f.matched_text) == (
+            "HIGH",
+            "run.sh",
+            2,
+            raw,
+        )
+        assert f.evidence[static_runner._VIEW_START_EVIDENCE] == source.index(raw)
+        assert f.match_fingerprint == compute_match_fingerprint("TM1", raw)
+
+
+def test_scalar_initialized_whole_array_includes_known_appends() -> None:
+    raw = '"${TOOL[@]}"'
+    source = f"TOOL=rm; TOOL+=(-rf); TOOL+=(/)\nexec {raw}"
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell") is None
+    findings = [f for f in tm.analyze(source, "run.sh", "shell") if f.rule_id == "TM1"]
+    assert len(findings) == 1
+    f = findings[0]
+    assert (f.severity.value, f.location.start_line, f.matched_text) == ("HIGH", 2, raw)
+    assert f.evidence[static_runner._VIEW_START_EVIDENCE] == source.index(raw)
+    assert f.match_fingerprint == compute_match_fingerprint("TM1", raw)
+
+
+@pytest.mark.parametrize(
+    "bindings",
+    [
+        'TOOL=rm; if [[ -n "$flag" ]]; then TOOL+=(-rf /); fi',
+        "TOOL=(echo -rf /); TOOL=rm",
+        "TOOL=rm; TOOL+=([0]=echo)",
+    ],
+)
+def test_whole_array_retains_unproven_appends_and_preexisting_indices(bindings: str) -> None:
+    raw = '"${TOOL[@]}"'
+    source = f"{bindings}\nexec {raw}"
+    diag = tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell")
+    assert diag is not None and source[diag.start : diag.end] == raw
+    assert not any(f.matched_text == raw for f in tm.analyze(source, "run.sh", "shell"))

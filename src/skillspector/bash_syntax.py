@@ -844,9 +844,21 @@ def literal_forwarded_commands(
                 and statement.children[1].type == "="
             ):
                 value = statement.child_by_field_name("value")
-                if value is None or (value.type == "array") != is_array:
+                if value is None:
                     break
-                args = value.named_children if is_array else [value]
+                if value.type == "array":
+                    if not _append_only(value, name, check_runtime):
+                        break
+                    args = value.named_children
+                    if not is_array:
+                        # "$var" selects index zero even when var is an array.
+                        args = args[:1]
+                else:
+                    # Assigning a scalar replaces index zero, but need not clear
+                    # older indices. Without their history, do not project all argv.
+                    if is_array and raw.find(name, 0, statement.start_byte) != -1:
+                        break
+                    args = [value]
                 if (
                     not args
                     or (executable := _literal_argument(args[0])) is None
@@ -871,8 +883,6 @@ def literal_forwarded_commands(
                     or re.fullmatch(r"(?:python|perl|ruby)[0-9.]+", basename)
                 ):
                     break
-                if is_array and not _append_only(value, name, check_runtime):
-                    break
                 resolved = executable
                 if len(args) > 1:
                     resolved += " " + raw[args[1].start_byte : args[-1].end_byte].decode()
@@ -893,6 +903,10 @@ def literal_forwarded_commands(
                 break
             if not _append_only(statement, name, check_runtime):
                 break
+            if not is_array:
+                # Non-indexed +=(...) preserves the existing element zero.
+                # Its new elements are passed only by the whole-array operand.
+                continue
             if statement.type == "variable_assignment":
                 value = statement.child_by_field_name("value")
                 if value is None or value.type != "array":
