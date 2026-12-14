@@ -2371,6 +2371,11 @@ def test_privilege_gate_survives_per_line_selection(tmp_path: Path, command, exp
         ('if test "$MODE" = mock; then exit() { :; }; fi\nexit 0', "", False),
         ("exit() { :; }\nunset -f exit\nexit 0", "", False),
         ("helper() { return 0; exit 0; }\nhelper", "", True),
+        (
+            'docker() { :; }\nhelper() { if test "$MODE" = keep; then return; fi; unset -f docker; }\nhelper',
+            "",
+            False,
+        ),
         ('exit() { :; }\nif test "$MODE" = normal; then unset -f exit; fi\nexit 0', "", False),
         ("shopt -s expand_aliases\nalias stop='exit 0'\nstop", "", False),
         ("false() { :; }\nfalse && exit 0", "", False),

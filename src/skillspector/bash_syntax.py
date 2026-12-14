@@ -1379,8 +1379,15 @@ def _update_docker_bindings(
         # stop the shell. A conditional barrier is sufficient to lose proof.
         if head in _SHELL_BARRIERS:
             if head == b"return" and calls:
-                if certain:
-                    pending = [entry for entry in pending if entry[2][: len(calls)] != calls]
+                # After a possible return, later statements in this invocation
+                # can no longer prove that a previous binding was cleared.
+                remaining = []
+                for child, definite, frame in pending:
+                    if frame[: len(calls)] != calls:
+                        remaining.append((child, definite, frame))
+                    elif not certain:
+                        remaining.append((child, False, frame))
+                pending = remaining
             elif args or head in {b"exit", b"return"}:
                 bindings.add("uncertain-shell")
                 return
