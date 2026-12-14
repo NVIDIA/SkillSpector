@@ -4050,6 +4050,7 @@ _SC11_SENSITIVE_TARGET = re.compile(
     re.IGNORECASE,
 )
 _SC11_WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:/")
+_SC11_DRIVE_COMPONENT = re.compile(r"^[A-Za-z]:")
 
 
 def _sc11_normalize_target(target: str) -> str:
@@ -4072,18 +4073,19 @@ def _sc11_is_absolute(target: str) -> bool:
     return target.startswith("/") or bool(_SC11_WINDOWS_DRIVE.match(target))
 
 
-def _sc11_relative_to_root(target: str, root_text: str) -> str | None:
-    """Return *target* relative to the skill root if it lexically lies inside it."""
-    normalized = posixpath.normpath(target)
-    root_norm = posixpath.normpath(root_text)
-    fold = os.name == "nt"
-    cmp_target = normalized.casefold() if fold else normalized
-    cmp_root = root_norm.casefold() if fold else root_norm
-    if cmp_target == cmp_root:
-        return ""
-    if cmp_target.startswith(cmp_root.rstrip("/") + "/"):
-        return normalized[len(root_norm.rstrip("/")) + 1 :]
-    return None
+def _sc11_parts_below_root(target: str, root_text: str) -> list[str] | None:
+    """Split an absolute *target* into its components below the skill root.
+
+    The match is lexical and nothing is collapsed: a ``..`` stays in the result so
+    that it is applied only after any link in front of it has been expanded.
+    """
+    parts = [part for part in target.split("/") if part not in ("", ".")]
+    root_parts = [part for part in root_text.split("/") if part not in ("", ".")]
+    head = parts[: len(root_parts)]
+    if os.name == "nt":
+        head = [part.casefold() for part in head]
+        root_parts = [part.casefold() for part in root_parts]
+    return parts[len(root_parts) :] if head == root_parts else None
 
 
 def _sc11_classify_link(
@@ -4091,51 +4093,65 @@ def _sc11_classify_link(
 ) -> tuple[str, str]:
     """Classify a link as ``outside``, ``internal`` or ``dangling`` without leaving the root.
 
-    Outward and UNC targets are decided from the link text alone, so the scanner never
-    reads metadata outside the skill. Internal chains are followed with ``lstat`` on
-    paths that are lexically inside the root, for at most ``MAX_SC11_LINK_HOPS`` hops.
-    Returns ``(kind, evidence_path)`` where *evidence_path* is skill-relative for
+    The target is resolved one component at a time, in the order the filesystem would:
+    a link is expanded before any ``..`` that follows it. Outward, UNC and
+    drive-qualified targets are decided from the link text alone, so the scanner never
+    reads metadata outside the skill. ``lstat`` is only called on paths inside the root,
+    and at most ``MAX_SC11_LINK_HOPS`` links are followed. Returns
+    ``(kind, evidence_path)`` where *evidence_path* is skill-relative for
     internal/dangling links and the normalized link text for outward ones.
     """
     target = _sc11_normalize_target(raw_target)
-    current = link_rel
-    for _ in range(max(1, MAX_SC11_LINK_HOPS)):
-        if target.startswith("//"):
-            return "outside", target
-        if _sc11_is_absolute(target):
-            relative = _sc11_relative_to_root(target, root_text)
-            if relative is None:
-                return "outside", target
-        else:
-            relative = posixpath.normpath(posixpath.join(posixpath.dirname(current), target))
-            if relative == ".." or relative.startswith("../"):
-                return "outside", target
-            if relative == ".":
-                relative = ""
-        parts = [part for part in relative.split("/") if part]
-        walked: list[str] = []
-        next_target: str | None = None
-        for index, part in enumerate(parts):
-            candidate = root.joinpath(*walked, part)
-            try:
-                mode = os.lstat(candidate).st_mode
-                is_link = stat.S_ISLNK(mode) or candidate.is_junction()
-            except OSError:
-                return "dangling", relative or "."
-            if is_link:
-                try:
-                    inner = _sc11_normalize_target(os.readlink(candidate))
-                except OSError:
-                    return "dangling", relative or "."
-                remaining = "/".join(parts[index + 1 :])
-                next_target = posixpath.join(inner, remaining) if remaining else inner
-                current = "/".join([*walked, part])
-                break
-            walked.append(part)
-        if next_target is None:
-            return "internal", relative or "."
-        target = next_target
-    return "dangling", target
+    # Directories already verified as real, below the root. The link's own parents
+    # qualify because the walk only descends into real directories.
+    walked = [part for part in posixpath.dirname(link_rel).split("/") if part]
+    pending: list[str] = []
+    at_file = False
+    hops = 0
+    link_text: str | None = target
+    while True:
+        if link_text is not None:
+            # The whole path still to be resolved, reported if it leaves the root.
+            outward_evidence = posixpath.join(link_text, *pending)
+            if link_text.startswith("//"):
+                return "outside", outward_evidence
+            if _sc11_is_absolute(link_text):
+                parts = _sc11_parts_below_root(link_text, root_text)
+                if parts is None:
+                    return "outside", outward_evidence
+                walked = []
+            else:
+                parts = [part for part in link_text.split("/") if part not in ("", ".")]
+            # A drive-qualified component (``D:name``) would replace the root when
+            # joined on Windows, so it is never joined.
+            if any(_SC11_DRIVE_COMPONENT.match(part) for part in parts):
+                return "outside", outward_evidence
+            pending = parts + pending
+            link_text = None
+        if not pending:
+            return "internal", "/".join(walked) or "."
+        part = pending.pop(0)
+        evidence = "/".join([*walked, part, *pending])
+        if at_file:
+            return "dangling", evidence
+        if part == "..":
+            if not walked:
+                return "outside", outward_evidence
+            walked.pop()
+            continue
+        candidate = root.joinpath(*walked, part)
+        try:
+            mode = os.lstat(candidate).st_mode
+            if stat.S_ISLNK(mode) or candidate.is_junction():
+                hops += 1
+                if hops >= max(1, MAX_SC11_LINK_HOPS):
+                    return "dangling", evidence
+                link_text = _sc11_normalize_target(os.readlink(candidate))
+                continue
+        except OSError:
+            return "dangling", evidence
+        walked.append(part)
+        at_file = not stat.S_ISDIR(mode)
 
 
 @dataclass(frozen=True)

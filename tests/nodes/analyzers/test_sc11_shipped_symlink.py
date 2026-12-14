@@ -353,3 +353,73 @@ def test_sc11_shared_output_cap_reserves_room_for_sc8(tmp_path: Path) -> None:
         item.reason == supply_chain.LedgerReason.OUTPUT_LIMIT and item.limit_findings == 1
         for item in result.limitations
     )
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_sc11_dotdot_after_a_link_is_resolved_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, absolute: bool
+) -> None:
+    """``anchor/../payload`` leaves the bundle when ``anchor`` links to the root."""
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    (skill / "payload").write_text("decoy\n", encoding="utf-8")
+    _link(".", skill / "anchor")
+    _link(f"{skill}/anchor/../payload" if absolute else "anchor/../payload", skill / "entry")
+    violations = _forbid_access_outside(monkeypatch, skill)
+
+    findings = {f.file: f for f in _sc11(skill)}
+    monkeypatch.undo()
+
+    assert violations == []
+    assert findings["entry"].severity == "HIGH"
+    assert "outside the skill bundle" in findings["entry"].message
+
+
+@pytest.mark.parametrize("target", ["missing/../payload", "payload/../payload"])
+def test_sc11_dotdot_after_missing_or_file_component_is_dangling(
+    tmp_path: Path, target: str
+) -> None:
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    (skill / "payload").write_text("decoy\n", encoding="utf-8")
+    _link(target, skill / "entry")
+
+    findings = _sc11(skill)
+
+    assert findings[0].severity == "HIGH"
+    assert "dangling" in findings[0].message
+
+
+@pytest.mark.parametrize("target", ["D:artifact", "sub\\D:artifact", "./D:artifact"])
+def test_sc11_drive_qualified_target_is_outside_and_never_probed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    """On Windows these join onto another drive, so they must not reach ``lstat``."""
+    skill = tmp_path / "skill"
+    (skill / "sub").mkdir(parents=True)
+    _link(target, skill / "entry")
+    probed: list[str] = []
+    real_lstat = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        probed.append(os.fspath(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    findings = _sc11(skill)
+    monkeypatch.undo()
+
+    assert not any("D:" in path for path in probed)
+    assert findings[0].severity == "HIGH"
+    assert "outside the skill bundle" in findings[0].message
+
+
+def test_sc11_escaping_chain_keeps_the_sensitive_tail(tmp_path: Path) -> None:
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    _link("..", skill / "anchor")
+    _link("anchor/.ssh/id_rsa", skill / "entry")
+
+    findings = {f.file: f for f in _sc11(skill)}
+
+    assert "credential store or agent configuration" in findings["entry"].message
