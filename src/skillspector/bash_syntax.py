@@ -1166,13 +1166,45 @@ def sourced_eval_argument(
     return None
 
 
-def _docker_wrapper_target(wrapper: str, args: list[Node], shell: str) -> Node | None:
-    """Find the executed operand of command/exec, consuming known options and their values."""
+@dataclass(frozen=True, slots=True)
+class _DockerShellWord:
+    start: int
+    end: int
+    literal: str | None
+    single_slot: bool
+
+
+def _docker_shell_words(raw: bytes, nodes: list[Node]) -> Iterator[_DockerShellWord]:
+    """Join AST atoms only when the shell removes the complete gap between them."""
     index = 0
-    while index < len(args):
-        operand = args[index]
+    while index < len(nodes):
+        atom = nodes[index]
+        start, end = atom.start_byte, atom.end_byte
+        literal = _shell_command_word(atom)
+        single_slot = literal is not None or _single_argv_slot(atom)
         index += 1
-        value = _shell_command_word(operand)
+        while index < len(nodes):
+            atom = nodes[index]
+            if not re.fullmatch(rb"(?:\\\n)+", raw[end : atom.start_byte]):
+                break
+            end = atom.end_byte
+            part = _shell_command_word(atom)
+            single_slot &= part is not None or _single_argv_slot(atom)
+            literal = (
+                literal + part
+                if literal is not None and part is not None and end - start <= 2048
+                else None
+            )
+            index += 1
+        yield _DockerShellWord(start, end, literal, single_slot)
+
+
+def _docker_wrapper_target(
+    wrapper: str, args: Iterator[_DockerShellWord], shell: str
+) -> _DockerShellWord | None:
+    """Consume known wrapper options, leaving the iterator at the target's arguments."""
+    for operand in args:
+        value = operand.literal
         if value is None:
             raise ValueError("Unresolved shell wrapper operand.")
         if wrapper == "exec" and value.startswith("-") and value != "-" and shell != "bash":
@@ -1180,11 +1212,10 @@ def _docker_wrapper_target(wrapper: str, args: list[Node], shell: str) -> Node |
                 return None  # dash selects this literal as the executable, even for "--".
             raise ValueError("Shell-specific exec option in an unresolved dialect.")
         if value == "--":
-            if index == len(args):
+            operand = next(args, None)
+            if operand is None:
                 return None
-            operand = args[index]
-            index += 1
-            value = _shell_command_word(operand)
+            value = operand.literal
             if value is None:
                 raise ValueError("Unresolved shell wrapper command.")
         elif value.startswith("-") and value != "-":
@@ -1196,24 +1227,24 @@ def _docker_wrapper_target(wrapper: str, args: list[Node], shell: str) -> Node |
                     return None  # These modes report the command's identity.
                 continue
             if wrapper == "exec":
-                # Bash accepts clustered -c/-l and an attached or separate argv[0] for -a.
                 match = re.fullmatch(r"[cl]*(?:a(.*))?", flags, re.DOTALL)
                 if match:
-                    if match[1] == "" and index < len(args):
-                        if not _single_argv_slot(args[index]):
+                    if match[1] == "":
+                        label = next(args, None)
+                        if label is None:
+                            return None
+                        if not label.single_slot:
                             raise ValueError("Unresolved exec argument boundary.")
-                        index += 1
                     continue
             raise ValueError("Unrecognized shell wrapper option.")
         if wrapper == "command" and value in {"command", "exec"}:
-            # command can dispatch another builtin. exec itself selects an external program.
             wrapper = value
             continue
         return operand
     return None
 
 
-def docker_shell_commands(content: str, deadline: float, shell: str) -> Iterator[str]:
+def docker_shell_commands(content: str, deadline: float, shell: str) -> Iterator[tuple[str, str]]:
     """Locate Docker command references, including pipelines and conditional shell branches."""
     raw = content.encode("utf-8")
     tree = _tree(raw, deadline)
@@ -1243,30 +1274,32 @@ def docker_shell_commands(content: str, deadline: float, shell: str) -> Iterator
         name = node.child_by_field_name("name")
         if name is None:
             continue
-        executable = _shell_command_word(name)
-        if executable in {"command", "exec"}:
+        words = _docker_shell_words(raw, [name, *node.children_by_field_name("argument")])
+        command = next(words)
+        if command.literal in {"command", "exec"}:
             try:
-                target = _docker_wrapper_target(
-                    executable, node.children_by_field_name("argument"), shell
-                )
+                command = _docker_wrapper_target(command.literal, words, shell)
             except ValueError:
-                executable = None
+                command = None
             else:
-                if target is None:
-                    continue
-                name = target
-                executable = _shell_command_word(name)
-        if executable is None:
-            # An expansion can select a wrapper or the utility itself. Keep other
-            # independent findings, without certifying Docker from its operands alone.
+                if command is None:
+                    continue  # A query or a wrapper without an executable.
+        if command is None or command.literal is None:
+            # Keep independent findings while recording ambiguous Docker-shaped argv.
             unresolved |= b"docker" in node.text or any(
-                _shell_command_word(arg) in {"run", "pull", "create"}
-                for arg in node.children_by_field_name("argument")
+                word.literal in {"run", "pull", "create"} for word in words
             )
-        elif (
-            executable == "docker" or executable.startswith("/") and executable.endswith("/docker")
-        ):
-            yield "docker" + raw[name.end_byte : node.end_byte].decode()
+            continue
+        executable = command.literal
+        if executable == "docker" or executable.startswith("/") and executable.endswith("/docker"):
+            verb = next(words, None)
+            if verb is None:
+                continue
+            if verb.literal is None:
+                unresolved = True
+            elif verb.literal in {"run", "pull", "create"}:
+                original = raw[command.start : verb.end].decode()
+                yield "docker " + verb.literal + raw[verb.end : node.end_byte].decode(), original
     if unresolved:
         raise ValueError("Incomplete Docker shell wrapper inspection.")
 
@@ -1293,24 +1326,41 @@ def _shell_command_word(node: Node) -> str | None:
     if literal is not None:
         return literal
     raw = node.text
-    if len(raw) > 256 or not re.fullmatch(rb"""[a-zA-Z0-9./:_'"\\-]+""", raw):
+    if len(raw) > 256 or not re.fullmatch(rb"""[a-zA-Z0-9./:_'"\\\n-]+""", raw):
         return None
-    try:
-        (literal,) = shlex.split(raw.decode())
-    except ValueError:
-        return None
-    return literal
+    decoded = bytearray()
+    quote = 0
+    chars = iter(raw)
+    for char in chars:
+        if char == ord("\\") and quote != ord("'"):
+            escaped = next(chars, None)
+            if escaped is None:
+                return None
+            if escaped == ord("\n"):
+                continue
+            if quote == ord('"') and escaped not in b'"\\':
+                decoded.append(char)
+            decoded.append(escaped)
+        elif char == quote:
+            quote = 0
+        elif not quote and char in (ord("'"), ord('"')):
+            quote = char
+        elif not quote and char == ord("\n"):
+            return None
+        else:
+            decoded.append(char)
+    return None if quote else decoded.decode()
 
 
-def _shell_builtin_target(wrapper: str, args: list[Node]) -> tuple[str | None, int]:
+def _shell_builtin_target(wrapper: str, args: Iterator[_DockerShellWord]) -> tuple[str | None, int]:
     """Resolve command/builtin dispatch. An empty target has no shell effect."""
     options = True
     for index, arg in enumerate(args):
         if index >= 256:
-            return None, index
-        value = _shell_command_word(arg)
+            return None, arg.end
+        value = arg.literal
         if value is None:
-            return None, index
+            return None, arg.end
         if options and value == "--":
             options = False
             continue
@@ -1319,15 +1369,15 @@ def _shell_builtin_target(wrapper: str, args: list[Node]) -> tuple[str | None, i
                 continue
             # -v/-V only query command names; an invalid literal option also
             # fails without running its operands. No remaining argv is needed.
-            return "", index + 1
+            return "", arg.end
         if value not in {"command", "builtin"}:
-            return value, index + 1
+            return value, arg.end
         wrapper, options = value, True
-    return "", len(args)
+    return "", 0
 
 
 def _update_docker_bindings(
-    statement: Node, bindings: set[str], functions: dict[bytes, Node], deadline: float
+    statement: Node, raw: bytes, bindings: set[str], functions: dict[bytes, Node], deadline: float
 ) -> None:
     """Track local definitions that can shadow bare docker before the next statement."""
     pending: list[tuple[Node, bool, tuple[bytes, ...]]] = [(statement, True, ())]
@@ -1391,13 +1441,17 @@ def _update_docker_bindings(
         )
         if name is None:
             continue
-        literal = "unset" if node.type == "unset_command" else _shell_command_word(name)
+        args = [n for n in node.named_children if n.start_byte >= name.end_byte]
+        words = _docker_shell_words(raw, [name, *args])
+        command = next(words)
+        literal = "unset" if node.type == "unset_command" else command.literal
         if literal is None:
             continue
         head = literal.encode()
-        args = [n for n in node.named_children if n.start_byte >= name.end_byte]
+        if command.end != name.end_byte:
+            args = [arg for arg in args if arg.start_byte >= command.end]
         if (
-            name.text == head
+            raw[command.start : command.end].replace(b"\\\n", b"") == head
             and "aliases-disabled" not in bindings
             and "alias:" + literal in bindings
         ):
@@ -1411,12 +1465,12 @@ def _update_docker_bindings(
             pending.append((functions[head], certain, (*calls, head)))
             continue
         if head in {b"command", b"builtin"}:
-            target, first_arg = _shell_builtin_target(literal, args)
+            target, target_end = _shell_builtin_target(literal, words)
             if target is None:
                 bindings.add("uncertain-shell")
                 return
             head = target.encode()
-            args = args[first_arg:]
+            args = [arg for arg in args if arg.start_byte >= target_end]
         # Sourced or evaluated code may change the next command's identity or
         # stop the shell. A conditional barrier is sufficient to lose proof.
         if head in _SHELL_BARRIERS:
@@ -1502,7 +1556,7 @@ def top_level_docker_runs(
         shadowed = "function" in bindings or (
             "alias:docker" in bindings and "aliases-disabled" not in bindings
         )
-        _update_docker_bindings(statement, bindings, functions, deadline)
+        _update_docker_bindings(statement, raw, bindings, functions, deadline)
         if shadowed:
             continue
         # Only the leftmost command in a top-level &&/|| chain always runs.

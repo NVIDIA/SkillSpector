@@ -452,6 +452,7 @@ def _check_rp1_docker(
     source_line: int | None = None,
     *,
     argv_command: bool = False,
+    source_invocation: str | None = None,
 ) -> None:
     """Check Docker image operands within one source command context."""
     for m in _RP1_DOCKER_CMD.finditer(content):
@@ -476,7 +477,7 @@ def _check_rp1_docker(
         span_end = operand_start + operand_end if operand_end else m.end(1)
         invocation = content[m.start() : m.end(1)]
         evidence = f"{invocation} {image.literal}" if image is not None else invocation
-        fingerprint_text = content[m.start() : span_end]
+        fingerprint_text = (source_invocation or invocation) + content[m.end(1) : span_end]
         if source_line is not None:
             # JSON permits escaped lone surrogates, which cannot be emitted as UTF-8.
             evidence = evidence.encode("utf-8", "backslashreplace").decode("utf-8")
@@ -534,22 +535,10 @@ def _is_docker_argv(owner: _ConfigObject | None, args: list) -> bool:
     )
 
 
-# Adjacent quoted fragments and escaped letters still form a single shell word.
-_SHELL_DOCKER_WORD = re.compile(r"""d['"\\]*o['"\\]*c['"\\]*k['"\\]*e['"\\]*r""")
-_SHELL_DOCKER_VERB = re.compile(r"\b(?:run|pull|create)\b")
-
-
 def _check_container_shell(
     script: str, shell: str, path: str, budget: _RugPullBudget, line: int
 ) -> None:
     """Only literal Docker command positions in the selected shell program may emit."""
-    if "docker" not in script and not (
-        _SHELL_DOCKER_WORD.search(script)
-        or ("$" in script or "`" in script)
-        and _SHELL_DOCKER_VERB.search(script)
-    ):
-        return
-    from skillspector.bash_syntax import docker_shell_commands
     from skillspector.shell_sources import MAX_SHELL_VALUE_CHARS
 
     budget.check_runtime(path)
@@ -562,13 +551,21 @@ def _check_container_shell(
             limit_characters=MAX_SHELL_VALUE_CHARS,
         )
         return
+    # Only the bounded AST decides ownership. A plain literal script without
+    # Docker, shell quoting, escapes or expansions cannot contain this command.
+    if "docker" not in script and not any(char in script for char in ("'", '"', "\\", "$", "`")):
+        return
+    from skillspector.bash_syntax import docker_shell_commands
+
     remaining = transitive_remaining_seconds(budget.state)
     allowance = min(2.0, remaining if remaining is not None else 2.0)
     started = time.monotonic()
     try:
         # Escaped newlines do not move the physical JSON source location.
-        for command in docker_shell_commands(script, started + allowance, shell):
-            _check_rp1_docker(command, path, budget, line, argv_command=True)
+        for command, source_invocation in docker_shell_commands(script, started + allowance, shell):
+            _check_rp1_docker(
+                command, path, budget, line, argv_command=True, source_invocation=source_invocation
+            )
     except TimeoutError:
         # Expiration of the workflow still stops this analyzer. A parser's own
         # shorter deadline applies only to its shell operand.

@@ -872,6 +872,44 @@ def test_json_shell_wrapper_command_ownership(script, images, partial):
     )
 
 
+@pytest.mark.parametrize(
+    ("invocation", "verb"),
+    [
+        ("docker pull", "pull"),
+        ("do\\\ncker pull", "pull"),
+        ("do'ck'er p'ull'", "pull"),
+        ("do\\\ncker p\\\null", "pull"),
+        ('"do\\\ncker" "p\\\null"', "pull"),
+        ("docker \\\npull", "pull"),
+        ("do\\\ncker r'un'", "run"),
+        ("docker cr'eat'e", "create"),
+        ("'do\\\ncker' pull", None),
+        ("docker 'p\\\null'", None),
+        ("do\\\r\ncker pull", None),
+        ("docker ins'pect'", None),
+    ],
+)
+def test_json_shell_decodes_utility_and_verb_with_original_fingerprint(invocation, verb):
+    script = invocation + " alpine"
+    content = json.dumps(
+        {"command": "docker", "args": ["run", "--entrypoint=bash", "docker:27-cli", "-c", script]},
+        indent=2,
+    )
+    result = node(_state(file_cache={"servers.json": content}))
+    rp1 = [f for f in result["findings"] if f.rule_id == "RP1"]
+    assert [(f.start_line, f.matched_text, f.match_fingerprint) for f in rp1] == (
+        [
+            (
+                len(content.splitlines()) - 2,
+                "docker " + verb + " alpine",
+                mcp_rug_pull.compute_match_fingerprint("RP1", script),
+            )
+        ]
+        if verb
+        else []
+    )
+
+
 @pytest.mark.parametrize("shell", ["bash", "dash", "sh"])
 @pytest.mark.parametrize("options", ["", "-- ", "-cl ", "-a label "])
 @pytest.mark.parametrize("entrypoint", [True, False])
