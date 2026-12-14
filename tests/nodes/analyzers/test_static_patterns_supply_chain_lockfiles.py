@@ -112,6 +112,47 @@ name = "broken"
     assert supply_chain._extract_packages_from_toml_lock(content) == []
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_toml_lock_locations_skip_multiline_values_and_comments(newline):
+    lines = [
+        "# [[package]]",
+        "[[package]]",
+        "description = '''",
+        "[[package]]",
+        'name = "fake"',
+        "'''",
+        "",
+        'name = "first"',
+        'version = "1"',
+        "values = [",
+        '[["package"]]',
+        "]",
+        "[[ 'package' ]] # final",
+        '\t"name" = "second"',
+        'version = "2"',
+    ]
+    assert supply_chain._extract_packages_from_toml_lock(newline.join(lines)) == [
+        ("first", "1", 8),
+        ("second", "2", 14),
+    ]
+
+
+def test_toml_lock_location_scan_stops_at_the_package_limit(monkeypatch):
+    lines_seen = []
+    original = supply_chain._toml_statement_lines
+
+    def counted(content):
+        for number, line in original(content):
+            lines_seen.append(number)
+            yield number, line
+
+    monkeypatch.setattr(supply_chain, "_toml_statement_lines", counted)
+    padding = " \t" * 48_000
+    source = f'{padding}\n[[package]]\n{padding}\nname="one"\nversion="1"\n[[package]]\nname="two"'
+    assert supply_chain._extract_packages_from_toml_lock(source, limit=1) == [("one", "1", 4)]
+    assert lines_seen == [1, 2, 3, 4]
+
+
 _NPM_LOCK_WITH_TRANSITIVE_RANGES = """{
   "name": "demo",
   "version": "1.0.0",
