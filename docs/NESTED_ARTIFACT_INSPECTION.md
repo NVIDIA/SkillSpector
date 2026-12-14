@@ -7,8 +7,10 @@ members use the same traversal policy.
 
 Linking to a successfully inspected container does not make its binary packaging an uninspected
 artifact. Coverage retains each member's outcome: an archive read failure, resource limit, missing
-member, or later analyzer failure still prevents complete inspection. Incidental unsupported
-assets retain the existing scope exclusions, and findings in inspected members remain findings.
+member, or later analyzer failure still prevents complete inspection. Uninspected opaque members count toward coverage and keep their enclosing archives partial,
+including when the skill does not link to the archive. Incidental images can be excluded when
+their complete bytes pass the supported passive PNG, JPEG or BMP checks. Direct references and
+uninspected executables retain their own coverage outcomes.
 
 Nested members use a stable virtual path that retains their full provenance:
 
