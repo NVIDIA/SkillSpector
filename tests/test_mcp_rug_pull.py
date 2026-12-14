@@ -791,6 +791,15 @@ def test_rp1_docker_string_and_argv_use_decoded_json_boundaries():
         (["--entrypoint=sh"], ["-c", "echo ok | docker pull nginx"], "docker pull nginx"),
         (["--entrypoint=sh"], ["-c", "exec /usr/bin/docker pull nginx"], "docker pull nginx"),
         (["--entrypoint=sh"], ["-c", "echo ok # docker pull ignored"], None),
+        (["--entrypoint=bash"], ["-o", "pipefail", "-c", "docker pull nginx"], "docker pull nginx"),
+        (
+            ["--entrypoint=bash"],
+            ["-euo", "pipefail", "-c", "docker pull nginx"],
+            "docker pull nginx",
+        ),
+        (["--entrypoint=bash"], ["-O", "extglob", "-c", "docker pull nginx"], "docker pull nginx"),
+        (["--entrypoint=bash"], ["--rcfile", "docker pull secret-rc", "-c", "echo ok"], None),
+        (["--entrypoint=bash"], ["-o", "noexec", "-c", "docker pull ignored"], None),
         (["--entrypoint=sh"], ["-c", "docker pull nginx:1.27"], None),
         (["--entrypoint=echo"], ["-c", "docker pull ignored"], None),
         (["--entrypoint=sh", "--entrypoint", "printf"], ["-c", "docker pull ignored"], None),
@@ -833,6 +842,82 @@ def test_rp1_json_docker_shell_preserves_incomplete_script_coverage(malformed):
         and event.get("reason_code") == LedgerReason.STATIC_PARSE_LIMIT
         for event in result.get("inspection_ledger", [])
     )
+
+
+@pytest.mark.parametrize("failure", ["syntax", "local_timeout", "global_timeout", "unknown_option"])
+def test_json_shell_failure_scope_keeps_path_finding_ids(monkeypatch, failure):
+    from skillspector import bash_syntax
+
+    remaining = 30.0
+    real_commands = bash_syntax.docker_shell_commands
+
+    def commands(script, deadline):
+        nonlocal remaining
+        if "timeout-marker" in script:
+            if failure == "global_timeout":
+                remaining = 0.0
+            # Exercise the real shell parser with a deterministically expired deadline.
+            deadline = time.monotonic() - 0.01
+        yield from real_commands(script, deadline)
+
+    monkeypatch.setattr(bash_syntax, "docker_shell_commands", commands)
+    monkeypatch.setattr(mcp_rug_pull, "transitive_remaining_seconds", lambda state: remaining)
+    shell = (
+        ["-c", "if true; then docker pull incomplete"]
+        if failure == "syntax"
+        else ["-c", "docker pull timeout-marker"]
+    )
+    if failure == "unknown_option":
+        shell = ["--unknown", "docker pull private-option", "-c", "docker pull unknown-program"]
+    config = {
+        "first": "docker pull before",
+        "broken": {
+            "command": "docker",
+            "args": ["run", "--entrypoint=bash", "docker:27-cli", *shell],
+        },
+        "last": "docker pull after",
+    }
+    state = _state(
+        manifest={"version": "latest", "name": "changed"},
+        file_cache={
+            "SKILL.md": "root",
+            "servers.json": json.dumps(config, indent=2),
+            "zz-after.sh": "docker pull later",
+        },
+    )
+    state["previous_manifest"] = {"name": "previous", "version": "1.0", "triggers": ["old"]}
+    result = node(state)
+    events = {event["path"]: event for event in result["inspection_ledger"]}
+    findings = result["findings"]
+    assert "docker pull before" in [f.matched_text for f in findings]
+    for path, event in events.items():
+        assert set(event["emitted_finding_ids"]) == {
+            f.finding_id for f in findings if f.file == path
+        }
+    bad = events["servers.json"]
+    assert bad["outcome"] == LedgerOutcome.PARTIAL
+    if failure.endswith("timeout"):
+        assert bad["reason_code"] == LedgerReason.RUNTIME_LIMIT
+        assert bad["observed_seconds"] >= 0
+        assert bad["limit_seconds"] == (30.0 if failure == "global_timeout" else 2.0)
+    else:
+        assert bad["reason_code"] == LedgerReason.STATIC_PARSE_LIMIT
+    if failure == "global_timeout":
+        assert all(e["outcome"] == LedgerOutcome.PARTIAL for e in events.values())
+        assert [f.matched_text for f in findings] == ["docker pull before"]
+    else:
+        assert bad["start_line"] >= 2
+        assert (
+            events["zz-after.sh"]["outcome"]
+            == events["SKILL.md"]["outcome"]
+            == LedgerOutcome.COMPLETED
+        )
+        assert sorted(f.matched_text for f in findings if f.rule_id == "RP1") == [
+            "docker pull after",
+            "docker pull before",
+            "docker pull later",
+        ]
+        assert {"RP2", "RP3"} <= {f.rule_id for f in findings}
 
 
 def test_rp1_docker_pinned_image_after_options_no_finding():

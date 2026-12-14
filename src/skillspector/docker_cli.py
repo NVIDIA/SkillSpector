@@ -330,6 +330,10 @@ _CONTAINER_SHELLS = {
 }
 
 
+class DockerShellOptionsError(ValueError):
+    """The selected shell has an option whose script operand cannot be located."""
+
+
 def docker_shell_script_index(args: list[str]) -> int | None:
     """Find a shell -c payload in Docker argv, preserving literal Docker option values."""
     if not args or args[0] not in {"run", "create"}:
@@ -370,22 +374,46 @@ def docker_shell_script_index(args: list[str]) -> int | None:
             return None
         index += 1
     command_option = False
+    noexec = False
     shell_option_chars = 0
     while index < len(args):
         arg = args[index]
         if arg == "--":
             index += 1
             break
-        if not arg.startswith("-"):
+        if not arg.startswith(("-", "+")) or arg in {"-", "+"}:
             break
         shell_option_chars += len(arg)
-        if shell_option_chars > DOCKER_OPERAND_MAX_CHARS or not re.fullmatch(
-            r"-[cefluxivCE]+", arg
-        ):
-            return None
-        command_option |= "c" in arg
+        if shell_option_chars > DOCKER_OPERAND_MAX_CHARS:
+            raise DockerShellOptionsError()
         index += 1
-    return index if command_option and index < len(args) else None
+        if arg in {"--help", "--version", "--dump-strings", "--pretty-print"}:
+            return None
+        if arg in {"--norc", "--noprofile", "--posix", "--login", "--noediting"}:
+            continue
+        if arg in {"--rcfile", "--init-file"}:
+            if index == len(args):
+                raise DockerShellOptionsError()
+            index += 1
+            continue
+        # The last o/O consumes a separate option name, including in -euo pipefail.
+        flags = arg[1:]
+        option = flags[-1] if flags.endswith(("o", "O")) else None
+        if option:
+            flags = flags[:-1]
+            if index == len(args):
+                raise DockerShellOptionsError()
+        if not re.fullmatch(r"[acefilnuvxCE]*", flags):
+            raise DockerShellOptionsError()
+        if "c" in flags:
+            command_option = arg.startswith("-")
+        if "n" in flags:
+            noexec = arg.startswith("-")
+        if option:
+            if option == "o" and args[index] == "noexec":
+                noexec = arg.startswith("-")
+            index += 1
+    return index if command_option and not noexec and index < len(args) else None
 
 
 def docker_image_operand(

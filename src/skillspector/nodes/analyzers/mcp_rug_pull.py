@@ -35,6 +35,7 @@ from semver import Version as SemverVersion
 
 from skillspector.docker_cli import (
     DOCKER_OPERAND_MAX_CHARS,
+    DockerShellOptionsError,
     docker_image_operand,
     docker_shell_script_index,
 )
@@ -87,6 +88,7 @@ class _RugPullBudget:
     findings: list[Finding] = field(default_factory=list)
     artifact_findings: dict[str, int] = field(default_factory=dict)
     completed_paths: set[str] = field(default_factory=set)
+    local_limits: dict[str, _RugPullResourceLimitError] = field(default_factory=dict)
     current_path: str = "SKILL.md"
 
     def check_runtime(self, path: str | None = None) -> None:
@@ -105,6 +107,14 @@ class _RugPullBudget:
                     "limit_seconds": self.initial_allowance,
                 },
             )
+
+    def record_local_limit(
+        self, path: str, line: int, reason: LedgerReason, **metrics: int | float
+    ) -> None:
+        # The ledger reports one work item per file and retains its first local omission.
+        self.local_limits.setdefault(
+            path, _RugPullResourceLimitError(reason, {"line": line, **metrics})
+        )
 
     def emit(self, finding: Finding) -> None:
         self.check_runtime(finding.file)
@@ -533,20 +543,34 @@ def _check_container_shell(script: str, path: str, budget: _RugPullBudget, line:
 
     budget.check_runtime(path)
     if len(script) > MAX_SHELL_VALUE_CHARS:
-        raise _RugPullResourceLimitError(
+        budget.record_local_limit(
+            path,
+            line,
             LedgerReason.STATIC_PARSE_LIMIT,
-            {"observed_characters": len(script), "limit_characters": MAX_SHELL_VALUE_CHARS},
+            observed_characters=len(script),
+            limit_characters=MAX_SHELL_VALUE_CHARS,
         )
+        return
     remaining = transitive_remaining_seconds(budget.state)
-    deadline = time.monotonic() + min(2.0, remaining if remaining is not None else 2.0)
+    allowance = min(2.0, remaining if remaining is not None else 2.0)
+    started = time.monotonic()
     try:
         # Escaped newlines do not move the physical JSON source location.
-        for command in docker_shell_commands(script, deadline):
+        for command in docker_shell_commands(script, started + allowance):
             _check_rp1_docker(command, path, budget, line, argv_command=True)
-    except TimeoutError as exc:
-        raise _RugPullResourceLimitError(LedgerReason.RUNTIME_LIMIT, {}) from exc
-    except ValueError as exc:
-        raise _RugPullResourceLimitError(LedgerReason.STATIC_PARSE_LIMIT, {}) from exc
+    except TimeoutError:
+        # Expiration of the workflow still stops this analyzer. A parser's own
+        # shorter deadline applies only to its shell operand.
+        budget.check_runtime(path)
+        budget.record_local_limit(
+            path,
+            line,
+            LedgerReason.RUNTIME_LIMIT,
+            observed_seconds=max(0.0, time.monotonic() - started),
+            limit_seconds=allowance,
+        )
+    except ValueError:
+        budget.record_local_limit(path, line, LedgerReason.STATIC_PARSE_LIMIT)
 
 
 def _check_json_config(config: object, budget: _RugPullBudget, path: str, content: str) -> None:
@@ -591,7 +615,12 @@ def _check_json_config(config: object, budget: _RugPullBudget, path: str, conten
             pending.append((iter(enumerate(item.pairs)), item, selected, scan_strings, None))
         elif isinstance(item, list):
             docker_args = key == "args" and _is_docker_argv(owner, item)
-            script = docker_shell_script_index(item) if selected and docker_args else None
+            script = None
+            if selected and docker_args:
+                try:
+                    script = docker_shell_script_index(item)
+                except DockerShellOptionsError:
+                    budget.record_local_limit(path, key_line, LedgerReason.STATIC_PARSE_LIMIT)
             pending.append(
                 (
                     iter(enumerate((None, v) for v in item)),
@@ -1031,6 +1060,16 @@ def _partial_limit_event(
         phase="static",
         path=path,
         reason=limit.reason,
+        start_line=int(limit.metrics["line"]) if "line" in limit.metrics else None,
+        end_line=int(limit.metrics["line"]) if "line" in limit.metrics else None,
+        observed_characters=(
+            int(limit.metrics["observed_characters"])
+            if "observed_characters" in limit.metrics
+            else None
+        ),
+        limit_characters=(
+            int(limit.metrics["limit_characters"]) if "limit_characters" in limit.metrics else None
+        ),
         emitted_finding_ids=emitted_finding_ids,
         observed_findings=(
             int(limit.metrics["observed_findings"])
@@ -1108,9 +1147,12 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
     events = []
     for path in planned_paths:
         emitted_ids = findings_by_path.get(path, [])
-        if resource_limit is None or (
-            path in budget.completed_paths and path not in manifest_paths
+        limit = budget.local_limits.get(path)
+        if resource_limit is not None and (
+            path not in budget.completed_paths or path in manifest_paths
         ):
+            limit = resource_limit
+        if limit is None:
             events.append(
                 ledger_event(
                     analyzer_id=ANALYZER_ID,
@@ -1121,7 +1163,7 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
                 )
             )
         else:
-            events.append(_partial_limit_event(path, resource_limit, emitted_ids))
+            events.append(_partial_limit_event(path, limit, emitted_ids))
 
     logger.info("%s: %d findings in total", ANALYZER_ID, len(findings))
     return {
