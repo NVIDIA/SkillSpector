@@ -2733,7 +2733,7 @@ class TestRunStaticPatternsSSRF:
         assert ssrf1[0].severity == "HIGH"
         assert ssrf1[0].remediation is not None
 
-            @pytest.mark.parametrize(
+               @pytest.mark.parametrize(
                     "url",
                     [
                         "http://169.254.0.23/latest/meta-data/cam/security-credentials/",
