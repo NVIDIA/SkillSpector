@@ -2152,9 +2152,17 @@ def test_privileged_deployment_needs_two_owned_source_facts(command, setting, ex
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [ImportError, RecursionError, ValueError])
+@pytest.mark.parametrize(
+    ("failure", "module"),
+    [
+        (ImportError, "skillspector.container_privilege"),
+        (ImportError, "markdown_it"),
+        (RecursionError, "markdown_it"),
+        (ValueError, "markdown_it"),
+    ],
+)
 async def test_privilege_parser_failure_blocks_install_with_retained_findings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[Exception]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[Exception], module: str
 ) -> None:
     import builtins
     from types import SimpleNamespace
@@ -2166,8 +2174,10 @@ async def test_privilege_parser_failure_blocks_install_with_retained_findings(
             raise failure("invalid candidate parse")
 
     def inject(name, globals=None, locals=None, fromlist=(), level=0):
+        if module == "skillspector.container_privilege" and name == module:
+            raise ImportError("unavailable privilege inspector")
         if (
-            name == "markdown_it"
+            name == module == "markdown_it"
             and globals
             and globals.get("__name__") == "skillspector.container_privilege"
         ):
