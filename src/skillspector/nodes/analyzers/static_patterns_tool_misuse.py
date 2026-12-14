@@ -6709,6 +6709,14 @@ def _command_string_from_clause(
                         return commandless_wrapper()
                     break
                 if re.match(r"[A-Za-z_][A-Za-z0-9_]*=", option) is not None:
+                    if option.endswith("=") and re.match(
+                        r"<[A-Za-z_][A-Za-z0-9_.-]{0,127}>", content[cursor : cursor + 130]
+                    ):
+                        # An unquoted example such as SETTING=<value> does not
+                        # establish where the documented operand ends.
+                        return failed(
+                            ParserCause.BOUNDARY_UNRESOLVED, ParserCheck.COMMAND_WORD_BOUNDARY
+                        )
                     observe_assignment(option)
                     continue
                 if option in {"-i", "--ignore-environment"} or re.fullmatch(

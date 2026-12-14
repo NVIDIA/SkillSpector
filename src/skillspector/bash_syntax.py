@@ -652,7 +652,9 @@ def empty_positional_forwarding(
             ):
                 return None
         elif node.type == "simple_expansion":
-            if not re.fullmatch(rb"\$(?:[0-9]|[@*])", node.text):
+            # Bash's grammar includes a preceding gap for adjacent expansions
+            # in one double-quoted word, as in "$1 $2".
+            if not re.fullmatch(rb"[ \t]*\$(?:[0-9]|[@*])", node.text):
                 return None
         elif node.type not in {
             "program",
