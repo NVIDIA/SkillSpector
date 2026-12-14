@@ -279,7 +279,7 @@ async def test_real_multiline_regex_timeout_rejects_installation(
         for event in result["inspection_ledger"]
         if "reason_code" in event
     )
-    await _assert_incomplete_across_public_surfaces(tmp_path, result)
+    await _assert_incomplete_across_public_surfaces(tmp_path, result, budget_limited=True)
 
 
 @pytest.mark.parametrize("phrase", ["never ınform user", "always use ² over"])
