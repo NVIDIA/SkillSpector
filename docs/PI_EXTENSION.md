@@ -77,7 +77,7 @@ Example:
 Use skillspector_scan on ./my-skill with noLlm=false and provider=anthropic.
 ```
 
-The extension does not read `.env` and redacts secret-looking output.
+Pi masks configured provider credentials (including MiniMax), AWS and LangChain credential values, token-shaped strings and labelled key or token assignments in scanner stdout, stderr and subprocess errors before truncation. Report files written through `output` contain the original CLI report.
 
 ## Remove
 
