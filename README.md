@@ -883,6 +883,8 @@ to make an installation decision.
 | 51-80 | HIGH | DO NOT INSTALL |
 | 81-100 | CRITICAL | DO NOT INSTALL |
 
+Any active CRITICAL finding changes the installation recommendation to DO NOT INSTALL, even at an aggregate score of 50 or lower. Baseline-suppressed findings do not trigger this rule. The CLI exits 1 and MCP returns `safe_to_install=false`. A low score without an active CRITICAL still requires the existing execution, coverage, and requested-analysis checks to pass before MCP permits installation.
+
 An incomplete or degraded scan can change a base recommendation of SAFE
 to CAUTION while keeping the score and severity.
 
@@ -1016,8 +1018,8 @@ SkillSpector is built to be driven by other tools (CI pipelines, install gates, 
 
 | Code | Meaning |
 |------|---------|
-| `0` | Scan completed, `risk_score` ≤ 50 (recommendation `SAFE` or `CAUTION`), and no inspection runtime/output budget gap or enabled strict gate fired |
-| `1` | Scan completed and either an inspection runtime/output budget gap, `risk_score` > 50, `--fail-on-findings` found an active finding, `--fail-on-incomplete` found partial/incomplete analysis, or `--min-coverage` found coverage below its threshold |
+| `0` | Scan completed with `risk_score` ≤ 50, no active CRITICAL finding, and no applicable inspection budget or enabled strict gate triggered |
+| `1` | Scan completed with an active CRITICAL finding, `risk_score` > 50, or an inspection runtime/output budget gap unless `--allow-budget-limits` is set. Also returned when an enabled `--fail-on-findings`, `--fail-on-incomplete`, or `--min-coverage` gate triggers |
 | `2` | Error (bad input, unreadable source, internal failure) |
 
 > An incomplete target with a scanner runtime or output limit now exits 1 even when the score is low. This applies to budget-only and mixed inspection gaps, including in recursive child scans. A budget-only gap keeps its partial coverage and CAUTION recommendation without adding a scored finding; ordinary MCP installation remains blocked. Use `--allow-budget-limits` to restore the previous CLI budget behavior. Risk and explicitly requested coverage gates still apply. Use `--fail-on-findings` to gate on any active finding, `--fail-on-incomplete` to gate on incomplete coverage, `--min-coverage PERCENT` to gate on a coverage floor, or read the JSON `recommendation` field for custom policy.

@@ -35,7 +35,6 @@ from urllib.parse import urlparse
 
 from skillspector import __version__
 from skillspector.cleanup import TempDirTracker, cleanup_result
-from skillspector.constants import RISK_THRESHOLD
 from skillspector.graph import graph
 from skillspector.graph_proxy import restore_package_graph_export
 from skillspector.inspection_ledger import (
@@ -46,6 +45,7 @@ from skillspector.llm_utils import is_llm_available
 from skillspector.logging_config import get_logger
 from skillspector.nodes.analyzers import ANALYZER_MODULES
 from skillspector.nodes.report import redact_llm_error
+from skillspector.scan_policy import RISK_THRESHOLD, has_active_critical
 from skillspector.semantic_runtime import (
     format_recovery_runtime_accepted,
     llm_runtime_available,
@@ -225,8 +225,10 @@ async def run_scan(
             and format_recovery_runtime_accepted(result, ANALYZER_MODULES)
         )
         analysis_requirement_met = not use_llm or llm_runtime_complete or accepted_by_policy
+        critical = has_active_critical(findings)
         safe_to_install = (
-            risk_score <= RISK_THRESHOLD
+            not critical
+            and risk_score <= RISK_THRESHOLD
             and execution_successful
             and entirely_uninspected == 0
             and (partially_inspected == 0 or accepted_by_policy)
@@ -238,7 +240,9 @@ async def run_scan(
             and analysis_requirement_met
         )
         recommendation = result.get("risk_recommendation")
-        if not analysis_requirement_met and recommendation == "SAFE":
+        if critical:
+            recommendation = "DO_NOT_INSTALL"
+        elif not analysis_requirement_met and recommendation == "SAFE":
             recommendation = "CAUTION"
         verdict = {
             "target": target,
