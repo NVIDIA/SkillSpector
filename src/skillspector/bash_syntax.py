@@ -606,7 +606,7 @@ _FORWARD_PREFIX = re.compile(
 )
 _ARGV_CONSUMERS = frozenset(
     "sh bash ash dash zsh ksh yash eval env exec command builtin sudo xargs find "
-    "rm del erase python python3 perl ruby node pwsh powershell".split()
+    "rm del erase python python3 perl ruby node pwsh powershell curl wget ssh scp rsync openssl".split()
 )
 
 
@@ -644,6 +644,7 @@ def _changes_binding_rules(statement: Node, check_runtime: Callable[[], None]) -
                 "trap",
                 "enable",
                 "shopt",
+                "hash",
                 "declare",
                 "typeset",
                 "readonly",
@@ -708,6 +709,7 @@ def _append_only(node: Node, variable: bytes, check_runtime: Callable[[], None])
             "string_content",
             "raw_string",
             "simple_expansion",
+            "special_variable_name",
             "command_name",
             "number",
         }:
@@ -766,7 +768,8 @@ def literal_forwarded_commands(
         is_array = bool(match["array"])
         if (is_array and not match["quote"]) or is_managed_shell_variable(name.decode()):
             continue
-        appended = False
+        appended_args = []
+        optional_tail = False
         for i in range(position - 1, -1, -1):
             check_runtime()
             statement = nodes[i]
@@ -775,6 +778,10 @@ def literal_forwarded_commands(
                 return results
             if statement.type == "comment":
                 continue
+            # A background assignment runs in a child and cannot establish the
+            # value used by the later wrapper in its parent shell.
+            if statement.next_sibling is not None and statement.next_sibling.type == "&":
+                break
             identifier = statement.child_by_field_name("name")
             if (
                 statement.type == "variable_assignment"
@@ -795,7 +802,10 @@ def literal_forwarded_commands(
                     break
                 # Unknown optional tails can introduce an interpreter payload or a
                 # destructive option. Keep those consumers partial until argv is known.
-                if appended and (
+                if (
+                    optional_tail
+                    or any("$@" in arg or "${" in arg and "[@]" in arg for arg in appended_args)
+                ) and (
                     executable.rsplit("/", 1)[-1] in _ARGV_CONSUMERS
                     or re.fullmatch(r"(?:python|perl|ruby)[0-9.]+", executable.rsplit("/", 1)[-1])
                 ):
@@ -805,7 +815,9 @@ def literal_forwarded_commands(
                 resolved = executable
                 if len(args) > 1:
                     resolved += " " + raw[args[1].start_byte : args[-1].end_byte].decode()
-                if appended:
+                for args_source in reversed(appended_args):
+                    resolved += " " + args_source
+                if optional_tail:
                     resolved += ' "$@"'
                 if len(resolved) > 4096:
                     break
@@ -820,7 +832,18 @@ def literal_forwarded_commands(
                 break
             if not _append_only(statement, name, check_runtime):
                 break
-            appended |= statement.type != "command"
+            if statement.type == "variable_assignment":
+                value = statement.child_by_field_name("value")
+                if value is None or value.type != "array":
+                    break
+                if value.named_child_count:
+                    first = value.named_children[0]
+                    last = value.named_children[-1]
+                    if len(appended_args) >= 64 or last.end_byte - first.start_byte > 4096:
+                        break
+                    appended_args.append(raw[first.start_byte : last.end_byte].decode())
+            elif statement.type in {"if_statement", "for_statement"}:
+                optional_tail = True
     return results
 
 

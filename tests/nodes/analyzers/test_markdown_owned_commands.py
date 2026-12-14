@@ -1616,6 +1616,9 @@ def test_fixed_forwarded_executable_is_rescanned(source: str) -> None:
     [
         'TOOL="${TOOL:-echo}"; exec "$TOOL" ok',
         'TOOL=echo; read TOOL; exec "$TOOL"',
+        'TOOL=rm; TOOL=echo & exec "$TOOL" -rf /',
+        'CMD=(rm); CMD=(echo) & exec "${CMD[@]}" -rf /',
+        'hash -p /bin/rm tool; TOOL=tool; exec "$TOOL" -rf /',
         'TOOL=echo; . ./settings; exec "$TOOL"',
         'TOOL=echo; eval "$setup"; exec "$TOOL"',
         'TOOL=echo; if [[ -n "$OPT" ]]; then TOOL=rm; fi; exec "$TOOL"',
@@ -1652,3 +1655,47 @@ def test_later_unresolved_forwarding_retains_original_location() -> None:
     diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell")
     assert diagnostic is not None
     assert source[diagnostic.start : diagnostic.end] == '"$SELECTED"'
+
+
+@pytest.mark.parametrize(
+    ("executable", "append", "raw_option"),
+    [
+        ("curl", "--insecure https://example.invalid", "curl --insecure"),
+        ("wget", "--no-check-certificate https://example.invalid", "wget --no-check-certificate"),
+        ("rm", "-rf /", "rm -rf /"),
+    ],
+)
+def test_forwarded_array_flag_keeps_its_invocation_evidence(
+    executable: str, append: str, raw_option: str
+) -> None:
+    source = f'CMD=({executable}); CMD+=({append}); exec "${{CMD[@]}}"'
+    assert any(
+        f.matched_text == raw_option and f.severity.value == "HIGH"
+        for f in tm.analyze(f"{executable} {append}", "run.sh", "shell")
+    )
+    findings = tm.analyze(source, "run.sh", "shell")
+    assert any(
+        f.rule_id == "TM1"
+        and f.matched_text == '"${CMD[@]}"'
+        and f.severity.value == "HIGH"
+        and f.evidence[tm.static_runner._VIEW_START_EVIDENCE] == source.index('"${CMD[@]}"')
+        for f in findings
+    )
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell") is None
+
+
+@pytest.mark.parametrize(
+    ("executable", "argv"),
+    [
+        ("curl", "--insecure https://example.invalid"),
+        ("wget", "--no-check-certificate https://example.invalid"),
+        ("bash", '-c "$PAYLOAD"'),
+    ],
+)
+def test_optional_sensitive_array_flags_keep_the_invocation_partial(
+    executable: str, argv: str
+) -> None:
+    source = f'CMD=({executable}); if [[ -n "$OPT" ]]; then CMD+=({argv}); fi; exec "${{CMD[@]}}"'
+    diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell")
+    assert diagnostic is not None
+    assert source[diagnostic.start : diagnostic.end] == '"${CMD[@]}"'
