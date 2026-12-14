@@ -147,6 +147,11 @@ feat(analyzer): add new detection rule for X
 Signed-off-by: Your Name <your.email@example.com>
 ```
 
+Sign off your own merge commits with `git merge --signoff`. The DCO check accepts
+an automated update of a repository branch when GitHub verifies its signature
+and Git reproduces the same tree by merging the protected base into that branch.
+Each contributing commit still needs its own sign-off.
+
 This sign-off certifies that you agree to the Developer Certificate of Origin
 (DCO) below.
 
