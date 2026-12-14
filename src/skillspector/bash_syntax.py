@@ -1281,6 +1281,46 @@ def _literal_guard(node: Node, bindings: set[str], functions: dict[bytes, Node])
     return word != b"false"
 
 
+def _shell_command_word(node: Node) -> str | None:
+    """Decode a bounded literal command name without expanding shell variables."""
+    word = node.named_children[0] if node.type == "command_name" else node
+    literal = _literal_argument(word)
+    if literal is not None:
+        return literal
+    raw = node.text
+    if len(raw) > 256 or not re.fullmatch(rb"""[a-zA-Z0-9./:_'"\\-]+""", raw):
+        return None
+    try:
+        (literal,) = shlex.split(raw.decode())
+    except ValueError:
+        return None
+    return literal
+
+
+def _shell_builtin_target(wrapper: str, args: list[Node]) -> tuple[str | None, int]:
+    """Resolve command/builtin dispatch. An empty target has no shell effect."""
+    options = True
+    for index, arg in enumerate(args):
+        if index >= 256:
+            return None, index
+        value = _shell_command_word(arg)
+        if value is None:
+            return None, index
+        if options and value == "--":
+            options = False
+            continue
+        if options and value.startswith("-") and value != "-":
+            if wrapper == "command" and re.fullmatch(r"-p+", value):
+                continue
+            # -v/-V only query command names; an invalid literal option also
+            # fails without running its operands. No remaining argv is needed.
+            return "", index + 1
+        if value not in {"command", "builtin"}:
+            return value, index + 1
+        wrapper, options = value, True
+    return "", len(args)
+
+
 def _update_docker_bindings(
     statement: Node, bindings: set[str], functions: dict[bytes, Node], deadline: float
 ) -> None:
@@ -1346,18 +1386,9 @@ def _update_docker_bindings(
         )
         if name is None:
             continue
-        # Recognize quoted builtin names without interpreting any shell expansion.
-        word = name.named_children[0] if name.type == "command_name" else name
-        literal = "unset" if node.type == "unset_command" else _literal_argument(word)
+        literal = "unset" if node.type == "unset_command" else _shell_command_word(name)
         if literal is None:
-            raw_name = name.text
-            if len(raw_name) > 256 or not re.fullmatch(rb"""[a-zA-Z0-9./:_'"\\-]+""", raw_name):
-                continue
-            # Escaped or concatenated literal segments can still spell a builtin.
-            try:
-                (literal,) = shlex.split(raw_name.decode())
-            except ValueError:
-                continue
+            continue
         head = literal.encode()
         args = [n for n in node.named_children if n.start_byte >= name.end_byte]
         if (
@@ -1374,13 +1405,13 @@ def _update_docker_bindings(
                 return
             pending.append((functions[head], certain, (*calls, head)))
             continue
-        if head in {b"command", b"builtin"} and args:
-            index = int(head == b"command" and args[0].text == b"-p")
-            if index < len(args) and args[index].text == b"--":
-                index += 1
-            if index < len(args) and (target := _literal_argument(args[index])) is not None:
-                head = target.encode()
-                args = args[index + 1 :]
+        if head in {b"command", b"builtin"}:
+            target, first_arg = _shell_builtin_target(literal, args)
+            if target is None:
+                bindings.add("uncertain-shell")
+                return
+            head = target.encode()
+            args = args[first_arg:]
         # Sourced or evaluated code may change the next command's identity or
         # stop the shell. A conditional barrier is sufficient to lose proof.
         if head in _SHELL_BARRIERS:

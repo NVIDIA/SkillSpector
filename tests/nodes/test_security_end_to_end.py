@@ -2381,6 +2381,20 @@ def test_privilege_gate_survives_per_line_selection(tmp_path: Path, command, exp
         ("false() { :; }\nfalse && exit 0", "", False),
         ("command -p -- exit 0", "", False),
         ("command -v exit", "", True),
+        ("command command exit 0", "", False),
+        ("command -p command exit 0", "", False),
+        ("command builtin command -p -- builtin -- command exit 0", "", False),
+        ("command command -v exit", "", True),
+        ("command -p -- command -pvV exit", "", True),
+        ("command -pp -p -- command -- exit 0", "", False),
+        ("command command -V -- exit eval", "", True),
+        ("command command sh -c 'exit 0'", "", True),
+        ('command command "$ACTION" 0', "", False),
+        ('command "$OPT" command exit 0', "", False),
+        ("command command -z exit", "", True),
+        ("exit() { :; }\ncommand command exit 0", "", False),
+        ("command() { :; }\ncommand command exit 0", "", True),
+        ("", "command command exit 0", True),
     ],
 )
 def test_docker_privilege_gate_requires_unshadowed_shell_command(tmp_path, before, after, proven):
@@ -2398,6 +2412,14 @@ def test_docker_privilege_gate_requires_unshadowed_shell_command(tmp_path, befor
     assert any(f.evidence.get("privileged_docker_host_pid") for f in rows) == proven
     assert not any(f.rule_id == "RP1" for f in result["filtered_findings"])
     assert (result["risk_score"] > 50) == proven
+
+
+def test_docker_privilege_wrapper_budget_preserves_earlier_witness():
+    from skillspector.bash_syntax import top_level_docker_runs
+
+    invocation = "docker run --privileged --pid=host vendor/collector:1.4"
+    source = "\n".join([invocation, "command " * 300 + "exit 0", invocation])
+    assert top_level_docker_runs(source) == [(0, 0, invocation)]
 
 
 @pytest.mark.parametrize(
