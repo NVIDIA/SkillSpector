@@ -1,7 +1,8 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { redact } from "../.opencode/tools/skillspector_scan_lib.ts";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
-import { chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdtempSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,7 +29,7 @@ const scanSchema = Type.Object({
 type SkillSpectorScanParams = Static<typeof scanSchema>;
 
 function redactSecrets(value: string): string {
-  return value
+  return redact(value, process.env, ["MINIMAX_API_KEY"])
     .replace(/(sk-ant-[A-Za-z0-9_-]{12,})/g, "[REDACTED_ANTHROPIC_KEY]")
     .replace(/(sk-[A-Za-z0-9_-]{20,})/g, "[REDACTED_OPENAI_KEY]")
     // Start only at a word boundary; retrying at every character is quadratic.
@@ -61,6 +62,11 @@ function isWithin(root: string, path: string): boolean {
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
+function quoteConsentValue(value: string): string {
+  return JSON.stringify(value).replace(/\p{Bidi_Control}/gu, (control) =>
+    "\\u" + control.charCodeAt(0).toString(16).padStart(4, "0"));
+}
+
 async function approveScanInputs(
   params: SkillSpectorScanParams,
   ctx: ExtensionContext,
@@ -72,7 +78,7 @@ async function approveScanInputs(
   const localPaths: Array<{ field: "target" | "yaraRulesDir"; input: string; resolved?: string }> = [];
   const requests: string[] = [];
   const readRequest = (field: string, path: string) =>
-    `Read external ${field === "target" ? "scan target" : "YARA rules"}: ${JSON.stringify(path)}`;
+    `Read external ${field === "target" ? "scan target" : "YARA rules"}: ${quoteConsentValue(path)}`;
   async function approve(requests: string[]): Promise<void> {
     if (!requests.length) return;
     signal?.throwIfAborted();
@@ -97,7 +103,7 @@ async function approveScanInputs(
     if (remote) {
       if (field !== "target") throw new Error("YARA rules must be a local directory.");
       prepared[field] = value;
-      requests.push(`Fetch remote scan target: ${JSON.stringify(value)}`);
+      requests.push(`Fetch remote scan target: ${quoteConsentValue(value)}`);
     } else {
       const input = resolve(ctx.cwd, value);
       // Ask before resolving external paths, which can probe the host or access
@@ -144,7 +150,7 @@ async function approveScanInputs(
   return prepared;
 }
 
-function reportOutputPath(cwd: string, value?: string): string | undefined {
+function reportOutput(cwd: string, value?: string) {
   if (!value) return undefined;
   const output = resolve(cwd, value);
   if (output === resolve(cwd) || !isWithin(resolve(cwd), output)) {
@@ -154,25 +160,22 @@ function reportOutputPath(cwd: string, value?: string): string | undefined {
   if (!isWithin(realpathSync(cwd), parent)) {
     throw new Error("Report output must be a file within the current workspace.");
   }
+  const directory = lstatSync(parent, { bigint: true });
+  if (!directory.isDirectory()) {
+    throw new Error("Report output parent must be a directory.");
+  }
   const destination = join(parent, basename(output));
   const existing = lstatSync(destination, { throwIfNoEntry: false });
   if (existing && !existing.isFile()) {
     throw new Error("Report output must be a regular file, not a symlink or directory.");
   }
-  return destination;
-}
-
-function publishReport(source: string, destination: string): void {
-  const staging = mkdtempSync(join(dirname(destination), ".skillspector-report-"));
-  try {
-    const report = join(staging, "report");
-    copyFileSync(source, report, constants.COPYFILE_EXCL);
-    chmodSync(report, 0o600);
-    // Replacing the directory entry never follows an existing hard link.
-    renameSync(report, destination);
-  } finally {
-    rmSync(staging, { recursive: true, force: true });
-  }
+  // Node reports bigint stats as signed 64-bit values; Python reports them
+  // unsigned. Pass the unsigned form so the CLI compares the same identity.
+  return {
+    path: destination,
+    device: BigInt.asUintN(64, directory.dev),
+    inode: BigInt.asUintN(64, directory.ino),
+  };
 }
 
 function buildScanArgs(params: SkillSpectorScanParams, output?: string): string[] {
@@ -203,7 +206,8 @@ export default function (pi: ExtensionAPI) {
     parameters: scanSchema,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const bin = findSkillSpectorBin();
-      const outputPath = reportOutputPath(ctx.cwd, params.output);
+      const output = reportOutput(ctx.cwd, params.output);
+      const outputPath = output?.path;
       const prepared = await approveScanInputs(params, ctx, signal);
       const reportDir = outputPath ? mkdtempSync(join(tmpdir(), "skillspector-report-")) : undefined;
       const reportPath = reportDir ? join(reportDir, "report") : undefined;
@@ -214,7 +218,7 @@ export default function (pi: ExtensionAPI) {
         if (params.provider) env.SKILLSPECTOR_PROVIDER = params.provider;
         if (params.model) env.SKILLSPECTOR_MODEL = params.model;
 
-        onUpdate?.({ content: [{ type: "text", text: `Running ${bin} ${args.slice(0, 2).join(" ")} ...` }] });
+        onUpdate?.({ content: [{ type: "text", text: redactSecrets(`Running ${bin} ${args.slice(0, 2).join(" ")} ...`) }] });
 
         const result = await pi.exec(bin, args, {
           cwd: ctx.cwd,
@@ -222,6 +226,10 @@ export default function (pi: ExtensionAPI) {
           signal,
           // Match the CLI's 600s workflow budget plus startup/report headroom.
           timeout: (params.noLlm ?? true) ? 120000 : 630000,
+        }).catch((error: unknown) => {
+          signal?.throwIfAborted();
+          const message = error instanceof Error ? error.message : String(error);
+          throw new Error(truncateText(redactSecrets(message), 6000).text);
         });
 
         const stdout = truncateText(redactSecrets(result.stdout ?? ""));
@@ -231,21 +239,35 @@ export default function (pi: ExtensionAPI) {
         const failureReport = result.code === 2 && reportPath
           ? lstatSync(reportPath, { throwIfNoEntry: false }) : undefined;
         const hasFailureReport = failureReport?.isFile() && failureReport.size > 0;
-        if ((result.code === 0 || result.code === 1 || hasFailureReport) && outputPath && reportPath) {
-          if (reportOutputPath(ctx.cwd, params.output) !== outputPath) {
+        if ((result.code === 0 || result.code === 1 || hasFailureReport) && output && reportPath) {
+          const current = reportOutput(ctx.cwd, params.output);
+          if (!current || current.path !== output.path || current.device !== output.device || current.inode !== output.inode) {
             throw new Error("Report output directory changed during the scan.");
           }
-          publishReport(reportPath, outputPath);
+          // Bind final publication to the approved directory in the CLI's
+          // descriptor-relative writer, even if a local process swaps the path.
+          const publication = await pi.exec(
+            bin,
+            ["publish-report", reportPath, output.path, String(output.device), String(output.inode)],
+            { cwd: ctx.cwd, signal, timeout: 120000 },
+          );
+          if (publication.code !== 0) {
+            const error = truncateText(redactSecrets(publication.stderr ?? ""), 6000);
+            const hint = /No such command ['"]?publish-report/.test(publication.stderr ?? "")
+              ? "\nThis SkillSpector CLI cannot publish Pi reports; update SkillSpector."
+              : "";
+            throw new Error(`SkillSpector could not publish the report.${hint}\n${error.text}`);
+          }
         }
         if (result.code !== 0) {
           throw new Error(`SkillSpector failed with exit code ${result.code}.\n${stderr.text}`);
         }
         const lines = [
-          `SkillSpector scan complete: ${params.target}`,
+          `SkillSpector scan complete: ${redactSecrets(params.target)}`,
           `format: ${params.format ?? "terminal"}`,
           `noLlm: ${params.noLlm ?? true}`,
         ];
-        if (outputPath) lines.push(`output: ${outputPath}`);
+        if (outputPath) lines.push(`output: ${redactSecrets(outputPath)}`);
         if (stdout.truncated) lines.push("stdout truncated: true");
         if (stderr.text.trim()) lines.push(`stderr:\n${stderr.text}`);
         if (stdout.text.trim()) lines.push(`stdout:\n${stdout.text}`);
@@ -254,9 +276,9 @@ export default function (pi: ExtensionAPI) {
           content: [{ type: "text", text: lines.join("\n") }],
           details: {
             code: result.code,
-            command: bin,
-            args,
-            outputPath,
+            command: redactSecrets(bin),
+            args: args.map(redactSecrets),
+            outputPath: outputPath && redactSecrets(outputPath),
             stdoutTruncated: stdout.truncated,
             stderrTruncated: stderr.truncated,
           },
