@@ -26,9 +26,13 @@ _DOCKER_AFTER_MANIFEST = re.compile(r"(?m)^docker[ \t]+run[ \t]+")
 class PrivilegeInspectionLimitError(Exception):
     """The corroborating source exceeded a bounded parser capacity."""
 
-    def __init__(self, observed: int, limit: int) -> None:
+    def __init__(self, observed: int | None = None, limit: int | None = None) -> None:
         super().__init__()
-        self.metrics = {"observed": observed, "limit": limit}
+        self.metrics = (
+            {"observed": observed, "limit": limit}
+            if observed is not None and limit is not None
+            else {}
+        )
 
 
 _WORKLOADS = {"Pod", "DaemonSet", "Deployment", "ReplicaSet", "StatefulSet", "Job"}
@@ -46,13 +50,22 @@ def _field(node: yaml.Node | None, name: str) -> yaml.Node | None:
 
 
 def _workload_locations(source: str, check: Callable[[], None]) -> set[tuple[int, int]]:
-    """Only a true container securityContext field supplies this proof."""
+    """Inspect bounded YAML documents independently, preserving source marks."""
     if yaml_source_spans(source, check) is None:
-        return set()
+        raise PrivilegeInspectionLimitError()
+    rows = set()
     try:
-        document = yaml.compose(source, Loader=yaml.SafeLoader)
-    except (yaml.YAMLError, RecursionError):
-        return set()
+        for document in yaml.compose_all(source, Loader=yaml.SafeLoader):
+            check()
+            rows.update(_container_locations(document, check))
+    except yaml.YAMLError as exc:
+        raise PrivilegeInspectionLimitError() from exc
+    return rows
+
+
+def _container_locations(
+    document: yaml.Node | None, check: Callable[[], None]
+) -> set[tuple[int, int]]:
     kind = _field(document, "kind")
     api = _field(document, "apiVersion")
     if (
@@ -138,15 +151,12 @@ def _privilege_locations(
     docker, workloads = set(), set()
     if len(content) > max_chars:
         raise PrivilegeInspectionLimitError(len(content), max_chars)
-    try:
-        from markdown_it import MarkdownIt
+    from markdown_it import MarkdownIt
 
-        check()
-        parser = MarkdownIt("commonmark", {"maxNesting": 32})
-        parser.core.ruler.disable(["inline"])
-        blocks = parser.parse(content)
-    except (ImportError, RecursionError, ValueError):
-        return docker, workloads
+    check()
+    parser = MarkdownIt("commonmark", {"maxNesting": 32})
+    parser.core.ruler.disable(["inline"])
+    blocks = parser.parse(content)
     if len(blocks) > 16_384:
         raise PrivilegeInspectionLimitError(len(blocks), 16_384)
     original = content.splitlines()

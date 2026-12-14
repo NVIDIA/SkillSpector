@@ -4499,6 +4499,11 @@ def _postprocess_path_findings(
                 pattern_limits.append(
                     _StaticResourceLimitError(LedgerReason.STATIC_PARSE_LIMIT, limit_error.metrics)
                 )
+        except (ImportError, ValueError, RecursionError, OverflowError):
+            if pattern_limits is not None:
+                pattern_limits.insert(
+                    0, _StaticResourceLimitError(LedgerReason.PRIVILEGE_PARSER_ERROR, {})
+                )
         except TimeoutError:
             if pattern_limits is not None:
                 pattern_limits.append(
@@ -4839,6 +4844,7 @@ def run_static_patterns_with_ledger(
                 path_findings: list[Finding] = []
                 resource_limit: LedgerReason | None
                 resource_metrics: dict[str, int | float]
+                pattern_limits: list[_StaticResourceLimitError] = []
                 path_parser_diagnostic: StaticParserDiagnostic | None = None
                 source_classification: PythonSourceClassification | None = None
                 fully_scanned_aggregate_overflow = False
@@ -5045,6 +5051,11 @@ def run_static_patterns_with_ledger(
                     }
                     path_findings = path_findings[:remaining]
                     resource_limit = LedgerReason.OUTPUT_LIMIT
+                if (
+                    pattern_limits
+                    and pattern_limits[0].reason is LedgerReason.PRIVILEGE_PARSER_ERROR
+                ):
+                    resource_limit = LedgerReason.PRIVILEGE_PARSER_ERROR
                 findings.extend(path_findings)
                 oversized_python = (
                     source_classification is not None

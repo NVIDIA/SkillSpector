@@ -1169,11 +1169,8 @@ def top_level_docker_runs(
     content: str, deadline: float | None = None
 ) -> list[tuple[int, int, str]]:
     """Return literal top-level Docker run statements from a complete shell source."""
-    try:
-        raw = content.encode("utf-8")
-        tree = _tree(raw, deadline if deadline is not None else time.monotonic() + 2.0)
-    except (UnicodeError, ValueError, OverflowError):
-        return []
+    raw = content.encode("utf-8")
+    tree = _tree(raw, deadline if deadline is not None else time.monotonic() + 2.0)
     if tree is None:
         raise TimeoutError("Docker command proof exhausted its shell parser budget.")
     if tree.root_node.has_error or tree.root_node.end_byte != len(raw):

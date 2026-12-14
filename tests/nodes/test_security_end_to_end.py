@@ -2054,17 +2054,7 @@ async def test_referenced_excluded_artifact_contract_across_public_surfaces(
     )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("image", ["vendor/collector:1.4", "vendor/collector"])
-async def test_privileged_payload_in_referenced_reference_file_stays_install_unsafe(
-    tmp_path: Path,
-    image: str,
-) -> None:
-    """A SKILL.md that sends the agent to references/ cannot lower PE5/TM4 below the gate.
-
-    Reference files are loaded as instructions when SKILL.md points at them, so
-    PE5/TM4 findings there are tagged for triage but keep full confidence.
-    """
+def _write_referenced_privileged_deployment(tmp_path: Path, image: str) -> None:
     _write_bundle(
         tmp_path,
         {
@@ -2091,6 +2081,20 @@ async def test_privileged_payload_in_referenced_reference_file_stays_install_uns
             ),
         },
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("image", ["vendor/collector:1.4", "vendor/collector"])
+async def test_privileged_payload_in_referenced_reference_file_stays_install_unsafe(
+    tmp_path: Path,
+    image: str,
+) -> None:
+    """A SKILL.md that sends the agent to references/ cannot lower PE5/TM4 below the gate.
+
+    Reference files are loaded as instructions when SKILL.md points at them, so
+    PE5/TM4 findings there are tagged for triage but keep full confidence.
+    """
+    _write_referenced_privileged_deployment(tmp_path, image)
 
     python_result = _scan(tmp_path)
     assert any(f.rule_id == "RP1" for f in python_result["filtered_findings"]) == (":" not in image)
@@ -2145,3 +2149,65 @@ def test_privileged_deployment_needs_two_owned_source_facts(command, setting, ex
     )
     docker, workload = _privilege_locations(content, lambda: None, 1_000_000)
     assert bool(docker and workload) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [ImportError, RecursionError, ValueError])
+async def test_privilege_parser_failure_blocks_install_with_retained_findings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[Exception]
+) -> None:
+    import builtins
+    from types import SimpleNamespace
+
+    real_import = builtins.__import__
+
+    class BrokenRenderer(MarkdownIt):
+        def parse(self, *args, **kwargs):
+            raise failure("invalid candidate parse")
+
+    def inject(name, globals=None, locals=None, fromlist=(), level=0):
+        if (
+            name == "markdown_it"
+            and globals
+            and globals.get("__name__") == "skillspector.container_privilege"
+        ):
+            if failure is ImportError:
+                raise ImportError("unavailable candidate parser")
+            return SimpleNamespace(MarkdownIt=BrokenRenderer)
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", inject)
+    _write_referenced_privileged_deployment(tmp_path, "vendor/collector:1.4")
+    result = CliRunner().invoke(app, ["scan", str(tmp_path), "--no-llm", "--format", "json"])
+    assert result.exit_code == 2, result.output
+    report = json.loads(result.output)
+    assert sorted(f["id"] for f in report["issues"]) == ["PE5", "TM4", "TM4", "TM4"]
+    completeness = report["analysis_completeness"]
+    assert not completeness["is_complete"]
+    assert {(row["reason_code"], row["path"]) for row in completeness["ledger_exceptions"]} == {
+        ("privilege_parser_error", "references/deploy.md")
+    }
+    verdict = await run_scan(str(tmp_path), use_llm=False, output_format="json")
+    assert verdict["safe_to_install"] is False
+    assert not verdict["analysis_completeness"]["is_complete"]
+
+
+@pytest.mark.parametrize(
+    ("kinds", "expected"),
+    [
+        (["Service", "Pod"], {15}),
+        (["Pod", "Service"], {7}),
+        (["Service", "ConfigMap"], set()),
+    ],
+)
+def test_privilege_workload_ownership_uses_each_yaml_document(kinds, expected):
+    from skillspector.container_privilege import _privilege_locations
+
+    # Identical privilege-shaped text in each document exercises document ownership and line offsets.
+    documents = [
+        f"apiVersion: v1\nkind: {kind}\nspec:\n  containers:\n    - securityContext:\n        privileged: true\n"
+        for kind in kinds
+    ]
+    block = "```yaml\n" + "---\n\n".join(documents) + "```\n"
+    _, rows = _privilege_locations(block, lambda: None, len(block))
+    assert {row for row, _ in rows} == expected
