@@ -21,6 +21,16 @@ from skillspector.yaml_tokens import yaml_source_spans
 
 _DOCKER_RUN = re.compile(r"docker[ \t]+run[ \t]+")
 _DOCKER_AFTER_MANIFEST = re.compile(r"(?m)^docker[ \t]+run[ \t]+")
+
+
+class PrivilegeInspectionLimitError(Exception):
+    """The corroborating source exceeded a bounded parser capacity."""
+
+    def __init__(self, observed: int, limit: int) -> None:
+        super().__init__()
+        self.metrics = {"observed": observed, "limit": limit}
+
+
 _WORKLOADS = {"Pod", "DaemonSet", "Deployment", "ReplicaSet", "StatefulSet", "Job"}
 
 
@@ -122,19 +132,17 @@ def _source_locations(
 
 
 def _privilege_locations(
-    content: str, file_type: str, check: Callable[[], None]
+    content: str, file_type: str, check: Callable[[], None], max_chars: int
 ) -> tuple[set[tuple[int, int]], set[tuple[int, int]]]:
     """Locate independent, effective Docker and Kubernetes evidence in code blocks."""
     docker, workloads = set(), set()
-    if (
-        file_type not in {"markdown", "text"}
-        or len(content) > 131_072
-        or not all(
-            marker in content
-            for marker in ("--privileged", "--pid", "securityContext", "docker", "apiVersion")
-        )
+    if file_type not in {"markdown", "text"} or not all(
+        marker in content
+        for marker in ("--privileged", "--pid", "securityContext", "docker", "apiVersion")
     ):
         return docker, workloads
+    if len(content) > max_chars:
+        raise PrivilegeInspectionLimitError(len(content), max_chars)
     try:
         from markdown_it import MarkdownIt
 
@@ -145,7 +153,7 @@ def _privilege_locations(
     except (ImportError, RecursionError, ValueError):
         return docker, workloads
     if len(blocks) > 16_384:
-        return docker, workloads
+        raise PrivilegeInspectionLimitError(len(blocks), 16_384)
     original = content.splitlines()
     for block in blocks:
         check()
@@ -171,12 +179,12 @@ def _privilege_locations(
 
 
 def mark_privilege_evidence(
-    content: str, file_type: str, findings: list[Finding], check: Callable[[], None]
+    content: str, file_type: str, findings: list[Finding], check: Callable[[], None], max_chars: int
 ) -> None:
     relevant = [finding for finding in findings if finding.rule_id in {"PE5", "TM4"}]
     if not relevant:
         return
-    docker, workloads = _privilege_locations(content, file_type, check)
+    docker, workloads = _privilege_locations(content, file_type, check, max_chars)
     for finding in relevant:
         if (
             finding.rule_id == "PE5"

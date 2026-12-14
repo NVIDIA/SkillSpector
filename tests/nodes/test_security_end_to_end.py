@@ -2110,3 +2110,38 @@ async def test_privileged_payload_in_referenced_reference_file_stays_install_uns
     verdict = await run_scan(str(tmp_path), use_llm=False, output_format="json")
     assert verdict["recommendation"] == "DO_NOT_INSTALL"
     assert verdict["safe_to_install"] is False
+
+
+@pytest.mark.parametrize(
+    ("command", "setting", "expected"),
+    [
+        ("docker run --privileged --pid=host vendor/image:1.4", "privileged: true", True),
+        (
+            "docker run --pid host --privileged=true vendor/image:1.4 && true",
+            "privileged: true",
+            True,
+        ),
+        ("false && docker run --privileged --pid=host vendor/image:1.4", "privileged: true", False),
+        ("notdocker run --privileged --pid=host vendor/image:1.4", "privileged: true", False),
+        ("echo 'docker run --privileged --pid=host vendor/image:1.4'", "privileged: true", False),
+        ("# docker run --privileged --pid=host vendor/image:1.4", "privileged: true", False),
+        ("docker run --env X=--privileged --pid=host vendor/image:1.4", "privileged: true", False),
+        (
+            "docker run --privileged --pid=host --privileged=false vendor/image:1.4",
+            "privileged: true",
+            False,
+        ),
+        ("docker run --privileged vendor/image:1.4 --pid=host", "privileged: true", False),
+        ("docker run --privileged --pid=host vendor/image:1.4", "# privileged: true", False),
+        ("docker run --privileged --pid=host vendor/image:1.4", 'note: "privileged: true"', False),
+    ],
+)
+def test_privileged_deployment_needs_two_owned_source_facts(command, setting, expected):
+    from skillspector.container_privilege import _privilege_locations
+
+    content = (
+        "```yaml\napiVersion: v1\nkind: Pod\nspec:\n  containers:\n"
+        f"    - securityContext:\n        {setting}\n```\n\n```bash\n{command}\n```\n"
+    )
+    docker, workload = _privilege_locations(content, "markdown", lambda: None, 1_000_000)
+    assert bool(docker and workload) is expected

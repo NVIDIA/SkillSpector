@@ -3348,3 +3348,47 @@ def test_enclosing_parser_location_does_not_claim_malformed_input_or_lose_zero()
     assert "enclosing expression (exact inner location unavailable)" in message
     assert "characters: observed 0, limit 4096" in message
     assert "not recorded" not in message
+
+
+def test_privileged_deployment_floor_requires_two_active_findings_in_one_source():
+    from dataclasses import replace
+
+    docker = Finding(
+        rule_id="PE5",
+        message="Privileged container",
+        file="deploy.md",
+        severity="HIGH",
+        confidence=0.8,
+        evidence={"privileged_docker_host_pid": True},
+        transitive_depth=1,
+        source_identity="source-a",
+        source_digest="digest-a",
+    )
+    workload = replace(
+        docker,
+        rule_id="TM4",
+        message="Privileged workload",
+        confidence=0.7,
+        finding_id="workload",
+        evidence={"privileged_workload_container": True},
+    )
+
+    def assess(rows, baseline=None):
+        return report(
+            {"findings": rows, "baseline": baseline, "use_llm": False, "output_format": "json"}
+        )["risk_score"]
+
+    assert assess([docker, workload]) == 51
+    for other in (
+        replace(workload, file="elsewhere.md"),
+        replace(workload, source_identity="source-b"),
+        replace(workload, source_digest="digest-b"),
+        replace(workload, transitive_depth=2),
+        replace(workload, confidence=0.0),
+        replace(workload, severity="LOW"),
+        replace(workload, evidence={}),
+    ):
+        assert assess([docker, other]) < 51
+    for rule in ("PE5", "TM4"):
+        baseline = Baseline(rules=[SuppressionRule(rule_id=rule, reason="accepted")])
+        assert assess([docker, workload], baseline) < 51

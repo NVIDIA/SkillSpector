@@ -1176,6 +1176,10 @@ def top_level_docker_runs(content: str) -> list[tuple[int, int, str]]:
         return []
     runs = []
     for statement in tree.root_node.named_children:
+        # Only the leftmost command in a top-level &&/|| chain always runs.
+        # A command after an unresolved guard must not supply this proof.
+        while statement.type == "list" and statement.named_children:
+            statement = statement.named_children[0]
         command = (
             statement.child_by_field_name("body")
             if statement.type == "redirected_statement"

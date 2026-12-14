@@ -4461,16 +4461,33 @@ def _postprocess_path_findings(
 ) -> list[Finding]:
     """Let one analyzer family reconcile findings after every view has run."""
     if findings and "--privileged" in content and "securityContext" in content:
-        from skillspector.container_privilege import mark_privilege_evidence
+        from skillspector.container_privilege import (
+            PrivilegeInspectionLimitError,
+            mark_privilege_evidence,
+        )
 
         begin = time.monotonic() if started_at is None else started_at
         limit = (
             MAX_STATIC_ANALYSIS_SECONDS_PER_ARTIFACT if timeout_seconds is None else timeout_seconds
         )
         budget = _FindingBudget(len(findings), begin, begin + limit, time.monotonic)
-        mark_privilege_evidence(
-            content, _infer_file_type(findings[0].file), findings, budget.check_runtime
-        )
+        try:
+            mark_privilege_evidence(
+                content,
+                _infer_file_type(findings[0].file),
+                findings,
+                budget.check_runtime,
+                MAX_FILE_CHARS,
+            )
+            budget.check_runtime()
+        except PrivilegeInspectionLimitError as limit_error:
+            if pattern_limits is not None:
+                pattern_limits.append(
+                    _StaticResourceLimitError(LedgerReason.STATIC_PARSE_LIMIT, limit_error.metrics)
+                )
+        except _StaticResourceLimitError as runtime_error:
+            if pattern_limits is not None:
+                pattern_limits.append(runtime_error)
     hook = (
         _explicit_module_hook(pattern_modules[0], "postprocess_path_findings")
         if pattern_modules
