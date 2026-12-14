@@ -150,7 +150,7 @@ class _BoundedBaselineLoader(yaml.SafeLoader):
         return super().construct_document(node)
 
 
-def _has_exact_source_provenance(finding: Finding) -> bool:
+def has_exact_source_provenance(finding: Finding) -> bool:
     """Return whether immutable transitive provenance has canonical form."""
     return bool(
         finding.source_identity
@@ -364,7 +364,7 @@ class Baseline:
             for rule in self.rules:
                 if rule.matches(finding):
                     return rule.reason or "matched suppression rule"
-        elif not _has_exact_source_provenance(finding):
+        elif not has_exact_source_provenance(finding):
             return None
         if (
             file_content is None
@@ -632,7 +632,7 @@ def build_baseline_dict(
             or finding.source_url
             or finding.transitive_depth
         )
-        if is_transitive and not _has_exact_source_provenance(finding):
+        if is_transitive and not has_exact_source_provenance(finding):
             raise ValueError(
                 "cannot create an exact transitive fingerprint without canonical "
                 "source_identity and source_digest"
