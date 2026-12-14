@@ -1163,3 +1163,42 @@ def sourced_eval_argument(
         # An intervening function may change the current shell's bindings.
         return None
     return None
+
+
+def top_level_docker_runs(content: str) -> list[tuple[int, int, str]]:
+    """Return literal top-level Docker run statements from a complete shell source."""
+    try:
+        raw = content.encode("utf-8")
+        tree = _tree(raw, time.monotonic() + 0.1)
+    except (UnicodeError, ValueError, OverflowError):
+        return []
+    if tree is None or tree.root_node.has_error or tree.root_node.end_byte != len(raw):
+        return []
+    runs = []
+    for statement in tree.root_node.named_children:
+        command = (
+            statement.child_by_field_name("body")
+            if statement.type == "redirected_statement"
+            else statement
+        )
+        if command is None or command.type != "command":
+            continue
+        name = command.child_by_field_name("name")
+        if name is None or name.start_byte != command.start_byte or name.text != b"docker":
+            continue
+        # Include redirections when they precede the image; the Docker reader
+        # must own their targets before it can certify the option boundary.
+        if statement.start_byte != command.start_byte:
+            continue
+        runs.append(
+            (
+                command.start_point.row,
+                len(
+                    raw[
+                        statement.start_byte - command.start_point.column : statement.start_byte
+                    ].decode()
+                ),
+                raw[statement.start_byte : statement.end_byte].decode(),
+            )
+        )
+    return runs

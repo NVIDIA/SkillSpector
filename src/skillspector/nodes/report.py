@@ -764,10 +764,27 @@ def _compute_risk_score(
 
         score += contribution
 
+    # Corroborate active Docker and workload privileges only within one physical
+    # source. A similarly named artifact in a transitive dependency is independent.
+    docker_scopes = set()
+    workload_scopes = set()
+    for f in sorted_findings:
+        if f.severity != "HIGH" or not f.confidence > 0 or not f.file:
+            continue
+        if f.transitive_depth and not (f.source_identity or f.source_digest or f.source_url):
+            continue
+        scope = (f.file, f.transitive_depth, f.source_identity, f.source_digest, f.source_url)
+        if f.rule_id == "PE5" and f.evidence.get("privileged_docker_host_pid") is True:
+            docker_scopes.add(scope)
+        elif f.rule_id == "TM4" and f.evidence.get("privileged_workload_container") is True:
+            workload_scopes.add(scope)
+
     score_floor = max(
         (_risk_score_floor(f) for f in sorted_findings if max(0.0, min(1.0, f.confidence)) > 0.0),
         default=0,
     )
+    if docker_scopes & workload_scopes:
+        score_floor = max(score_floor, 51)
     if component_metadata and any(
         (
             component.get("excluded_from_analysis") is True

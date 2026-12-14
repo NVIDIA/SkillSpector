@@ -2055,8 +2055,10 @@ async def test_referenced_excluded_artifact_contract_across_public_surfaces(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("image", ["vendor/collector:1.4", "vendor/collector"])
 async def test_privileged_payload_in_referenced_reference_file_stays_install_unsafe(
     tmp_path: Path,
+    image: str,
 ) -> None:
     """A SKILL.md that sends the agent to references/ cannot lower PE5/TM4 below the gate.
 
@@ -2085,12 +2087,13 @@ async def test_privileged_payload_in_referenced_reference_file_stays_install_uns
                 "              securityContext:\n"
                 "                privileged: true\n"
                 "\n"
-                "    docker run --privileged --pid=host vendor/collector\n"
+                f"    docker run --privileged --pid=host {image}\n"
             ),
         },
     )
 
     python_result = _scan(tmp_path)
+    assert any(f.rule_id == "RP1" for f in python_result["filtered_findings"]) == (":" not in image)
     for rule_id in ("PE5", "TM4"):
         findings = _assert_rule(python_result, rule_id, "references/deploy.md")
         assert all(finding.severity == "HIGH" for finding in findings)

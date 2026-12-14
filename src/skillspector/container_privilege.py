@@ -1,0 +1,192 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Source-owned corroboration for privileged workload findings."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+
+import yaml
+
+from skillspector.bash_syntax import top_level_docker_runs
+from skillspector.docker_cli import (
+    DOCKER_OPERAND_MAX_CHARS,
+    DockerRunPrivileges,
+    docker_image_operand,
+)
+from skillspector.models import Finding
+from skillspector.yaml_tokens import yaml_source_spans
+
+_DOCKER_RUN = re.compile(r"docker[ \t]+run[ \t]+")
+_DOCKER_AFTER_MANIFEST = re.compile(r"(?m)^docker[ \t]+run[ \t]+")
+_WORKLOADS = {"Pod", "DaemonSet", "Deployment", "ReplicaSet", "StatefulSet", "Job"}
+
+
+def _field(node: yaml.Node | None, name: str) -> yaml.Node | None:
+    if not isinstance(node, yaml.MappingNode):
+        return None
+    values = [
+        value
+        for key, value in node.value
+        if key.tag == "tag:yaml.org,2002:str" and key.value == name
+    ]
+    return values[0] if len(values) == 1 else None
+
+
+def _workload_locations(source: str, check: Callable[[], None]) -> set[tuple[int, int]]:
+    """Only a true container securityContext field supplies this proof."""
+    if yaml_source_spans(source, check) is None:
+        return set()
+    try:
+        document = yaml.compose(source, Loader=yaml.SafeLoader)
+    except (yaml.YAMLError, RecursionError):
+        return set()
+    kind = _field(document, "kind")
+    api = _field(document, "apiVersion")
+    if (
+        not isinstance(kind, yaml.ScalarNode)
+        or kind.value not in _WORKLOADS
+        or not isinstance(api, yaml.ScalarNode)
+    ):
+        return set()
+    expected_api = "v1" if kind.value == "Pod" else "batch/v1" if kind.value == "Job" else "apps/v1"
+    if api.value != expected_api:
+        return set()
+    spec = _field(document, "spec")
+    if kind.value != "Pod":
+        spec = _field(_field(spec, "template"), "spec")
+    rows = set()
+    for name in ("containers", "initContainers", "ephemeralContainers"):
+        records = _field(spec, name)
+        if not isinstance(records, yaml.SequenceNode):
+            continue
+        for record in records.value:
+            check()
+            context = _field(record, "securityContext")
+            enabled = _field(context, "privileged")
+            if (
+                isinstance(enabled, yaml.ScalarNode)
+                and enabled.tag == "tag:yaml.org,2002:bool"
+                and enabled.value.lower() == "true"
+            ):
+                key = next(key for key, value in context.value if value is enabled)
+                rows.add((key.start_mark.line, key.start_mark.column))
+    return rows
+
+
+def _docker_locations(source: str) -> set[tuple[int, int]]:
+    rows = set()
+    for line, column, command in top_level_docker_runs(source):
+        start = _DOCKER_RUN.match(command)
+        if start is None:
+            continue
+        text = command[start.end() :]
+        privileges = DockerRunPrivileges()
+        image, _ = docker_image_operand(
+            "run",
+            text[:DOCKER_OPERAND_MAX_CHARS],
+            len(text) > DOCKER_OPERAND_MAX_CHARS,
+            closing_backtick=False,
+            privileges=privileges,
+        )
+        if (
+            image is not None
+            and not image.has_expansion
+            and image.literal
+            and privileges.privileged
+            and privileges.host_pid
+        ):
+            for option_offset in privileges.privileged_offsets:
+                offset = start.end() + option_offset
+                row = command.count("\n", 0, offset)
+                col = offset - command.rfind("\n", 0, offset) - 1
+                rows.add((line + row, col if row else column + col))
+    return rows
+
+
+def _source_locations(
+    locations: set[tuple[int, int]], original: list[str], first: int, source: str
+) -> set[tuple[int, int]]:
+    # CommonMark strips code indentation. Only a literal original line can
+    # certify a finding; generated/normalized views cannot supply a proof.
+    rendered = source.splitlines()
+    return {
+        (first + row, col + len(original[first + row - 1]) - len(rendered[row]))
+        for row, col in locations
+        if row < len(rendered)
+        and first + row <= len(original)
+        and original[first + row - 1].endswith(rendered[row])
+    }
+
+
+def _privilege_locations(
+    content: str, file_type: str, check: Callable[[], None]
+) -> tuple[set[tuple[int, int]], set[tuple[int, int]]]:
+    """Locate independent, effective Docker and Kubernetes evidence in code blocks."""
+    docker, workloads = set(), set()
+    if (
+        file_type not in {"markdown", "text"}
+        or len(content) > 131_072
+        or not all(
+            marker in content
+            for marker in ("--privileged", "--pid", "securityContext", "docker", "apiVersion")
+        )
+    ):
+        return docker, workloads
+    try:
+        from markdown_it import MarkdownIt
+
+        check()
+        parser = MarkdownIt("commonmark", {"maxNesting": 32})
+        parser.core.ruler.disable(["inline"])
+        blocks = parser.parse(content)
+    except (ImportError, RecursionError, ValueError):
+        return docker, workloads
+    if len(blocks) > 16_384:
+        return docker, workloads
+    original = content.splitlines()
+    for block in blocks:
+        check()
+        if block.type not in {"code_block", "fence"} or block.level or not block.map:
+            continue
+        language = block.info.strip().lower()
+        first = block.map[0] + (2 if block.type == "fence" else 1)
+        source = block.content
+        if language in {"", "yaml", "yml"} and "securityContext" in source:
+            # A CommonMark indented block can contain a manifest followed by
+            # a shell invocation. Accept the split only after parsing the YAML.
+            boundary = _DOCKER_AFTER_MANIFEST.search(source) if not language else None
+            manifest = source[: boundary.start()] if boundary else source
+            proven = _workload_locations(manifest, check)
+            workloads.update(_source_locations(proven, original, first, manifest))
+            if not proven or not boundary:
+                continue
+            first += manifest.count("\n")
+            source = source[boundary.start() :]
+        if language in {"", "sh", "bash", "shell"} and "--privileged" in source:
+            docker.update(_source_locations(_docker_locations(source), original, first, source))
+    return docker, workloads
+
+
+def mark_privilege_evidence(
+    content: str, file_type: str, findings: list[Finding], check: Callable[[], None]
+) -> None:
+    relevant = [finding for finding in findings if finding.rule_id in {"PE5", "TM4"}]
+    if not relevant:
+        return
+    docker, workloads = _privilege_locations(content, file_type, check)
+    for finding in relevant:
+        if (
+            finding.rule_id == "PE5"
+            and (finding.start_line, finding.start_column) in docker
+            and finding.matched_text == "--privileged"
+        ):
+            finding.evidence["privileged_docker_host_pid"] = True
+        elif (
+            finding.rule_id == "TM4"
+            and (finding.start_line, finding.start_column) in workloads
+            and re.fullmatch(r"privileged\s*:\s*true", finding.matched_text or "", re.I)
+        ):
+            finding.evidence["privileged_workload_container"] = True
