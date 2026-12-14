@@ -825,7 +825,7 @@ def test_rp1_docker_unresolved_image_is_still_reported():
 def test_rp1_docker_image_pinned_after_an_expansion_no_finding():
     """A double-quoted expansion cannot change a tag or digest written after it."""
     for content in (
-        'docker run --rm "${REGISTRY}/tool:1.4" lint\n',
+        'docker run --rm -- "${REGISTRY}/tool:1.4" lint\n',
         'docker run "${REGISTRY:-ghcr.io}/org/tool:1.4.2"\n',
         f'docker pull "$REGISTRY"/team/tool@{_DIGEST}\n',
         'docker run "${REGISTRY}/${NAME}:1.4"\n',
@@ -834,6 +834,24 @@ def test_rp1_docker_image_pinned_after_an_expansion_no_finding():
         'docker run -e "MODE=$MODE" --name "$(whoami)-job" alpine:3.20\n',
     ):
         assert _rp1_matches(content) == [], content
+
+
+def test_rp1_leading_expansion_cannot_hide_a_docker_option():
+    for content, expected in (
+        ('OPTIONS=--name=demo; docker run --rm "${OPTIONS}:3.20" ubuntu', "docker run"),
+        ('docker run "${REGISTRY}/tool:1.4" lint', "docker run"),
+        ('docker create "${X}:1.0" &>log ubuntu', "docker create"),
+        ('docker pull "${OPTIONS}:1.4" mirror/untagged', "docker pull"),
+    ):
+        assert _rp1_matches(content) == [expected]
+
+    for content in (
+        'docker run -- "${IMAGE}:3.20" lint',
+        'docker run "registry.example/${NAME}:3.20" lint',
+        'docker run "${IMAGE}:3.20" # displayed in the help text',
+        'docker run "${IMAGE}:3.20"; printf next',
+    ):
+        assert _rp1_matches(content) == []
 
 
 def test_rp1_docker_image_with_unknown_expansion_is_reported():

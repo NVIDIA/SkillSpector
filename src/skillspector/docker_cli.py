@@ -160,7 +160,7 @@ class _DockerImage:
     has_expansion: bool
 
 
-def _docker_image_known_text(word: str) -> _DockerImage | None:
+def _docker_image_known_text(word: str, *, may_be_option: bool) -> _DockerImage | None:
     """Return the part of an image word whose value is known, without quoting.
 
     An expansion (``$IMAGE``, ``${IMAGE:-alpine:3.20}``) has a value the scan
@@ -169,7 +169,8 @@ def _docker_image_known_text(word: str) -> _DockerImage | None:
     contains a ``/``, so the last path component is literal
     (``"${REGISTRY}/tool:1.4"``), or it starts with ``:`` or ``@``
     (``"${IMAGE}:1.4"``), which with no ``/`` after it can only begin a tag or
-    digest. That literal text is returned. Otherwise None is returned and the
+    digest. A leading expansion must also be known to occupy the image position.
+    That literal text is returned. Otherwise None is returned and the
     command is reported. An unquoted expansion or brace expansion
     (``{alpine,alpine:3.20}``) is never resolved, because it can change which
     word is the image, and neither is a command substitution (see
@@ -193,6 +194,10 @@ def _docker_image_known_text(word: str) -> _DockerImage | None:
         if char in "$`":
             end = _expansion_end(word, index) if in_double_quotes else None
             if end is None:
+                return None
+            # A leading expansion can turn an apparent tagged image into an
+            # option such as --name=demo:3.20. A later word may be the image.
+            if may_be_option and not known_from and not _unquote_word(word[:index]):
                 return None
             index = known_from = end
             continue
@@ -312,7 +317,21 @@ def docker_image_operand(
         pos = word_match.end()
         word = _unquote_word(word_match.group(0))
         if not value_for and (end_of_options or not word.startswith("-") or word == "-"):
-            return _docker_image_known_text(word_match.group(0)), pos
+            # If this is the last argument, any successful invocation must use
+            # it as the image. Otherwise a leading expansion may hide an option.
+            gap = _SHELL_WORD_GAP_RE.match(text, pos)
+            next_pos = gap.end() if gap else pos
+            following = text[next_pos : next_pos + 1]
+            if following == "&":
+                next_char = text[next_pos + 1 : next_pos + 2]
+                at_end = next_char != ">" and (bool(next_char) or not truncated)
+            elif following:
+                at_end = following in "\r\n|;#)" or (closing_backtick and following == "`")
+            else:
+                at_end = not truncated
+            return _docker_image_known_text(
+                word_match.group(0), may_be_option=not end_of_options and not at_end
+            ), pos
         # An option or value that splits into several arguments, or none, moves the
         # image to another word (-e $ENV with ENV='A=1 ubuntu').
         if not _shell_word_is_one_argument(word_match.group(0)):
