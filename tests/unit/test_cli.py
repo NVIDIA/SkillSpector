@@ -5138,6 +5138,7 @@ def test_scan_without_transitive_invokes_graph_once(tmp_path: Path, monkeypatch)
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         calls.append(input_path)
         return _mock_graph_result(output_format=format.value if format else "json")
@@ -5164,6 +5165,7 @@ def test_scan_transitive_root_graph_shares_budget_with_children(
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         assert input_path == str(tmp_path)
         assert transitive_traversal is not None
@@ -5214,6 +5216,7 @@ def test_recursive_transitive_roots_and_children_share_one_traversal(
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         assert transitive_traversal is not None
         root_traversals.append(transitive_traversal)
@@ -5275,6 +5278,7 @@ def test_recursive_transitive_roots_consume_child_time_budget(tmp_path: Path, mo
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         fake_time["value"] += cli._TRANSITIVE_MAX_SECONDS + 1.0
         return _mock_graph_result(file_cache={"SKILL.md": "https://github.com/org/dep.git"})
@@ -5437,7 +5441,9 @@ def test_scan_transitive_depth_one_merges_provenance(tmp_path: Path, monkeypatch
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
+        assert allow_git_credentials is (input_path == str(tmp_path))
         if input_path == str(tmp_path):
             return _mock_graph_result(
                 findings=[_finding("D1", "direct finding")],
@@ -5488,6 +5494,7 @@ def test_scan_transitive_routes_python_window_script_with_provenance(
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         calls.append(input_path)
         if input_path == str(tmp_path):
@@ -5535,6 +5542,7 @@ def test_scan_transitive_ignores_non_scannable_urls(tmp_path: Path, monkeypatch)
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         calls.append(input_path)
         return _mock_graph_result(
@@ -5576,6 +5584,7 @@ def test_scan_transitive_allow_prefix_filters_targets(tmp_path: Path, monkeypatc
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         calls.append(input_path)
         if input_path == str(tmp_path):
@@ -5630,6 +5639,7 @@ def test_scan_transitive_deny_prefix_skips_targets(tmp_path: Path, monkeypatch) 
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         calls.append(input_path)
         if input_path == str(tmp_path):
@@ -5738,6 +5748,7 @@ def test_single_and_recursive_transitive_route_through_shared_helper(
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         return _mock_graph_result(
             findings=[_finding("D1", "direct finding")],
@@ -5790,6 +5801,7 @@ def test_transitive_resolver_failure_preserves_fatal_report(
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         if input_path == str(tmp_path):
             return _mock_graph_result(
@@ -5843,6 +5855,7 @@ def test_transitive_resolver_failure_keeps_sarif_stdout_parseable(
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         if input_path == str(tmp_path):
             return _mock_graph_result(
@@ -5905,6 +5918,7 @@ def test_scan_transitive_does_not_rescan_root_source(monkeypatch) -> None:
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         calls.append(input_path)
         return _mock_graph_result(
@@ -5941,6 +5955,7 @@ def test_scan_transitive_preserves_root_cleanup_and_counts_findings(
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         assert input_path == "https://github.com/org/transitive"
         assert baseline is None
@@ -5988,6 +6003,7 @@ def test_scan_transitive_counts_only_active_post_baseline_findings(
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         assert input_path == "https://github.com/org/transitive"
         assert baseline is None
@@ -6032,6 +6048,7 @@ def test_scan_transitive_preserves_cached_child_llm_telemetry(monkeypatch) -> No
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         assert input_path == "https://github.com/org/transitive"
         result = _mock_graph_result(
@@ -6098,6 +6115,7 @@ def test_scan_transitive_scopes_complete_root_and_child_semantic_telemetry(
         baseline: Path | None = None,
         show_suppressed: bool = False,
         transitive_traversal: object | None = None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         del format, no_llm, yara_dir, baseline, show_suppressed, transitive_traversal
         assert input_path == target.removesuffix(".git")
@@ -6139,6 +6157,7 @@ def test_transitive_descendants_cannot_clear_local_only_source_provenance(
         show_suppressed: bool = False,
         transitive_traversal: object | None = None,
         source_local_only: bool = False,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         del format, no_llm, yara_dir, baseline, show_suppressed, transitive_traversal
         assert input_path == target
@@ -6183,6 +6202,7 @@ def test_transitive_cache_is_partitioned_by_privacy_mode(
         show_suppressed: bool = False,
         transitive_traversal: object | None = None,
         source_local_only: bool = False,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         del format, no_llm, yara_dir, baseline, show_suppressed, transitive_traversal
         assert input_path == target
@@ -6295,6 +6315,7 @@ def test_recursive_transitive_json_includes_sources(tmp_path: Path, monkeypatch)
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         return _mock_graph_result(
             findings=[_finding("D1", "direct finding")],
@@ -6347,6 +6368,7 @@ def test_recursive_transitive_reuses_cached_dependency_results(tmp_path: Path, m
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         calls.append(input_path)
         if input_path == shared_dep:
@@ -6463,6 +6485,7 @@ def test_scan_transitive_marks_truncation_when_target_budget_hits(monkeypatch) -
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         scanned_targets.append(input_path)
         return {
@@ -6538,6 +6561,7 @@ def test_scan_transitive_merges_current_effective_finding_ids(monkeypatch) -> No
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         assert input_path == target
         return {
@@ -6720,6 +6744,7 @@ def test_scan_transitive_child_failure_stays_visible_and_fail_closed(monkeypatch
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         assert input_path == failed_target
         raise RuntimeError("secret token should stay private")
@@ -7356,6 +7381,7 @@ def test_scan_transitive_keeps_source_aware_component_coverage(monkeypatch) -> N
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         assert input_path == shared_dep
         return {
@@ -7428,6 +7454,7 @@ def test_scan_transitive_source_scopes_identical_child_work_and_evidence(monkeyp
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         assert input_path in targets
         child_finding = Finding(
@@ -7655,6 +7682,7 @@ def test_scan_transitive_discovers_hidden_and_nested_refs_only_in_local_cache(
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         scanned.append(input_path)
         if input_path == first:
@@ -7711,6 +7739,7 @@ def test_scan_transitive_enforces_shared_output_caps_across_children(monkeypatch
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         findings = [
             Finding(
@@ -8007,6 +8036,7 @@ def test_scan_transitive_frontier_limit_is_incomplete_and_caution(monkeypatch) -
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         scanned.append(input_path)
         return {
