@@ -221,9 +221,10 @@ _NON_FORWARDING_COMMANDS = frozenset(
 )
 # Longest ``$name=`` read as an assignment when a string follows it.
 _MAX_ASSIGNMENT_CHARS = 256
-# A function writing more outer variables than this keeps only the first ones,
-# so that replaying them at each call stays bounded.
-_MAX_FUNCTION_WRITES = 16
+# Bounds on following calls: how deep one may lead into another, and how many
+# recorded steps a scan replays in all. Past them, bindings are left as they are.
+_MAX_CALL_DEPTH = 8
+_MAX_REPLAYED_STEPS = 100_000
 _LINE_BREAKS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
 # Separators the lexer would read as part of the last word on the line.
 _OTHER_LINE_BREAKS = _LINE_BREAKS.replace("\n", "").replace("\r", "")
@@ -1144,6 +1145,26 @@ def _creates_fetched_scriptblock(atoms: list[_Atom]) -> bool:
     return _creates_scriptblock(atoms, _group_has_fetch)
 
 
+_Binding = tuple[int, int, tuple[str, ...]]
+
+
+@dataclass
+class _Function:
+    """What running a function does to the variables and calls it reaches."""
+
+    # ("write", name, binding or None), ("call", name, None) and
+    # ("invoke", name, None) for a variable that is run, in order.
+    steps: list[tuple[str, str, _Binding | None]] = field(default_factory=list)
+    # Functions its own body defines, visible while it runs.
+    nested: dict[str, _Function] = field(default_factory=dict)
+    # The state the last replay left, so that repeating it can be skipped.
+    applied: int = -1
+
+
+def _is_outer(name: str) -> bool:
+    return name.startswith(("$global:", "$script:"))
+
+
 class _Scan:
     def __init__(
         self,
@@ -1159,12 +1180,21 @@ class _Scan:
         self.base = base
         self.depth = depth
         self.found: dict[tuple[int, int], tuple[str, ...]] = {}
-        self.scriptblock_vars: dict[str, tuple[int, int, tuple[str, ...]]] = {}
-        # (name, previous binding, was removed) for every change, so leaving a
-        # block can undo it without copying the whole table.
-        self.changes: list[tuple[str, tuple[int, int, tuple[str, ...]] | None, bool]] = []
-        # What calling each function leaves in global and script variables.
-        self.functions: dict[str, dict[str, tuple[int, int, tuple[str, ...]] | None]] = {}
+        self.scriptblock_vars: dict[str, _Binding] = {}
+        # One entry per enclosing ``{ }``: for each name written inside it, the
+        # value it had on entry and the last block it held.
+        self.frames: list[dict[str, list[_Binding | None]]] = []
+        # Functions visible everywhere, then those of each enclosing scope.
+        self.functions: dict[str, _Function] = {}
+        self.scopes: list[dict[str, _Function]] = []
+        # The functions whose bodies are being walked.
+        self.recording: list[_Function] = []
+        self.version = 0
+        self.replayed = 0
+        # The last block each name ever held, consulted once calls could no
+        # longer be followed to the end.
+        self.ever: dict[str, _Binding] = {}
+        self.overflowed = False
 
     def add(self, start: int, end: int, sources: tuple[str, ...]) -> None:
         self.found.setdefault((self.base + start, self.base + end), sources)
@@ -1175,63 +1205,151 @@ class _Scan:
                 self.check_runtime()
             self.check_pipeline(stmt)
             for elem in stmt:
-                self.check_element(elem)
+                # In ``$x = f`` the call happens before the assignment.
+                assigns = _command_index(elem) >= 2
+                if not assigns:
+                    self.check_element(elem)
                 for atom in elem:
                     if atom.children:
                         self.walk_nested(elem, atom)
+                # The arguments are evaluated before the function runs.
+                self.check_call(elem)
+                if assigns:
+                    self.check_element(elem)
 
     def walk_nested(self, elem: _Element, atom: _Atom) -> None:
         if not atom.text.startswith("{"):
             self.walk(atom.children)
             return
-        mark = len(self.changes)
-        self.walk(atom.children)
         # Assignments in a function body or a ``& { }`` block are local to that
         # scope. A conditional or loop body may not run, so there only a removal
         # is undone and what was bound before stays bound.
         call_scope = len(elem) > 1 and elem[0].text == "&" and elem[1] is atom
-        defines = _defines_function(elem)
+        defines = _defines_function(elem) and len(elem) > 1
         local = defines or call_scope
-        if defines and len(elem) > 1:
-            self.record_function(elem[1].text.lower(), mark)
-        kept: list[tuple[str, tuple[int, int, tuple[str, ...]] | None, bool]] = []
-        kept_names: set[str] = set()
-        while len(self.changes) > mark:
-            name, previous, removed = self.changes.pop()
-            # In a function, only replacing an outer value waits for the call.
-            outer = name.startswith(("$global:", "$script:")) and not (defines and removed)
-            if outer or not (local or removed):
-                kept.append((name, previous, removed))
-                kept_names.add(name)
-            elif name in kept_names:
-                # A later write stays; restoring an earlier value would lose it.
-                continue
-            elif previous is None:
-                self.scriptblock_vars.pop(name, None)
-            else:
-                self.scriptblock_vars[name] = previous
-        self.changes.extend(reversed(kept))
+        function = _Function()
+        # ``$x = { ... }`` only stores the block: what it calls does not run here.
+        # (``{ ... }.Invoke()`` runs at once.)
+        stored = (
+            len(elem) == 3
+            and elem[2] is atom
+            and elem[1].text == "="
+            and elem[0].text.startswith("$")
+        )
+        if defines or stored:
+            self.recording.append(function)
+        if local:
+            self.scopes.append({})
+        self.frames.append({})
+        self.walk(atom.children)
+        self.leave_block(local, defines)
+        if local:
+            function.nested = self.scopes.pop()
+        if defines or stored:
+            self.recording.pop()
+        if defines:
+            self.define(elem[1].text.lower(), function)
 
-    def record_function(self, function: str, mark: int) -> None:
-        """Keep the outer writes of a body, to apply them where it is called."""
-        writes: dict[str, tuple[int, int, tuple[str, ...]] | None] = {}
-        for name, _, _ in self.changes[mark:]:
-            if name.startswith(("$global:", "$script:")):
-                if name in writes or len(writes) < _MAX_FUNCTION_WRITES:
-                    writes[name] = self.scriptblock_vars.get(name)
-        function = function.removeprefix("global:").removeprefix("script:")
-        self.functions[function] = writes
+    def set_variable(self, name: str, binding: _Binding | None) -> None:
+        previous = self.scriptblock_vars.get(name)
+        if self.frames:
+            seen = self.frames[-1].setdefault(name, [previous, previous])
+            seen[1] = binding or previous or seen[1]
+        if binding is not None:
+            self.ever[name] = binding
+        if previous == binding:
+            return
+        self.version += 1
+        if binding is None:
+            del self.scriptblock_vars[name]
+        else:
+            self.scriptblock_vars[name] = binding
 
-    def call_function(self, function: str) -> None:
-        for name, binding in self.functions[function].items():
-            previous = self.scriptblock_vars.get(name)
-            if previous == binding:
-                continue
-            self.changes.append((name, previous, binding is None))
-            if binding is None:
-                self.scriptblock_vars.pop(name, None)
+    def leave_block(self, local: bool, defines: bool) -> None:
+        frame = self.frames.pop()
+        for name, (original, last) in frame.items():
+            current = self.scriptblock_vars.get(name)
+            if local and not _is_outer(name):
+                target = original
+            elif _is_outer(name) and not defines:
+                target = current
             else:
-                self.scriptblock_vars[name] = binding
+                # A block that may not run keeps what was there if it removed it.
+                target = current or last
+            if defines and _is_outer(name):
+                # In a function, only replacing an outer value waits for the call.
+                target = original or last
+            if self.frames:
+                seen = self.frames[-1].setdefault(name, [original, original])
+                seen[1] = target or original or seen[1]
+            if target != current:
+                self.version += 1
+                if target is None:
+                    del self.scriptblock_vars[name]
+                else:
+                    self.scriptblock_vars[name] = target
+
+    def define(self, name: str, function: _Function) -> None:
+        qualified = name.startswith(("global:", "script:"))
+        name = name.removeprefix("global:").removeprefix("script:")
+        table = self.functions if qualified or not self.scopes else self.scopes[-1]
+        table[name] = function
+        self.version += 1
+
+    def find_function(self, name: str, running: tuple[_Function, ...] = ()) -> _Function | None:
+        """The function a call of ``name`` reaches from here."""
+        if name.startswith(("global:", "script:")):
+            return self.functions.get(name.partition(":")[2])
+        for function in reversed(running):
+            if name in function.nested:
+                return function.nested[name]
+        for scope in reversed(self.scopes):
+            if name in scope:
+                return scope[name]
+        return self.functions.get(name)
+
+    def record(self, step: tuple[str, str, _Binding | None]) -> None:
+        if self.recording:
+            steps = self.recording[-1].steps
+            if not steps or steps[-1] != step:
+                steps.append(step)
+
+    def check_call(self, elem: _Element) -> None:
+        name = _command_name(elem)
+        if not name:
+            return
+        self.record(("call", name, None))
+        if self.recording:
+            # Nothing runs while a definition or a stored block is only read.
+            return
+        function = self.find_function(name)
+        if function is not None and function.applied != self.version:
+            self.run_function(function, ())
+            function.applied = self.version
+
+    def run_function(self, function: _Function, running: tuple[_Function, ...]) -> None:
+        if any(function is other for other in running):
+            return
+        if len(running) >= _MAX_CALL_DEPTH:
+            self.overflowed = True
+            return
+        running = (*running, function)
+        for kind, name, binding in function.steps:
+            if self.replayed >= _MAX_REPLAYED_STEPS:
+                self.overflowed = True
+                return
+            self.replayed += 1
+            if self.check_runtime is not None and self.replayed % _CHECK_INTERVAL == 0:
+                self.check_runtime()
+            if kind == "write":
+                self.set_variable(name, binding)
+                continue
+            if kind == "invoke":
+                self.report_variable(name)
+                continue
+            callee = self.find_function(name, running)
+            if callee is not None:
+                self.run_function(callee, running)
 
     def check_pipeline(self, stmt: _Statement) -> None:
         # The element whose download is still flowing down the pipeline.
@@ -1258,9 +1376,6 @@ class _Scan:
                 self.add(elem[0].start, elem[-1].end, tuple(_atom_sources(operand)))
         if name in _HOST_COMMANDS:
             self.check_host_command(elem, k)
-        function = name.removeprefix("global:").removeprefix("script:")
-        if function in self.functions:
-            self.call_function(function)
         self.check_scriptblock(elem)
 
     def check_host_command(self, elem: _Element, k: int) -> None:
@@ -1282,8 +1397,8 @@ class _Scan:
             # the braces themselves; what they only create is not invoked.
             if target.value and _creates_fetched_scriptblock([target]):
                 self.add(elem[0].start, target.end, tuple(_fetch_sources([target])))
-            elif target.kind == "word" and target.text.lower() in self.scriptblock_vars:
-                self.report_variable(target.text.lower())
+            elif target.kind == "word" and target.text.startswith("$"):
+                self.invoke_variable(target.text.lower())
         for idx, atom in enumerate(elem):
             if atom.kind != "word":
                 continue
@@ -1303,8 +1418,8 @@ class _Scan:
             elif not lowered.startswith(".invoke") and _is_invoke_call(elem, idx):
                 # One lookup per word, however many variables are tracked.
                 receiver = lowered.rpartition(".invoke")[0]
-                if receiver in self.scriptblock_vars:
-                    self.report_variable(receiver)
+                if receiver.startswith("$"):
+                    self.invoke_variable(receiver)
         self.bind(elem)
 
     def bind(self, elem: _Element) -> None:
@@ -1317,24 +1432,29 @@ class _Scan:
         ):
             return
         name, value = elem[0].text.lower(), elem[2:]
-        previous = self.scriptblock_vars.get(name)
         if _creates_fetched_scriptblock(value):
-            self.changes.append((name, previous, False))
-            self.scriptblock_vars[name] = (
-                elem[0].start,
-                elem[-1].end,
-                tuple(_fetch_sources(value)),
-            )
-        elif (
-            previous is not None or name.startswith(("$global:", "$script:"))
-        ) and not _reads_name(value, name):
+            binding = (elem[0].start, elem[-1].end, tuple(_fetch_sources(value)))
+        elif (name in self.scriptblock_vars or _is_outer(name)) and not _reads_name(value, name):
             # Whatever it held before, it holds something else now.
-            self.changes.append((name, previous, True))
-            self.scriptblock_vars.pop(name, None)
+            binding = None
+        else:
+            return
+        if _is_outer(name):
+            self.record(("write", name, binding))
+        self.set_variable(name, binding)
+
+    def invoke_variable(self, name: str) -> None:
+        if _is_outer(name):
+            self.record(("invoke", name, None))
+        self.report_variable(name)
 
     def report_variable(self, name: str) -> None:
-        start, end, sources = self.scriptblock_vars[name]
-        self.add(start, end, sources)
+        binding = self.scriptblock_vars.get(name)
+        if binding is None and self.overflowed:
+            # A call that was not followed may have stored it again.
+            binding = self.ever.get(name)
+        if binding is not None:
+            self.add(*binding)
 
 
 def _scan(
