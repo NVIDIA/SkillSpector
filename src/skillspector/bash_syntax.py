@@ -1207,6 +1207,21 @@ def docker_shell_commands(content: str, deadline: float) -> Iterator[str]:
             yield "docker" + raw[name.end_byte : node.end_byte].decode()
 
 
+_SHELL_BARRIERS = {b"eval", b"source", b".", b"exit", b"return", b"exec"}
+
+
+def _literal_guard(node: Node, bindings: set[str], functions: dict[bytes, Node]) -> bool | None:
+    """Only a bare, unshadowed builtin establishes a constant short circuit."""
+    if node.type != "command" or node.named_child_count != 1:
+        return None
+    word = node.text
+    if word not in {b"false", b"true", b":"} or word in functions:
+        return None
+    if "aliases-disabled" not in bindings and "alias:" + word.decode() in bindings:
+        return None
+    return word != b"false"
+
+
 def _update_docker_bindings(
     statement: Node, bindings: set[str], functions: dict[bytes, Node], deadline: float
 ) -> None:
@@ -1216,6 +1231,8 @@ def _update_docker_bindings(
         if time.monotonic() >= deadline:
             raise TimeoutError
         node, certain, calls = pending.pop()
+        if node.next_sibling is not None and node.next_sibling.type == "&":
+            continue  # An asynchronous command cannot terminate or mutate its parent shell.
         if node.type == "function_definition":
             name = node.child_by_field_name("name")
             body = node.child_by_field_name("body")
@@ -1224,9 +1241,31 @@ def _update_docker_bindings(
                     bindings.add("function")
                 else:
                     functions[name.text] = body
+                    marker = "maybe-function:" + name.text.decode()
+                    if certain:
+                        bindings.discard(marker)
+                    else:
+                        bindings.add(marker)
             continue  # A definition alone does not execute its body.
         if node.type == "subshell":
             continue
+        if node.type == "list" and node.child_count == 3:
+            left, operator, right = node.children
+            status = _literal_guard(left, bindings, functions)
+            if (status, operator.type) not in {(False, "&&"), (True, "||")}:
+                pending.append((right, certain and status is not None, calls))
+            pending.append((left, certain, calls))
+            continue
+        if node.type == "if_statement":
+            conditions = [n for n in node.children_by_field_name("condition") if n.is_named]
+            if len(conditions) == 1:
+                status = _literal_guard(conditions[0], bindings, functions)
+                if status is not None:
+                    for child in reversed(node.named_children):
+                        alternative = child.type in {"elif_clause", "else_clause"}
+                        if child != conditions[0] and alternative != status:
+                            pending.append((child, certain, calls))
+                    continue
         if node.type not in {"command", "unset_command"}:
             if node.type in {
                 "compound_statement",
@@ -1248,18 +1287,53 @@ def _update_docker_bindings(
         )
         if name is None:
             continue
-        head = name.text
+        # Recognize quoted builtin names without interpreting any shell expansion.
+        word = name.named_children[0] if name.type == "command_name" else name
+        literal = "unset" if node.type == "unset_command" else _literal_argument(word)
+        if literal is None:
+            raw_name = name.text
+            if len(raw_name) > 256 or not re.fullmatch(rb"""[a-zA-Z0-9./:_'"\\-]+""", raw_name):
+                continue
+            # Escaped or concatenated literal segments can still spell a builtin.
+            try:
+                (literal,) = shlex.split(raw_name.decode())
+            except ValueError:
+                continue
+        head = literal.encode()
+        args = [n for n in node.named_children if n.start_byte >= name.end_byte]
+        if (
+            name.text == head
+            and "aliases-disabled" not in bindings
+            and "alias:" + literal in bindings
+        ):
+            # An invoked local alias may expand to a shell control command.
+            bindings.add("uncertain-shell")
+            return
         if head in functions:
-            if head in calls or len(calls) >= 32:
-                bindings.update({"function", "alias:docker"})
-            else:
-                pending.append((functions[head], certain, (*calls, head)))
+            if "maybe-function:" + literal in bindings or head in calls or len(calls) >= 32:
+                bindings.add("uncertain-shell")
+                return
+            pending.append((functions[head], certain, (*calls, head)))
+            continue
+        if head in {b"command", b"builtin"} and args:
+            index = int(head == b"command" and args[0].text == b"-p")
+            if index < len(args) and args[index].text == b"--":
+                index += 1
+            if index < len(args) and (target := _literal_argument(args[index])) is not None:
+                head = target.encode()
+                args = args[index + 1 :]
+        # Sourced or evaluated code may change the next command's identity or
+        # stop the shell. A conditional barrier is sufficient to lose proof.
+        if head in _SHELL_BARRIERS:
+            if head == b"return" and calls:
+                if certain:
+                    pending = [entry for entry in pending if entry[2][: len(calls)] != calls]
+            elif args or head in {b"exit", b"return"}:
+                bindings.add("uncertain-shell")
+                return
             continue
         if head not in {b"alias", b"unalias", b"unset", b"shopt"}:
             continue
-        if "aliases-disabled" not in bindings and "alias:" + head.decode() in bindings:
-            continue  # A shadowed builtin cannot certify that an earlier binding was cleared.
-        args = [n for n in node.named_children if n.start_byte >= name.end_byte]
         if head == b"alias":
             for arg in args:
                 # shlex only removes shell quoting. A dynamic assignment name
@@ -1274,7 +1348,7 @@ def _update_docker_bindings(
                     continue
                 for word in words:
                     key, sep, _ = word.partition("=")
-                    if sep and key in {"docker", "alias", "unalias", "unset", "shopt"}:
+                    if sep and re.fullmatch(r"[A-Za-z_][\w-]*|:", key):
                         bindings.add("alias:" + key)
                     elif "$" in key or "`" in key:
                         bindings.add("alias:docker")
@@ -1286,6 +1360,8 @@ def _update_docker_bindings(
             if head == b"shopt" and words == ["-s", "expand_aliases"]:
                 bindings.discard("aliases-disabled")
             if not certain:
+                if head == b"unset" and words[:1] == ["-f"]:
+                    bindings.update("maybe-function:" + symbol for symbol in words[1:] if symbol)
                 continue
             if head == b"shopt" and words == ["-u", "expand_aliases"]:
                 bindings.add("aliases-disabled")
@@ -1295,8 +1371,13 @@ def _update_docker_bindings(
                         bindings.difference_update({b for b in bindings if b.startswith("alias:")})
                     elif word:
                         bindings.discard("alias:" + word)
-            elif head == b"unset" and words in (["-f", "docker"], ["-f", "--", "docker"]):
-                bindings.discard("function")
+            elif head == b"unset" and words[:1] == ["-f"]:
+                for symbol in words[1:]:
+                    if symbol == "docker":
+                        bindings.discard("function")
+                    elif symbol:
+                        functions.pop(symbol.encode(), None)
+                        bindings.discard("maybe-function:" + symbol)
 
 
 def top_level_docker_runs(
@@ -1314,6 +1395,8 @@ def top_level_docker_runs(
     bindings: set[str] = set()
     functions: dict[bytes, Node] = {}
     for statement in tree.root_node.named_children:
+        if "uncertain-shell" in bindings:
+            break  # Earlier commands keep their witnesses.
         shadowed = "function" in bindings or (
             "alias:docker" in bindings and "aliases-disabled" not in bindings
         )

@@ -2350,6 +2350,32 @@ def test_privilege_gate_survives_per_line_selection(tmp_path: Path, command, exp
         ("docker() { :; }\nalias unset=':'\nunset -f docker", "", False),
         ("alias docker=':'\nunalias docker", "", True),
         ("alias docker=':'\ndocker() { :; }\nunset -f docker", "", False),
+        ("eval 'docker() { :; }'", "", False),
+        ("source ./setup.sh", "", False),
+        (". ./setup.sh", "", False),
+        ("exit 0", "", False),
+        ("'exit' 0", "", False),
+        (r"e\xit 0", "", False),
+        ("""'ev'al 'docker() { :; }'""", "", False),
+        ("builtin exit 0", "", False),
+        ("", "exit 0", True),
+        ("", "eval 'docker() { :; }'", True),
+        ("false && exit 0", "", True),
+        ("if false; then eval 'docker() { :; }'; fi", "", True),
+        ('if test "$MODE" = skip; then exit 0; fi', "", False),
+        ('test "$MODE" = mock && eval "docker() { :; }"', "", False),
+        ("halt() { exit 0; }", "", True),
+        ("halt() { exit 0; }\nhalt", "", False),
+        ("(exit 0)", "", True),
+        ("exit() { :; }\nexit 0", "", True),
+        ('if test "$MODE" = mock; then exit() { :; }; fi\nexit 0', "", False),
+        ("exit() { :; }\nunset -f exit\nexit 0", "", False),
+        ("helper() { return 0; exit 0; }\nhelper", "", True),
+        ('exit() { :; }\nif test "$MODE" = normal; then unset -f exit; fi\nexit 0', "", False),
+        ("shopt -s expand_aliases\nalias stop='exit 0'\nstop", "", False),
+        ("false() { :; }\nfalse && exit 0", "", False),
+        ("command -p -- exit 0", "", False),
+        ("command -v exit", "", True),
     ],
 )
 def test_docker_privilege_gate_requires_unshadowed_shell_command(tmp_path, before, after, proven):
@@ -2365,6 +2391,7 @@ def test_docker_privilege_gate_requires_unshadowed_shell_command(tmp_path, befor
     result = _scan(tmp_path)
     rows = _assert_rule(result, "PE5", "references/deploy.md")
     assert any(f.evidence.get("privileged_docker_host_pid") for f in rows) == proven
+    assert not any(f.rule_id == "RP1" for f in result["filtered_findings"])
     assert (result["risk_score"] > 50) == proven
 
 
