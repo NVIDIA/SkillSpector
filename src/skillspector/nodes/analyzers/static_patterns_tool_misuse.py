@@ -5130,6 +5130,7 @@ def _has_shell_command_word_exhaustion(
         source_commands=source_commands,
         powershell=powershell,
         shell_substitutions=file_type == "shell",
+        inspect_forwarded_identity=file_type in {"shell", "markdown"},
         startup_exposure=_startup_exposure,
         startup_diagnostics=_startup_diagnostics,
         xargs_contexts=_xargs_contexts,
@@ -5335,6 +5336,7 @@ def _shell_command_strings(
     source_commands: Mapping[tuple[int, int], str | tuple[str, ...]] | None = None,
     powershell: PowerShellSource | None = None,
     shell_substitutions: bool = True,
+    inspect_forwarded_identity: bool = False,
     startup_exposure: list[bool] | None = None,
     startup_diagnostics: list[StaticParserDiagnostic] | None = None,
     xargs_contexts: tuple[tuple[str, list[bool | None]], ...] = (),
@@ -5474,6 +5476,7 @@ def _shell_command_strings(
             starts_shell=starts_shell,
             diagnostics=diagnostics,
             source_span=source_span,
+            inspect_forwarded_identity=inspect_forwarded_identity,
             literal_command_spans=literal_spans,
             xargs_override_cache=xargs_override_cache,
             xargs_source=content,
@@ -6249,6 +6252,7 @@ def _command_string_from_clause(
     command_operand_spans: list[tuple[int, int]] | None = None,
     shell_command_only: bool = False,
     require_command_identity: bool = False,
+    inspect_forwarded_identity: bool = False,
     native_word_end: int | None = None,
 ) -> tuple[bool, str | None]:
     """Resolve a bounded wrapper chain to an ``eval`` or shell command string."""
@@ -6256,7 +6260,7 @@ def _command_string_from_clause(
     pending: str | None = None
     wrapper_seen = False
     native_wrapper_end: int | None = None
-    last_word_start = start
+    last_word_start = last_word_end = start
     word_start = [start]
     xargs_replacements: set[str] = set()
     if xargs_override_cache is None:
@@ -6287,6 +6291,8 @@ def _command_string_from_clause(
         # The reader stops before a redirection operator. Name the character that
         # blocked the wrapped word, including in examples containing <metavars>.
         begin, end = start, cursor
+        if check is ParserCheck.COMMAND_IDENTITY:
+            begin, end = last_word_start, last_word_end
         if check is ParserCheck.COMMAND_WORD_BOUNDARY and content[cursor : cursor + 1] in {
             "<",
             ">",
@@ -6309,13 +6315,13 @@ def _command_string_from_clause(
             startup_exposure[0] = True
 
     def next_word() -> tuple[str | None, bool]:
-        nonlocal cursor, last_word_start
+        nonlocal cursor, last_word_start, last_word_end
         word, cursor, limited = _next_shell_invocation_word(
             content, cursor, check_runtime, diagnostics=diagnostics, source_start=word_start
         )
         if word is not None and any(marker in word for marker in xargs_replacements):
             word = _DYNAMIC_SHELL_WORD_SENTINEL
-        last_word_start = word_start[0]
+        last_word_start, last_word_end = word_start[0], cursor
         if source_span is not None:
             source_span[1] = cursor
         return word, limited
@@ -6474,7 +6480,7 @@ def _command_string_from_clause(
             continue
         if xargs_replacements and _DYNAMIC_SHELL_WORD_SENTINEL in word:
             return failed(ParserCause.RUNTIME_DEPENDENT)
-        if require_command_identity and any(
+        if (require_command_identity or (inspect_forwarded_identity and wrapper_seen)) and any(
             marker in word
             for marker in (_DYNAMIC_SHELL_WORD_SENTINEL, _RUNTIME_SHELL_PARAMETER_SENTINEL)
         ):
@@ -6711,16 +6717,20 @@ def _command_string_from_clause(
                     lower_bound=True,
                 )
             continue
-        if command in {"command", "builtin"}:
+        if command in {"command", "builtin"} or (
+            command == "exec"
+            and inspect_forwarded_identity
+            and (cursor == len(content) or content[cursor] != "(")
+        ):
             wrapper_seen = True
             for _ in range(_SHELL_COMMAND_STRING_ARGUMENTS):
-                option, limited = next_command_word() if command == "command" else next_word()
+                option, limited = next_command_word()
                 if limited:
                     return failed()
                 if option is None:
                     return commandless_wrapper()
                 if option == "--":
-                    pending, limited = next_command_word() if command == "command" else next_word()
+                    pending, limited = next_command_word()
                     if limited:
                         return failed()
                     if pending is None:
@@ -6728,7 +6738,18 @@ def _command_string_from_clause(
                     break
                 if command == "command" and option == "-p":
                     continue
+                if command == "exec" and option == "-a":
+                    argv0, limited = next_command_word()
+                    if limited or argv0 is None:
+                        return failed(
+                            ParserCause.BOUNDARY_UNRESOLVED, ParserCheck.COMMAND_ARGUMENT_BOUNDARY
+                        )
+                    continue
+                if command == "exec" and option in {"-c", "-l", "-cl", "-lc"}:
+                    continue
                 if option.startswith("-"):
+                    if command == "exec":
+                        return failed(ParserCause.UNSUPPORTED_SYNTAX)
                     return False, None
                 pending = option
                 break
