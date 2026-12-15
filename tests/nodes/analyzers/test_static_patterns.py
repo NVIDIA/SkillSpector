@@ -4170,6 +4170,31 @@ def test_requires_leading_word_rejects_optional_or_nonword_atoms(source):
     assert not static_runner._requires_leading_word(source)
 
 
+@pytest.mark.parametrize("source", [r"(?:\w[])]|!)", r"(?:\w[^])]|!)"])
+def test_requires_leading_word_rejects_branches_after_literal_class_members(source):
+    # ``]`` directly after ``[`` or ``[^`` is a class member, not the end of
+    # the class. Missing that would expose the later ``!`` branch and accept
+    # the group before seeing that it does not require a leading word.
+    assert not static_runner._requires_leading_word(source)
+    pattern = rf"\b{source}"
+    compiled = static_runner._timed_pattern(pattern, re.IGNORECASE)
+    for text in ("a!", " !", "a) !", "!!", "aa!"):
+        assert [match.span() for match in compiled.finditer(text)] == [
+            match.span() for match in re.finditer(pattern, text, re.IGNORECASE)
+        ], text
+
+
+@pytest.mark.parametrize("source", [r"(?:\w[])]|_\w)", r"(?:\w[\]]|_\w)", r"(?:\w[^a]|_\w)"])
+def test_requires_leading_word_skips_whole_character_classes(source):
+    assert static_runner._requires_leading_word(source)
+    pattern = rf"\b{source}"
+    compiled = static_runner._timed_pattern(pattern, re.IGNORECASE)
+    for text in ("a]", "a)", "_x", " !", "aa)"):
+        assert [match.span() for match in compiled.finditer(text)] == [
+            match.span() for match in re.finditer(pattern, text, re.IGNORECASE)
+        ], text
+
+
 def test_go_http_post_rule_uses_single_leading_boundary():
     from skillspector.nodes.analyzers import static_patterns_data_exfiltration as module
 
