@@ -11,7 +11,7 @@ import time
 from array import array
 from bisect import bisect_left
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import tree_sitter_bash
 from tree_sitter import Language, Node, Parser, Tree
@@ -610,7 +610,8 @@ _ARGV_CONSUMERS = frozenset(
 )
 
 
-_READONLY_COMMANDS = frozenset(": echo pwd basename dirname grep sed rm shift exit".split())
+_BINDING_NEUTRAL_COMMANDS = frozenset(": true false echo pwd basename dirname grep sed rm".split())
+_READONLY_COMMANDS = _BINDING_NEUTRAL_COMMANDS | {"shift", "exit"}
 _BINDING_GRAMMAR = frozenset(
     "comment case_statement case_item while_statement if_statement else_clause do_group "
     "redirected_statement pipeline command_substitution array unary_expression test_command "
@@ -619,10 +620,93 @@ _BINDING_GRAMMAR = frozenset(
 )
 
 
+def _child_shell_statement(node: Node) -> bool:
+    """A parenthesized command or an entire asynchronous list has its own bindings."""
+    if node.type == "subshell":
+        return True
+    if node.type == "redirected_statement":
+        body = node.child_by_field_name("body")
+        if body is not None and body.type == "subshell":
+            # Redirections attached to ( ... ) are expanded in its child shell.
+            return True
+    following = node.next_sibling
+    return (
+        following is not None
+        and following.type == "&"
+        and node.parent is not None
+        and node.parent.type
+        in {
+            "program",
+            "compound_statement",
+            "do_group",
+            "if_statement",
+            "elif_clause",
+            "else_clause",
+            "while_statement",
+            "case_item",
+        }
+    )
+
+
+def _saved_job_pid(node: Node) -> bytes | None:
+    if node.type != "variable_assignment" or _child_shell_statement(node):
+        return None
+    name = node.child_by_field_name("name")
+    if (
+        name is not None
+        and name.type == "variable_name"
+        and node.text
+        in {
+            name.text + b"=$!",
+            name.text + b'="$!"',
+        }
+    ):
+        return name.text
+    return None
+
+
+def _readonly_wait(node: Node, job_pids: set[bytes] | None) -> bool:
+    """Exclude wait -p, including an option supplied through an unknown expansion."""
+    if node.type != "command" or not 1 <= node.named_child_count <= 256:
+        return False
+    words = node.named_children
+    if words[0].type != "command_name":
+        return False
+    if words[0].text in {b"builtin", b"command"}:
+        words = words[1:]
+    if not words or words[0].text != b"wait":
+        return False
+    options_done = False
+    for arg in words[1:]:
+        if arg.text == b"--":
+            options_done = True
+        elif re.fullmatch(rb'-[fn]+|[0-9]+|%[-+%A-Za-z0-9_./]+|\$!|"\$!"', arg.text):
+            continue
+        elif match := _FORWARDED_VAR.fullmatch(arg.text):
+            # Before --, an arbitrary PID variable could actually contain "-pVAR".
+            # A live scalar binding captured from $! cannot supply such an option.
+            if not options_done and (
+                match["array"]
+                or job_pids is None
+                or (match["short"] or match["long"]) not in job_pids
+            ):
+                return False
+        else:
+            return False
+    return True
+
+
+@dataclass
+class _ForwardingHistory:
+    helpers: set[str] = field(default_factory=set)
+    first_array_write: dict[bytes, int] = field(default_factory=dict)
+    job_pids: set[bytes] = field(default_factory=set)
+    readonly_waits: set[int] = field(default_factory=set)
+
+
 def _preserves_binding_rules(
     statement: Node,
-    helpers: set[str],
-    first_array_write: dict[bytes, int],
+    history: _ForwardingHistory,
     check_runtime: Callable[[], None],
 ) -> bool:
     """Admit only prelude syntax whose execution cannot change how variables or commands resolve."""
@@ -630,13 +714,21 @@ def _preserves_binding_rules(
     while pending:
         check_runtime()
         node = pending.pop()
+        if _child_shell_statement(node):
+            continue
         if node.type == "command":
+            if _readonly_wait(node, history.job_pids if node == statement else None):
+                history.readonly_waits.add(node.start_byte)
+                continue
             name = node.child_by_field_name("name")
             command = _literal_argument(name) if name is not None else None
             if command == "set":
                 if re.fullmatch(rb"set[ \t]+-[eu]+(?:o[ \t]+pipefail)?", node.text) is None:
                     return False
-            elif command not in _READONLY_COMMANDS and command not in helpers:
+            elif command in history.helpers:
+                # A helper can reassign a captured PID, including conditionally.
+                history.job_pids.clear()
+            elif command not in _READONLY_COMMANDS:
                 return False
         elif node.type == "function_definition":
             name = node.child_by_field_name("name")
@@ -651,11 +743,12 @@ def _preserves_binding_rules(
                     "exec",
                     "env",
                     "builtin",
+                    "wait",
                 }
             ):
                 return False
             # Also inspect the entire definition before granting trust to any call.
-            helpers.add(helper)
+            history.helpers.add(helper)
         elif node.type in {"variable_assignment", "for_statement"}:
             field = "name" if node.type == "variable_assignment" else "variable"
             target = node.child_by_field_name(field)
@@ -665,10 +758,11 @@ def _preserves_binding_rules(
                 or is_managed_shell_variable(target.text.decode())
             ):
                 return False
+            history.job_pids.discard(target.text)
             value = node.child_by_field_name("value")
             if node.type == "variable_assignment" and value is not None and value.type == "array":
                 # Nested or conditional writes can also leave indexed elements.
-                first_array_write.setdefault(target.text, statement.start_byte)
+                history.first_array_write.setdefault(target.text, statement.start_byte)
         elif node.type == "array":
             # An explicitly indexed element can evaluate an arithmetic index.
             if any(element.text.startswith(b"[") for element in node.named_children):
@@ -712,16 +806,28 @@ def _preserves_binding_rules(
         elif node.type not in _BINDING_GRAMMAR:
             return False
         pending.extend(node.named_children)
+    if pid := _saved_job_pid(statement):
+        history.job_pids.add(pid)
     return True
 
 
-def _append_only(node: Node, variable: bytes, check_runtime: Callable[[], None]) -> bool:
-    """Only tests, read-only value expansions, and appends may intervene."""
+def _may_append(
+    node: Node, variable: bytes, readonly_waits: set[int], check_runtime: Callable[[], None]
+) -> bool | None:
+    """Return whether a parent append is possible, or None for an unproved effect."""
+    appends = False
     pending = [node]
     while pending:
         check_runtime()
         child = pending.pop()
+        if _child_shell_statement(child) or (
+            child.type == "command" and child.start_byte in readonly_waits
+        ):
+            continue
         if child.type == "variable_assignment":
+            pid_name = _saved_job_pid(child)
+            if pid_name is not None and pid_name != variable:
+                continue
             name = child.child_by_field_name("name")
             value = child.child_by_field_name("value")
             if (
@@ -731,31 +837,35 @@ def _append_only(node: Node, variable: bytes, check_runtime: Callable[[], None])
                 or value.type != "array"
                 or child.children[1].type != "+="
             ):
-                return False
+                return None
+            appends = True
         elif child.type == "for_statement":
             loopvar = child.child_by_field_name("variable")
             if loopvar is None or loopvar.text == variable:
-                return False
+                return None
         elif child.type == "array":
             if re.search(rb"(?:^|[ (\t\n])\[[^\n]{0,128}\]\+?=", child.text):
-                return False
+                return None
         elif child.type == "expansion":
             if any(
                 c.type not in {"${", "}", "variable_name", "subscript", "+", "string"}
                 for c in child.children
             ):
-                return False
+                return None
         elif child.type == "subscript":
             index = child.child_by_field_name("index")
             if index is None or index.text not in {b"@", b"*"}:
-                return False
+                return None
         elif child.type == "command":
             name = child.child_by_field_name("name")
-            if name is None or name.text != b"echo":
-                return False
+            if name is None or _literal_argument(name) not in _BINDING_NEUTRAL_COMMANDS:
+                return None
         elif child.type not in {
             "comment",
             "if_statement",
+            "elif_clause",
+            "else_clause",
+            "compound_statement",
             "do_group",
             "test_command",
             "unary_expression",
@@ -771,10 +881,10 @@ def _append_only(node: Node, variable: bytes, check_runtime: Callable[[], None])
             "command_name",
             "number",
         }:
-            return False
+            return None
         if child.type != "comment":
             pending.extend(child.named_children)
-    return True
+    return appends
 
 
 def literal_forwarded_commands(
@@ -805,13 +915,10 @@ def literal_forwarded_commands(
     nodes = tree.root_node.named_children
     results = []
     work = 0
-    helpers: set[str] = set()
-    first_array_write: dict[bytes, int] = {}
+    history = _ForwardingHistory()
     for position, cmd in enumerate(nodes):
         check_runtime()
-        if position and not _preserves_binding_rules(
-            nodes[position - 1], helpers, first_array_write, check_runtime
-        ):
+        if position and not _preserves_binding_rules(nodes[position - 1], history, check_runtime):
             break
         if cmd.type != "command" or not 2 <= cmd.named_child_count <= 256:
             continue
@@ -840,12 +947,8 @@ def literal_forwarded_commands(
             work += 1 + statement.descendant_count
             if work > 40_000 or time.monotonic() >= deadline:
                 return results
-            if statement.type == "comment":
+            if statement.type == "comment" or _child_shell_statement(statement):
                 continue
-            # A background assignment runs in a child and cannot establish the
-            # value used by the later wrapper in its parent shell.
-            if statement.next_sibling is not None and statement.next_sibling.type == "&":
-                break
             identifier = statement.child_by_field_name("name")
             if (
                 statement.type == "variable_assignment"
@@ -857,7 +960,7 @@ def literal_forwarded_commands(
                 if value is None:
                     break
                 if value.type == "array":
-                    if not _append_only(value, name, check_runtime):
+                    if _may_append(value, name, history.readonly_waits, check_runtime) is None:
                         break
                     args = value.named_children
                     if not is_array:
@@ -868,7 +971,8 @@ def literal_forwarded_commands(
                     # older indices. Without their history, do not project all argv.
                     if (
                         is_array
-                        and first_array_write.get(name, statement.start_byte) < statement.start_byte
+                        and history.first_array_write.get(name, statement.start_byte)
+                        < statement.start_byte
                     ):
                         break
                     args = [value]
@@ -877,7 +981,7 @@ def literal_forwarded_commands(
                     or (executable := _literal_argument(args[0])) is None
                     or not re.fullmatch(r"[A-Za-z0-9_./+-]+", executable)
                     or executable.startswith("-")
-                    or executable in helpers
+                    or executable in history.helpers
                 ):
                     break
                 # Unknown optional tails can introduce an interpreter payload or a
@@ -914,9 +1018,10 @@ def literal_forwarded_commands(
                     )
                 )
                 break
-            if not _append_only(statement, name, check_runtime):
+            appends = _may_append(statement, name, history.readonly_waits, check_runtime)
+            if appends is None:
                 break
-            if not is_array:
+            if not appends or not is_array:
                 # Non-indexed +=(...) preserves the existing element zero.
                 # Its new elements are passed only by the whole-array operand.
                 continue
@@ -930,7 +1035,7 @@ def literal_forwarded_commands(
                     if len(appended_args) >= 64 or last.end_byte - first.start_byte > 4096:
                         break
                     appended_args.append(raw[first.start_byte : last.end_byte].decode())
-            elif statement.type in {"if_statement", "for_statement"}:
+            else:
                 optional_tail = True
     return results
 
