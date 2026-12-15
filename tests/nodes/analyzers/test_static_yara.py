@@ -3628,6 +3628,38 @@ class TestRuleSkipAccounting:
         assert "\n" not in reason
         assert reason == "line one line two three"
 
+    @pytest.mark.parametrize(
+        ("workflow_limit", "expected_wait", "expected_elapsed", "expected_limit"),
+        [(20.0, 5.0, 5.0, 5.0), (9.0, 3.0, 9.0, 9.0)],
+    )
+    def test_prelock_delay_counts_only_toward_workflow_deadline(
+        self, monkeypatch, workflow_limit, expected_wait, expected_elapsed, expected_limit
+    ):
+        budget = static_yara._new_rule_load_budget(
+            5.0,
+            workflow_limit_seconds=workflow_limit,
+            workflow_started_at=0.0,
+            lock_limit_seconds=5.0,
+        )
+        clock = MagicMock()
+        clock.monotonic.side_effect = [6.0, 6.0 + expected_wait]
+        lock = MagicMock()
+        lock.acquire.return_value = False
+        monkeypatch.setattr(static_yara, "time", clock)
+        monkeypatch.setattr(static_yara, "_RULES_LOCK", lock)
+        token = static_yara._RULE_LOAD_DEADLINE.set(budget)
+        try:
+            with pytest.raises(static_yara._YaraRuleResourceLimitError) as error:
+                with static_yara._RulesLockWithinDeadline():
+                    pytest.fail("acquired the contended lock")
+        finally:
+            static_yara._RULE_LOAD_DEADLINE.reset(token)
+        lock.acquire.assert_called_once_with(timeout=expected_wait)
+        assert error.value.metrics == {
+            "observed_seconds": expected_elapsed,
+            "limit_seconds": expected_limit,
+        }
+
     def test_rule_lock_wait_honours_the_callers_deadline(self, tmp_path, monkeypatch):
         """A scan queued behind another scan's slow rule load must still stop on time.
 

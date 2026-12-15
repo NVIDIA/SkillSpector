@@ -287,11 +287,14 @@ class _RulesLockWithinDeadline:
         if budget is None:
             _RULES_LOCK.acquire()
             return
-        elapsed = max(0.0, time.monotonic() - budget.workflow_started_at)
+        wait_started_at = time.monotonic()
+        limit_started_at = budget.workflow_started_at
         limit = budget.workflow_limit_seconds
-        if budget.lock_limit_seconds is not None:
-            limit = min(limit, budget.lock_limit_seconds)
-        remaining = limit - elapsed
+        remaining = limit - max(0.0, wait_started_at - limit_started_at)
+        if budget.lock_limit_seconds is not None and budget.lock_limit_seconds < remaining:
+            # Only time spent acquiring the lock counts against its own wait cap.
+            limit_started_at = wait_started_at
+            limit = remaining = budget.lock_limit_seconds
         acquired = (
             _RULES_LOCK.acquire(timeout=remaining)
             if remaining > 0
@@ -301,7 +304,7 @@ class _RulesLockWithinDeadline:
             raise _YaraRuleResourceLimitError(
                 LedgerReason.RUNTIME_LIMIT,
                 {
-                    "observed_seconds": max(0.0, time.monotonic() - budget.workflow_started_at),
+                    "observed_seconds": max(0.0, time.monotonic() - limit_started_at),
                     "limit_seconds": limit,
                 },
             )
