@@ -1616,8 +1616,20 @@ def test_fixed_forwarded_executable_is_rescanned(source: str) -> None:
     [
         'TOOL="${TOOL:-echo}"; exec "$TOOL" ok',
         'TOOL=echo; read TOOL; exec "$TOOL"',
-        'TOOL=rm; TOOL=echo & exec "$TOOL" -rf /',
-        'CMD=(rm); CMD=(echo) & exec "${CMD[@]}" -rf /',
+        'TOOL=echo & exec "$TOOL"',
+        'CMD=(echo) & wait; exec "${CMD[@]}"',
+        'CMD=("$RUN"); CMD=(echo) & wait; exec "${CMD[@]}"',
+        'CMD=(rm); wait -n -p CMD; exec "${CMD[@]}" -rf /',
+        'CMD=(rm); wait "$option"; exec "${CMD[@]}" -rf /',
+        'CMD=(rm); id=$! & wait "$id"; exec "${CMD[@]}" -rf /',
+        'CMD=(rm); id=$!; id="$OPTION"; wait "$id"; exec "${CMD[@]}" -rf /',
+        'CMD=(rm); id=$!; if [[ -n "$flag" ]]; then id=-pCMD; fi; wait "$id"; exec "${CMD[@]}" -rf /',
+        'CMD=(rm); id=$!; read id; wait "$id"; exec "${CMD[@]}" -rf /',
+        'CMD=(rm); id=$!; : "${id:=unknown}"; wait "$id"; exec "${CMD[@]}" -rf /',
+        'CMD=(rm); id=$!; wait -np id; wait "$id"; exec "${CMD[@]}" -rf /',
+        'CMD=(rm); { echo ok; } > "${id:=/dev/null}"; wait "$id"; exec "${CMD[@]}" -rf /',
+        'CMD=(rm); wait() { CMD=echo; }; wait; exec "${CMD[@]}" -rf /',
+        'CMD=(rm); CMD=(echo) &> /dev/null; exec "${CMD[@]}" -rf /',
         'hash -p /bin/rm tool; TOOL=tool; exec "$TOOL" -rf /',
         'BASH_CMDS[tool]=/bin/rm; TOOL=tool; exec "$TOOL" -rf /',
         "((IFS=1)); runner=rm1spare; command $runner -rf /",
@@ -1661,6 +1673,61 @@ def test_fixed_destructive_executable_preserves_source_evidence() -> None:
         for f in findings
     ] == [("TM1", "HIGH", "scripts/run.sh", 2, raw)]
     assert findings[0].evidence[tm.static_runner._VIEW_START_EVIDENCE] == source.index(raw)
+
+
+@pytest.mark.parametrize(
+    "child",
+    [
+        "CMD=(echo) &",
+        "CMD=(echo) & wait;",
+        'CMD=(echo) & wait "$!";',
+        "CMD+=(--help) & wait -n;",
+        "CMD=(echo) & wait -f %1;",
+        'CMD=(echo) & id=$!; wait "$id";',
+        'CMD=(echo) & id=$!;\n# joining our worker\nwait "$id";',
+        'CMD=(echo) & id=$!; echo waiting; wait "$id";',
+        'CMD=(echo) & id=$!; :; true; wait "$id";',
+        'CMD=(echo) & p1=$!; CMD=(printf) & p2=$!; wait "$p1" "$p2";',
+        "(CMD=(echo)) >/dev/null 2>&1;",
+        'CMD=(echo) & id=$!; builtin wait -- "$id";',
+        "CMD=(echo) && CMD=(printf) & wait;",
+        "CMD=(echo) || CMD=(printf) & wait;",
+        "{ CMD=(echo); CMD+=(safe); } & wait;",
+        "(CMD=(echo));",
+        'if [[ -n "$OPT" ]]; then CMD=(echo) & wait; fi;',
+    ],
+)
+def test_child_array_changes_preserve_parent_invocation(child: str) -> None:
+    operand = '"${CMD[@]}"'
+    source = f"CMD=(rm -rf /); {child} exec {operand}"
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell") is None
+    assert any(
+        f.rule_id == "TM1"
+        and f.severity.value == "HIGH"
+        and f.evidence[tm.static_runner._VIEW_START_EVIDENCE] == source.index(operand)
+        for f in tm.analyze(source, "run.sh", "shell")
+    )
+
+
+def test_child_array_history_does_not_supply_parent_arguments() -> None:
+    operand = '"${CMD[@]}"'
+    source = f"CMD=(printf -rf /) & wait; CMD=rm; exec {operand}"
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell") is None
+    assert not any(
+        f.evidence[tm.static_runner._VIEW_START_EVIDENCE] == source.index(operand)
+        for f in tm.analyze(source, "run.sh", "shell")
+    )
+
+
+def test_background_assignment_preserves_forwarded_scalar_and_child_diagnostic() -> None:
+    source = 'TOOL=rm; TOOL=echo & command "$TOOL" -rf /; exec "$SELECTED" &'
+    diag = tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell")
+    assert diag is not None and source[diag.start : diag.end] == '"$SELECTED"'
+    assert any(
+        f.rule_id == "TM1"
+        and f.evidence[tm.static_runner._VIEW_START_EVIDENCE] == source.index('"$TOOL"')
+        for f in tm.analyze(source, "run.sh", "shell")
+    )
 
 
 def test_later_unresolved_forwarding_retains_original_location() -> None:
