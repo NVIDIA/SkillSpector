@@ -4144,7 +4144,9 @@ def _sc11_classify_link(
             outward_evidence = posixpath.join(link_text, *pending)
             if os.name != "nt" and "\\" in link_text:
                 windows_text = _sc11_normalize_target(link_text)
-                if _sc11_windows_reading_leaves_root(windows_text, len(walked), root_text):
+                if _sc11_windows_reading_leaves_root(
+                    windows_text, len(walked), root_text.replace("\\", "/")
+                ):
                     return "outside", posixpath.join(windows_text, *pending)
             if link_text.startswith("//"):
                 return "outside", outward_evidence
@@ -4344,7 +4346,9 @@ def _scan_shipped_bytecode(
         return True
 
     # Lexical only: os.path.abspath does not touch the filesystem.
-    root_text = os.path.abspath(skill_path).replace("\\", "/")
+    root_text = os.path.abspath(skill_path)
+    if os.name == "nt":
+        root_text = root_text.replace("\\", "/")
 
     def add_symlink_finding(relative_path: str, link_path: Path) -> None:
         """Emit SC11 for a link entry without probing anything outside the skill root."""

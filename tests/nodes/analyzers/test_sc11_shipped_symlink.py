@@ -498,3 +498,33 @@ def test_sc11_directory_requirement_on_a_directory_is_medium(tmp_path: Path, tar
     (finding,) = _sc11(skill)
 
     assert finding.severity == "MEDIUM"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="backslash is a separator on Windows")
+def test_sc11_root_with_a_backslash_is_not_confused_with_its_slash_form(tmp_path: Path) -> None:
+    skill = tmp_path / "a\\b"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+    (skill / "payload").write_text("decoy\n", encoding="utf-8")
+    other = tmp_path / "a" / "b"
+    other.mkdir(parents=True)
+    (other / "payload").write_text("real\n", encoding="utf-8")
+    _link(other / "payload", skill / "docs")
+
+    (finding,) = _sc11(skill)
+
+    assert finding.severity == "HIGH"
+    assert "outside the skill bundle" in finding.message
+
+
+@pytest.mark.skipif(os.name == "nt", reason="backslash is a separator on Windows")
+def test_sc11_absolute_link_into_a_root_with_a_backslash_stays_medium(tmp_path: Path) -> None:
+    skill = tmp_path / "a\\b"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+    (skill / "payload").write_text("x\n", encoding="utf-8")
+    _link(skill / "payload", skill / "docs")
+
+    (finding,) = _sc11(skill)
+
+    assert finding.severity == "MEDIUM"
