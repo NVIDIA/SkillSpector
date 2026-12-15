@@ -358,7 +358,8 @@ test("Windows standalone CLI supplies its own interpreter for local headless sca
   const ctx = await setup(t, ({ command, args, options, output }) => {
     if (output) rmSync(output, { force: true }); // Drop the test harness's placeholder report.
     const result = childProcess.spawnSync(command, args, { cwd: options.cwd, encoding: "utf8", timeout: options.timeout });
-    if (result.status === 0) report = JSON.parse(result.stdout);
+    // The CLI prints a status line instead of JSON when --output is given.
+    if (!output && result.status === 0) report = JSON.parse(result.stdout);
     return { code: result.status, stdout: result.stdout, stderr: result.stderr };
   });
   const bin = process.env.SKILLSPECTOR_TEST_STANDALONE_BIN;
