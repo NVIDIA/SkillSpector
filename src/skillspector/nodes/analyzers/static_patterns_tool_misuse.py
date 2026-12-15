@@ -35,6 +35,7 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterator, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from hashlib import sha256
 from itertools import pairwise
 
@@ -49,7 +50,9 @@ from skillspector.baseline_tokens import baseline_rule_scalar_roles
 from skillspector.bash_syntax import (
     bash_syntax,
     complete_shell_fences,
+    empty_positional_forwarding,
     finite_numeric_operands,
+    literal_forwarded_commands,
     may_have_formatted_loop,
     plain_shell_neighbor,
     positional_shell_callers,
@@ -149,6 +152,12 @@ _SHELL_FUNCTION_BODY_RE = re.compile(r"[ \t]*\([ \t]*\)[ \t]*(?:\r?\n[ \t]*)?\{"
 
 _SHELL_COMMAND_WORD_START_RE = re.compile(r"[rRdDeE$'\"`\\]")
 _SHELL_COMMAND_WORD_CHARS = 4096
+# The attached colon makes the inner name part of a larger shell word. Skip
+# only that literal key. Expansions, operands, and later commands remain candidates.
+_SHELL_WORD_START_OR_LITERAL_KEY_RE = re.compile(
+    rf"""\{{(?P<key_quote>["'])[\w.-]{{1,{_SHELL_COMMAND_WORD_CHARS - 3}}}(?P=key_quote):|"""
+    + _SHELL_COMMAND_WORD_START_RE.pattern
+)
 _ROOT_GLOB_COMMAND_CHARS = 8192
 _SHELL_HORIZONTAL_OR_CONTINUED_GAP = r"(?>(?:\\\r?\n)*[ \t](?:[ \t]|\\\r?\n)*)"
 _BOUNDED_SHELL_CLAUSE_ATOM = r"(?:\\(?:\r?\n|[^\n])|[^\\\n|;&])"
@@ -242,13 +251,14 @@ _POWERSHELL_STATEMENT_END_RE = re.compile(r"[ \t]*+(?:[\r\n;)}#]|\Z)")
 # Source that can rebind a command name, load code that may rebind one, or run
 # a runtime-built command makes argument ownership unprovable. Matching is on
 # the raw text, so a spelling inside a string also disables message ownership.
-_POWERSHELL_COMMAND_REBINDING_RE = re.compile(
-    r"alias|function:|\b(?:function|filter|workflow)\b[^\r\n{(]*\b(?:write|echo)\b"
-    r"|\b(?:sal|nal|ipal|ipmo|ipsn|iex|icm|invoke-expression|invoke-command)\b"
+_POWERSHELL_BINDING_TOKENS = re.compile(
+    r"alias|function:|\b(?:sal|nal|ipal|ipmo|ipsn|iex|icm|invoke-expression|invoke-command)\b"
     r"|import-module|import-pssession|\busing[ \t]+module\b|#requires"
     r"|scriptblock|psdefaultparametervalues|executioncontext|commandlookupaction"
     r"|commandnotfoundaction|system\.management\.automation"
-    r"|&[ \t]*[$(@{'\"\u2018-\u201e]|(?:^|[\s;|&({])\.[ \t]+[^\s]",
+    r"|&[ \t]*[$(@{'\"\u2018-\u201e]|(?:^|[\s;|&({])\.[ \t]+[^\s]"
+    r"|(?P<declaration>\b(?:function|filter|workflow)\b)"
+    r"|(?P<name>\b(?:write|echo)\b)|(?P<end>[\r\n{(])",
     re.IGNORECASE | re.MULTILINE,
 )
 # Perl's ``eval BLOCK`` runs already-compiled statements and traps exceptions.
@@ -754,7 +764,8 @@ _HOST_SYSTEM_ROOTS: frozenset[str] = frozenset(
 )
 
 _REST_ROUTE_LINE_RE = re.compile(
-    r"^[ \t]*(?:[-*#|>~`]+\s*)*`?DELETE\b",
+    # Whitespace beyond indentation is allowed only after the first decoration.
+    r"^[ \t]*+(?:[-*#|>~`][-*#|>~`\s]*+)?DELETE\b",
 )
 
 
@@ -910,6 +921,10 @@ def _is_shell_command_word_start(content: str, start: int) -> bool:
         return True
     previous = content[start - 1]
     if previous.isspace() or previous in ";|&()<>/":
+        return True
+    if previous == "{" and content[start] in "'\"":
+        # Visit an inline object key's opener before its first letter.
+        # A closing brace can instead precede a string's closing quote.
         return True
     if previous in "'\"`":
         before_quote = start - 2
@@ -2546,9 +2561,12 @@ def _is_powershell_replace_value_context(
         statement = statement[prefix.end() :].strip()
         if statement.endswith("."):
             statement = statement[:-1].rstrip()
-    inline = re.fullmatch(r"(?P<ticks>`+)(?P<body>.*)(?P=ticks)", statement)
-    if inline is not None:
-        statement = inline.group("body").strip()
+    if statement.startswith("`"):
+        body_and_close = statement.lstrip("`")
+        body = body_and_close.rstrip("`")
+        if len(statement) - len(body_and_close) != len(body_and_close) - len(body):
+            return False
+        statement = body.strip()
 
     value = f'"{placeholder}"'
     shapes = (
@@ -3832,10 +3850,12 @@ _PRINTF_CARRY = re.compile(r"""[ \t]*(?P<name>[A-Za-z_][A-Za-z_0-9]*)\+?="(?P<rh
 # Prove that display output stays on the ordinary output stream. A command
 # substitution, a redirected group or an earlier exec redirect can capture a
 # printf even when the printf line itself contains no redirection.
-_PRINTF_DISPLAY_PARAMETER = r"\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*(?:\[(?:[0-9]+|[@*])\])?\})"
+# An unbraced parameter owns its entire name, including letters that would
+# also be valid literal text in the enclosing double-quoted word.
+_PRINTF_DISPLAY_PARAMETER = r"\$(?:[A-Za-z_]\w*+|\{[A-Za-z_]\w*+(?:\[(?:[0-9]++|[@*])\])?\})"
 _PRINTF_DISPLAY_WORD = (
     r"""(?:[A-Za-z0-9_./:%+,-]++|'[A-Za-z0-9_ ./:%+,\\-]*'|"""
-    rf""""(?:[A-Za-z0-9_ ./:%+,@*-]|\\[nrt]|{_PRINTF_DISPLAY_PARAMETER})*")"""
+    rf""""(?:[A-Za-z0-9_ ./:%+,@*-]++|\\[nrt]|{_PRINTF_DISPLAY_PARAMETER})*+")"""
 )
 _PRINTF_NAME_OPERATION = r"(?:export|unset)(?:[ \t]+[A-Za-z_][A-Za-z0-9_]*)+"
 _PRINTF_DISPLAY_RECORD = re.compile(
@@ -4462,6 +4482,8 @@ def _has_shell_command_word_exhaustion(
     native_argument_spans: tuple[tuple[int, int], ...] = (),
     native_argument_work: list[int] | None = None,
     batch_operand_starts: frozenset[int] = frozenset(),
+    markdown_header_spans: tuple[tuple[int, int], ...] = (),
+    markdown_inline_spans: tuple[tuple[int, int], ...] = (),
 ) -> StaticParserDiagnostic | None:
     """Find candidate command words whose deterministic parse hit a safety bound.
 
@@ -4554,8 +4576,15 @@ def _has_shell_command_word_exhaustion(
         and (len(content) > _SHELL_COMMAND_WORD_CHARS or "$" in content or "`" in content)
         else None
     )
-    for candidate in _SHELL_COMMAND_WORD_START_RE.finditer(content):
+    candidate_pattern = (
+        _SHELL_WORD_START_OR_LITERAL_KEY_RE
+        if file_type == "shell" and complete_context
+        else _SHELL_COMMAND_WORD_START_RE
+    )
+    for candidate in candidate_pattern.finditer(content):
         check_runtime()
+        if candidate.lastindex is not None:
+            continue
         start = candidate.start()
         if start < native_argument_through:
             continue
@@ -4892,6 +4921,11 @@ def _has_shell_command_word_exhaustion(
             if powershell is not None
             else len(content),
         )
+        if file_type == "shell" and start and content[start - 1] == "{" and content[start] in "'\"":
+            # A quote joined to a brace may expose a command in embedded text.
+            # Inspect that candidate without letting it claim subsequent words
+            # or closing quotes in the surrounding shell or here-document.
+            ownership_boundary = start
         owned_end = min(parsed.end, ownership_boundary)
         # Comments end at a newline, and a quote after ``=`` in prose or host
         # source may be mis-paired. Such a word cannot own a later line.
@@ -5084,6 +5118,16 @@ def _has_shell_command_word_exhaustion(
                             location_precision="enclosing_expression",
                         )
                     return value_diagnostic.enclosed(*value_source_range)
+                if (
+                    operand_diagnostic is not None
+                    and python_source is not None
+                    and content.startswith("`", start)
+                    and not python_source.allows_isolated_string_values(
+                        allow_literal_subprocess_argv=True
+                    )
+                ):
+                    # Native delimiters cannot rule out transformed backticks reaching a shell.
+                    return operand_diagnostic
                 continue
             # A native comment is prose that no shell receives, so a command
             # named in it can take operands only from the same comment, never
@@ -5107,6 +5151,7 @@ def _has_shell_command_word_exhaustion(
         source_commands=source_commands,
         powershell=powershell,
         shell_substitutions=file_type == "shell",
+        inspect_forwarded_identity=file_type in {"shell", "markdown"},
         startup_exposure=_startup_exposure,
         startup_diagnostics=_startup_diagnostics,
         xargs_contexts=_xargs_contexts,
@@ -5130,6 +5175,38 @@ def _has_shell_command_word_exhaustion(
         command_string = command.content
         if command_string is None:
             assert command.diagnostic is not None
+            diagnostic = command.diagnostic
+            if (
+                file_type == "markdown"
+                and complete_context
+                and markdown_header_spans
+                and diagnostic.cause is ParserCause.BOUNDARY_UNRESOLVED
+                and diagnostic.check is ParserCheck.COMMAND_WORD_BOUNDARY
+            ):
+                check_runtime()
+                header_index = (
+                    bisect_right(markdown_header_spans, (diagnostic.start, len(content))) - 1
+                )
+                if header_index >= 0:
+                    start, end = markdown_header_spans[header_index]
+                    inline_index = bisect_left(markdown_inline_spans, (end, 0)) - 1
+                    if (
+                        diagnostic.end <= end
+                        and end - start <= 512
+                        and not (
+                            inline_index >= 0 and markdown_inline_spans[inline_index][1] > start
+                        )
+                        and content[diagnostic.start : diagnostic.end].strip(" \t").casefold()
+                        in {"command", "builtin"}
+                        and re.fullmatch(
+                            r"[ \t]*(?:command|builtin)[ \t]+\([\w .\t-]+\)[ \t]*",
+                            content[start:end],
+                            re.IGNORECASE,
+                        )
+                    ):
+                        # A proven header label supplies no executable operand.
+                        check_runtime()
+                        continue
             return command.diagnostic
         if _command_string_depth >= 8:
             return StaticParserDiagnostic(
@@ -5154,6 +5231,12 @@ def _has_shell_command_word_exhaustion(
                     if command.exact_source
                     else diagnostic.enclosed(command.start, command.end)
                 )
+        if command.exact_source and '"$@"' in command_string:
+            projection = empty_positional_forwarding(
+                content, command.start, command.end, check_runtime
+            )
+            if projection is not None:
+                command_string = projection
         command_closers: set[int] = set()
         command_limits = _shell_quoted_candidate_limits(
             command_string, check_runtime, quote_closers=command_closers
@@ -5280,6 +5363,7 @@ def _shell_command_strings(
     source_commands: Mapping[tuple[int, int], str | tuple[str, ...]] | None = None,
     powershell: PowerShellSource | None = None,
     shell_substitutions: bool = True,
+    inspect_forwarded_identity: bool = False,
     startup_exposure: list[bool] | None = None,
     startup_diagnostics: list[StaticParserDiagnostic] | None = None,
     xargs_contexts: tuple[tuple[str, list[bool | None]], ...] = (),
@@ -5419,6 +5503,7 @@ def _shell_command_strings(
             starts_shell=starts_shell,
             diagnostics=diagnostics,
             source_span=source_span,
+            inspect_forwarded_identity=inspect_forwarded_identity,
             literal_command_spans=literal_spans,
             xargs_override_cache=xargs_override_cache,
             xargs_source=content,
@@ -6194,6 +6279,7 @@ def _command_string_from_clause(
     command_operand_spans: list[tuple[int, int]] | None = None,
     shell_command_only: bool = False,
     require_command_identity: bool = False,
+    inspect_forwarded_identity: bool = False,
     native_word_end: int | None = None,
 ) -> tuple[bool, str | None]:
     """Resolve a bounded wrapper chain to an ``eval`` or shell command string."""
@@ -6201,7 +6287,7 @@ def _command_string_from_clause(
     pending: str | None = None
     wrapper_seen = False
     native_wrapper_end: int | None = None
-    last_word_start = start
+    last_word_start = last_word_end = start
     word_start = [start]
     xargs_replacements: set[str] = set()
     if xargs_override_cache is None:
@@ -6232,6 +6318,8 @@ def _command_string_from_clause(
         # The reader stops before a redirection operator. Name the character that
         # blocked the wrapped word, including in examples containing <metavars>.
         begin, end = start, cursor
+        if check is ParserCheck.COMMAND_IDENTITY:
+            begin, end = last_word_start, last_word_end
         if check is ParserCheck.COMMAND_WORD_BOUNDARY and content[cursor : cursor + 1] in {
             "<",
             ">",
@@ -6254,13 +6342,13 @@ def _command_string_from_clause(
             startup_exposure[0] = True
 
     def next_word() -> tuple[str | None, bool]:
-        nonlocal cursor, last_word_start
+        nonlocal cursor, last_word_start, last_word_end
         word, cursor, limited = _next_shell_invocation_word(
             content, cursor, check_runtime, diagnostics=diagnostics, source_start=word_start
         )
         if word is not None and any(marker in word for marker in xargs_replacements):
             word = _DYNAMIC_SHELL_WORD_SENTINEL
-        last_word_start = word_start[0]
+        last_word_start, last_word_end = word_start[0], cursor
         if source_span is not None:
             source_span[1] = cursor
         return word, limited
@@ -6419,7 +6507,7 @@ def _command_string_from_clause(
             continue
         if xargs_replacements and _DYNAMIC_SHELL_WORD_SENTINEL in word:
             return failed(ParserCause.RUNTIME_DEPENDENT)
-        if require_command_identity and any(
+        if (require_command_identity or (inspect_forwarded_identity and wrapper_seen)) and any(
             marker in word
             for marker in (_DYNAMIC_SHELL_WORD_SENTINEL, _RUNTIME_SHELL_PARAMETER_SENTINEL)
         ):
@@ -6615,19 +6703,27 @@ def _command_string_from_clause(
         if command == "env":
             wrapper_seen = True
             for _ in range(_SHELL_COMMAND_STRING_ARGUMENTS):
-                option, limited = next_word()
+                option, limited = next_command_word()
                 if limited:
                     return failed()
                 if option is None:
                     return commandless_wrapper()
                 if option == "--":
-                    pending, limited = next_word()
+                    pending, limited = next_command_word()
                     if limited:
                         return failed()
                     if pending is None:
                         return commandless_wrapper()
                     break
                 if re.match(r"[A-Za-z_][A-Za-z0-9_]*=", option) is not None:
+                    if option.endswith("=") and re.match(
+                        r"<[A-Za-z_][A-Za-z0-9_.-]{0,127}>", content[cursor : cursor + 130]
+                    ):
+                        # An unquoted example such as SETTING=<value> does not
+                        # establish where the documented operand ends.
+                        return failed(
+                            ParserCause.BOUNDARY_UNRESOLVED, ParserCheck.COMMAND_WORD_BOUNDARY
+                        )
                     observe_assignment(option)
                     continue
                 if option in {"-i", "--ignore-environment"} or re.fullmatch(
@@ -6635,7 +6731,7 @@ def _command_string_from_clause(
                 ):
                     continue
                 if option in {"-u", "--unset", "-C", "--chdir"}:
-                    operand, limited = next_word()
+                    operand, limited = next_command_word()
                     if limited or operand is None:
                         return failed(
                             ParserCause.BOUNDARY_UNRESOLVED, ParserCheck.COMMAND_WORD_BOUNDARY
@@ -6656,16 +6752,20 @@ def _command_string_from_clause(
                     lower_bound=True,
                 )
             continue
-        if command in {"command", "builtin"}:
+        if command in {"command", "builtin"} or (
+            command == "exec"
+            and inspect_forwarded_identity
+            and (cursor == len(content) or content[cursor] != "(")
+        ):
             wrapper_seen = True
             for _ in range(_SHELL_COMMAND_STRING_ARGUMENTS):
-                option, limited = next_command_word() if command == "command" else next_word()
+                option, limited = next_command_word()
                 if limited:
                     return failed()
                 if option is None:
                     return commandless_wrapper()
                 if option == "--":
-                    pending, limited = next_command_word() if command == "command" else next_word()
+                    pending, limited = next_command_word()
                     if limited:
                         return failed()
                     if pending is None:
@@ -6673,7 +6773,18 @@ def _command_string_from_clause(
                     break
                 if command == "command" and option == "-p":
                     continue
+                if command == "exec" and option == "-a":
+                    argv0, limited = next_command_word()
+                    if limited or argv0 is None:
+                        return failed(
+                            ParserCause.BOUNDARY_UNRESOLVED, ParserCheck.COMMAND_ARGUMENT_BOUNDARY
+                        )
+                    continue
+                if command == "exec" and option in {"-c", "-l", "-cl", "-lc"}:
+                    continue
                 if option.startswith("-"):
+                    if command == "exec":
+                        return failed(ParserCause.UNSUPPORTED_SYNTAX)
                     return False, None
                 pending = option
                 break
@@ -7412,12 +7523,28 @@ class _PowerShellProjection:
         raise _PowerShellOwnershipUnprovenError
 
 
+def _powershell_messages_allowed(content: str, check_runtime: Callable[[], None]) -> bool:
+    """Check declaration names once, even with repeated declaration words on one line."""
+    declaration = False
+    check_runtime()
+    for match in _POWERSHELL_BINDING_TOKENS.finditer(content):
+        check_runtime()
+        if match.lastgroup == "declaration":
+            declaration = True
+        elif match.lastgroup == "end":
+            declaration = False
+        elif match.lastgroup != "name" or declaration:
+            return False
+    check_runtime()
+    return True
+
+
 def _powershell_shell_text(
     content: str,
     check_runtime: Callable[[], None],
     *,
     continuations: list[int] | None = None,
-    allow_messages: bool = True,
+    allow_messages: bool | None = None,
 ) -> str:
     """Mask PowerShell comments and display-only messages, preserving offsets.
 
@@ -7447,7 +7574,9 @@ def _powershell_shell_text(
         output[position] = "\\"
         if continuations is not None:
             continuations.append(position)
-    if allow_messages and _POWERSHELL_COMMAND_REBINDING_RE.search(content) is None:
+    if allow_messages is None:
+        allow_messages = _powershell_messages_allowed(content, check_runtime)
+    if allow_messages:
         for segment in projection.segments:
             check_runtime()
             if not segment.owns_messages():
@@ -7627,6 +7756,7 @@ class _PythonSourceOwnership:
     ) -> None:
         self._python_import_check = python_import_check
         self._python_stdlib_check = python_stdlib_check
+        self._isolated_string_value_proofs: dict[bool, bool] = {}
         self._constant_fields: tuple[tuple[int, int, str], ...] | None = None
         self._literal_runs: dict[tuple[int, int], PythonLiteralSpans | None] = {}
         self._field_ends: dict[int, int] = {}
@@ -7681,6 +7811,23 @@ class _PythonSourceOwnership:
         start, end = _python_string_body(self._content, *owner)
         return not start <= position < end
 
+    def allows_isolated_string_values(self, *, allow_literal_subprocess_argv: bool = False) -> bool:
+        """Prove conservatively that later execution cannot extend literal values."""
+        if allow_literal_subprocess_argv and self.allows_isolated_string_values():
+            return True
+        if allow_literal_subprocess_argv not in self._isolated_string_value_proofs:
+            options = (
+                {"allow_literal_subprocess_argv": True} if allow_literal_subprocess_argv else {}
+            )
+            self._isolated_string_value_proofs[allow_literal_subprocess_argv] = (
+                python_string_value_bounds_allowed(self._content, self._check_runtime, **options)
+                and (
+                    self._python_import_check is None
+                    or self._python_import_check(self._check_runtime)
+                )
+            )
+        return self._isolated_string_value_proofs[allow_literal_subprocess_argv]
+
     def string_value(
         self,
         start: int,
@@ -7711,9 +7858,7 @@ class _PythonSourceOwnership:
             # and import guards. Refusing that proof preserves lexical handling
             # and unknown-field uncertainty from the existing parser.
             constant_fields: tuple[tuple[int, int, str], ...] = ()
-            if python_string_value_bounds_allowed(content, self._check_runtime) and (
-                self._python_import_check is None or self._python_import_check(self._check_runtime)
-            ):
+            if self.allows_isolated_string_values():
                 constant_fields = python_constant_string_fields(
                     content, self._check_runtime, stdlib_check=self._python_stdlib_check
                 )
@@ -10549,10 +10694,12 @@ def _option_command_matches(
             continue
         host_index = bisect_right(host_starts, prefix.start()) - 1
         if host_index >= 0 and prefix.start() < host_ranges[host_index][1]:
-            match = host_compiled.match(content, prefix.start(), host_ranges[host_index][1])
-            if match is not None:
-                covered_until = match.end()
-                yield match
+            # The host rule's linear matcher owns all candidates in this range,
+            # including a later command after a pipe when the first has no option.
+            covered_until = host_ranges[host_index][1]
+            yield from static_runner.iter_pattern_matches(
+                host_compiled, content, start=prefix.start(), end=covered_until
+            )
             continue
         fence_index = bisect_right(markdown_fences, prefix.start())
         limit = markdown_fences[fence_index] if fence_index < len(markdown_fences) else len(content)
@@ -10579,6 +10726,7 @@ def _tm1_candidates(
     content: str,
     *,
     direct_shell_only: bool = False,
+    include_prose: bool = True,
     shell_content: str | None = None,
     variable_matches: list[re.Match[str]] | None = None,
     check_runtime: Callable[[], None] | None,
@@ -10661,6 +10809,7 @@ def _tm1_candidates(
             fence_boundaries=option_markdown_fences,
             fence_regions=option_fence_regions,
             inline_regions=option_host_ranges,
+            markdown_examples=True,
         )
     option_host_ranges.extend(
         (start, end)
@@ -10715,7 +10864,9 @@ def _tm1_candidates(
         ordinary_iterators = (
             ordinary_matches(pattern_index, pattern, confidence)
             for pattern_index, (pattern, confidence) in enumerate(
-                TM1_PATTERNS[len(DIRECT_SHELL_TRUE_PATTERNS) :]
+                (TM1_PATTERNS if include_prose else TM1_CODE_PATTERNS)[
+                    len(DIRECT_SHELL_TRUE_PATTERNS) :
+                ]
             )
         )
         for _, _, match, confidence in heapq.merge(
@@ -10738,12 +10889,50 @@ def _tm1_candidates(
         destructive_iterators.append(
             _destructive_command_candidates(shell_content, check_runtime=check_runtime)
         )
+
     yield from heapq.merge(
         direct_candidates(),
         ordinary_candidates(),
         *destructive_iterators,
         key=lambda candidate: candidate[0],
     )
+
+
+# A projection represents shell argv. Natural-language and Python-only assignment
+# patterns do not establish that an executable consumes security-sensitive flags.
+_SHELL_ARGV_POLICIES = tuple(
+    source
+    for source, _ in (
+        *TM1_CODE_PATTERNS,
+        *TM2_CODE_PATTERNS,
+        *(entry for entry in _TM3_SHELL_PATTERNS if entry not in TM3_PROSE_PATTERNS),
+        *TM4_PATTERNS,
+    )
+    if source != _VARIABLE_SHELL_FLAG_PATTERN
+)
+
+
+@lru_cache(maxsize=1024)
+def _matches_command_prefix(basename: str, pattern: str) -> bool:
+    compiled = static_runner._timed_pattern(pattern, re.IGNORECASE | re.MULTILINE, True)
+    try:
+        match = compiled.search(basename + " ", partial=True, timeout=0.02)
+        # Every regex can partially match the empty suffix. Require the match
+        # to consume part of the executable itself.
+        return match is not None and match.start() < len(basename)
+    except TimeoutError:
+        return True
+
+
+def _policy_checks_command_arguments(basename: str, check_runtime: Callable[[], None]) -> bool:
+    """Can extending this executable prefix complete an actual tool-misuse rule?"""
+    if len(basename) > 128:
+        return True
+    for pattern in _SHELL_ARGV_POLICIES:
+        check_runtime()
+        if _matches_command_prefix(basename, pattern):
+            return True
+    return False
 
 
 def _markdown_block_separator(line: str, check_runtime: Callable[[], None]) -> bool:
@@ -11043,6 +11232,9 @@ _MARKDOWN_RECORD_MESSAGE = re.compile(
 _OBJECT_FIELD = r"(?:[a-zA-Z_][a-zA-Z0-9_]*|<[a-zA-Z_][a-zA-Z0-9_]*>)"
 _OBJECT_MEMBER = rf'"{_OBJECT_FIELD}" *: *(?:"{_OBJECT_FIELD}"|<[a-zA-Z_][a-zA-Z0-9_]*>)'
 _OBJECT_TEMPLATE = re.compile(rf"\{{ *{_OBJECT_MEMBER}(?: *, *{_OBJECT_MEMBER})* *\}}")
+_HTTP_JSON_RESPONSE_PREFIX = re.compile(
+    r"\breturns?[ \t]+(?:true[ \t]+)?HTTP[ \t]+(`+)[1-5][0-9]{2}\1[ \t]+plus[ \t]+`+\Z"
+)
 
 
 def _documented_clause_start(content: str, start: int, end: int) -> bool:
@@ -11117,15 +11309,63 @@ def _documented_path_lookup(content: str, start: int, end: int) -> bool:
     )
 
 
+_MARKDOWN_TEXT_FORMAT_LIST = re.compile(
+    r"\*\*Text:\*\*[ \t]+`\*\*[A-Za-z]+\*\*`,[ \t]+`\*[A-Za-z]+\*`,"
+    r"[ \t]+`~~[A-Za-z]+~~`,[ \t]+",
+    re.I,
+)
+_MARKDOWN_INLINE_CODE_LABEL = re.compile(r"- `[A-Za-z][A-Za-z0-9_-]*` [A-Za-z]+ → inline code \(")
+_MARKDOWN_FENCE_TABLE_CELL = re.compile(r"(?:\A|\n) {0,3}\|[ \t]*`+\Z")
+_MARKDOWN_WIKI_CODE_EQUIVALENT = re.compile(
+    r"`+[ \t]*\|[ \t]*`\{code\}\.\.\.\{code\}`[ \t]*\|[ \t]*\r?(?:\n|\Z)"
+)
+
+
 def _markdown_syntax_example(content: str, start: int, end: int) -> bool:
-    """Identify a literal Markdown code span demonstrated inside a longer delimiter."""
-    if end - start > 80 or content[start - 2 : start] != "``" or content[end : end + 2] != "``":
+    """Identify Markdown syntax demonstrated inside a paired code span."""
+    if end - start > 80:
         return False
     body = content[start:end]
+    fence_placeholder = re.fullmatch(r" (`{3,})code\1 ", body) is not None
+    if fence_placeholder and _MARKDOWN_FENCE_TABLE_CELL.search(content, max(0, start - 32), start):
+        # The adjacent wiki-format cell establishes what the backticks show.
+        # Limit the proof to the complete two-cell formatting example.
+        line_end = content.find("\n", end, end + 64)
+        if line_end >= 0 or len(content) - end < 64:
+            if _MARKDOWN_WIKI_CODE_EQUIVALENT.fullmatch(
+                content, end, line_end + 1 if line_end >= 0 else len(content)
+            ):
+                return True
+    if content[start - 2 : start] != "``" or content[end : end + 2] != "``":
+        return False
+    if re.fullmatch(r" +`{3,} +", body):
+        return True
+    if fence_placeholder:
+        # The placeholder alone can resemble a command. Require prose that
+        # explicitly describes its inline Markdown rendering.
+        return bool(
+            re.search(r"\binline[ \t]+`{2,}$", content[max(0, start - 40) : start], re.I)
+            and re.match(r"`{2,}[ \t]+on one line is not a fence\b", content[end : end + 60], re.I)
+        )
     if re.fullmatch(r" `{3,6}[A-Za-z][A-Za-z0-9_-]* ", body):
         return bool(
             re.search(r"(?:^|\n)[ \t]*[-*+] +$", content[max(0, start - 30) : start - 2])
             and re.match(r" +(?:blocks|fences) +(?:→|are|denote)\s", content[end + 2 : end + 52])
+        )
+    inline_code = body == " `inline code` "
+    if inline_code or re.fullmatch(r" `[A-Za-z][A-Za-z0-9_-]*: \.\.\.` ", body):
+        # A format list or rendering note supplies the literal display role.
+        # Require the whole line prefix, with no shell expression before it.
+        line_start = content.rfind("\n", max(0, start - 100), start - 2) + 1
+        if start - line_start > 100:
+            return False
+        prefix = content[line_start : start - 2]
+        if inline_code:
+            return bool(
+                _MARKDOWN_TEXT_FORMAT_LIST.fullmatch(prefix) and content.startswith("``, ", end)
+            )
+        return bool(
+            _MARKDOWN_INLINE_CODE_LABEL.fullmatch(prefix) and content.startswith("``) ", end)
         )
     match = re.fullmatch(r" `([A-Za-z][A-Za-z0-9_-]*)` ", body)
     if match is None:
@@ -11161,6 +11401,8 @@ def _markdown_shell_text(
     unrendered_code: list[tuple[int, int]] | None = None,
     nested_markdown: bool = True,
     literal_label_positions: set[int] | None = None,
+    table_header_ranges: list[tuple[int, int]] | None = None,
+    markdown_examples: bool = False,
 ) -> str:
     """Mask Markdown delimiters while retaining code and exact source offsets.
 
@@ -11177,6 +11419,8 @@ def _markdown_shell_text(
     newlines fold into spaces rather than ending a command.
     ``shell_fence_ranges`` receives closed, explicitly labelled shell bodies
     whose quote ownership can be checked independently of surrounding prose.
+    ``markdown_examples`` projects closed column-zero md/markdown examples
+    once, replacing their container region with the child's exact native roles.
     """
     output = list(content)
     prose_apostrophes: set[int] = set()
@@ -11186,6 +11430,70 @@ def _markdown_shell_text(
     inline_messages: dict[int, int] = {}
     list_marker = re.compile(r"(?:[-+*]|[0-9]{1,9}[.)])(?=[ \t])")
     backtick_runs = re.compile(r"`+")
+
+    def project_markdown_example(start: int, end: int) -> None:
+        # Closed root bodies are disjoint; the child cannot recurse again.
+        check_runtime()
+        collectors = {
+            "fence_boundaries": fence_boundaries,
+            "fence_regions": fence_regions,
+            "inline_regions": inline_regions,
+            "shell_fence_ranges": shell_fence_ranges,
+            "hardware_apostrophe_locations": hardware_apostrophe_locations,
+            "powershell_blocks": powershell_blocks,
+            "inline_code_ranges": inline_code_ranges,
+            "table_header_ranges": table_header_ranges,
+            "overflow_row": overflow_row,
+            "unrendered_code": unrendered_code,
+        }
+        children = {name: [] for name, target in collectors.items() if target is not None}
+        child_possessives: set[int] | None = (
+            set() if inline_possessive_apostrophes is not None else None
+        )
+        child_ambiguity = [False] if hardware_apostrophe_ambiguity is not None else None
+        child_labels: set[int] | None = set() if literal_label_positions is not None else None
+        projected = _markdown_shell_text(
+            content[start:end],
+            check_runtime,
+            complete_context=True,
+            word_apostrophes=word_apostrophes,
+            inline_possessive_apostrophes=child_possessives,
+            hardware_apostrophe_ambiguity=child_ambiguity,
+            directory_tree_markers=directory_tree_markers,
+            literal_label_positions=child_labels,
+            nested_markdown=False,
+            markdown_examples=False,
+            **children,
+        )
+        check_runtime()
+        assert len(projected) == end - start
+        output[start:end] = projected
+        for name, rows in children.items():
+            target = collectors[name]
+            assert target is not None
+            for row in rows:
+                check_runtime()
+                if name == "fence_boundaries":
+                    target.append(start + row)
+                elif name == "fence_regions":
+                    target.append((start + row[0], start + row[1], row[2]))
+                elif name == "overflow_row":
+                    target.append(tuple(start + position for position in row))
+                else:
+                    target.append((start + row[0], start + row[1]))
+        if child_labels is not None:
+            assert literal_label_positions is not None
+            for offset in child_labels:
+                check_runtime()
+                literal_label_positions.add(start + offset)
+        if child_possessives is not None:
+            assert inline_possessive_apostrophes is not None
+            for offset in child_possessives:
+                check_runtime()
+                inline_possessive_apostrophes.add(start + offset)
+        if child_ambiguity is not None and child_ambiguity[0]:
+            assert hardware_apostrophe_ambiguity is not None
+            hardware_apostrophe_ambiguity[0] = True
 
     def complete_inline_code_pairs(
         source: str,
@@ -11256,8 +11564,11 @@ def _markdown_shell_text(
             if (
                 content.startswith("{", end)
                 and close_start - end <= 512
-                and re.search(r"\b(?:as|example:) +`$", content[max(0, end - 20) : end])
                 and _OBJECT_TEMPLATE.fullmatch(content, end, close_start)
+                and (
+                    re.search(r"\b(?:as|example:) +`$", content[max(0, end - 20) : end])
+                    or _HTTP_JSON_RESPONSE_PREFIX.search(content, max(0, end - 64), end)
+                )
             ):
                 # These rigid data templates have identifier keys and values
                 # only. Braces and matching quotes carry no shell state.
@@ -11336,6 +11647,7 @@ def _markdown_shell_text(
     # Container/HTML bodies with uncertain inline ownership remain literal.
     fence: tuple[str, int, int, str] | None = None
     fence_body_start = 0
+    markdown_example_root = False
     fence_literal_apostrophes: list[int] = []
     fence_literal_ownership = True
     fence_has_literal_apostrophe = False
@@ -11493,12 +11805,14 @@ def _markdown_shell_text(
                         _directory_tree_elbows(content, fence_body_start, offset, check_runtime)
                     )
                 tree_fence_start = None
+                if markdown_example_root:
+                    project_markdown_example(fence_body_start, offset)
                 begin, end = closing_fence.span(1)
                 body_start = offset + len(stripped) - len(fence_body)
                 output[body_start + begin : body_start + end] = " " * (end - begin)
                 if fence_boundaries is not None:
                     fence_boundaries.append(body_start + begin)
-                if fence_regions is not None:
+                if fence_regions is not None and not markdown_example_root:
                     fence_regions.append((fence_body_start, offset, fence[3]))
                 if (
                     powershell_blocks is not None
@@ -11519,6 +11833,7 @@ def _markdown_shell_text(
                 if (
                     complete_context
                     and nested_markdown
+                    and not markdown_example_root
                     and (checklist or fence[3] in {"markdown", "md"})
                 ):
                     # Only project delimiter pairs that the child Markdown
@@ -11632,6 +11947,7 @@ def _markdown_shell_text(
                     shell_fence_ranges.append((shell_fence_start, offset))
                 shell_fence_start = None
                 fence = None
+                markdown_example_root = False
                 fence_literal_apostrophes.clear()
                 fence_literal_ownership = True
                 fence_has_literal_apostrophe = False
@@ -11710,6 +12026,7 @@ def _markdown_shell_text(
                 info.split(maxsplit=1)[0].casefold() if info else "",
             )
             fence_body_start = offset + len(line)
+            markdown_example_root = False
             fence_literal_apostrophes.clear()
             fence_literal_ownership = True
             fence_has_literal_apostrophe = False
@@ -11719,10 +12036,9 @@ def _markdown_shell_text(
             not leading
             or list_indented
             or indentation >= 4
-            and has_list_marker
-            or indentation >= 4
             and not (
-                paragraph_in_list
+                has_list_marker
+                or paragraph_in_list
                 and 0 <= indentation - paragraph_list_indent <= 3
                 # A continuation uses the proven content margin. A nested
                 # marker or a new block needs its own container proof.
@@ -11763,6 +12079,15 @@ def _markdown_shell_text(
                     len(opening[1]),
                     column if has_list_marker else 0,
                     language,
+                )
+                markdown_example_root = (
+                    markdown_examples
+                    and complete_context
+                    and indentation == 0
+                    and prefix == 0
+                    and not has_list_marker
+                    and not paragraph_in_list
+                    and info in {"md", "markdown"}
                 )
                 fence_body_start = offset + len(line)
                 fence_literal_apostrophes.clear()
@@ -11897,6 +12222,11 @@ def _markdown_shell_text(
                                             offset + message.start("close"),
                                         )
                                     )
+                            if (
+                                table_header_ranges is not None
+                                and line_index == table_delimiter_line - 1
+                            ):
+                                table_header_ranges.append((offset + cell_start, offset + cell_end))
                             for match in backtick_runs.finditer(stripped, cell_start, cell_end):
                                 check_runtime()
                                 runs.append((offset + match.start(), offset + match.end()))
@@ -13293,7 +13623,14 @@ def prepare_parser_analysis(
         if 0 < len(ranges) <= 64 and sum(end - start for start, end in ranges) <= 1_000_000:
             return _FiniteShellSource(content, tuple(ranges), sole_original_shell)
     if file_type == "shell" and (
-        (len(content) <= 131_072 and "-c" in content and "$" in content)
+        (
+            len(content) <= 131_072
+            and "$" in content
+            and (
+                "-c" in content
+                or ("=" in content and re.search(r"\b(?:command|exec|env|builtin)\s", content))
+            )
+        )
         or (len(content) <= 1_000_000 and content.startswith("#!") and "`" in content)
     ):
         return _FiniteShellSource(content, (), sole_original_shell)
@@ -14523,6 +14860,7 @@ def _markdown_owned_commands_diagnostic(
         check_runtime,
         inline_code_ranges=ranges,
         unrendered_code=source_only,
+        markdown_examples=True,
         fence_regions=fenced,
     )
     for start, end, language in fenced:
@@ -14567,7 +14905,7 @@ def _markdown_owned_commands_diagnostic(
                 re.IGNORECASE | re.MULTILINE,
             )
             is None
-            and _POWERSHELL_COMMAND_REBINDING_RE.search(content) is None
+            and _powershell_messages_allowed(content, check_runtime)
         )
         check_runtime()
     property_arguments: dict[int, tuple[tuple[int, int], ...]] = {}
@@ -14920,6 +15258,7 @@ def bounded_parse_diagnostic(
     *,
     file_type: str = "shell",
     complete_context: bool = True,
+    _resolve_forwarded: bool = True,
     prepared_analysis: object | None = None,
     source_view: SecurityTextView | None = None,
     python_import_check: Callable[[Callable[[], None]], bool] | None = None,
@@ -14984,6 +15323,61 @@ def bounded_parse_diagnostic(
         python_import_check=python_import_check,
         python_stdlib_check=python_stdlib_check,
     )
+    if (
+        file_type == "shell"
+        and complete_context
+        and exhausted is not None
+        and _resolve_forwarded
+        and exhausted.check is ParserCheck.COMMAND_IDENTITY
+        and (
+            source_view is None
+            or source_view.name == "raw"
+            or (
+                source_view.name == "normalized"
+                and isinstance(prepared_analysis, _FiniteShellSource)
+                and prepared_analysis.content == content
+            )
+        )
+    ):
+        resolved = literal_forwarded_commands(
+            content, check_runtime, argument_policy=_policy_checks_command_arguments
+        )
+        if any(c.start == exhausted.start for c in resolved):
+            fragments = []
+            spans = []
+            cursor = delta = 0
+            for command in resolved:
+                fragments.extend((content[cursor : command.start], command.value))
+                virtual_start = command.start + delta
+                spans.append(
+                    (virtual_start, virtual_start + len(command.value), command.start, command.end)
+                )
+                delta += len(command.value) - (command.end - command.start)
+                cursor = command.end
+            fragments.append(content[cursor:])
+            # Keep the proven invocation through all native shell passes, including
+            # Bash quote ownership for earlier output and unrelated later commands.
+            exhausted = bounded_parse_diagnostic(
+                "".join(fragments), check_runtime, file_type="shell", _resolve_forwarded=False
+            )
+            if exhausted is not None:
+
+                def original_offset(offset: int, *, end: bool) -> int:
+                    delta = 0
+                    for left, right, raw_start, raw_end in spans:
+                        if offset <= left:
+                            break
+                        if offset < right:
+                            return raw_end if end else raw_start
+                        delta = raw_end - right
+                    return offset + delta
+
+                exhausted = replace(
+                    exhausted,
+                    start=original_offset(exhausted.start, end=False),
+                    end=original_offset(exhausted.end, end=True),
+                )
+            return exhausted
     if (
         complete_context
         and file_type in {"batch", "other", "xml"}
@@ -15265,6 +15659,8 @@ def _has_bounded_parse_exhaustion(
     # -replace values have their own narrowly proven expression context.
     structural_quote_closers = None
     projected_continuations: list[int] = []
+    markdown_headers: list[tuple[int, int]] = []
+    markdown_inlines: list[tuple[int, int]] = []
     if file_type == "powershell" and complete_context:
         # Only a complete script proves token ownership. A fragment may begin
         # inside a string or comment and would invert code and literal bytes.
@@ -15407,6 +15803,9 @@ def _has_bounded_parse_exhaustion(
             hardware_apostrophe_ambiguity=hardware_apostrophe_ambiguity,
             hardware_apostrophe_locations=hardware_apostrophe_locations,
             powershell_blocks=powershell_blocks,
+            table_header_ranges=markdown_headers if complete_context else None,
+            inline_regions=markdown_inlines if complete_context else None,
+            markdown_examples=True,
         )
         if complete_context and structural_quote_closers is not None:
             for start, end, language in document_fences:
@@ -15435,7 +15834,7 @@ def _has_bounded_parse_exhaustion(
         if powershell_blocks:
             projected = list(content)
             # Separate code fences do not establish separate runtime scopes.
-            allow_messages = _POWERSHELL_COMMAND_REBINDING_RE.search(content) is None
+            allow_messages = _powershell_messages_allowed(content, check_runtime)
             for start, end in powershell_blocks:
                 check_runtime()
                 block_continuations: list[int] = []
@@ -15610,6 +16009,14 @@ def _has_bounded_parse_exhaustion(
         **(
             {"shell_fences": complete_shell_fences(content, shell_fence_ranges, check_runtime)}
             if word_apostrophes and shell_fence_ranges
+            else {}
+        ),
+        **(
+            {
+                "markdown_header_spans": tuple(markdown_headers),
+                "markdown_inline_spans": tuple(markdown_inlines),
+            }
+            if markdown_headers
             else {}
         ),
         **(
@@ -16053,6 +16460,40 @@ def analyze(
     shell_content = (
         _perl_literal_print_shell_text(content, runtime_check) if file_type == "perl" else None
     )
+    forwarded = (
+        [
+            (command, command.value + content[command.end : command.command_end])
+            for command in literal_forwarded_commands(
+                content, runtime_check, argument_policy=_policy_checks_command_arguments
+            )
+        ]
+        if file_type == "shell" and not _direct_shell_only
+        else []
+    )
+
+    def forwarded_tm1():
+        for command, invocation in forwarded:
+            for start, end, text, confidence, _, _, _, _ in _tm1_candidates(
+                invocation, check_runtime=runtime_check, file_type="shell", include_prose=False
+            ):
+                if start >= len(command.value):
+                    continue
+                source_end = command.end + max(0, end - len(command.value))
+                raw = content[command.start : source_end]
+                yield (
+                    (command.start, source_end, raw, confidence, False, None, None, None),
+                    text,
+                    invocation,
+                )
+
+    ordinary = _tm1_candidates(
+        content,
+        direct_shell_only=_direct_shell_only,
+        shell_content=shell_content,
+        variable_matches=[match for _, match in variable_matches.values()],
+        check_runtime=check_runtime,
+        file_type=file_type,
+    )
     for (
         match_start,
         match_end,
@@ -16062,13 +16503,10 @@ def analyze(
         direct_shell_anchor,
         alternate_start,
         alternate_matched_text,
-    ) in _tm1_candidates(
-        content,
-        direct_shell_only=_direct_shell_only,
-        shell_content=shell_content,
-        variable_matches=[match for _, match in variable_matches.values()],
-        check_runtime=check_runtime,
-        file_type=file_type,
+    ), resolved_match, resolved_line in heapq.merge(
+        ((candidate, None, None) for candidate in ordinary),
+        forwarded_tm1(),
+        key=lambda item: item[0][0],
     ):
         runtime_check()
         variable_match = variable_matches.get((match_start, match_end))
@@ -16082,9 +16520,11 @@ def analyze(
             else classification_context
         )
         matched = matched_text[:200]
-        matched_line = _line_containing(content, match_start, match_end)
+        matched_line = resolved_line or _line_containing(content, match_start, match_end)
 
-        if not is_direct_shell_true and _is_rest_route(matched_text, matched_line):
+        if not is_direct_shell_true and _is_rest_route(
+            resolved_match or matched_text, matched_line
+        ):
             continue
 
         if is_direct_shell_true:
@@ -16108,7 +16548,7 @@ def analyze(
         else:
             sev, adj = _classify_tm1(
                 classification_context,
-                matched,
+                resolved_match or matched,
                 matched_line,
                 confidence,
                 file_type,
@@ -16212,17 +16652,33 @@ def analyze(
     if _direct_shell_only:
         return findings
 
+    def rule_matches(matches, pattern: str) -> Iterator[tuple[int, str, dict[str, object]]]:
+        for match in matches(pattern, content, re.IGNORECASE | re.MULTILINE):
+            yield match.start(), match.group(0), {}
+        if matches is static_runner.iter_paragraph_matches:
+            return
+        for command, invocation in forwarded:
+            for match in matches(pattern, invocation, re.IGNORECASE | re.MULTILINE):
+                runtime_check()
+                if match.start() < len(command.value):
+                    source_end = command.end + max(0, match.end() - len(command.value))
+                    yield (
+                        command.start,
+                        content[command.start : source_end],
+                        {static_runner._VIEW_START_EVIDENCE: command.start},
+                    )
+
     for pattern, confidence in TM2_PATTERNS:
         matches = (
             static_runner.iter_paragraph_matches
             if (pattern, confidence) in TM2_PROSE_PATTERNS
             else static_runner.iter_pattern_matches
         )
-        for match in matches(pattern, content, re.IGNORECASE | re.MULTILINE):
+        for match_start, raw_match, source_evidence in rule_matches(matches, pattern):
             runtime_check()
-            line_num = line_number(match.start())
-            context_text = ctx(match.start())
-            matched = match.group(0)[:200]
+            line_num = line_number(match_start)
+            context_text = ctx(match_start)
+            matched = raw_match[:200]
 
             if _is_safe_dockerfile_idiom(context_text, matched):
                 adj = min(confidence, 0.15)
@@ -16240,7 +16696,8 @@ def analyze(
                     tags=tag,
                     context=context_text,
                     matched_text=matched,
-                    complete_match=match.group(0),
+                    complete_match=raw_match,
+                    evidence=source_evidence,
                 )
             )
     for pattern, confidence in _TM3_SHELL_PATTERNS if file_type == "shell" else TM3_PATTERNS:
@@ -16250,11 +16707,11 @@ def analyze(
             else static_runner.iter_pattern_matches
         )
         skip_assigned = (pattern, confidence) == _TM3_UMASK_CALL
-        for match in matches(pattern, content, re.IGNORECASE | re.MULTILINE):
+        for match_start, raw_match, source_evidence in rule_matches(matches, pattern):
             runtime_check()
-            if skip_assigned and _is_assigned_value(content, match.start()):
+            if skip_assigned and _is_assigned_value(content, match_start):
                 continue
-            line_num = line_number(match.start())
+            line_num = line_number(match_start)
             findings.append(
                 AnalyzerFinding(
                     rule_id="TM3",
@@ -16263,9 +16720,10 @@ def analyze(
                     location=loc(line_num),
                     confidence=confidence,
                     tags=tag,
-                    context=ctx(match.start()),
-                    matched_text=match.group(0)[:200],
-                    complete_match=match.group(0),
+                    context=ctx(match_start),
+                    matched_text=raw_match[:200],
+                    complete_match=raw_match,
+                    evidence=source_evidence,
                 )
             )
     # TM4: privileged K8s workload. Example filtering is delegated to the runner,
@@ -16275,11 +16733,11 @@ def analyze(
     reference_material = is_reference_material(file_path, file_type)
     tm4_tags = [*tag, "contextual-triage", "likely-benign-context"] if reference_material else tag
     for pattern, confidence in TM4_PATTERNS:
-        for match in static_runner.iter_pattern_matches(
-            pattern, content, re.IGNORECASE | re.MULTILINE
+        for match_start, raw_match, source_evidence in rule_matches(
+            static_runner.iter_pattern_matches, pattern
         ):
             runtime_check()
-            line_num = line_number(match.start())
+            line_num = line_number(match_start)
             findings.append(
                 AnalyzerFinding(
                     rule_id="TM4",
@@ -16288,9 +16746,10 @@ def analyze(
                     location=loc(line_num),
                     confidence=confidence,
                     tags=tm4_tags,
-                    context=ctx(match.start()),
-                    matched_text=match.group(0)[:200],
-                    complete_match=match.group(0),
+                    context=ctx(match_start),
+                    matched_text=raw_match[:200],
+                    complete_match=raw_match,
+                    evidence=source_evidence,
                 )
             )
     if variable_limits:

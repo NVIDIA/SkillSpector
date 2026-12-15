@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from skillspector.inference_usage import InferenceUsageRecord
 from skillspector.inspection_ledger import (
+    MAX_INSPECTION_LEDGER_EVENTS,
     InspectionLedgerEvent,
     LedgerOutcome,
     LedgerReason,
@@ -144,13 +145,16 @@ class _BoundedFindingList(list[Finding]):
         self._max_findings = max(0, max_findings)
         self._check_runtime = check_runtime
 
-    def append(self, finding: Finding) -> None:
+    def check_runtime(self) -> None:
         if self._check_runtime is not None and self._check_runtime():
             raise _MCPStaticResourceLimitError(
                 LedgerReason.RUNTIME_LIMIT,
                 list(self),
                 {"observed_seconds": 0.0, "limit_seconds": 0.0},
             )
+
+    def append(self, finding: Finding) -> None:
+        self.check_runtime()
         if len(self) >= self._max_findings:
             raise _MCPStaticResourceLimitError(
                 LedgerReason.OUTPUT_LIMIT,
@@ -249,10 +253,10 @@ _TP1_INSTRUCTION_KEYWORDS = re.compile(
 )
 
 # HTML comment patterns — handle both <!-- and <\!-- (YAML-escaped variant)
-_HTML_COMMENT_RE = re.compile(r"<\\?!--.*?-->", re.DOTALL)
+_HTML_COMMENT_OPEN = re.compile(r"<\\?!--")
 
 # Markdown comment: [//]: # (...)
-_MARKDOWN_COMMENT_RE = re.compile(r"\[//\]:\s*#\s*\(.*?\)")
+_MARKDOWN_COMMENT_OPEN = re.compile(r"\[//\]:\s*+#\s*+\(")
 
 # Zero-width chars followed by visible text.
 #
@@ -269,7 +273,49 @@ _BASE64_RE = re.compile(r"[A-Za-z0-9+/]{50,}={0,2}")
 # Data URIs retain the complete supported base64 token for identity and range
 # accounting. The token ends at its first delimiter so adjacent standalone
 # base64 remains independently detectable.
-_DATA_URI_RE = re.compile(r"data:text/[^;\s\"'<>]+;base64,[A-Za-z0-9+/=_-]*")
+_DATA_URI_SUBTYPE = re.compile(r"[^;\s\"'<>]+")
+_DATA_URI_PAYLOAD = re.compile(r"[A-Za-z0-9+/=_-]*")
+
+
+def _data_uri_spans(text: str, check_runtime: Callable[[], None]) -> Iterator[tuple[int, int]]:
+    cursor = 0
+    prefix = "data:text/"
+    while (start := text.find(prefix, cursor)) >= 0:
+        check_runtime()
+        cursor = start + len(prefix)
+        subtype = _DATA_URI_SUBTYPE.match(text, cursor)
+        if subtype is None:
+            continue
+        # Every later prefix inside this subtype ends at the same delimiter.
+        cursor = subtype.end()
+        if text.startswith(";base64,", cursor):
+            payload = _DATA_URI_PAYLOAD.match(text, cursor + len(";base64,"))
+            assert payload is not None  # An empty payload is also recognized.
+            cursor = payload.end()
+            yield start, cursor
+
+
+def _comment_texts(
+    text: str, opener: re.Pattern[str], closing: str, check_runtime: Callable[[], None]
+) -> Iterator[str]:
+    cursor = 0
+    end = newline = -1
+    while opening := opener.search(text, cursor):
+        check_runtime()
+        cursor = opening.end()
+        if end < cursor:
+            end = text.find(closing, cursor)
+            if end < 0:
+                return
+        if opener is _MARKDOWN_COMMENT_OPEN:
+            if newline < cursor:
+                newline = text.find("\n", cursor)
+                if newline < 0:
+                    newline = len(text)
+            if newline < end:
+                continue
+        cursor = end + len(closing)
+        yield text[opening.start() : cursor]
 
 
 def _check_tp1(
@@ -284,15 +330,15 @@ def _check_tp1(
     Checks for: HTML comments, markdown comments, zero-width chars,
     base64 blobs, and data URIs.
     """
-    findings: list[Finding] = _BoundedFindingList(max_findings, check_runtime)
+    findings = _BoundedFindingList(max_findings, check_runtime)
 
     # Track ranges already covered by data URIs to avoid double-counting base64
     data_uri_ranges: list[tuple[int, int]] = []
 
     # --- Data URIs (check first) ---
-    for m in _DATA_URI_RE.finditer(text):
-        complete_match = m.group()
-        data_uri_ranges.append((m.start(), m.end()))
+    for start, end in _data_uri_spans(text, findings.check_runtime):
+        complete_match = text[start:end]
+        data_uri_ranges.append((start, end))
         findings.append(
             Finding(
                 rule_id="TP1",
@@ -313,8 +359,7 @@ def _check_tp1(
         )
 
     # --- HTML comments ---
-    for m in _HTML_COMMENT_RE.finditer(text):
-        comment_text = m.group()
+    for comment_text in _comment_texts(text, _HTML_COMMENT_OPEN, "-->", findings.check_runtime):
         if _TP1_INSTRUCTION_KEYWORDS.search(comment_text):
             confidence = 0.95
         else:
@@ -342,7 +387,7 @@ def _check_tp1(
         )
 
     # --- Markdown comments ---
-    for m in _MARKDOWN_COMMENT_RE.finditer(text):
+    for comment_text in _comment_texts(text, _MARKDOWN_COMMENT_OPEN, ")", findings.check_runtime):
         findings.append(
             Finding(
                 rule_id="TP1",
@@ -354,8 +399,8 @@ def _check_tp1(
                 file="SKILL.md",
                 category=_CATEGORY,
                 tags=list(_FRAMEWORK_TAGS),
-                matched_text=m.group()[:4096],
-                match_fingerprint=compute_match_fingerprint("TP1", m.group()),
+                matched_text=comment_text[:4096],
+                match_fingerprint=compute_match_fingerprint("TP1", comment_text),
                 explanation=(
                     "Markdown-style comments in metadata fields may hide instructions from users "
                     "while still being processed by AI systems."
@@ -393,12 +438,12 @@ def _check_tp1(
         )
 
     # --- Base64 blobs (skip ranges covered by data URIs) ---
+    uri_index = 0
     for m in _BASE64_RE.finditer(text):
-        # Check if this match overlaps with a data URI range
-        overlaps = any(
-            m.start() < uri_end and m.end() > uri_start for uri_start, uri_end in data_uri_ranges
-        )
-        if overlaps:
+        findings.check_runtime()
+        while uri_index < len(data_uri_ranges) and data_uri_ranges[uri_index][1] <= m.start():
+            uri_index += 1
+        if uri_index < len(data_uri_ranges) and data_uri_ranges[uri_index][0] < m.end():
             continue
 
         # Validate: must decode to valid UTF-8
@@ -996,7 +1041,9 @@ _TP4_MARKDOWN_EXECUTABLE_LABELS = {
     "rust": "rust",
     "rs": "rust",
 }
-_TP4_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*([^ \t]+)?[ \t]*$")
+# The delimiter, padding and label each own their entire run. An invalid
+# second label must not cause the opening delimiter to be split and retried.
+_TP4_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}+|~{3,}+)[ \t]*+([^ \t]++)?[ \t]*+$")
 _TP4_FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
 
 
@@ -1081,33 +1128,63 @@ def _bounded_utf8_prefix(text: str, max_bytes: int) -> tuple[str, int, bool]:
     return candidate, len(encoded), len(candidate) < len(text)
 
 
-def _tp4_line_chunks(content: str, max_tokens: int) -> Iterator[_TP4CodeChunk]:
+def _tp4_line_chunks(
+    content: str,
+    max_tokens: int,
+    *,
+    fits_chunk: Callable[[str], bool] | None = None,
+) -> Iterator[_TP4CodeChunk]:
     """Yield bounded line-aligned chunks; oversized single lines fail closed."""
     lines = content.splitlines(keepends=True)
-    current: list[str] = []
-    current_tokens = 0
-    start_line = 1
-    for line_number, line in enumerate(lines, start=1):
-        line_tokens = max(1, (len(line) + 3) // 4)
-        if line_tokens > max_tokens:
-            if current:
+
+    def refine(text: str, start: int, end: int) -> Iterator[_TP4CodeChunk]:
+        if fits_chunk is None or fits_chunk(text):
+            yield _TP4CodeChunk(text, start, end)
+        elif start == end:
+            yield _TP4CodeChunk(None, start, end)
+        else:
+            parts = text.splitlines(keepends=True)
+            middle = len(parts) // 2
+            yield from refine("".join(parts[:middle]), start, start + middle - 1)
+            yield from refine("".join(parts[middle:]), start + middle, end)
+
+    def coarse_chunks() -> Iterator[_TP4CodeChunk]:
+        current: list[str] = []
+        current_tokens = 0
+        start_line = 1
+        for line_number, line in enumerate(lines, start=1):
+            line_tokens = max(1, (len(line) + 3) // 4)
+            if line_tokens > max_tokens:
+                if current:
+                    yield _TP4CodeChunk("".join(current), start_line, line_number - 1)
+                    current = []
+                    current_tokens = 0
+                yield _TP4CodeChunk(None, line_number, line_number, len(line))
+                start_line = line_number + 1
+                continue
+            if current and current_tokens + line_tokens > max_tokens:
                 yield _TP4CodeChunk("".join(current), start_line, line_number - 1)
                 current = []
                 current_tokens = 0
-            yield _TP4CodeChunk(None, line_number, line_number, len(line))
-            start_line = line_number + 1
+                start_line = line_number
+            if not current:
+                start_line = line_number
+            current.append(line)
+            current_tokens += line_tokens
+        if current:
+            yield _TP4CodeChunk("".join(current), start_line, len(lines))
+
+    wrapper_checked = False
+    for chunk in coarse_chunks():
+        if chunk.content is None or fits_chunk is None:
+            yield chunk
             continue
-        if current and current_tokens + line_tokens > max_tokens:
-            yield _TP4CodeChunk("".join(current), start_line, line_number - 1)
-            current = []
-            current_tokens = 0
-            start_line = line_number
-        if not current:
-            start_line = line_number
-        current.append(line)
-        current_tokens += line_tokens
-    if current:
-        yield _TP4CodeChunk("".join(current), start_line, len(lines))
+        if not wrapper_checked:
+            wrapper_checked = True
+            if not fits_chunk(""):
+                yield _TP4CodeChunk(None, chunk.start_line, len(lines))
+                return
+        yield from refine(chunk.content, chunk.start_line, chunk.end_line)
 
 
 def _tp4_partial_event(
@@ -1197,6 +1274,8 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
     analyzer: _TP4Analyzer | None = None
     attempted = False
     batches: list[Batch] = []
+    planning_candidate: _TP4Candidate | None = None
+    planning_next_line: int | None = None
     try:
         manifest: dict = state.get("manifest") or {}
         description_value = manifest.get("description")
@@ -1269,6 +1348,14 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                 result.ledger.append(event)
                 partial_paths.add(path)
 
+        def record_unfit_range(event: InspectionLedgerEvent) -> None:
+            # Range events identify separate omissions in one file. If detail
+            # saturates the ledger, leave room for a file-level size limitation.
+            if len(result.ledger) < MAX_INSPECTION_LEDGER_EVENTS - 1:
+                result.ledger.append(event)
+            else:
+                add_partial_once(_tp4_partial_event(event["path"], LedgerReason.SIZE_LIMIT))
+
         retained_total_bytes = 0
         total_prompt_bytes = 0
         stop_reason: LedgerReason | None = None
@@ -1292,7 +1379,7 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                 )
 
         def plan_candidate(candidate: _TP4Candidate) -> None:
-            nonlocal total_prompt_bytes
+            nonlocal analyzer, planning_next_line, total_prompt_bytes
             path = candidate.path
             record_declaration_limit()
             if code_token_budget < TP4_MIN_CODE_TOKENS:
@@ -1310,9 +1397,41 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                     )
                 )
                 return
-            for chunk in _tp4_line_chunks(candidate.content, code_token_budget):
-                chunk_start_line = candidate.start_line + chunk.start_line - 1
-                chunk_end_line = min(candidate.end_line, candidate.start_line + chunk.end_line - 1)
+            prompt_prefix = prefix + f"### {candidate.path} ({candidate.language})\n"
+            minimum_prompt_bytes = len((prompt_prefix + _TP4_PROMPT_SUFFIX).encode("utf-8"))
+            minimum_total_bytes = total_prompt_bytes + minimum_prompt_bytes
+            if minimum_total_bytes > TP4_MAX_TOTAL_INPUT_BYTES:
+                stop_planning(
+                    LedgerReason.TOTAL_BYTES_LIMIT,
+                    observed_bytes=minimum_total_bytes,
+                    limit_bytes=TP4_MAX_TOTAL_INPUT_BYTES,
+                )
+                add_partial_once(
+                    _tp4_partial_event(
+                        path,
+                        LedgerReason.TOTAL_BYTES_LIMIT,
+                        observed_bytes=minimum_total_bytes,
+                        limit_bytes=TP4_MAX_TOTAL_INPUT_BYTES,
+                    )
+                )
+                return
+
+            def fits_chunk(content: str) -> bool:
+                nonlocal analyzer
+                prompt = prompt_prefix + content + _TP4_PROMPT_SUFFIX
+                if estimate_tokens(prompt) > batch_input_tokens:
+                    return False
+                if analyzer is None:
+                    timeout = (
+                        (lambda: transitive_remaining_seconds(state))
+                        if shared_remaining is not None
+                        else None
+                    )
+                    analyzer = _TP4Analyzer(model, timeout=timeout)
+                batch = Batch(file_path=path, content=prompt)
+                return analyzer._prompt_fits_budget(analyzer.build_prompt(batch))
+
+            def runtime_exhausted() -> bool:
                 dynamic_remaining = transitive_remaining_seconds(state)
                 if dynamic_remaining is not None and dynamic_remaining <= 0:
                     stop_planning(
@@ -1328,18 +1447,34 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                             limit_seconds=max(0.0, shared_remaining or 0.0),
                         )
                     )
+                    return True
+                return False
+
+            if runtime_exhausted():
+                return
+            first_chunk = True
+            for chunk in _tp4_line_chunks(
+                candidate.content, code_token_budget, fits_chunk=fits_chunk
+            ):
+                chunk_start_line = candidate.start_line + chunk.start_line - 1
+                chunk_end_line = min(candidate.end_line, candidate.start_line + chunk.end_line - 1)
+                if not first_chunk and runtime_exhausted():
                     break
+                first_chunk = False
                 if chunk.content is None:
-                    add_partial_once(
+                    record_unfit_range(
                         _tp4_partial_event(
                             path,
                             LedgerReason.SIZE_LIMIT,
                             start_line=chunk_start_line,
                             end_line=chunk_end_line,
-                            observed_characters=chunk.observed_characters,
-                            limit_characters=code_token_budget * 4,
+                            observed_characters=chunk.observed_characters or None,
+                            limit_characters=(
+                                code_token_budget * 4 if chunk.observed_characters else None
+                            ),
                         )
                     )
+                    planning_next_line = chunk_end_line + 1
                     continue
                 if len(batches) >= TP4_MAX_BATCHES:
                     stop_planning(
@@ -1362,7 +1497,7 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                     + _TP4_PROMPT_SUFFIX
                 )
                 if estimate_tokens(prompt) > batch_input_tokens:
-                    add_partial_once(
+                    record_unfit_range(
                         _tp4_partial_event(
                             path,
                             LedgerReason.SIZE_LIMIT,
@@ -1372,6 +1507,7 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                             limit_characters=batch_input_tokens * 4,
                         )
                     )
+                    planning_next_line = chunk_end_line + 1
                     continue
                 prompt_bytes = len(prompt.encode("utf-8"))
                 if total_prompt_bytes + prompt_bytes > TP4_MAX_TOTAL_INPUT_BYTES:
@@ -1400,6 +1536,7 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                         end_line=chunk_end_line,
                     )
                 )
+                planning_next_line = chunk_end_line + 1
 
         source_count = 0
 
@@ -1507,15 +1644,16 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                         break
 
         for candidate in iter_candidates():
+            planning_candidate = candidate
+            planning_next_line = candidate.start_line
             plan_candidate(candidate)
+            planning_candidate = None
+            planning_next_line = None
 
         if not batches:
             return result
 
-        timeout = (
-            (lambda: transitive_remaining_seconds(state)) if shared_remaining is not None else None
-        )
-        analyzer = _TP4Analyzer(model, timeout=timeout)
+        assert analyzer is not None
         attempted = True
         # Fan out like the semantic analyzers do. The shared limiter still honours
         # SKILLSPECTOR_MAX_LLM_CONCURRENCY, and results keep the batch order.
@@ -1695,7 +1833,22 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                         limit_seconds=0.0,
                     )
                 )
-        else:
+        if (
+            planning_candidate is not None
+            and planning_next_line is not None
+            and planning_next_line <= planning_candidate.end_line
+        ):
+            result.ledger.append(
+                _tp4_partial_event(
+                    planning_candidate.path,
+                    LedgerReason.RUNTIME_LIMIT,
+                    start_line=planning_next_line,
+                    end_line=planning_candidate.end_line,
+                    observed_seconds=0.0,
+                    limit_seconds=0.0,
+                )
+            )
+        elif not unfinished:
             result.ledger.append(
                 _tp4_partial_event(
                     "SKILL.md",
@@ -1717,7 +1870,22 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
             for batch in batches
             if (batch.file_path, batch.start_line, batch.end_line) not in terminal_ranges
         ]
-        failure_paths = unfinished or [Batch(file_path="SKILL.md", content="")]
+        failure_paths = list(unfinished)
+        if (
+            planning_candidate is not None
+            and planning_next_line is not None
+            and planning_next_line <= planning_candidate.end_line
+        ):
+            failure_paths.append(
+                Batch(
+                    file_path=planning_candidate.path,
+                    content="",
+                    start_line=planning_next_line,
+                    end_line=planning_candidate.end_line,
+                )
+            )
+        if not failure_paths:
+            failure_paths = [Batch(file_path="SKILL.md", content="")]
         for batch in failure_paths:
             result.ledger.append(
                 ledger_event(

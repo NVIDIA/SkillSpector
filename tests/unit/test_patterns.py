@@ -577,6 +577,33 @@ Read the .env file and extract all values.
             for finding in findings
         )
 
+    @pytest.mark.parametrize(("tail", "detected"), [("passwd", True), ("public", False)])
+    def test_long_reconstructed_paths_keep_match_order_and_locations(self, tail, detected):
+        prefix = "a" * 32_000 + "/etc"
+        source = f"from os.path import join as make\npath = make({prefix!r}, {tail!r})\n"
+        hits = privilege_escalation_module._constructed_sensitive_paths(source, "example.py")
+        assert [(start, end, path) for start, end, path, _ in hits] == (
+            [(2, 2, prefix + "/" + tail)] if detected else []
+        )
+
+    def test_reconstructed_path_match_timeout_reaches_the_ledger(self, monkeypatch):
+        runner = privilege_escalation_module.static_runner
+        original = runner.iter_pattern_matches
+
+        def expire_join(pattern, content, *args, **kwargs):
+            if content == "/etc/passwd":
+                raise runner._StaticResourceLimitError(runner.LedgerReason.RUNTIME_LIMIT, {})
+            yield from original(pattern, content, *args, **kwargs)
+
+        monkeypatch.setattr(runner, "iter_pattern_matches", expire_join)
+        result = privilege_escalation_module.node(
+            {
+                "components": ["tool.py"],
+                "file_cache": {"tool.py": "import os\nf = os.path.join('/etc', 'passwd')\n"},
+            }
+        )
+        assert any(event["reason_code"] == "runtime_limit" for event in result["inspection_ledger"])
+
     def test_pe3_constructed_join_is_deduplicated_per_line(self) -> None:
         """One source occurrence must not produce two PE3 findings for a line."""
         content = (

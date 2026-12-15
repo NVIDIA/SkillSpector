@@ -3306,6 +3306,7 @@ def _scan_all_views_detailed(
     started_at: float | None = None,
     python_ast: ParsedPythonFile | None = None,
     python_source: bool | None = None,
+    source_classification: PythonSourceClassification | None = None,
     readable_binary: bool = False,
     source_cache: _CompleteSourceCache | None = None,
     _oms_projected: bool = False,
@@ -3343,6 +3344,7 @@ def _scan_all_views_detailed(
             started_at=started_at,
             python_ast=python_ast,
             python_source=python_source,
+            source_classification=source_classification,
             readable_binary=readable_binary,
             source_cache=source_cache,
             _oms_projected=_oms_projected,
@@ -3370,6 +3372,7 @@ def _scan_all_views_with_parser_diagnostics(
     started_at: float | None = None,
     python_ast: ParsedPythonFile | None = None,
     python_source: bool | None = None,
+    source_classification: PythonSourceClassification | None = None,
     readable_binary: bool = False,
     source_cache: _CompleteSourceCache | None = None,
     _oms_projected: bool = False,
@@ -3479,17 +3482,27 @@ def _scan_all_views_with_parser_diagnostics(
         if isinstance(diagnostic, StaticParserDiagnostic):
             parser_diagnostics.append(diagnostic.enclosed(0, len(content)))
         return findings, reason, metrics
-    # Decode ownership uses JSON grammar; rule applicability retains the carrier
-    # type so opaque and unknown bundle fields keep their original security checks.
-    parser_file_type = "json" if _oms_projected else _infer_file_type(path)
     ast_modules = [module for module in pattern_modules if _uses_python_ast(module)]
     lexical_modules = [module for module in pattern_modules if not _uses_python_ast(module)]
     if python_source is None:
-        python_source = (
-            may_be_python_source(path, content)
-            if _requires_python_source_type(pattern_modules)
-            else False
-        )
+        if source_classification is None:
+            source_classification = (
+                resolve_python_source_classification(path, content)
+                if _requires_python_source_type(pattern_modules)
+                else PythonSourceClassification.NON_PYTHON
+            )
+        python_source = source_classification is not PythonSourceClassification.NON_PYTHON
+    # Use definite Python classification for extensionless launchers. Files
+    # with a suffix retain their parser grammar, and OMS metadata uses JSON.
+    parser_type_override = None
+    if _oms_projected:
+        parser_type_override = "json"
+    elif (
+        source_classification is PythonSourceClassification.PYTHON
+        and not os.path.splitext(path.replace("\\", "/"))[1]
+    ):
+        parser_type_override = "python"
+    parser_file_type = parser_type_override or _infer_file_type(path)
     python_ast_eligible = python_source and len(content) <= MAX_FILE_CHARS
     if python_ast_eligible and _requires_python_ast(pattern_modules) and python_ast is None:
         python_ast = get_python_ast(python_ast_cache_key, content, path)
@@ -3731,7 +3744,7 @@ def _scan_all_views_with_parser_diagnostics(
                 parser_diagnostics=parser_diagnostics,
                 python_import_bounds=python_import_bounds,
                 limited_source_offsets=limited_source_offsets,
-                parser_file_type="json" if _oms_projected else None,
+                parser_file_type=parser_type_override,
             )
             bounded_parse_limited = bounded_parse_limited or marker_bounded_parse_limited
         except _StaticResourceLimitError as exc:
@@ -3761,7 +3774,7 @@ def _scan_all_views_with_parser_diagnostics(
         # artifact. Scan reconstructed commands before accepting their proof;
         # a prior partial flag must not short-circuit these additional findings.
         try:
-            if source_cache is not None and _infer_file_type(path) == "shell":
+            if source_cache is not None and parser_file_type == "shell":
                 for module in modules_for_windows:
                     prepare_source = _explicit_analysis_hook(module, "prepare_source_analysis")
                     if prepare_source is None:
@@ -4436,6 +4449,20 @@ def _scan_all_views(
     return findings
 
 
+def _privilege_candidates(content: str, findings: list[Finding]) -> list[Finding]:
+    candidates = [f for f in findings if f.rule_id in {"PE5", "TM4"}]
+    if not candidates or _infer_file_type(candidates[0].file) not in {"markdown", "text"}:
+        return []
+    return (
+        candidates
+        if all(
+            marker in content
+            for marker in ("--privileged", "--pid", "securityContext", "docker", "apiVersion")
+        )
+        else []
+    )
+
+
 def _postprocess_path_findings(
     content: str,
     pattern_modules: list,
@@ -4447,6 +4474,67 @@ def _postprocess_path_findings(
     pattern_limits: list[_StaticResourceLimitError] | None = None,
 ) -> list[Finding]:
     """Let one analyzer family reconcile findings after every view has run."""
+    if candidates := _privilege_candidates(content, findings):
+        begin = time.monotonic() if started_at is None else started_at
+        limit = (
+            MAX_STATIC_ANALYSIS_SECONDS_PER_ARTIFACT if timeout_seconds is None else timeout_seconds
+        )
+        budget = _FindingBudget(len(findings), begin, begin + limit, time.monotonic)
+        try:
+            from skillspector.container_privilege import (
+                PrivilegeInspectionLimitError,
+                mark_privilege_evidence,
+            )
+
+            try:
+                replacements = mark_privilege_evidence(
+                    content,
+                    candidates,
+                    budget.check_runtime,
+                    MAX_FILE_CHARS,
+                    budget.deadline,
+                )
+                if replacements:
+                    from skillspector.nodes.analyzers.static_patterns_privilege_escalation import (
+                        confirmed_privileged_option,
+                    )
+
+                    lines = content.splitlines()
+                    findings = [
+                        confirmed_privileged_option(
+                            f.file,
+                            _infer_file_type(f.file),
+                            lines,
+                            f.start_line,
+                            replacements[f.finding_id],
+                        )
+                        if f.finding_id in replacements
+                        else f
+                        for f in findings
+                    ]
+                budget.check_runtime()
+            except PrivilegeInspectionLimitError as limit_error:
+                if pattern_limits is not None:
+                    pattern_limits.append(
+                        _StaticResourceLimitError(
+                            LedgerReason.STATIC_PARSE_LIMIT, limit_error.metrics
+                        )
+                    )
+        except (ImportError, ValueError, RecursionError, OverflowError):
+            if pattern_limits is not None:
+                pattern_limits.insert(
+                    0, _StaticResourceLimitError(LedgerReason.PRIVILEGE_PARSER_ERROR, {})
+                )
+        except TimeoutError:
+            if pattern_limits is not None:
+                pattern_limits.append(
+                    _StaticResourceLimitError(
+                        LedgerReason.RUNTIME_LIMIT, budget._runtime_metrics(time.monotonic())
+                    )
+                )
+        except _StaticResourceLimitError as runtime_error:
+            if pattern_limits is not None:
+                pattern_limits.append(runtime_error)
     hook = (
         _explicit_module_hook(pattern_modules[0], "postprocess_path_findings")
         if pattern_modules
@@ -4581,7 +4669,7 @@ def run_static_patterns(
         shared_remaining = transitive_remaining_seconds(cast(SkillspectorState, state))
         if shared_remaining is not None and shared_remaining <= 0:
             break
-        python_source = False
+        source_classification = PythonSourceClassification.NON_PYTHON
         if needs_python_source:
             source_classification = resolve_python_source_classification(
                 path,
@@ -4589,10 +4677,10 @@ def run_static_patterns(
                 source_classifications=source_classifications,
                 raw_file_cache=raw_file_cache,
             )
-            python_source = source_classification is not PythonSourceClassification.NON_PYTHON
             current_remaining = transitive_remaining_seconds(cast(SkillspectorState, state))
             if current_remaining is not None and current_remaining <= 0:
                 break
+        python_source = source_classification is not PythonSourceClassification.NON_PYTHON
         python_ast = _python_ast_for_path(
             path,
             content,
@@ -4610,7 +4698,7 @@ def run_static_patterns(
             timeout_seconds=shared_remaining,
             started_at=path_started_at,
             python_ast=python_ast,
-            python_source=python_source,
+            source_classification=source_classification,
             readable_binary=path in readable_binary_paths,
             source_cache=source_cache,
             python_import_bounds=python_import_bounds,
@@ -4777,6 +4865,7 @@ def run_static_patterns_with_ledger(
                 path_findings: list[Finding] = []
                 resource_limit: LedgerReason | None
                 resource_metrics: dict[str, int | float]
+                pattern_limits: list[_StaticResourceLimitError] = []
                 path_parser_diagnostic: StaticParserDiagnostic | None = None
                 source_classification: PythonSourceClassification | None = None
                 fully_scanned_aggregate_overflow = False
@@ -4831,7 +4920,8 @@ def run_static_patterns_with_ledger(
                             timeout_seconds=shared_remaining,
                             started_at=path_started_at,
                             python_ast=python_ast,
-                            python_source=python_source,
+                            source_classification=source_classification
+                            or PythonSourceClassification.NON_PYTHON,
                             readable_binary=bool(artifact.get("readable_binary")),
                             source_cache=source_cache,
                             python_import_bounds=python_import_bounds,
@@ -4899,7 +4989,7 @@ def run_static_patterns_with_ledger(
                                 pattern_modules,
                                 path_findings,
                             )
-                        elif has_postprocessor:
+                        elif has_postprocessor or _privilege_candidates(content, path_findings):
                             path_findings = _postprocess_path_findings(
                                 content,
                                 pattern_modules,
@@ -4982,6 +5072,11 @@ def run_static_patterns_with_ledger(
                     }
                     path_findings = path_findings[:remaining]
                     resource_limit = LedgerReason.OUTPUT_LIMIT
+                if (
+                    pattern_limits
+                    and pattern_limits[0].reason is LedgerReason.PRIVILEGE_PARSER_ERROR
+                ):
+                    resource_limit = LedgerReason.PRIVILEGE_PARSER_ERROR
                 findings.extend(path_findings)
                 oversized_python = (
                     source_classification is not None

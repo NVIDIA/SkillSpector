@@ -145,10 +145,10 @@ make docker-build
 # or: docker build -t skillspector .
 ```
 
-**Scan a local directory** by mounting your current directory into `/scan`, the container's working directory:
+**Scan a local directory** by mounting the skill read-only at `/scan`. The image runs as an unprivileged user by default.
 
 ```bash
-docker run --rm -v "$PWD:/scan" skillspector scan ./my-skill/ --no-llm
+docker run --rm -v "$PWD/my-skill:/scan:ro" skillspector scan /scan --no-llm
 ```
 
 **Scan with LLM analysis** by passing credentials with a local `.env` file:
@@ -162,33 +162,35 @@ EOF
 
 ```bash
 docker run --rm \
-  -v "$PWD:/scan" \
+  -v "$PWD/my-skill:/scan:ro" \
   --env-file .env \
-  skillspector scan ./my-skill/
+  skillspector scan /scan
 ```
 
 Or pass credentials directly from your shell environment:
 
 ```bash
 docker run --rm \
-  -v "$PWD:/scan" \
+  -v "$PWD/my-skill:/scan:ro" \
   -e SKILLSPECTOR_PROVIDER=anthropic \
   -e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" \
-  skillspector scan ./my-skill/
+  skillspector scan /scan
 ```
 
-**Write a report to the host filesystem** by writing to the mounted directory:
+**Write a report to the host filesystem** by mounting a separate output directory and using your host user ID:
 
 ```bash
+mkdir -p reports
 docker run --rm --user "$(id -u):$(id -g)" \
-  -v "$PWD:/scan" \
-  skillspector scan ./my-skill/ --no-llm --format json --output report.json
+  -v "$PWD/my-skill:/scan:ro" \
+  -v "$PWD/reports:/reports" \
+  skillspector scan /scan --no-llm --format json --output /reports/report.json
 ```
 
 **Optional alias** for repeated static scans:
 
 ```bash
-alias skillspector-docker='docker run --rm -v "$PWD:/scan" skillspector'
+alias skillspector-docker='docker run --rm -v "$PWD:/scan:ro" skillspector'
 skillspector-docker scan ./my-skill/ --no-llm
 ```
 
@@ -413,8 +415,8 @@ inference gateways.
 
 | Provider (`SKILLSPECTOR_PROVIDER`) | Credential env var | Endpoint | Default model |
 | ---------- | ---- | ---- | ---- |
-| `openai` | `OPENAI_API_KEY` (+ optional `OPENAI_BASE_URL`) | api.openai.com (or any OpenAI-compatible URL) | `gpt-5.4` |
-| `anthropic` | `ANTHROPIC_API_KEY` | api.anthropic.com | `claude-opus-4-6` (`meta_analyzer`: `claude-sonnet-4-6`) |
+| `openai` | `OPENAI_API_KEY` (+ optional `OPENAI_BASE_URL`) | api.openai.com (or any OpenAI-compatible URL) | `gpt-6.1-sol` |
+| `anthropic` | `ANTHROPIC_API_KEY` | api.anthropic.com | `claude-opus-5-5` (`meta_analyzer`: `claude-sonnet-5-5`) |
 | `anthropic_proxy` | `ANTHROPIC_PROXY_API_KEY` + `ANTHROPIC_PROXY_ENDPOINT_URL` | Any Vertex-style raw-predict proxy | `claude-sonnet-4-6` |
 | `minimax` | `MINIMAX_API_KEY` (+ optional `MINIMAX_REGION`) | Global or China regional endpoint | `MiniMax-M3.1-Flash` |
 | `bedrock` | `AWS_PROFILE` (optional) + `AWS_REGION` — SigV4 via boto3 | AWS Bedrock Runtime | `us.anthropic.claude-sonnet-4-6` |
@@ -434,12 +436,10 @@ It must be a JSON object with string keys and values and applies to sync and asy
 Unset or blank values add no headers; invalid configuration is rejected without exposing header values.
 Treat this environment variable as a secret when it contains gateway API keys.
 
-`gpt-6.1-sol`, `claude-opus-5-5`, and `claude-sonnet-5-5` remain opt-in through
-`SKILLSPECTOR_MODEL` or per-slot overrides. Promoting them to defaults requires
-live scanner acceptance covering benign input, credential disclosure, prompt
-injection, refusals, and incomplete responses.
-Record findings, completion status, latency, and usage, and compare against
-previous defaults where accessible.
+For an endpoint or sampling configuration that requires a different model,
+set `SKILLSPECTOR_MODEL` or a per-slot override. The restored OpenAI default
+requires an unset `SKILLSPECTOR_TEMPERATURE`. The Claude 5.5 defaults accept
+only `1.0` when a temperature is set on the native Anthropic endpoint.
 
 For NVIDIA Build's `z-ai/glm-5.3-flash`, SkillSpector requests `high` reasoning effort.
 Set `SKILLSPECTOR_REASONING_EFFORT` to override it with `low`, `high`, or `max`.
@@ -885,6 +885,8 @@ to make an installation decision.
 | 51-80 | HIGH | DO NOT INSTALL |
 | 81-100 | CRITICAL | DO NOT INSTALL |
 
+Any active CRITICAL finding changes the installation recommendation to DO NOT INSTALL, even at an aggregate score of 50 or lower. Baseline-suppressed findings do not trigger this rule. The CLI exits 1 and MCP returns `safe_to_install=false`. A low score without an active CRITICAL still requires the existing execution, coverage, and requested-analysis checks to pass before MCP permits installation.
+
 An incomplete or degraded scan can change a base recommendation of SAFE
 to CAUTION while keeping the score and severity.
 
@@ -939,7 +941,7 @@ Issues (2)
 | `GOOGLE_CLOUD_LOCATION` | Google Cloud location for the `gemini` provider endpoint (e.g. `global`, `us`, `eu`, `us-central1`). Defaults to `global`. | Optional (used when `SKILLSPECTOR_PROVIDER=gemini`) |
 | `GOOGLE_APPLICATION_CREDENTIALS` | Optional path to ADC credential/config file (e.g. Workload or Workforce Identity Federation config; exported service account keys are discouraged). For local development, use `gcloud auth application-default login`; for GKE, use Workload Identity. | Optional (used when `SKILLSPECTOR_PROVIDER=gemini`) |
 | `NVIDIA_INFERENCE_KEY` | Credential for the `nv_build` provider (build.nvidia.com). | Required for LLM analysis when `SKILLSPECTOR_PROVIDER=nv_build` |
-| `OPENAI_API_KEY` | Credential for the OpenAI provider (`SKILLSPECTOR_PROVIDER=openai`). Also serves as the tier-2 fallback in the credential waterfall when the active provider returns no credentials; the fallback then uses the `openai` default model (`gpt-5.4`) for any slot without a model override. Claude Opus or Sonnet 5.5 gateway IDs are not supported through the fallback, because it keeps the active provider's structured-output method; select `SKILLSPECTOR_PROVIDER=openai` for them. | Required for LLM analysis when `SKILLSPECTOR_PROVIDER=openai` |
+| `OPENAI_API_KEY` | Credential for the OpenAI provider (`SKILLSPECTOR_PROVIDER=openai`). Also serves as the tier-2 fallback in the credential waterfall when the active provider returns no credentials; the fallback then uses the `openai` default model (`gpt-6.1-sol`) for any slot without a model override. Claude Opus or Sonnet 5.5 gateway IDs are not supported through the fallback, because it keeps the active provider's structured-output method; select `SKILLSPECTOR_PROVIDER=openai` for them. | Required for LLM analysis when `SKILLSPECTOR_PROVIDER=openai` |
 | `OPENAI_BASE_URL` | Override the OpenAI endpoint (e.g. point at Ollama). | Optional |
 | `SKILLSPECTOR_REASONING_EFFORT` | Optional provider- and model-dependent reasoning-effort setting. Non-empty values are trimmed and passed through unchanged. When unset or blank, SkillSpector sends `high` for `nv_build` with `z-ai/glm-5.3-flash`; other provider/model combinations keep their endpoint defaults. The value applies to every model slot, so the `anthropic` `meta_analyzer` default receives the same effort as the analyzers. `gpt-6.1-sol` accepts only `low`, `medium`, `high`, `xhigh`, or `max`; any other value stops a scan before analysis (exit code 2). | Optional |
 | `SKILLSPECTOR_OUTPUT_LANGUAGE` | Short, single-line language label (letters, numbers, spaces, `_`, or `-`; maximum 64 characters) for human-readable LLM finding text such as messages, explanations, and remediation. Rule IDs, severity values, paths, code, and other machine-readable values remain unchanged. Unset, blank, or invalid values preserve the default output language. | Optional |
@@ -952,7 +954,8 @@ Issues (2)
 | `MINIMAX_REGION` | MiniMax regional endpoint: `global_en` (default) or `cn_zh`. | Optional |
 | `MINIMAX_BASE_URL` | Override the selected MiniMax regional endpoint. | Optional |
 | `ANTHROPIC_AUTH_SCHEME` | Set to `bearer` to send `ANTHROPIC_API_KEY` as `Authorization: Bearer` instead of `x-api-key`, for gateways exposing the Messages API. | Optional |
-| `ANTHROPIC_PROXY_ENDPOINT_URL` | Full endpoint URL for the Anthropic proxy provider (Vertex-style raw-predict). | Required when `SKILLSPECTOR_PROVIDER=anthropic_proxy` |
+| `ANTHROPIC_PROXY_ENDPOINT_URL` | Full HTTPS endpoint URL for the Anthropic proxy provider (Vertex-style raw-predict). | Required when `SKILLSPECTOR_PROVIDER=anthropic_proxy` |
+| `SKILLSPECTOR_SSL_VERIFY` | Anthropic proxy certificate verification. Use `true` or a CA bundle path. Replace legacy `false` settings with the CA that signs your proxy certificate. | `true` |
 | `ANTHROPIC_PROXY_API_KEY` | Bearer token for the Anthropic proxy provider. | Required when `SKILLSPECTOR_PROVIDER=anthropic_proxy` |
 | `ANTHROPIC_PROXY_API_VERSION` | `anthropic_version` value sent in the request body (default: `vertex-2023-10-16`). | Optional |
 | `AWS_PROFILE` | Named AWS profile for the Bedrock provider — authenticates via SigV4 through boto3. When unset, the standard boto3 credential chain (env vars, instance metadata, SSO, etc.) resolves. | Optional (used when `SKILLSPECTOR_PROVIDER=bedrock`) |
@@ -1018,11 +1021,11 @@ SkillSpector is built to be driven by other tools (CI pipelines, install gates, 
 
 | Code | Meaning |
 |------|---------|
-| `0` | Scan completed, `risk_score` ≤ 50 (recommendation `SAFE` or `CAUTION`), and no enabled strict gate fired |
-| `1` | Scan completed and either `risk_score` > 50, `--fail-on-findings` found an active finding, `--fail-on-incomplete` found partial/incomplete analysis, or `--min-coverage` found coverage below its threshold |
+| `0` | Scan completed with `risk_score` ≤ 50, no active CRITICAL finding, and no applicable inspection budget or enabled strict gate triggered |
+| `1` | Scan completed with an active CRITICAL finding, `risk_score` > 50, or an inspection runtime/output budget gap unless `--allow-budget-limits` is set. Also returned when an enabled `--fail-on-findings`, `--fail-on-incomplete`, or `--min-coverage` gate triggers |
 | `2` | Error (bad input, unreadable source, internal failure) |
 
-> By default, the exit code collapses `SAFE` and `CAUTION` into `0`. Use `--fail-on-findings` to gate on any active finding, `--fail-on-incomplete` to gate on incomplete coverage, `--min-coverage PERCENT` to gate on a coverage floor, or read the JSON `recommendation` field for custom policy.
+> An incomplete target with a scanner runtime or output limit now exits 1 even when the score is low. This applies to budget-only and mixed inspection gaps, including in recursive child scans. A budget-only gap keeps its partial coverage and CAUTION recommendation without adding a scored finding; ordinary MCP installation remains blocked. Use `--allow-budget-limits` to restore the previous CLI budget behavior. Risk and explicitly requested coverage gates still apply. Use `--fail-on-findings` to gate on any active finding, `--fail-on-incomplete` to gate on incomplete coverage, `--min-coverage PERCENT` to gate on a coverage floor, or read the JSON `recommendation` field for custom policy.
 
 ### Machine-readable output
 
