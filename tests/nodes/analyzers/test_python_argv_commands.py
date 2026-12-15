@@ -68,3 +68,30 @@ def test_runtime_values_and_unknown_calls_are_skipped(body: str) -> None:
 
 def test_shell_dash_c_script_is_checked() -> None:
     assert "TM1" in {rule for rule, _ in _ids('subprocess.run(["/bin/bash", "-lc", "rm -rf /"])')}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'import asyncio\nasyncio.create_subprocess_exec("rm", "-rf", "/")',
+        'import asyncio as aio\naio.create_subprocess_exec("rm", "-rf", "/")',
+        'from asyncio import create_subprocess_exec as go\ngo("rm", "-rf", "/")',
+    ],
+)
+def test_asyncio_exec_positional_literals_are_checked(body: str) -> None:
+    assert "TM1" in {rule for rule, _ in _ids(body)}
+    assert literal_argv_commands(body + "\n") == [(2, "rm -rf /")]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'import asyncio\nasyncio.create_subprocess_exec("rm", "-rf", target)',
+        'import asyncio\nasyncio.create_subprocess_exec("rm", *flags)',
+        "import asyncio\nasyncio.create_subprocess_exec()",
+        'import asyncio\nasyncio.sleep("rm", "-rf", "/")',
+        'create_subprocess_exec("rm", "-rf", "/")',
+    ],
+)
+def test_asyncio_runtime_values_and_unknown_calls_are_skipped(body: str) -> None:
+    assert literal_argv_commands("import subprocess\n" + body + "\n") == []
