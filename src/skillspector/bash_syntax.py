@@ -610,7 +610,8 @@ _ARGV_CONSUMERS = frozenset(
 )
 
 
-_READONLY_COMMANDS = frozenset(": echo pwd basename dirname grep sed rm shift exit".split())
+_BINDING_NEUTRAL_COMMANDS = frozenset(": true false echo pwd basename dirname grep sed rm".split())
+_READONLY_COMMANDS = _BINDING_NEUTRAL_COMMANDS | {"shift", "exit"}
 _BINDING_GRAMMAR = frozenset(
     "comment case_statement case_item while_statement if_statement else_clause do_group "
     "redirected_statement pipeline command_substitution array unary_expression test_command "
@@ -857,7 +858,7 @@ def _may_append(
                 return None
         elif child.type == "command":
             name = child.child_by_field_name("name")
-            if name is None or name.text != b"echo":
+            if name is None or _literal_argument(name) not in _BINDING_NEUTRAL_COMMANDS:
                 return None
         elif child.type not in {
             "comment",
