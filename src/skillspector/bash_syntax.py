@@ -619,6 +619,78 @@ _BINDING_GRAMMAR = frozenset(
 )
 
 
+def _child_shell_statement(node: Node) -> bool:
+    """A parenthesized command or an entire asynchronous list has its own bindings."""
+    if node.type == "subshell":
+        return True
+    following = node.next_sibling
+    return (
+        following is not None
+        and following.type == "&"
+        and node.parent is not None
+        and node.parent.type
+        in {
+            "program",
+            "compound_statement",
+            "do_group",
+            "if_statement",
+            "elif_clause",
+            "else_clause",
+            "while_statement",
+            "case_item",
+        }
+    )
+
+
+def _saved_job_pid(node: Node | None) -> bytes | None:
+    if node is None or node.type != "variable_assignment" or _child_shell_statement(node):
+        return None
+    name = node.child_by_field_name("name")
+    if (
+        name is not None
+        and name.type == "variable_name"
+        and node.text
+        in {
+            name.text + b"=$!",
+            name.text + b'="$!"',
+        }
+    ):
+        return name.text
+    return None
+
+
+def _readonly_wait(node: Node) -> bool:
+    """Exclude wait -p, including an option supplied through an unknown expansion."""
+    if node.type != "command" or not 1 <= node.named_child_count <= 256:
+        return False
+    words = node.named_children
+    if words[0].type != "command_name":
+        return False
+    if words[0].text in {b"builtin", b"command"}:
+        words = words[1:]
+    if not words or words[0].text != b"wait":
+        return False
+    options_done = False
+    for arg in words[1:]:
+        if arg.text == b"--":
+            options_done = True
+        elif re.fullmatch(rb'-[fn]+|[0-9]+|%[-+%A-Za-z0-9_./]+|\$!|"\$!"', arg.text):
+            continue
+        elif match := _FORWARDED_VAR.fullmatch(arg.text):
+            # Before --, an arbitrary PID variable could actually contain "-pVAR".
+            # A directly preceding, unconditional capture of $! holds only a PID.
+            if not options_done and (
+                match["array"]
+                or node.parent is None
+                or node.parent.type != "program"
+                or _saved_job_pid(node.prev_named_sibling) != (match["short"] or match["long"])
+            ):
+                return False
+        else:
+            return False
+    return True
+
+
 def _preserves_binding_rules(
     statement: Node,
     helpers: set[str],
@@ -630,6 +702,8 @@ def _preserves_binding_rules(
     while pending:
         check_runtime()
         node = pending.pop()
+        if _child_shell_statement(node) or _readonly_wait(node):
+            continue
         if node.type == "command":
             name = node.child_by_field_name("name")
             command = _literal_argument(name) if name is not None else None
@@ -651,6 +725,7 @@ def _preserves_binding_rules(
                     "exec",
                     "env",
                     "builtin",
+                    "wait",
                 }
             ):
                 return False
@@ -715,13 +790,19 @@ def _preserves_binding_rules(
     return True
 
 
-def _append_only(node: Node, variable: bytes, check_runtime: Callable[[], None]) -> bool:
-    """Only tests, read-only value expansions, and appends may intervene."""
+def _may_append(node: Node, variable: bytes, check_runtime: Callable[[], None]) -> bool | None:
+    """Return whether a parent append is possible, or None for an unproved effect."""
+    appends = False
     pending = [node]
     while pending:
         check_runtime()
         child = pending.pop()
+        if _child_shell_statement(child) or _readonly_wait(child):
+            continue
         if child.type == "variable_assignment":
+            pid_name = _saved_job_pid(child)
+            if pid_name is not None and pid_name != variable:
+                continue
             name = child.child_by_field_name("name")
             value = child.child_by_field_name("value")
             if (
@@ -731,31 +812,35 @@ def _append_only(node: Node, variable: bytes, check_runtime: Callable[[], None])
                 or value.type != "array"
                 or child.children[1].type != "+="
             ):
-                return False
+                return None
+            appends = True
         elif child.type == "for_statement":
             loopvar = child.child_by_field_name("variable")
             if loopvar is None or loopvar.text == variable:
-                return False
+                return None
         elif child.type == "array":
             if re.search(rb"(?:^|[ (\t\n])\[[^\n]{0,128}\]\+?=", child.text):
-                return False
+                return None
         elif child.type == "expansion":
             if any(
                 c.type not in {"${", "}", "variable_name", "subscript", "+", "string"}
                 for c in child.children
             ):
-                return False
+                return None
         elif child.type == "subscript":
             index = child.child_by_field_name("index")
             if index is None or index.text not in {b"@", b"*"}:
-                return False
+                return None
         elif child.type == "command":
             name = child.child_by_field_name("name")
             if name is None or name.text != b"echo":
-                return False
+                return None
         elif child.type not in {
             "comment",
             "if_statement",
+            "elif_clause",
+            "else_clause",
+            "compound_statement",
             "do_group",
             "test_command",
             "unary_expression",
@@ -771,10 +856,10 @@ def _append_only(node: Node, variable: bytes, check_runtime: Callable[[], None])
             "command_name",
             "number",
         }:
-            return False
+            return None
         if child.type != "comment":
             pending.extend(child.named_children)
-    return True
+    return appends
 
 
 def literal_forwarded_commands(
@@ -840,12 +925,8 @@ def literal_forwarded_commands(
             work += 1 + statement.descendant_count
             if work > 40_000 or time.monotonic() >= deadline:
                 return results
-            if statement.type == "comment":
+            if statement.type == "comment" or _child_shell_statement(statement):
                 continue
-            # A background assignment runs in a child and cannot establish the
-            # value used by the later wrapper in its parent shell.
-            if statement.next_sibling is not None and statement.next_sibling.type == "&":
-                break
             identifier = statement.child_by_field_name("name")
             if (
                 statement.type == "variable_assignment"
@@ -857,7 +938,7 @@ def literal_forwarded_commands(
                 if value is None:
                     break
                 if value.type == "array":
-                    if not _append_only(value, name, check_runtime):
+                    if _may_append(value, name, check_runtime) is None:
                         break
                     args = value.named_children
                     if not is_array:
@@ -914,9 +995,10 @@ def literal_forwarded_commands(
                     )
                 )
                 break
-            if not _append_only(statement, name, check_runtime):
+            appends = _may_append(statement, name, check_runtime)
+            if appends is None:
                 break
-            if not is_array:
+            if not appends or not is_array:
                 # Non-indexed +=(...) preserves the existing element zero.
                 # Its new elements are passed only by the whole-array operand.
                 continue
@@ -930,7 +1012,7 @@ def literal_forwarded_commands(
                     if len(appended_args) >= 64 or last.end_byte - first.start_byte > 4096:
                         break
                     appended_args.append(raw[first.start_byte : last.end_byte].decode())
-            elif statement.type in {"if_statement", "for_statement"}:
+            else:
                 optional_tail = True
     return results
 
