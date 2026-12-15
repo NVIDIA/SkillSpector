@@ -2848,7 +2848,7 @@ wheels = [
 
 [[package]]
 name = "skillspector"
-version = "2.13.9"
+version = "2.14.0"
 source = { editable = "." }
 dependencies = [
     { name = "boto3" },
