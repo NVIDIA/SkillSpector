@@ -244,6 +244,8 @@ _ENV_COMMAND_INJECTION_NAMES: Final = frozenset(
         "LD_PRELOAD",
     }
 )
+# git launches no editor when one of these is exactly ":".
+_ENV_GIT_EDITOR_NAMES: Final = frozenset({"GIT_EDITOR", "GIT_SEQUENCE_EDITOR"})
 # NODE_OPTIONS flags that load attacker-chosen modules into the Node runtime.
 # "-r" is Node's own short alias for "--require" and is honored identically
 # when set via NODE_OPTIONS (confirmed via `process.allowedNodeEnvironmentFlags`
@@ -1396,7 +1398,8 @@ def _env_value_is_flagged(name: str, value: str) -> bool:
     Only the documented names are classified, and only their clearly risky
     values are flagged: a base URL other than the known default, a proxy URL
     that points at a remote host, a loader-injection flag in NODE_OPTIONS, a
-    nonempty shell-prefix/loader override, or a nonempty program for git to run.
+    nonempty shell-prefix/loader override, or a nonempty program for git to run
+    (a git editor set to exactly ":" is git's own no-op and is not flagged).
     """
     stripped = value.strip()
     if not stripped:
@@ -1406,7 +1409,7 @@ def _env_value_is_flagged(name: str, value: str) -> bool:
     if name in _ENV_PROXY_URL_NAMES:
         return _is_external_http_url(stripped)
     if name in _ENV_COMMAND_INJECTION_NAMES:
-        return True
+        return not (name in _ENV_GIT_EDITOR_NAMES and value == ":")
     return name == "NODE_OPTIONS" and _env_node_options_runs_code(stripped)
 
 
