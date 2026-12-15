@@ -4,7 +4,8 @@
 """Rebuild command text from literal ``subprocess`` argument lists.
 
 The command rules match shell text, so ``["rm", "-rf", "/"]`` would otherwise be
-invisible to them. Only lists made entirely of string literals are rebuilt.
+invisible to them. Only lists made entirely of string literals are rebuilt, and
+so are the positional string literals of ``asyncio.create_subprocess_exec``.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from skillspector.python_ast import ParsedPythonFile, parse_python_source
 from .common import get_context_from_lines
 
 _CALLS = frozenset({"run", "call", "check_call", "check_output", "Popen"})
+_ASYNC_CALLS = frozenset({"create_subprocess_exec"})
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 MAX_ARGV_SOURCE_CHARS = 1_000_000
 MAX_ARGV_COMMANDS = 200
@@ -38,6 +40,16 @@ def _command_text(words: list[str]) -> str:
     return shlex.join("ARG" if any(c.isspace() for c in word) else word for word in words)
 
 
+def _add_command(commands: list[tuple[int, str]], line: int, elements: list[ast.expr]) -> None:
+    """Record the command when every element is a string literal."""
+    words = [e.value for e in elements if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+    if not elements or len(words) != len(elements):
+        return
+    command = _command_text(words)
+    if len(command) <= MAX_ARGV_COMMAND_CHARS:
+        commands.append((line, command))
+
+
 def literal_argv_commands(
     content: str, python_ast: ParsedPythonFile | None = None
 ) -> list[tuple[int, str]]:
@@ -52,17 +64,31 @@ def literal_argv_commands(
     nodes = list(ast.walk(tree))
     modules: set[str] = set()
     functions: set[str] = set()
+    async_modules: set[str] = set()
+    async_functions: set[str] = set()
     for node in nodes:
         if isinstance(node, ast.Import):
             modules.update(a.asname or a.name for a in node.names if a.name == "subprocess")
+            async_modules.update(a.asname or a.name for a in node.names if a.name == "asyncio")
         elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
             functions.update(a.asname or a.name for a in node.names if a.name in _CALLS)
+        elif isinstance(node, ast.ImportFrom) and node.module == "asyncio":
+            async_functions.update(a.asname or a.name for a in node.names if a.name in _ASYNC_CALLS)
 
     commands: list[tuple[int, str]] = []
     for node in nodes:
         if not isinstance(node, ast.Call):
             continue
         func = node.func
+        if (isinstance(func, ast.Name) and func.id in async_functions) or (
+            isinstance(func, ast.Attribute)
+            and func.attr in _ASYNC_CALLS
+            and isinstance(func.value, ast.Name)
+            and func.value.id in async_modules
+        ):
+            # The program and its arguments are separate positional arguments.
+            _add_command(commands, node.lineno, list(node.args))
+            continue
         if not (
             (isinstance(func, ast.Name) and func.id in functions)
             or (
@@ -75,16 +101,8 @@ def literal_argv_commands(
             continue
         argv = node.args[0] if node.args else None
         argv = next((k.value for k in node.keywords if k.arg == "args"), argv)
-        if not isinstance(argv, (ast.List, ast.Tuple)) or not argv.elts:
-            continue
-        words = [
-            e.value for e in argv.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)
-        ]
-        if len(words) != len(argv.elts):
-            continue
-        command = _command_text(words)
-        if len(command) <= MAX_ARGV_COMMAND_CHARS:
-            commands.append((node.lineno, command))
+        if isinstance(argv, (ast.List, ast.Tuple)):
+            _add_command(commands, node.lineno, list(argv.elts))
     return sorted(commands)[:MAX_ARGV_COMMANDS]
 
 
