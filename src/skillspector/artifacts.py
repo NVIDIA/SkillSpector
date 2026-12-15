@@ -26,6 +26,7 @@ from typing import NamedTuple, NotRequired
 
 from typing_extensions import TypedDict
 
+from skillspector.security_text_cache import current_security_text_cache
 from skillspector.unicode_confusables import ASCII_CONFUSABLE_SKELETON
 
 
@@ -2652,8 +2653,6 @@ def security_text_views(
     check_runtime: Callable[[], None] | None = None,
 ) -> tuple[SecurityTextView, ...]:
     """Return distinct raw, normalized, and compact views deterministically."""
-    from skillspector.security_text_cache import current_security_text_cache
-
     cache = current_security_text_cache()
     if cache is not None:
         return cache.get(text, _build_security_text_views, check_runtime)
