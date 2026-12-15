@@ -1158,19 +1158,26 @@ def iter_paragraph_matches(
             # The lazy-gap matcher is linear, but a timed match loop per short
             # paragraph would cost more than matching it. Match up to 128 short
             # paragraphs per timer and check the allowance after each
-            # _LAZY_GAP_BATCH_CHARS characters; collect before yielding to
-            # exclude caller CPU.
+            # _LAZY_GAP_BATCH_CHARS characters. Each match is yielded as soon
+            # as it is found, so a later paragraph that runs out of allowance
+            # keeps the earlier ones, and the timer stops while the caller
+            # handles it.
             if budget is not None:
                 allowance.limit = min(
                     allowance.limit,
                     allowance.seconds + max(0.0, budget.deadline - budget.clock()),
                 )
-            matches = []
             unchecked = 0
             started_at = allowance.running_since = time.thread_time()
             try:
                 for _ in range(128):
-                    matches.extend(_lazy_gap_matches(original, content, start, end, allowance))
+                    for match in _lazy_gap_matches(original, content, start, end, allowance):
+                        allowance.seconds += max(0.0, time.thread_time() - started_at)
+                        allowance.running_since = None
+                        if budget is not None:
+                            budget.check_runtime()
+                        yield match
+                        started_at = allowance.running_since = time.thread_time()
                     cursor += 1
                     unchecked += end - start
                     if cursor == len(ranges):
@@ -1184,13 +1191,10 @@ def iter_paragraph_matches(
                         allowance.check()
                         unchecked = 0
             finally:
-                allowance.seconds += max(0.0, time.thread_time() - started_at)
-                allowance.running_since = None
+                if allowance.running_since is not None:
+                    allowance.seconds += max(0.0, time.thread_time() - started_at)
+                    allowance.running_since = None
             allowance.check()
-            for match in matches:
-                if budget is not None:
-                    budget.check_runtime()
-                yield match
             continue
         if end - start > 8:
             yield from _iter_pattern_matches(
@@ -1212,11 +1216,13 @@ def iter_paragraph_matches(
             if cursor == len(ranges):
                 break
         allowance.seconds += max(0.0, time.thread_time() - started_at)
-        allowance.check()
+        # These matches are complete; yield them before the allowance check so
+        # a batch that ends over the allowance keeps its findings.
         for match in matches:
             if budget is not None:
                 budget.check_runtime()
             yield match
+        allowance.check()
 
 
 def security_view_match_is_literal(content: str, start: int, end: int) -> bool:
