@@ -2975,6 +2975,74 @@ class TestInspectionLedgerResponse:
         )
         assert result["analyzer_status_events"][0]["status"] == "degraded"
 
+    @pytest.mark.parametrize("cached", [False, True])
+    @pytest.mark.parametrize(
+        ("wall", "cpu", "expected_limit"), [(6.0, 0.01, None), (6.0, 5.0, 5.0), (9.0, 0.01, 9.0)]
+    )
+    def test_rule_load_without_aggregate_deadline(
+        self, tmp_path, monkeypatch, cached, wall, cpu, expected_limit
+    ):
+        """Parallel analyzers can delay rule loading without using the loader's CPU allowance."""
+        _write_rule(
+            tmp_path, "marker", category="malware", severity="HIGH", strings={"a": "YARA_MARKER"}
+        )
+        if cached:
+            static_yara.load_rules_with_skips(tmp_path)
+        clock = MagicMock()
+        clock.monotonic.return_value = clock.thread_time.return_value = 0.0
+        monkeypatch.setattr(static_yara, "time", clock)
+        monkeypatch.setattr(static_yara, "MAX_WORKFLOW_SECONDS", 9.0)
+        content_hash = static_yara._content_hash
+
+        def delayed_hash(files, raw_cache):
+            digest = content_hash(files, raw_cache)
+            clock.monotonic.return_value = wall
+            clock.thread_time.return_value = cpu
+            return digest
+
+        monkeypatch.setattr(static_yara, "_content_hash", delayed_hash)
+        budget = MagicMock()
+        budget.remaining_seconds.return_value = None
+        result = static_yara.node(
+            {
+                "components": ["a.txt", "b.txt"],
+                "file_cache": {"a.txt": "YARA_MARKER", "b.txt": "clean"},
+                "workflow_resource_budget": budget,
+                "yara_rules_dir": str(tmp_path),
+            }
+        )
+
+        status = result["analyzer_status_events"][0]["status"]
+        ledger = result["inspection_ledger"]
+        assert [event["path"] for event in ledger] == ["a.txt", "b.txt"]
+        if expected_limit is None:
+            assert status == "completed"
+            assert [f.rule_id for f in result["findings"]] == ["YR1"]
+            assert all(event["outcome"] == "completed" for event in ledger)
+        else:
+            assert status == "degraded"
+            assert all(
+                event["outcome"] == "partial"
+                and event["reason_code"] == "runtime_limit"
+                and event["limit_seconds"] == expected_limit
+                for event in ledger
+            )
+
+    @pytest.mark.parametrize(("wall_limit", "wait_limit"), [(9.0, 5.0), (2.0, 2.0)])
+    def test_rule_lock_without_aggregate_deadline_keeps_bounded_wait(
+        self, monkeypatch, wall_limit, wait_limit
+    ):
+        monkeypatch.setattr(static_yara, "MAX_WORKFLOW_SECONDS", wall_limit)
+        lock = MagicMock()
+        lock.acquire.return_value = False
+        monkeypatch.setattr(static_yara, "_RULES_LOCK", lock)
+        result = static_yara.node({"components": ["a.txt"], "file_cache": {"a.txt": "clean"}})
+
+        assert 0 < lock.acquire.call_args.kwargs["timeout"] <= wait_limit
+        event = result["inspection_ledger"][0]
+        assert event["reason_code"] == "runtime_limit"
+        assert event["limit_seconds"] == wait_limit
+
     def test_yara_uses_remaining_shared_deadline_for_each_component(self, monkeypatch) -> None:
         class RemainingBudget:
             def remaining_seconds(self) -> float:
