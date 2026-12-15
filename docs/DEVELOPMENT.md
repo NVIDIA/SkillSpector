@@ -57,7 +57,7 @@ All targets assume the virtual environment is **already created and activated**.
 | `make langgraph-dev` | Run LangGraph dev server (opens Studio at `LANGGRAPH_STUDIO_URL`) |
 | `make test-unit` | Initial test selection: excludes `integration` and `provider` markers |
 | `make test-integration` | Full-graph integration tests; may call a configured LLM provider |
-| `make test` | Run `test-unit` and `test-integration`; the current contributor submission requirement |
+| `make test` | Run `test-unit` and `test-integration` for full contributor validation |
 | `make test-provider` | Live provider requests; see [provider prerequisites](#live-provider-tests) |
 | `make test-cov` | The `test-unit` marker selection with coverage (HTML + terminal) |
 | `make test-ci` | The `test-unit` marker selection with coverage (XML + terminal) |
@@ -226,7 +226,8 @@ Optional state keys: `mode`, `model_config`, `output_format`, `use_llm`. The fin
   - [tests/nodes/](../tests/nodes/): `test_build_context.py`, `test_resolve_input.py`, `test_report.py`, `test_llm_analyzer_base.py`
   - [tests/nodes/analyzers/](../tests/nodes/analyzers/): analyzer tests (`test_registry.py`, `test_static_patterns.py`)
 - **Initial checks**: `make test-unit`, `make lint`, and `make format-check` after following the [canonical setup](../README.md#setup). The unit target excludes tests marked `integration` or `provider`; that selection is not the entire CI gate or a guarantee of network isolation.
-- **Full contributor check**: `make test` runs unit and integration tests, as required by [CONTRIBUTING.md](../CONTRIBUTING.md#how-to-contribute). `make test-integration` invokes the full graph and may send test content to a configured LLM provider; review the environment and provider prerequisites before running it. The initial unit selection does not replace this requirement.
+- **Full contributor check**: `make test` runs unit and integration tests. `make test-integration` invokes the full graph and may send test content to a configured LLM provider. Review the [environment and provider prerequisites](#2-prerequisites-and-setup) before running it.
+- **Draft PRs**: If you cannot run integration tests, follow the [draft PR path in CONTRIBUTING](../CONTRIBUTING.md#when-you-cannot-run-integration-tests). It explains which initial checks to run, what to record in the PR, and how maintainers obtain the remaining results before merge.
 - **Coverage and live checks**: `make test-cov` and `make test-ci` use the same marker exclusions as `make test-unit`. `make test-provider` makes live requests and needs the corresponding [provider configuration](#live-provider-tests).
 - **Key tests**: [test_graph.py](../tests/integration/test_graph.py) invokes the graph and asserts `findings`, `sarif_report`, `risk_score`, `report_body`; [test_input_handler.py](../tests/unit/test_input_handler.py) covers directory, zip, and single-file resolution; [test_resolve_input.py](../tests/nodes/test_resolve_input.py) covers the resolve_input node; [test_build_context.py](../tests/nodes/test_build_context.py) asserts `component_metadata` and `has_executable_scripts`.
 
@@ -384,7 +385,7 @@ Base URL env vars are not needed for live provider tests; the tests intentionall
 | **Run workflow** | `skillspector scan <path>` for CLI; `make langgraph-dev` for LangGraph Studio; or `graph.invoke({"input_path": "...", "output_format": "json"})` (or `skill_path`) programmatically |
 | **Add analyzer** | Implement node returning `{"findings": list[Finding]}`, register in `nodes/analyzers/__init__.py` |
 | **Initial checks** | `make test-unit`, `make lint`, `make format-check`; see [Testing](#7-testing) for scope |
-| **Full contributor tests** | `make test` includes integration tests that may call a configured LLM provider; review [Testing](#7-testing) and provider prerequisites first |
+| **Full contributor tests** | See [Testing](#7-testing) for `make test`, provider prerequisites and the draft PR path |
 
 
 ### Report input origin

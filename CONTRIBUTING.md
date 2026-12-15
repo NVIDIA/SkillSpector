@@ -11,7 +11,9 @@ by the [Developer Certificate of Origin](#developer-certificate-of-origin).
 
 1. **Open an issue** describing the non-security bug, false positive, or feature you'd like to work on.
 2. **Fork** the repository and create a branch for your change.
-3. **Make your changes**, ensuring all tests pass (`make test`).
+3. **Make your changes** and run `make test` before opening a PR for review.
+   If you cannot run the integration tests, follow the
+   [draft PR path](#when-you-cannot-run-integration-tests).
 4. **Sign off** every commit (see below).
 5. **Open a pull request** referencing the issue.
 
@@ -30,11 +32,33 @@ make lint
 make format-check
 ```
 
-These initial checks do not replace the `make test` requirement above.
-`make test` also runs integration tests, which may call a configured LLM provider
-and send test content to it. Review the provider prerequisites in the setup guide
-before running the full target. The unit-test marker selection does not cover
-every CI job or guarantee network isolation.
+Use `make test` for full validation. It also runs integration tests, which may
+call a configured LLM provider and send test content to it. Review the
+[testing guide](docs/DEVELOPMENT.md#7-testing) and provider prerequisites before
+running the full target. The unit-test marker selection does not cover every CI
+job or guarantee network isolation.
+
+### When you cannot run integration tests
+
+You can open a **draft pull request** once the initial local checks above pass.
+Reference the issue and sign off every commit. In the PR description, record the
+tested commit SHA, the checks that passed, and each integration check you
+could not run with the reason. For example, a draft PR might include this note.
+
+```text
+Tested commit: <commit SHA>
+Passed: make test-unit, make lint, make format-check
+Not run: make test-integration (no approved LLM provider configured)
+```
+
+The maintainer responsible for merging identifies the integration checks required
+for the change and arranges for an approved reviewer or runner to provide
+results for the revision being merged. If the PR changes, the maintainer
+identifies which checks need to run again and records the results against the
+new commit. Record failed, skipped and unavailable checks explicitly.
+
+Keep the PR in draft while required checks are outstanding. Share test results
+without credentials or private test data.
 
 ### Antivirus alerts on test fixtures
 
