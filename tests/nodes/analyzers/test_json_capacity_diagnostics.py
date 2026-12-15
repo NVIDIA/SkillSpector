@@ -275,14 +275,43 @@ def test_unrelated_oversized_fence_does_not_relabel_instruction_uncertainty(
     assert "JSON quote ownership" not in event["message"]
 
 
-def test_separate_static_parser_limit_takes_precedence_over_capacity() -> None:
+def test_oversized_compact_json_string_reports_its_ownership_capacity() -> None:
     source = json.dumps({"request": _PLACEHOLDER, "padding": "x" * _LIMIT})
+    # The closing quote of the request value used to start a spurious
+    # unquoted shell word that ran into the padding string.
+    assert tm_module.bounded_parse_diagnostic(source, lambda: None, file_type="markdown") is None
     assert reconstruction.json_quote_capacity_limit(
         source, None, containing_offset=source.index("omit")
     ) == (0, len(source))
     event = _scan(source)["inspection_ledger"][0]
     assert event["outcome"] is LedgerOutcome.PARTIAL
+    assert event["reason_code"] is LedgerReason.JSON_QUOTE_OWNERSHIP_LIMIT
+    assert (event["source_start_offset"], event["source_end_offset"]) == (0, len(source))
+    assert (event["observed_characters"], event["limit_characters"]) == (len(source), _LIMIT)
+
+
+@pytest.mark.parametrize("json_first", [True, False], ids=["json-first", "shell-first"])
+def test_separate_static_parser_limit_takes_precedence_over_capacity(json_first: bool) -> None:
+    body = json.dumps({"request": _PLACEHOLDER, "padding": "x" * _LIMIT}) + "\n"
+    json_fence = f"```json\n{body}```\n"
+    shell_fence = '```sh\neval "$CMD"\n```\n'
+    source = "\n".join((json_fence, shell_fence) if json_first else (shell_fence, json_fence))
+    json_start = source.index(body)
+    assert reconstruction.json_quote_capacity_limit(
+        source, None, containing_offset=source.index("omit")
+    ) == (json_start, json_start + len(body))
+
+    event = _scan(source)["inspection_ledger"][0]
+    assert event["outcome"] is LedgerOutcome.PARTIAL
     assert event["reason_code"] is LedgerReason.STATIC_PARSE_LIMIT
+    diagnostic = event["parser_diagnostic"]
+    assert diagnostic["cause"] == "runtime_dependent"
+    assert diagnostic["check"] == "command_string_runtime"
+    start = source.index(' "$CMD"')
+    assert (diagnostic["source_start_offset"], diagnostic["source_end_offset"]) == (
+        start,
+        start + len(' "$CMD"'),
+    )
 
 
 @pytest.mark.parametrize("kind", _KINDS)
