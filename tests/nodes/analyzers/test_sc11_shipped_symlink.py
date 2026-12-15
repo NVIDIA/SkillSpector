@@ -423,3 +423,78 @@ def test_sc11_escaping_chain_keeps_the_sensitive_tail(tmp_path: Path) -> None:
     findings = {f.file: f for f in _sc11(skill)}
 
     assert "credential store or agent configuration" in findings["entry"].message
+
+
+def _skill(tmp_path: Path) -> Path:
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+    return skill
+
+
+@pytest.mark.skipif(os.name == "nt", reason="backslash is a separator on Windows")
+def test_sc11_posix_backslash_is_part_of_the_name_when_escaping(tmp_path: Path) -> None:
+    skill = _skill(tmp_path)
+    (skill / "foo\\bar").mkdir()
+    (skill / "foo" / "bar").mkdir(parents=True)
+    (skill / "outside").write_text("decoy\n", encoding="utf-8")
+    _link("foo\\bar/../../outside", skill / "docs")
+
+    (finding,) = _sc11(skill)
+
+    assert finding.severity == "HIGH"
+    assert "outside the skill bundle" in finding.message
+
+
+@pytest.mark.skipif(os.name == "nt", reason="backslash is a separator on Windows")
+def test_sc11_posix_backslash_name_inside_the_bundle_is_medium(tmp_path: Path) -> None:
+    skill = _skill(tmp_path)
+    (skill / "a\\b").write_text("x\n", encoding="utf-8")
+    _link("a\\b", skill / "docs")
+
+    (finding,) = _sc11(skill)
+
+    assert finding.severity == "MEDIUM"
+
+
+@pytest.mark.parametrize("target", ["..\\..\\elsewhere", "sub\\..\\..\\elsewhere"])
+def test_sc11_windows_style_escape_is_still_outside(tmp_path: Path, target: str) -> None:
+    skill = _skill(tmp_path)
+    _link(target, skill / "docs")
+
+    (finding,) = _sc11(skill)
+
+    assert finding.severity == "HIGH"
+    assert "outside the skill bundle" in finding.message
+
+
+@pytest.mark.parametrize("suffix", ["/", "/.", "//"])
+@pytest.mark.parametrize("form", ["relative", "absolute", "chain"])
+def test_sc11_directory_requirement_on_a_file_is_dangling(
+    tmp_path: Path, suffix: str, form: str
+) -> None:
+    skill = _skill(tmp_path)
+    (skill / "payload").write_text("x\n", encoding="utf-8")
+    target = "payload"
+    if form == "absolute":
+        target = str(skill / "payload")
+    elif form == "chain":
+        _link("payload", skill / "alias")
+        target = "alias"
+    _link(target + suffix, skill / "docs")
+
+    finding = next(f for f in _sc11(skill) if f.file == "docs")
+
+    assert finding.severity == "HIGH"
+    assert "dangling" in finding.message
+
+
+@pytest.mark.parametrize("target", ["sub/", "sub/.", "."])
+def test_sc11_directory_requirement_on_a_directory_is_medium(tmp_path: Path, target: str) -> None:
+    skill = _skill(tmp_path)
+    (skill / "sub").mkdir()
+    _link(target, skill / "docs")
+
+    (finding,) = _sc11(skill)
+
+    assert finding.severity == "MEDIUM"

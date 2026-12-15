@@ -4088,6 +4088,35 @@ def _sc11_parts_below_root(target: str, root_text: str) -> list[str] | None:
     return parts[len(root_parts) :] if head == root_parts else None
 
 
+def _sc11_native_target(target: str) -> str:
+    """Read a link target with the host's separators: only Windows splits on ``\\``."""
+    return _sc11_normalize_target(target) if os.name == "nt" else target
+
+
+def _sc11_windows_reading_leaves_root(target: str, depth: int, root_text: str) -> bool:
+    """Whether a normalized *target*, read as a Windows path, leaves the root.
+
+    A bundle scanned on POSIX may be installed on Windows. This check is lexical
+    and can only raise a link to ``outside``; *depth* counts the directories
+    between the root and the link.
+    """
+    if target.startswith("//"):
+        return True
+    parts = [part for part in target.split("/") if part not in ("", ".")]
+    if _sc11_is_absolute(target):
+        below = _sc11_parts_below_root(target, root_text)
+        if below is None:
+            return True
+        parts, depth = below, 0
+    if any(_SC11_DRIVE_COMPONENT.match(part) for part in parts):
+        return True
+    for part in parts:
+        depth += -1 if part == ".." else 1
+        if depth < 0:
+            return True
+    return False
+
+
 def _sc11_classify_link(
     root: Path, root_text: str, link_rel: str, raw_target: str
 ) -> tuple[str, str]:
@@ -4101,7 +4130,7 @@ def _sc11_classify_link(
     ``(kind, evidence_path)`` where *evidence_path* is skill-relative for
     internal/dangling links and the normalized link text for outward ones.
     """
-    target = _sc11_normalize_target(raw_target)
+    target = _sc11_native_target(raw_target)
     # Directories already verified as real, below the root. The link's own parents
     # qualify because the walk only descends into real directories.
     walked = [part for part in posixpath.dirname(link_rel).split("/") if part]
@@ -4113,6 +4142,10 @@ def _sc11_classify_link(
         if link_text is not None:
             # The whole path still to be resolved, reported if it leaves the root.
             outward_evidence = posixpath.join(link_text, *pending)
+            if os.name != "nt" and "\\" in link_text:
+                windows_text = _sc11_normalize_target(link_text)
+                if _sc11_windows_reading_leaves_root(windows_text, len(walked), root_text):
+                    return "outside", posixpath.join(windows_text, *pending)
             if link_text.startswith("//"):
                 return "outside", outward_evidence
             if _sc11_is_absolute(link_text):
@@ -4126,6 +4159,10 @@ def _sc11_classify_link(
             # joined on Windows, so it is never joined.
             if any(_SC11_DRIVE_COMPONENT.match(part) for part in parts):
                 return "outside", outward_evidence
+            # ``name/`` and ``name/.`` require ``name`` to be a directory. Keep a
+            # ``.`` so that a file in that position is reported as dangling.
+            if link_text.endswith(("/", "/.")):
+                parts.append(".")
             pending = parts + pending
             link_text = None
         if not pending:
@@ -4134,6 +4171,8 @@ def _sc11_classify_link(
         evidence = "/".join([*walked, part, *pending])
         if at_file:
             return "dangling", evidence
+        if part == ".":
+            continue
         if part == "..":
             if not walked:
                 return "outside", outward_evidence
@@ -4146,7 +4185,7 @@ def _sc11_classify_link(
                 hops += 1
                 if hops >= max(1, MAX_SC11_LINK_HOPS):
                     return "dangling", evidence
-                link_text = _sc11_normalize_target(os.readlink(candidate))
+                link_text = _sc11_native_target(os.readlink(candidate))
                 continue
         except OSError:
             return "dangling", evidence
