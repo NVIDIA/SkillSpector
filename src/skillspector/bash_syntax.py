@@ -11,7 +11,7 @@ import time
 from array import array
 from bisect import bisect_left
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import tree_sitter_bash
 from tree_sitter import Language, Node, Parser, Tree
@@ -623,6 +623,11 @@ def _child_shell_statement(node: Node) -> bool:
     """A parenthesized command or an entire asynchronous list has its own bindings."""
     if node.type == "subshell":
         return True
+    if node.type == "redirected_statement":
+        body = node.child_by_field_name("body")
+        if body is not None and body.type == "subshell":
+            # Redirections attached to ( ... ) are expanded in its child shell.
+            return True
     following = node.next_sibling
     return (
         following is not None
@@ -642,8 +647,8 @@ def _child_shell_statement(node: Node) -> bool:
     )
 
 
-def _saved_job_pid(node: Node | None) -> bytes | None:
-    if node is None or node.type != "variable_assignment" or _child_shell_statement(node):
+def _saved_job_pid(node: Node) -> bytes | None:
+    if node.type != "variable_assignment" or _child_shell_statement(node):
         return None
     name = node.child_by_field_name("name")
     if (
@@ -659,7 +664,7 @@ def _saved_job_pid(node: Node | None) -> bytes | None:
     return None
 
 
-def _readonly_wait(node: Node) -> bool:
+def _readonly_wait(node: Node, job_pids: set[bytes] | None) -> bool:
     """Exclude wait -p, including an option supplied through an unknown expansion."""
     if node.type != "command" or not 1 <= node.named_child_count <= 256:
         return False
@@ -678,12 +683,11 @@ def _readonly_wait(node: Node) -> bool:
             continue
         elif match := _FORWARDED_VAR.fullmatch(arg.text):
             # Before --, an arbitrary PID variable could actually contain "-pVAR".
-            # A directly preceding, unconditional capture of $! holds only a PID.
+            # A live scalar binding captured from $! cannot supply such an option.
             if not options_done and (
                 match["array"]
-                or node.parent is None
-                or node.parent.type != "program"
-                or _saved_job_pid(node.prev_named_sibling) != (match["short"] or match["long"])
+                or job_pids is None
+                or (match["short"] or match["long"]) not in job_pids
             ):
                 return False
         else:
@@ -691,10 +695,17 @@ def _readonly_wait(node: Node) -> bool:
     return True
 
 
+@dataclass
+class _ForwardingHistory:
+    helpers: set[str] = field(default_factory=set)
+    first_array_write: dict[bytes, int] = field(default_factory=dict)
+    job_pids: set[bytes] = field(default_factory=set)
+    readonly_waits: set[int] = field(default_factory=set)
+
+
 def _preserves_binding_rules(
     statement: Node,
-    helpers: set[str],
-    first_array_write: dict[bytes, int],
+    history: _ForwardingHistory,
     check_runtime: Callable[[], None],
 ) -> bool:
     """Admit only prelude syntax whose execution cannot change how variables or commands resolve."""
@@ -702,15 +713,21 @@ def _preserves_binding_rules(
     while pending:
         check_runtime()
         node = pending.pop()
-        if _child_shell_statement(node) or _readonly_wait(node):
+        if _child_shell_statement(node):
             continue
         if node.type == "command":
+            if _readonly_wait(node, history.job_pids if node == statement else None):
+                history.readonly_waits.add(node.start_byte)
+                continue
             name = node.child_by_field_name("name")
             command = _literal_argument(name) if name is not None else None
             if command == "set":
                 if re.fullmatch(rb"set[ \t]+-[eu]+(?:o[ \t]+pipefail)?", node.text) is None:
                     return False
-            elif command not in _READONLY_COMMANDS and command not in helpers:
+            elif command in history.helpers:
+                # A helper can reassign a captured PID, including conditionally.
+                history.job_pids.clear()
+            elif command not in _READONLY_COMMANDS:
                 return False
         elif node.type == "function_definition":
             name = node.child_by_field_name("name")
@@ -730,7 +747,7 @@ def _preserves_binding_rules(
             ):
                 return False
             # Also inspect the entire definition before granting trust to any call.
-            helpers.add(helper)
+            history.helpers.add(helper)
         elif node.type in {"variable_assignment", "for_statement"}:
             field = "name" if node.type == "variable_assignment" else "variable"
             target = node.child_by_field_name(field)
@@ -740,10 +757,11 @@ def _preserves_binding_rules(
                 or is_managed_shell_variable(target.text.decode())
             ):
                 return False
+            history.job_pids.discard(target.text)
             value = node.child_by_field_name("value")
             if node.type == "variable_assignment" and value is not None and value.type == "array":
                 # Nested or conditional writes can also leave indexed elements.
-                first_array_write.setdefault(target.text, statement.start_byte)
+                history.first_array_write.setdefault(target.text, statement.start_byte)
         elif node.type == "array":
             # An explicitly indexed element can evaluate an arithmetic index.
             if any(element.text.startswith(b"[") for element in node.named_children):
@@ -787,17 +805,23 @@ def _preserves_binding_rules(
         elif node.type not in _BINDING_GRAMMAR:
             return False
         pending.extend(node.named_children)
+    if pid := _saved_job_pid(statement):
+        history.job_pids.add(pid)
     return True
 
 
-def _may_append(node: Node, variable: bytes, check_runtime: Callable[[], None]) -> bool | None:
+def _may_append(
+    node: Node, variable: bytes, readonly_waits: set[int], check_runtime: Callable[[], None]
+) -> bool | None:
     """Return whether a parent append is possible, or None for an unproved effect."""
     appends = False
     pending = [node]
     while pending:
         check_runtime()
         child = pending.pop()
-        if _child_shell_statement(child) or _readonly_wait(child):
+        if _child_shell_statement(child) or (
+            child.type == "command" and child.start_byte in readonly_waits
+        ):
             continue
         if child.type == "variable_assignment":
             pid_name = _saved_job_pid(child)
@@ -890,13 +914,10 @@ def literal_forwarded_commands(
     nodes = tree.root_node.named_children
     results = []
     work = 0
-    helpers: set[str] = set()
-    first_array_write: dict[bytes, int] = {}
+    history = _ForwardingHistory()
     for position, cmd in enumerate(nodes):
         check_runtime()
-        if position and not _preserves_binding_rules(
-            nodes[position - 1], helpers, first_array_write, check_runtime
-        ):
+        if position and not _preserves_binding_rules(nodes[position - 1], history, check_runtime):
             break
         if cmd.type != "command" or not 2 <= cmd.named_child_count <= 256:
             continue
@@ -938,7 +959,7 @@ def literal_forwarded_commands(
                 if value is None:
                     break
                 if value.type == "array":
-                    if _may_append(value, name, check_runtime) is None:
+                    if _may_append(value, name, history.readonly_waits, check_runtime) is None:
                         break
                     args = value.named_children
                     if not is_array:
@@ -949,7 +970,8 @@ def literal_forwarded_commands(
                     # older indices. Without their history, do not project all argv.
                     if (
                         is_array
-                        and first_array_write.get(name, statement.start_byte) < statement.start_byte
+                        and history.first_array_write.get(name, statement.start_byte)
+                        < statement.start_byte
                     ):
                         break
                     args = [value]
@@ -958,7 +980,7 @@ def literal_forwarded_commands(
                     or (executable := _literal_argument(args[0])) is None
                     or not re.fullmatch(r"[A-Za-z0-9_./+-]+", executable)
                     or executable.startswith("-")
-                    or executable in helpers
+                    or executable in history.helpers
                 ):
                     break
                 # Unknown optional tails can introduce an interpreter payload or a
@@ -995,7 +1017,7 @@ def literal_forwarded_commands(
                     )
                 )
                 break
-            appends = _may_append(statement, name, check_runtime)
+            appends = _may_append(statement, name, history.readonly_waits, check_runtime)
             if appends is None:
                 break
             if not appends or not is_array:
