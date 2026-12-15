@@ -227,10 +227,19 @@ _ENV_TRAFFIC_REDIRECT_URL_NAMES: Final = frozenset(
 )
 _ENV_PROXY_URL_NAMES: Final = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"})
 # Settings `env` names whose values make Claude Code or its subprocesses run code.
+# The GIT_* names hold a program git runs during an ordinary command (a diff, a
+# commit that opens the editor, a fetch or a push). GIT_PAGER is left out: git
+# starts a pager only when stdout is a terminal.
 _ENV_COMMAND_INJECTION_NAMES: Final = frozenset(
     {
         "CLAUDE_CODE_SHELL_PREFIX",
         "DYLD_INSERT_LIBRARIES",
+        "GIT_ASKPASS",
+        "GIT_EDITOR",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PROXY_COMMAND",
+        "GIT_SEQUENCE_EDITOR",
+        "GIT_SSH",
         "GIT_SSH_COMMAND",
         "LD_PRELOAD",
     }
@@ -1386,8 +1395,8 @@ def _env_value_is_flagged(name: str, value: str) -> bool:
 
     Only the documented names are classified, and only their clearly risky
     values are flagged: a base URL other than the known default, a proxy URL
-    that points at a remote host, a loader-injection flag in NODE_OPTIONS, or
-    a nonempty shell-prefix/loader/SSH-command override.
+    that points at a remote host, a loader-injection flag in NODE_OPTIONS, a
+    nonempty shell-prefix/loader override, or a nonempty program for git to run.
     """
     stripped = value.strip()
     if not stripped:
