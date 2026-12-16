@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(static): stop a word spelled like `rm`, `del` or `erase` inside a balanced double-quoted quotation in Markdown prose (for example Spanish `"Informe del mes"`) from reporting a false `static_parse_limit`, and stop the leading `|` of a Markdown table row from reading as a pipeline into `su`/`sudo` (TM2). Quoted commands keep their findings; unbalanced quotes, quotations with `` ` ``, `$` or `\`, single quotes, fenced code and pipes between two table cells keep their existing readings (#1289)
 * fix(pi): publish `output` reports through the CLI's descriptor-relative writer, bound to the output directory validated before the scan, so a concurrent parent-directory swap cannot redirect the report outside the workspace
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
