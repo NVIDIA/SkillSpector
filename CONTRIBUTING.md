@@ -33,7 +33,8 @@ make format-check
 ```
 
 If you can only run the initial checks, follow the draft PR path below.
-For full validation, `make test` runs the unit and integration suites.
+For full validation, `make test` runs the unit and integration suites. Check for
+skipped required tests even when the command exits successfully.
 `make test-integration` may call a configured LLM provider and send test content to it. Review the
 [testing guide](docs/DEVELOPMENT.md#7-testing) and provider prerequisites before
 running the full target. The unit-test marker selection does not cover every CI
@@ -55,15 +56,14 @@ Not run: make test-integration (no LLM provider configured)
 
 The maintainer responsible for merging uses the draft PR to record the required
 integration checks, who will obtain the results, and the shareable outcomes.
-The maintainer arranges a maintainer-approved test environment for
-provider-backed checks.
+The maintainer arranges an approved test environment for provider-backed checks.
 Share results without credentials or private test data.
 
 Record failed, skipped or unavailable checks and summarize the next action, such
 as a code fix or waiting for a runner. Public unit CI does not cover the integration suite. If the PR changes, record the new commit,
 the checks rerun, and why any earlier result still applies. Keep the PR in draft
-until the maintainer verifies passing evidence for all required checks on the
-revision being merged.
+until the maintainer verifies that the passing evidence for every required check
+applies to the revision being merged.
 
 ### Antivirus alerts on test fixtures
 
