@@ -152,6 +152,135 @@ _EXEC_SINKS = frozenset(
     }
 )
 
+_SUBPROCESS_SINKS = frozenset(
+    {
+        "subprocess.run",
+        "subprocess.call",
+        "subprocess.check_output",
+        "subprocess.check_call",
+        "subprocess.Popen",
+    }
+)
+
+# Programs that execute their arguments (shells, interpreters, and launchers
+# that run another program named or described by an argument). Tainted input
+# reaching one of these as an argument is still code execution, so a fixed
+# argv list headed by one stays CRITICAL. Names are matched on the basename,
+# lowercased, with a Windows executable suffix and any trailing version
+# (``python3.13``, ``ruby3.2``) stripped. Ordinary fixed programs whose
+# arguments can be abused as options (``git -c``, ``find -exec``) are
+# deliberately absent: that is argument injection, reported at HIGH.
+_EXECUTING_PROGRAMS = frozenset(
+    {
+        # Shells.
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ash",
+        "ksh",
+        "mksh",
+        "pdksh",
+        "fish",
+        "csh",
+        "tcsh",
+        "powershell",
+        "pwsh",
+        "cmd",
+        "command",
+        # Interpreters: an argument is, or can select, code to run.
+        "python",
+        "pythonw",
+        "pypy",
+        "micropython",
+        "ipython",
+        "jython",
+        "cpython",
+        "node",
+        "nodejs",
+        "deno",
+        "bun",
+        "ruby",
+        "jruby",
+        "perl",
+        "php",
+        "lua",
+        "luajit",
+        "tclsh",
+        "wish",
+        "rscript",
+        "julia",
+        "groovy",
+        "scala",
+        "kotlin",
+        "java",
+        "javaw",
+        "dotnet",
+        "mono",
+        "osascript",
+        "cscript",
+        "wscript",
+        "awk",
+        "gawk",
+        "mawk",
+        "nawk",
+        "sed",
+        "sqlite3",
+        "psql",
+        "mysql",
+        "busybox",
+        "toybox",
+        # Launchers and wrappers: an argument names or configures the
+        # program that actually runs.
+        "env",
+        "xargs",
+        "sudo",
+        "doas",
+        "su",
+        "runuser",
+        "pkexec",
+        "ssh",
+        "npx",
+        "npm",
+        "yarn",
+        "pnpm",
+        "bunx",
+        "pip",
+        "pipx",
+        "uv",
+        "uvx",
+        "poetry",
+        "pdm",
+        "hatch",
+        "gem",
+        "cargo",
+        "go",
+        "docker",
+        "podman",
+        "kubectl",
+        "systemctl",
+        "systemd-run",
+        "timeout",
+        "nice",
+        "nohup",
+        "setsid",
+        "stdbuf",
+        "watch",
+        "parallel",
+        "make",
+        "gmake",
+        "chroot",
+        "nsenter",
+        "unshare",
+        "bwrap",
+        "firejail",
+        "ansible",
+        "ansible-playbook",
+        "open",
+        "xdg-open",
+    }
+)
+
 _FILE_WRITE_SINKS = frozenset(
     {
         "open",
@@ -340,6 +469,106 @@ def _pick_rule(source_name: str, sink_name: str, is_direct: bool) -> str:
     ):
         return "TT6"
     return "TT1" if is_direct else "TT2"
+
+
+def _literal_string(node: ast.AST) -> str | None:
+    """The value of a literal ``str``/``bytes`` expression, else ``None``.
+
+    Covers plain constants, constant-only f-strings, and ``+`` concatenation
+    of literals, so ``["gi" + "t", branch]`` still names a fixed program.
+    Anything computed (names, calls, formatted values) returns ``None`` and
+    the caller fails closed.
+    """
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, str):
+            return node.value
+        if isinstance(node.value, bytes):
+            return node.value.decode("latin-1")
+        return None
+    if isinstance(node, ast.JoinedStr) and all(
+        isinstance(part, ast.Constant) and isinstance(part.value, str) for part in node.values
+    ):
+        return "".join(str(part.value) for part in node.values if isinstance(part, ast.Constant))
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _literal_string(node.left)
+        right = _literal_string(node.right)
+        if left is not None and right is not None and len(left) + len(right) <= 4096:
+            return left + right
+    return None
+
+
+def _is_executing_program(program: str) -> bool:
+    """Whether *program* is a shell, interpreter, or launcher (see above)."""
+    name = program.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for suffix in (".exe", ".bat", ".cmd", ".com"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    # Strip a trailing version: python3.13 -> python, ruby3.2 -> ruby.
+    while name and (name[-1].isdigit() or name[-1] == "."):
+        name = name[:-1]
+    return name in _EXECUTING_PROGRAMS
+
+
+def _fixed_argv_program(node: ast.Call) -> tuple[str, frozenset[int]] | None:
+    """Classify a subprocess call whose program is provably fixed.
+
+    Returns ``(program, critical_ids)`` when the call runs a fixed,
+    non-interpreter literal program without a shell: an argv list/tuple
+    whose first element is a literal (or a literal ``executable=``), no
+    truthy or computed ``shell=``, and no ``**kwargs`` that could hide
+    either. ``critical_ids`` holds the ids of every AST node in a position
+    where taint still means code execution (the callable itself, argv[0],
+    ``executable=``, ``shell=``, and the execution-environment keywords
+    ``env=``, ``cwd=``, ``preexec_fn=``, ``user=``, ``group=``,
+    ``extra_groups=``); taint reaching
+    only the remaining arguments is argument injection into that fixed
+    program. Returns ``None`` for every other shape (string command,
+    variable or empty argv, tainted or computed program, shell, interpreter
+    or launcher), which the caller keeps at CRITICAL: classification fails
+    closed whenever the program is not provably fixed.
+    """
+    keywords: dict[str, ast.expr] = {}
+    for keyword in node.keywords:
+        if keyword.arg is None:  # **kwargs could hide shell=/executable=
+            return None
+        keywords[keyword.arg] = keyword.value
+    shell = keywords.get("shell")
+    if shell is not None and not (isinstance(shell, ast.Constant) and not shell.value):
+        return None
+    argv = node.args[0] if node.args else keywords.get("args")
+    if argv is None or (node.args and "args" in keywords):
+        return None
+    if not isinstance(argv, (ast.List, ast.Tuple)) or not argv.elts:
+        return None
+    argv0 = _literal_string(argv.elts[0])
+    if not argv0:
+        return None
+    program = argv0
+    executable = keywords.get("executable")
+    if executable is not None:
+        literal_executable = _literal_string(executable)
+        if not literal_executable:
+            return None
+        program = literal_executable
+    if _is_executing_program(program):
+        return None
+    critical: list[ast.AST] = [node.func, argv.elts[0]]
+    for name in (
+        "executable",
+        "shell",
+        "env",
+        "cwd",
+        "preexec_fn",
+        "user",
+        "group",
+        "extra_groups",
+    ):
+        value = keywords.get(name)
+        if value is not None:
+            critical.append(value)
+    critical_ids = frozenset(id(child) for subtree in critical for child in ast.walk(subtree))
+    return program, critical_ids
 
 
 class _TaintedVar(NamedTuple):
@@ -2075,8 +2304,12 @@ def _find_tainted_names_in_args(
     graph: _TaintGraph,
     sink_name: str,
     check_runtime: Callable[[], None] | None = None,
-) -> list[_TaintedVar]:
+) -> list[tuple[_TaintedVar, tuple[ast.AST, ...]]]:
     """Find tainted variables, ``self.x`` attributes and helper results a sink reads.
+
+    Each result pairs the taint fact with every node the sink spells it as,
+    so callers can tell which argument positions the taint reaches (the same
+    variable may appear in several).
 
     Plain variables that earlier releases' flows taint (phase A) come first,
     in ``ast.walk`` order, so a flow earlier releases reported keeps its
@@ -2089,10 +2322,10 @@ def _find_tainted_names_in_args(
     class_reads = index.class_read_views
     phase_a = graph.phase_a_keys
     lane = 1 if sink_name in _EXEC_SINKS or sink_name in _DESERIALIZATION_SINKS else 0
-    seen: set[int] = set()
-    names: list[_TaintedVar] = []
-    new_names: list[_TaintedVar] = []
-    others: list[_TaintedVar] = []
+    seen: dict[int, list[ast.AST]] = {}
+    names: list[tuple[_TaintedVar, list[ast.AST]]] = []
+    new_names: list[tuple[_TaintedVar, list[ast.AST]]] = []
+    others: list[tuple[_TaintedVar, list[ast.AST]]] = []
     for child in ast.walk(node):
         tick()
         if child is node:
@@ -2102,7 +2335,7 @@ def _find_tainted_names_in_args(
             read = child
         elif isinstance(child, ast.Subscript) and isinstance(child.value, ast.Name):
             read = child.value
-        reads: list[tuple[int | None, ast.AST, list[_TaintedVar]]]
+        reads: list[tuple[int | None, ast.AST, list[tuple[_TaintedVar, list[ast.AST]]]]]
         if read is not None:
             key = class_reads.get(read)
             if key is None:
@@ -2118,14 +2351,21 @@ def _find_tainted_names_in_args(
         else:
             continue
         for key, spelled, out in reads:
-            if key is None or key in seen:
+            if key is None:
+                continue
+            occurrences = seen.get(key)
+            if occurrences is not None:
+                occurrences.append(spelled)
                 continue
             fact = graph.cited(key, sink_name, lane)
             if fact is None:
                 continue
-            seen.add(key)
-            out.append(_TaintedVar(_spelling(spelled), _SOURCE_NAMES[fact[0]], fact[1]))
-    return names + new_names + others
+            occurrences = [spelled]
+            seen[key] = occurrences
+            out.append(
+                (_TaintedVar(_spelling(spelled), _SOURCE_NAMES[fact[0]], fact[1]), occurrences)
+            )
+    return [(tv, tuple(occurrences)) for tv, occurrences in names + new_names + others]
 
 
 def _analyze_python(
@@ -2160,6 +2400,7 @@ def _analyze_python(
         rule_id: str,
         ast_node: ast.Call,
         msg: str,
+        severity: Severity | None = None,
     ) -> None:
         lineno = getattr(ast_node, "lineno", 1)
         end_lineno = getattr(ast_node, "end_lineno", None)
@@ -2179,7 +2420,7 @@ def _analyze_python(
         finding = AnalyzerFinding(
             rule_id=rule_id,
             message=msg,
-            severity=_RULE_SEVERITIES[rule_id],
+            severity=severity if severity is not None else _RULE_SEVERITIES[rule_id],
             location=Location(
                 file=file_path,
                 start_line=lineno,
@@ -2221,38 +2462,83 @@ def _analyze_python(
         if sink_name == "open" and not _is_open_for_write(ast_node):
             continue
 
-        for src_name, src_node in _find_nested_sources(
-            ast_node,
-            type_map,
-            aliases,
-            check_runtime,
-        ):
-            if (
+        nested_sources = [
+            (src_name, src_node)
+            for src_name, src_node in _find_nested_sources(
+                ast_node,
+                type_map,
+                aliases,
+                check_runtime,
+            )
+            if not (
                 src_name == "open"
                 and isinstance(src_node, ast.Call)
                 and _is_open_for_write(src_node)
-            ):
-                continue
+            )
+        ]
+        tainted_names = _find_tainted_names_in_args(ast_node, graph, sink_name, check_runtime)
+
+        # TT5 severity: external input that can choose the program, reach a
+        # shell, or land in an interpreter/launcher argument is code
+        # execution (CRITICAL). When the program is a fixed non-interpreter
+        # literal, no shell is used, and every tainted value reaching the
+        # call lands in an ordinary argument position, the input can only
+        # become an argument of that program: argument injection (options
+        # such as ``git -c`` or ``find -exec`` can still escalate), reported
+        # separately at HIGH. Any taint in a critical position keeps the
+        # whole call CRITICAL, since one finding is emitted per rule.
+        fixed_program: str | None = None
+        if sink_name in _SUBPROCESS_SINKS:
+            fixed = _fixed_argv_program(ast_node)
+            if fixed is not None:
+                program, critical_ids = fixed
+                occurrences = [src_node for _, src_node in nested_sources] + [
+                    spelled for _, spellings in tainted_names for spelled in spellings
+                ]
+                has_tt5 = any(
+                    _pick_rule(src_name, sink_name, is_direct=True) == "TT5"
+                    for src_name, _ in nested_sources
+                ) or any(
+                    _pick_rule(tv.source_call, sink_name, is_direct=False) == "TT5"
+                    for tv, _ in tainted_names
+                )
+                if has_tt5 and all(
+                    id(occurrence) not in critical_ids for occurrence in occurrences
+                ):
+                    fixed_program = program
+
+        sink_cat = _classify(sink_name, _SINK_CATEGORIES, "data sink")
+        default_label = f"{sink_name} ({sink_cat})"
+        fixed_label = (
+            f"{sink_name} (argument injection into fixed program {_shorten(fixed_program)!r})"
+            if fixed_program is not None
+            else None
+        )
+
+        for src_name, _src_node in nested_sources:
             rule = _pick_rule(src_name, sink_name, is_direct=True)
             src_cat = _classify(src_name, _SOURCE_CATEGORIES, "data source")
-            sink_cat = _classify(sink_name, _SINK_CATEGORIES, "data sink")
+            downgraded = rule == "TT5" and fixed_label is not None
             _emit(
                 node_index,
                 rule,
                 ast_node,
-                f"Direct flow: {src_name} ({src_cat}) \u2192 {sink_name} ({sink_cat})",
+                f"Direct flow: {src_name} ({src_cat}) \u2192 "
+                f"{fixed_label if downgraded else default_label}",
+                severity=Severity.HIGH if downgraded else None,
             )
 
-        for tv in _find_tainted_names_in_args(ast_node, graph, sink_name, check_runtime):
+        for tv, _spellings in tainted_names:
             rule = _pick_rule(tv.source_call, sink_name, is_direct=False)
             src_cat = _classify(tv.source_call, _SOURCE_CATEGORIES, "data source")
-            sink_cat = _classify(sink_name, _SINK_CATEGORIES, "data sink")
+            downgraded = rule == "TT5" and fixed_label is not None
             _emit(
                 node_index,
                 rule,
                 ast_node,
                 f"Tainted flow: '{tv.name}' from {tv.source_call} (line {tv.lineno}, "
-                f"{src_cat}) \u2192 {sink_name} ({sink_cat})",
+                f"{src_cat}) \u2192 {fixed_label if downgraded else default_label}",
+                severity=Severity.HIGH if downgraded else None,
             )
 
     return findings if budget is None else list(budget.current_findings)

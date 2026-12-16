@@ -416,6 +416,145 @@ class TestExternalInputToExec:
         assert len(tt5) >= 1
 
 
+# ── TT5 severity: fixed argv program vs code execution (#1424) ─────────
+
+
+def _tt5_severities(code: str) -> list[str]:
+    return [f.severity for f in _run(code) if f.rule_id == "TT5"]
+
+
+class TestFixedArgvSeverity:
+    """A fixed non-interpreter argv program is argument injection (HIGH);
+
+    shell use, a tainted or unknown program, and shell/interpreter/launcher
+    programs stay CRITICAL.
+    """
+
+    def test_issue_example_fixed_git_argv_is_high(self):
+        code = (
+            "import subprocess, sys\n"
+            "branch = sys.stdin.readline().strip()\n"
+            'subprocess.run(["git", "log", "--oneline", branch], check=True)\n'
+        )
+        tt5 = [f for f in _run(code) if f.rule_id == "TT5"]
+        assert [f.severity for f in tt5] == ["HIGH"]
+        assert "argument injection into fixed program 'git'" in tt5[0].message
+        assert "code execution" not in tt5[0].message
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            'subprocess.run(["git", "log", branch])',
+            'subprocess.call(["git", "log", branch])',
+            'subprocess.check_call(["git", "log", branch])',
+            'subprocess.check_output(["git", "log", branch])',
+            'subprocess.Popen(["git", "log", branch])',
+            'subprocess.run(("git", "log", branch), shell=False)',
+            'subprocess.run([b"git", b"log", branch])',
+            'subprocess.run(["gi" + "t", "log", branch])',
+            'subprocess.run(args=["git", "log", branch])',
+            'subprocess.run(["git", "log", branch], executable="/usr/bin/git")',
+            'subprocess.run(["log", branch], executable="/usr/bin/git")',
+            'subprocess.run(["git", "log", branch], cwd="/tmp", env={"PATH": "/usr/bin"})',
+            'subprocess.run(["find", ".", "-name", branch])',
+            'subprocess.run(["git", *branch])',
+        ],
+    )
+    def test_fixed_program_argument_taint_is_high(self, call):
+        code = f"import subprocess\nbranch = input()\n{call}\n"
+        assert _tt5_severities(code) == ["HIGH"]
+
+    def test_direct_input_in_argument_is_high(self):
+        code = 'import subprocess\nsubprocess.run(["git", "log", input()])\n'
+        assert _tt5_severities(code) == ["HIGH"]
+
+    def test_helper_function_fixed_argv_is_high(self):
+        code = (
+            "import subprocess\n"
+            "def show(branch):\n"
+            '    subprocess.run(["git", "log", branch])\n'
+            "show(input())\n"
+        )
+        assert _tt5_severities(code) == ["HIGH"]
+
+    def test_from_import_fixed_argv_is_high(self):
+        code = 'from subprocess import run\nbranch = input()\nrun(["git", "log", branch])\n'
+        assert _tt5_severities(code) == ["HIGH"]
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            'subprocess.run(["git", "log", branch], shell=True)',
+            'subprocess.run("git log " + branch, shell=True)',
+            'subprocess.run("git log " + branch)',
+            'subprocess.run([branch, "log"])',
+            'subprocess.run(["git", "log", branch], executable=branch)',
+            'subprocess.run(["git", "log", branch], shell=branch)',
+            'subprocess.run(["git", "log", branch], shell=flag)',
+            "subprocess.run([], input=branch)",
+            "subprocess.run((), input=branch)",
+            "subprocess.run(argv)",
+            'subprocess.run(["git"] + [branch])',
+            'subprocess.run([f"{prog}", branch])',
+            'subprocess.run(["git", "log", branch], **opts)',
+            'subprocess.run(["git", "log", "main"], env=branch)',
+            'subprocess.run(["git", "log", "main"], env={"LD_PRELOAD": branch})',
+            'subprocess.run(["git", "log", branch], executable=input())',
+            'subprocess.run(["git", "log", branch], executable="/bin/bash")',
+            'subprocess.run(["git", "log", "main"], cwd=branch)',
+        ],
+    )
+    def test_shell_or_unknown_program_stays_critical(self, call):
+        code = (
+            "import subprocess\n"
+            "branch = input()\n"
+            'argv = ["git", branch]\n'
+            'prog = "git"\n'
+            "flag = False\n"
+            "opts = {}\n"
+            f"{call}\n"
+        )
+        assert _tt5_severities(code) == ["CRITICAL"]
+
+    @pytest.mark.parametrize(
+        "program",
+        [
+            "bash",
+            "/bin/sh",
+            "zsh",
+            "python",
+            "python3.13",
+            "/usr/local/bin/python3",
+            "node",
+            "ruby3.2",
+            "perl",
+            "php8.2",
+            "/usr/bin/env",
+            "xargs",
+            "sudo",
+            "ssh",
+            "npx",
+            "pip",
+            "cmd.exe",
+            "powershell",
+            "busybox",
+            "docker",
+            "make",
+        ],
+    )
+    def test_interpreter_or_launcher_program_stays_critical(self, program):
+        code = f'import subprocess\nbranch = input()\nsubprocess.run(["{program}", branch])\n'
+        assert _tt5_severities(code) == ["CRITICAL"]
+
+    @pytest.mark.parametrize(
+        "call",
+        ["os.system(branch)", "os.popen(branch)", "eval(branch)", "exec(branch)"],
+    )
+    def test_other_exec_sinks_stay_critical(self, call):
+        code = f"import os\nbranch = input()\n{call}\n"
+        assert _tt5_severities(code) == ["CRITICAL"]
+
+
 # ── TT6: External / file input → deserialization sink ──────────────────
 
 

@@ -813,7 +813,7 @@ remain unproved; literal absolute file destinations are still eligible.
 | TT2 | Variable-Mediated Taint Flow | MEDIUM | Data flows from source to sink through intermediate variables |
 | TT3 | Credential Exfiltration Chain | CRITICAL | Credentials (env vars, secrets) flow to network output sinks |
 | TT4 | File Read to Network Exfiltration | HIGH | File contents flow to network output sinks |
-| TT5 | External Input to Code Execution | CRITICAL | Network or user input flows to exec/eval/subprocess sinks |
+| TT5 | External Input to Code Execution | CRITICAL | Network or user input flows to exec/eval/subprocess sinks (HIGH when it only reaches arguments of a fixed non-interpreter program run without a shell: argument injection) |
 
 ### YARA Signatures (4 patterns)
 
