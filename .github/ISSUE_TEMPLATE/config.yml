@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability privately
+    url: https://github.com/NVIDIA/SkillSpector/security/policy
+    about: Use the security policy's private NVIDIA PSIRT channels for suspected vulnerabilities.
