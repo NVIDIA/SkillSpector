@@ -1177,7 +1177,7 @@ applying your installation policy. This example allows only complete static
 scans with a `SAFE` recommendation and active findings no higher than MEDIUM.
 
 ```bash
-python - ./my-skill <<'PYTHON'
+python3 - ./my-skill <<'PYTHON'
 import json
 import subprocess
 import sys
@@ -1214,6 +1214,10 @@ if not isinstance(issues, list) or any(
     raise SystemExit("Hold installation for findings review")
 PYTHON
 ```
+
+If the gate reports incomplete analysis, rerun the same target and scope with
+`--format json` and inspect `analysis_completeness.ledger_exceptions` and
+`analysis_completeness.limitations`. When there is no report, check stderr.
 
 Use `--fail-on-findings` if your policy holds on **any** active finding.
 For semantic scans, configure the provider, omit `--no-llm`, and require
