@@ -8964,6 +8964,143 @@ def _bounded_shell_tokens(
     return tuple(tokens), limit, not complete or parse_limited
 
 
+_MARKDOWN_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\n]*)$", re.MULTILINE)
+_MARKDOWN_TABLE_DELIMITER_RE = re.compile(
+    r" {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*"
+)
+_MARKDOWN_PROSE_QUOTE_LINE_CHARS = 4096
+_MARKDOWN_TABLE_BLOCK_LINES = 4096
+
+
+def _markdown_fenced_ranges(content: str) -> list[tuple[int, int]]:
+    """Return ``(start, end)`` offsets of fenced code, open fences included."""
+    ranges: list[tuple[int, int]] = []
+    opener: tuple[str, int, int] | None = None
+    for match in _MARKDOWN_FENCE_RE.finditer(content):
+        run = match.group(1)
+        if opener is None:
+            if run[0] == "`" and "`" in match.group(2):
+                continue
+            opener = (run[0], len(run), match.start())
+        elif run[0] == opener[0] and len(run) >= opener[1] and not match.group(2).strip():
+            ranges.append((opener[2], match.end()))
+            opener = None
+    if opener is not None:
+        ranges.append((opener[2], len(content)))
+    return ranges
+
+
+def _in_markdown_fence(ranges: list[tuple[int, int]], offset: int) -> bool:
+    index = bisect_right(ranges, (offset, sys.maxsize)) - 1
+    return index >= 0 and ranges[index][0] <= offset < ranges[index][1]
+
+
+def _markdown_prose_quote_closer(
+    source: str,
+    command_start: int,
+    body_start: int,
+    fenced_ranges: list[tuple[int, int]],
+) -> int | None:
+    """Return the closer of a same-line prose quotation that encloses a command word.
+
+    A quotation such as ``"Informe del mes"`` in Markdown prose can hold a
+    word that is spelled like a command. Its closing quote ends the quotation;
+    it does not open an operand that runs to the end of the file. ``source``
+    is the document before projection, so inline code and runtime syntax are
+    still visible. Ownership is proven only for a line outside fenced code
+    whose double quotes balance, that carries no backtick, ``$`` or backslash,
+    and whose enclosing pair is delimited like prose on both sides. Anything
+    else keeps the conservative reading.
+    """
+    line_start = source.rfind("\n", 0, command_start) + 1
+    line_end = source.find("\n", body_start)
+    if line_end < 0:
+        line_end = len(source)
+    if line_end - line_start > _MARKDOWN_PROSE_QUOTE_LINE_CHARS:
+        return None
+    line = source[line_start:line_end]
+    if any(character in line for character in "$`\\"):
+        return None
+    if _in_markdown_fence(fenced_ranges, command_start):
+        return None
+    quotes = [index for index, character in enumerate(line) if character == '"']
+    if not quotes or len(quotes) % 2:
+        return None
+    word_start = command_start - line_start
+    word_end = body_start - line_start
+    for opener, closer in zip(quotes[::2], quotes[1::2], strict=True):
+        if not opener < word_start or word_end > closer:
+            continue
+        before = line[opener - 1] if opener else " "
+        after = line[closer + 1 : closer + 2] or "\n"
+        if (before.isspace() or before in "([") and (after.isspace() or after in ".,;:!?)]"):
+            return line_start + closer
+        return None
+    return None
+
+
+def _is_markdown_table_leading_pipe(
+    content: str,
+    pipe: int,
+    fenced_ranges: list[tuple[int, int]],
+    verdicts: dict[int, bool],
+) -> bool:
+    """Return whether ``pipe`` opens a row of a Markdown pipe table.
+
+    The leading ``|`` of a table row has no command on its left, so it cannot
+    be a shell pipeline. Only that pipe is recognized: a pipe between two
+    cells keeps the pipeline reading. The row must end with ``|`` and belong
+    to a block of such rows whose second row is the delimiter row.
+    ``verdicts`` remembers each visited row so a long table is walked once.
+    """
+    line_start = content.rfind("\n", 0, pipe) + 1
+    if pipe - line_start > 3 or content[line_start:pipe].strip(" "):
+        return False
+    line_end = content.find("\n", pipe)
+    if line_end < 0:
+        line_end = len(content)
+    row = content[pipe:line_end].rstrip(" \t\r")
+    if len(row) < 3 or not row.endswith("|") or row.endswith("\\|"):
+        return False
+    if _MARKDOWN_TABLE_DELIMITER_RE.fullmatch(row) is not None:
+        return False
+    if _in_markdown_fence(fenced_ranges, pipe):
+        return False
+
+    def is_row(start: int, end: int) -> bool:
+        text = content[start:end].rstrip(" \t\r")
+        stripped = text.lstrip(" ")
+        return len(text) - len(stripped) <= 3 and stripped.startswith("|") and len(stripped) > 1
+
+    visited = [line_start]
+    block_start = line_start
+    verdict: bool | None = verdicts.get(line_start)
+    budget = _MARKDOWN_TABLE_BLOCK_LINES
+    while verdict is None and block_start > 0 and budget:
+        previous_start = content.rfind("\n", 0, block_start - 1) + 1
+        if not is_row(previous_start, block_start - 1):
+            break
+        verdict = verdicts.get(previous_start)
+        block_start = previous_start
+        visited.append(block_start)
+        budget -= 1
+    if verdict is None:
+        header_end = content.find("\n", block_start)
+        delimiter_end = content.find("\n", header_end + 1) if header_end >= 0 else -1
+        if delimiter_end < 0:
+            delimiter_end = len(content)
+        delimiter = content[header_end + 1 : delimiter_end].rstrip(" \t\r")
+        verdict = (
+            bool(budget)
+            and header_end >= 0
+            and "|" in delimiter
+            and _MARKDOWN_TABLE_DELIMITER_RE.fullmatch(delimiter) is not None
+        )
+    for start in visited:
+        verdicts[start] = verdict
+    return verdict
+
+
 def _is_root_glob_documentation(
     content: str,
     command_start: int,
@@ -16076,6 +16213,7 @@ def _has_bounded_parse_exhaustion(
     decoded_starts = sorted(
         string.start for string in powershell_strings.values() if string.decoded
     )
+    markdown_fenced_ranges: list[tuple[int, int]] | None = None
     for command_start, body_start in _destructive_command_words(content):
         check_runtime()
         if command_start < covered_until:
@@ -16117,6 +16255,14 @@ def _has_bounded_parse_exhaustion(
                 begin, end = json_operand_spans[index]
                 if begin < command_start < body_start < end:
                     boundary = end - 1
+            if boundary is None and file_type == "markdown" and complete_context:
+                if markdown_fenced_ranges is None:
+                    markdown_fenced_ranges = _markdown_fenced_ranges(original_document)
+                # A balanced same-line quotation in Markdown prose ends at its
+                # own closer; the words inside it keep their bounded checks.
+                boundary = _markdown_prose_quote_closer(
+                    original_document, command_start, body_start, markdown_fenced_ranges
+                )
             if (
                 boundary is not None
                 and not any(character in word for character in "$`'\"\\")
@@ -16668,6 +16814,8 @@ def analyze(
                         {static_runner._VIEW_START_EVIDENCE: command.start},
                     )
 
+    table_fenced_ranges: list[tuple[int, int]] | None = None
+    table_row_verdicts: dict[int, bool] = {}
     for pattern, confidence in TM2_PATTERNS:
         matches = (
             static_runner.iter_paragraph_matches
@@ -16676,6 +16824,15 @@ def analyze(
         )
         for match_start, raw_match, source_evidence in rule_matches(matches, pattern):
             runtime_check()
+            if file_type == "markdown" and raw_match.startswith("|") and not source_evidence:
+                if table_fenced_ranges is None:
+                    table_fenced_ranges = _markdown_fenced_ranges(content)
+                if _is_markdown_table_leading_pipe(
+                    content, match_start, table_fenced_ranges, table_row_verdicts
+                ):
+                    # The leading pipe of a table row separates cells; no
+                    # command stands on its left to form a pipeline.
+                    continue
             line_num = line_number(match_start)
             context_text = ctx(match_start)
             matched = raw_match[:200]
