@@ -6,6 +6,7 @@
 import os
 import shutil
 import stat
+import sys
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -115,6 +116,11 @@ def cleanup_result(result: dict[str, object]) -> None:
     # The token-gap span cache is process-global and keyed by full input
     # text; a finished scan must not leave whole artifacts retained in it.
     _token_gap_span_cache_clear()
+    # The analyzer line-index caches hold recent texts the same way. Only clear
+    # them if the analyzers were loaded; importing them here would load them all.
+    analyzer_common = sys.modules.get("skillspector.nodes.analyzers.common")
+    if analyzer_common is not None:
+        analyzer_common.clear_line_caches()
     temp_dir = result.get("temp_dir_for_cleanup")
     if temp_dir and isinstance(temp_dir, str):
         remove_temp_tree(temp_dir)

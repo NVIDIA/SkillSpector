@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import ast
 import re
+from array import array
 from bisect import bisect_right
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 from skillspector.models import Finding, Location
@@ -106,12 +108,42 @@ def is_reference_material(file_path: str, file_type: str) -> bool:
 
 def get_line_number(content: str, offset: int) -> int:
     """Return the 1-based line number for a character offset in *content*."""
-    return sum(1 for _ in LOGICAL_LINE_BREAK.finditer(content, 0, offset)) + 1
+    offset = max(offset, 0)
+    if len(content) > _LINE_CACHE_MAX_TEXT_CHARS:
+        return sum(1 for _ in LOGICAL_LINE_BREAK.finditer(content, 0, offset)) + 1
+    line = bisect_right(_cached_line_starts(content), offset)
+    # An offset between CR and LF is already on the next line: the CR alone ends one.
+    if content[offset - 1 : offset + 1] == "\r\n":
+        line += 1
+    return line
 
 
 def logical_line_starts(content: str) -> tuple[int, ...]:
     """Return character offsets for every logical line start in *content*."""
     return (0, *(separator.end() for separator in LOGICAL_LINE_BREAK.finditer(content)))
+
+
+# Match loops look up every hit in the same text, so index each text once rather
+# than once per hit. Only the few most recent texts of at most one analysis window
+# are kept, and cleanup_result() drops them; a longer text is indexed per call.
+_LINE_CACHE_SIZE = 8
+_LINE_CACHE_MAX_TEXT_CHARS = 262_144
+
+
+@lru_cache(maxsize=_LINE_CACHE_SIZE)
+def _cached_line_starts(content: str) -> array[int]:
+    return array("I", logical_line_starts(content))
+
+
+@lru_cache(maxsize=_LINE_CACHE_SIZE)
+def _cached_lines(content: str) -> tuple[str, ...]:
+    return tuple(content.splitlines())
+
+
+def clear_line_caches() -> None:
+    """Release the retained line indexes of recently analyzed texts."""
+    _cached_line_starts.cache_clear()
+    _cached_lines.cache_clear()
 
 
 @dataclass(frozen=True)
@@ -150,7 +182,11 @@ class SourceLocationIndex:
 
 def get_context(content: str, match_start: int, context_lines: int = 3) -> str:
     """Extract surrounding lines from *content* around the match at *match_start* (char offset)."""
-    lines = content.splitlines()
+    lines = (
+        _cached_lines(content)
+        if len(content) <= _LINE_CACHE_MAX_TEXT_CHARS
+        else content.splitlines()
+    )
     match_line = get_line_number(content, match_start) - 1
     start_line = max(0, match_line - context_lines)
     end_line = min(len(lines), match_line + context_lines + 1)
