@@ -616,9 +616,10 @@ use stdio or the CLI.
 
 If initialization fails, check that the `skillspector` executable configured
 in your client was installed with the `mcp` extra, then check the client's
-startup and sandbox diagnostics. The timeout in
-[the follow-up to #199](https://github.com/NVIDIA/SkillSpector/issues/199#issuecomment-4952600369)
-occurred in a restricted diagnostic sandbox.
+startup and sandbox diagnostics. In
+[the follow-up to #199](https://github.com/NVIDIA/SkillSpector/issues/199#issuecomment-4952600369),
+the reporter traced the timeout to a diagnostic probe in a restricted command
+sandbox. Their Codex session initialized the server and discovered `scan_skill`.
 
 The server exposes a single tool:
 
