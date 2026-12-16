@@ -56,30 +56,36 @@ uv tool install --python 3.13 skillspector
 skillspector --version
 ```
 
-To reproduce a specific release, use an exact pin such as
+If you have more than one installation, compare `command -v skillspector`
+with the launcher listed by `uv tool list --show-paths`.
+
+To install a specific release, use an exact pin such as
 `uv tool install --python 3.13 'skillspector==2.14.0'`.
 Run `uv tool upgrade skillspector` for an unpinned uv installation, or install
 the new version explicitly to change a pin. If you use pip, run
-`python -m pip install 'skillspector==2.14.0'` in your active virtual environment.
+`python -m pip install --upgrade skillspector` in your active virtual environment,
+or specify a version such as `skillspector==2.14.0`.
 
 #### Add MCP to a release
 
-Install the `mcp` extra from PyPI. If you already installed the CLI, use its
-version to keep the same release. This example uses 2.14.0.
+Install the `mcp` extra from PyPI. If you already installed the CLI, use the
+same installer and version. This uv example uses 2.14.0.
 
 ```bash
 uv tool install --python 3.13 'skillspector[mcp]==2.14.0'
 skillspector --version
 ```
 
-For pip, run `python -m pip install 'skillspector[mcp]==2.14.0'` in the same
-virtual environment. Run `uv tool list --show-paths` to find the uv install's
-launcher if your [MCP client](#mcp-server) needs an absolute path.
+To upgrade while keeping MCP, repeat the pinned command with the new release
+number. For pip, run `python -m pip install 'skillspector[mcp]==2.14.0'` in the
+same virtual environment. For an existing pipx install, run
+`pipx install --force 'skillspector[mcp]==2.14.0'`. Configure your
+[MCP client](#mcp-server) to use the launcher from that installation.
 
 #### Install a Git revision for development
 
-Pin the full commit SHA for the build you want. This command replaces any
-existing uv-managed SkillSpector tool.
+Pin the full commit SHA for the build you want. If SkillSpector is already
+installed with uv, this switches that installation to the selected Git revision.
 
 ```bash
 uv tool install --python 3.13 'skillspector @ git+https://github.com/NVIDIA/SkillSpector.git@507556b02a3025923859f9e6bc3b539d46ef8c4e'
