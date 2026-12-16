@@ -54,16 +54,17 @@ Passed: make test-unit, make lint, make format-check
 Not run: make test-integration (no LLM provider configured)
 ```
 
-The maintainer responsible for merging uses the draft PR to record the required
-integration checks, who will obtain the results, and the shareable outcomes.
-The maintainer arranges an approved test environment for provider-backed checks.
-Share results without credentials or private test data.
+The maintainer responsible for merging records in the draft PR which integration
+checks are required, who will obtain the results, and the tested commit for each
+result. The maintainer arranges an approved test environment for provider-backed
+checks and summarizes failures or blockers in the PR. Share results without
+credentials or private test data.
 
-Record failed, skipped or unavailable checks and summarize the next action, such
-as a code fix or waiting for a runner. Public unit CI does not cover the integration suite. If the PR changes, record the new commit,
-the checks rerun, and why any earlier result still applies. Keep the PR in draft
-until the maintainer verifies that the passing evidence for every required check
-applies to the revision being merged.
+Public unit CI does not cover the integration suite. Failed, skipped, or
+unavailable required checks stay outstanding. After a new push, the maintainer
+records which checks were rerun and why any earlier result still applies. Keep
+the PR in draft until the maintainer verifies that passing evidence for every
+required check applies to the revision being merged.
 
 ### Antivirus alerts on test fixtures
 
