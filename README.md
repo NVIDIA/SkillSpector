@@ -59,36 +59,40 @@ skillspector --version
 If you have more than one installation, compare `command -v skillspector`
 with the launcher listed by `uv tool list --show-paths`.
 
-To install a specific release, use an exact pin such as
-`uv tool install --python 3.13 'skillspector==2.14.0'`.
+To install a specific release, use `'skillspector==<version>'` in the install
+command and replace `<version>` with the release number.
 Run `uv tool upgrade skillspector` for an unpinned uv installation, or install
 the new version explicitly to change a pin. If you use pip, run
-`python -m pip install --upgrade skillspector` in your active virtual environment,
-or specify a version such as `skillspector==2.14.0`.
+`python -m pip install --upgrade skillspector` in your active virtual environment.
 
 #### Add MCP to a release
 
-Install the `mcp` extra from PyPI. If you already installed the CLI, use the
-same installer and version. This uv example uses 2.14.0.
+For a fresh installation with MCP, install the `mcp` extra from PyPI.
 
 ```bash
-uv tool install --python 3.13 'skillspector[mcp]==2.14.0'
+uv tool install --python 3.13 'skillspector[mcp]'
 skillspector --version
 ```
 
-To upgrade while keeping MCP, repeat the pinned command with the new release
-number. For pip, run `python -m pip install 'skillspector[mcp]==2.14.0'` in the
-same virtual environment. For an existing pipx install, run
-`pipx install --force 'skillspector[mcp]==2.14.0'`. Configure your
+For pip, run `python -m pip install 'skillspector[mcp]'` in your active virtual
+environment. For an existing pipx install, use
+`pipx install --force 'skillspector[mcp]'`.
+
+To add MCP to an existing PyPI installation and keep its release, use the same
+installer and replace `'skillspector[mcp]'` with
+`'skillspector[mcp]==<version>'`. Get the release number from that installation's
+`skillspector --version` output. To upgrade a pinned uv install with MCP, rerun
+the command with the new release number. Configure your
 [MCP client](#mcp-server) to use the launcher from that installation.
 
 #### Install a Git revision for development
 
-Pin the full commit SHA for the build you want. If SkillSpector is already
-installed with uv, this switches that installation to the selected Git revision.
+Replace `<commit-sha>` with the full commit SHA for the build you want. If
+SkillSpector is already installed with uv, this switches that installation to
+the selected Git revision.
 
 ```bash
-uv tool install --python 3.13 'skillspector @ git+https://github.com/NVIDIA/SkillSpector.git@507556b02a3025923859f9e6bc3b539d46ef8c4e'
+uv tool install --python 3.13 'skillspector @ git+https://github.com/NVIDIA/SkillSpector.git@<commit-sha>'
 ```
 
 To add MCP to a Git install, replace `skillspector @` with `skillspector[mcp] @`
