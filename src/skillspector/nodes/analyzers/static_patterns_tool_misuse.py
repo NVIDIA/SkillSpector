@@ -312,11 +312,17 @@ _MARKDOWN_CONTRACTION_PROSE_RE = re.compile(
     r"(?P<apostrophe>')t\b[A-Za-z \t,]*[.!?]",
     re.IGNORECASE,
 )
-# An English possessive or contraction inside one prose word, such as
-# ``reference's`` or ``don't``. The suffix must end the word, so a quote that
-# closes a shell word, as in ``r'm'``, never matches.
+# An English possessive/contraction (``reference's``, ``don't``) or French
+# elision (``d'abord``, ``l'auteur``, ``qu'il``, ``jusqu'ici``) inside one
+# prose word. English suffixes must end the word so a closing shell quote like
+# ``r'm'`` never matches; French elisions require a following letter and are only
+# accepted when every single quote on the prose line is accounted for.
 _MARKDOWN_WORD_APOSTROPHE_RE = re.compile(
-    r"(?<![\w'/.~-])(?:[A-Za-z]++|[A-Za-z0-9]++(?='s\b))(?P<apostrophe>')(?:s|t|d|m|re|ve|ll)(?![\w'/])",
+    r"(?:"
+    r"(?<![\w'/.~-])(?:[A-Za-z]++|[A-Za-z0-9]++(?='s\b))(?='(?:s|t|d|m|re|ve|ll)(?![\w'/]))"
+    r"|(?<![\w'/.~-])(?:[cdjlmnst]|qu|jusqu|lorsqu|puisqu|presqu|quelqu)"
+    r"(?='[A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u00FF])"
+    r")(?P<apostrophe>')",
     re.IGNORECASE,
 )
 # Shell syntax that opens a quote, an expansion, or a line continuation.
