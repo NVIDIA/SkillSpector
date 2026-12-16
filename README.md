@@ -611,8 +611,14 @@ skillspector mcp
 skillspector mcp --transport http --host 127.0.0.1 --port 8000
 ```
 
-The stdio transport is the current FastMCP path for local CLI agents, and the
-initialize hang reported in issue #199 still applies there.
+Use stdio for local MCP clients. To scan local paths or private repositories,
+use stdio or the CLI.
+
+If initialization fails, check that the `skillspector` executable configured
+in your client was installed with the `mcp` extra, then check the client's
+startup and sandbox diagnostics. The timeout in
+[the follow-up to #199](https://github.com/NVIDIA/SkillSpector/issues/199#issuecomment-4952600369)
+occurred in a restricted diagnostic sandbox.
 
 The server exposes a single tool:
 
