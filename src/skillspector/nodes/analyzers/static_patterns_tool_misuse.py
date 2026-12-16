@@ -3219,6 +3219,17 @@ class _ShellOwnershipBudgetExceededError(Exception):
     """Stop optional quote proof without swallowing the caller's cancellation."""
 
 
+def _budgeted_check(check_runtime: Callable[[], None], remaining_checks: int) -> Callable[[], None]:
+    def check_proof_runtime() -> None:
+        nonlocal remaining_checks
+        check_runtime()
+        remaining_checks -= 1
+        if remaining_checks < 0:
+            raise _ShellOwnershipBudgetExceededError
+
+    return check_proof_runtime
+
+
 def _literal_shell_command_spans(
     content: str, begin: int, end: int, check_runtime: Callable[[], None]
 ) -> dict[int, int] | None:
@@ -3231,14 +3242,7 @@ def _literal_shell_command_spans(
     # Bound repeated delimiter scans proportionally to this scope, so a valid
     # literal command before deeply nested unrelated input cannot make this
     # optional ownership pass quadratic. Exhaustion publishes no proof.
-    remaining_checks = 4 + 4 * ((len(source) + 4095) // 4096)
-
-    def check_proof_runtime() -> None:
-        nonlocal remaining_checks
-        check_runtime()
-        remaining_checks -= 1
-        if remaining_checks < 0:
-            raise _ShellOwnershipBudgetExceededError
+    check_proof_runtime = _budgeted_check(check_runtime, 4 + 4 * ((len(source) + 4095) // 4096))
 
     clause_starts = _shell_clause_starts(source, check_runtime)
     next_clause_start = next(clause_starts, None)
@@ -15390,18 +15394,9 @@ def bounded_parse_diagnostic(
     ):
         projected = project_rust_comment_possessive(content, exhausted.start, check_runtime)
         if projected is not None:
-            remaining_checks = 16_384
-
-            def check_rust_retry() -> None:
-                nonlocal remaining_checks
-                check_runtime()
-                remaining_checks -= 1
-                if remaining_checks < 0:
-                    raise _ShellOwnershipBudgetExceededError
-
             try:
                 exhausted = _has_bounded_parse_exhaustion(
-                    projected, check_rust_retry, file_type="rust"
+                    projected, _budgeted_check(check_runtime, 16_384), file_type="rust"
                 )
             except _ShellOwnershipBudgetExceededError:
                 pass

@@ -14,13 +14,16 @@ _TAIL = "// ordinary padding\n" * 500
 _RUST = f"// café\nfn main() {{\n    {_COMMENT}\n}}\n{_TAIL}"
 
 
-def _row(source: str) -> dict:
+def _scan(source: str) -> dict:
     path = "src/lib.rs"
-    result = static_runner.run_static_patterns_with_ledger(
+    return static_runner.run_static_patterns_with_ledger(
         {"components": [path], "local_file_cache": {path: source}, "file_cache": {path: source}},
         [tm],
     )
-    (row,) = result["inspection_ledger"]
+
+
+def _row(source: str) -> dict:
+    (row,) = _scan(source)["inspection_ledger"]
     return row
 
 
@@ -63,11 +66,7 @@ def test_later_command_in_rust_string_still_reports_a_limit() -> None:
 def test_padded_nonprose_comments_preserve_compact_view_findings() -> None:
     padding = ("//" + " " * 4000 + "`x`'s bad!\n") * 20
     source = _RUST + padding + 'const CMD: &str = "r\u00a0m -rf /";\n'
-    path = "src/lib.rs"
-    result = static_runner.run_static_patterns_with_ledger(
-        {"components": [path], "local_file_cache": {path: source}, "file_cache": {path: source}},
-        [tm],
-    )
+    result = _scan(source)
     assert any(finding.rule_id == "TM1" for finding in result["findings"])
 
 
@@ -79,11 +78,7 @@ def test_dense_rust_comments_keep_original_diagnostic_and_compact_view_findings(
 
     monkeypatch.setattr(rust_tokens, "Parser", unexpected_parse)
     source = _RUST + 'const CMD: &str = "r\u00a0m -rf /";\n' + "// `field`'s length.\n" * 24000
-    path = "src/lib.rs"
-    result = static_runner.run_static_patterns_with_ledger(
-        {"components": [path], "local_file_cache": {path: source}, "file_cache": {path: source}},
-        [tm],
-    )
+    result = _scan(source)
     (row,) = result["inspection_ledger"]
     assert row["reason_code"] == LedgerReason.STATIC_PARSE_LIMIT
     assert row["parser_diagnostic"]["source_start_offset"] < source.index("const CMD")
