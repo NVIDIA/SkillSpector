@@ -3,6 +3,10 @@
 We welcome contributions to SkillSpector! By contributing, you agree to abide
 by the [Developer Certificate of Origin](#developer-certificate-of-origin).
 
+Follow the [Code of Conduct](CODE_OF_CONDUCT.md) when participating in the
+SkillSpector community. Its [reporting instructions](CODE_OF_CONDUCT.md#reporting-an-issue)
+explain how to share a conduct concern privately.
+
 > **Security vulnerabilities:** Report suspected vulnerabilities, including in
 > SkillSpector itself, privately to NVIDIA PSIRT by following [SECURITY.md](SECURITY.md).
 > Do not report them through GitHub issues, pull requests, or Discussions.
