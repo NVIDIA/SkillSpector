@@ -11,7 +11,7 @@ by the [Developer Certificate of Origin](#developer-certificate-of-origin).
 
 1. **Open an issue** describing the non-security bug, false positive, or feature you'd like to work on.
 2. **Fork** the repository and create a branch for your change.
-3. **Make your changes** and run `make test` before opening a PR for review.
+3. **Make your changes** and ensure `make test` passes before opening a ready-for-review PR.
    If you cannot run the integration tests, follow the
    [draft PR path](#when-you-cannot-run-integration-tests).
 4. **Sign off** every commit (see below).
@@ -32,33 +32,38 @@ make lint
 make format-check
 ```
 
-Use `make test` for full validation. It also runs integration tests, which may
-call a configured LLM provider and send test content to it. Review the
+If you can only run the initial checks, follow the draft PR path below.
+For full validation, `make test` runs the unit and integration suites.
+`make test-integration` may call a configured LLM provider and send test content to it. Review the
 [testing guide](docs/DEVELOPMENT.md#7-testing) and provider prerequisites before
 running the full target. The unit-test marker selection does not cover every CI
 job or guarantee network isolation.
 
 ### When you cannot run integration tests
 
-You can open a **draft pull request** once the initial local checks above pass.
+You can open a **draft pull request** to start review once the initial local checks above pass.
 Reference the issue and sign off every commit. In the PR description, record the
 tested commit SHA, the checks that passed, and each integration check you
-could not run with the reason. For example, a draft PR might include this note.
+could not run with the reason. Refresh the note after you push changes,
+using the SHA and outcomes of the checks you actually ran.
 
 ```text
 Tested commit: <commit SHA>
 Passed: make test-unit, make lint, make format-check
-Not run: make test-integration (no approved LLM provider configured)
+Not run: make test-integration (no LLM provider configured)
 ```
 
-The maintainer responsible for merging identifies the integration checks required
-for the change and arranges for an approved reviewer or runner to provide
-results for the revision being merged. If the PR changes, the maintainer
-identifies which checks need to run again and records the results against the
-new commit. Record failed, skipped and unavailable checks explicitly.
+The maintainer responsible for merging uses the draft PR to record the required
+integration checks, who will obtain the results, and the shareable outcomes.
+The maintainer arranges a maintainer-approved test environment for
+provider-backed checks.
+Share results without credentials or private test data.
 
-Keep the PR in draft while required checks are outstanding. Share test results
-without credentials or private test data.
+Record failed, skipped or unavailable checks and summarize the next action, such
+as a code fix or waiting for a runner. Public unit CI does not cover the integration suite. If the PR changes, record the new commit,
+the checks rerun, and why any earlier result still applies. Keep the PR in draft
+until the maintainer verifies passing evidence for all required checks on the
+revision being merged.
 
 ### Antivirus alerts on test fixtures
 
