@@ -4031,8 +4031,36 @@ MAX_SC11_LINK_ONLY_ENTRIES = 10_000
 # Bound on link-to-link hops followed (lexically, inside the skill root) when
 # classifying an internal link.
 MAX_SC11_LINK_HOPS = 8
-# SC11 has its own output budget so that links can never spend SC8's.
-MAX_SC11_FINDINGS = 500
+# SC11 has its own output budget so that links can never spend SC8's. Clients can
+# change it (SKILLSPECTOR_SC11_MAX_FINDINGS): a bundle that vendors a large tree can
+# legitimately ship more links than the default reads. The ceiling keeps the cost
+# bounded, because classifying a link takes up to MAX_SC11_LINK_HOPS ``lstat`` calls
+# and runs inside SC8's shared CPU budget.
+DEFAULT_MAX_SC11_FINDINGS = 500
+SC11_MAX_FINDINGS_CEILING = 5000
+
+
+def _sc11_max_findings_from_environment(value: str | None) -> int:
+    """Resolve the SC11 output limit without exposing untrusted environment text."""
+    if value is None or not value.strip():
+        return DEFAULT_MAX_SC11_FINDINGS
+    # Normalize leading zeroes before bounding conversion of arbitrarily long input.
+    digits = value.strip().lstrip("0")
+    if re.fullmatch(r"[0-9]{1,4}", digits):
+        limit = int(digits)
+        if 1 <= limit <= SC11_MAX_FINDINGS_CEILING:
+            return limit
+    logger.warning(
+        "SKILLSPECTOR_SC11_MAX_FINDINGS must be a decimal integer from 1 to %d; using default %d",
+        SC11_MAX_FINDINGS_CEILING,
+        DEFAULT_MAX_SC11_FINDINGS,
+    )
+    return DEFAULT_MAX_SC11_FINDINGS
+
+
+MAX_SC11_FINDINGS = _sc11_max_findings_from_environment(
+    os.environ.get("SKILLSPECTOR_SC11_MAX_FINDINGS")
+)
 
 # SC11: symlink / junction shipped inside the bundle. The walker above already
 # refuses to follow links; SC11 turns that silent skip into a finding. Targets
