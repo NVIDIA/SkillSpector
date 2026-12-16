@@ -23,6 +23,8 @@ walker still never reads through it.
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -528,3 +530,63 @@ def test_sc11_absolute_link_into_a_root_with_a_backslash_stays_medium(tmp_path: 
     (finding,) = _sc11(skill)
 
     assert finding.severity == "MEDIUM"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected", "warns"),
+    [
+        (None, 500, False),
+        ("", 500, False),
+        ("   ", 500, False),
+        ("1", 1, False),
+        ("2500", 2500, False),
+        ("0005", 5, False),
+        (" 5000 ", 5000, False),
+        ("5001", 500, True),
+        ("0", 500, True),
+        ("-3", 500, True),
+        ("1e3", 500, True),
+        ("not-a-number", 500, True),
+        ("9" * 5000, 500, True),
+    ],
+)
+def test_sc11_limit_environment_parsing(
+    value: str | None, expected: int, warns: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("WARNING", logger=supply_chain.__name__):
+        assert supply_chain._sc11_max_findings_from_environment(value) == expected
+
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert bool(warnings) is warns
+    if warns:
+        assert "SKILLSPECTOR_SC11_MAX_FINDINGS" in warnings[0].getMessage()
+    # The supplied text never reaches the log.
+    assert "not-a-number" not in caplog.text
+    assert "99999" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [(None, 500), ("3", 3), ("5000", 5000), ("bad", 500)]
+)
+def test_sc11_limit_environment_is_bound_in_a_fresh_process(
+    value: str | None, expected: int
+) -> None:
+    source_root = Path(supply_chain.__file__).resolve().parents[3]
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = str(source_root)
+    environment.pop("SKILLSPECTOR_SC11_MAX_FINDINGS", None)
+    if value is not None:
+        environment["SKILLSPECTOR_SC11_MAX_FINDINGS"] = value
+    process = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from skillspector.nodes.analyzers import static_patterns_supply_chain as m; "
+            "print(m.MAX_SC11_FINDINGS)",
+        ],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert int(process.stdout.strip().splitlines()[-1]) == expected
