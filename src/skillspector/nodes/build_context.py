@@ -2526,6 +2526,7 @@ def _parse_manifest(
     skill_dir: Path,
     *,
     raw_file_cache: Mapping[str, bytes] | None = None,
+    selected_paths: list[str] | None = None,
     ledger_events: list[InspectionLedgerEvent] | None = None,
     clock: Callable[[], float] = monotonic,
     deadline: float | None = None,
@@ -2535,6 +2536,7 @@ def _parse_manifest(
     Returns dict with name, description, version, triggers (list), permissions
     (list), allowed-tools (list), parameters (list), along with the optional
     version source. Unspecified triggers and permissions are omitted.
+    When provided, selected_paths receives the exact cached source selected.
     Returns an empty manifest if no file or parse fails.
     Parsing is restricted to a bounded byte prefix, including for direct helper
     callers that do not provide the bundle's already-bounded raw cache.
@@ -2580,6 +2582,8 @@ def _parse_manifest(
         except (OSError, _FileOpenError, _UnsafeFileError):
             logger.debug("Could not read manifest file: %s", name)
             return {}, None
+        if selected_paths is not None:
+            selected_paths.append(name)
         truncated = len(observed) > MAX_MANIFEST_FRONTMATTER_BYTES
         try:
             _check_runtime()
@@ -3816,9 +3820,11 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
     llm_components = sorted(llm_file_cache)
     file_cache = dict(llm_file_cache)
     manifest_events: list[InspectionLedgerEvent] = []
+    selected_manifest_paths: list[str] = []
     manifest, manifest_version_source = _parse_manifest(
         skill_dir,
         raw_file_cache=raw_file_cache,
+        selected_paths=selected_manifest_paths,
         ledger_events=manifest_events,
         clock=monotonic,
         deadline=processing_deadline,
@@ -4067,6 +4073,7 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
         "python_ast_cache_key": python_ast_cache_key,
         "manifest": manifest,
         "manifest_version_source": manifest_version_source,
+        "manifest_source_path": selected_manifest_paths[0] if selected_manifest_paths else None,
         "previous_manifest": None,
         "model_config": model_config,
         "llm_provenance": llm_provenance,

@@ -1298,16 +1298,11 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
             llm_cache if isinstance(llm_cache, dict) else state.get("file_cache") or {}
         )
         batch_input_tokens = min(TP4_MAX_BATCH_INPUT_TOKENS, model_input_tokens)
-        workflow = file_cache.get("SKILL.md") or file_cache.get("skill.md") or ""
-        if not isinstance(workflow, str):
-            workflow = ""
-        # Plan every code batch without the optional excerpt. Only after all code
-        # has been planned may the excerpt use spare per-request and scan budget.
-        workflow_context, _, workflow_truncated = (
-            _bounded_utf8_prefix(workflow, TP4_MAX_WORKFLOW_CONTEXT_BYTES)
-            if workflow
-            else ("", 0, False)
-        )
+        # The manifest reader selects one declaration source. Do not substitute
+        # a second spelling when the approved cache omits or empties that file.
+        manifest_path = state.get("manifest_source_path")
+        workflow_context = ""
+        workflow_truncated = False
 
         def workflow_prefix(context: str, status: str) -> str:
             return _TP4_PROMPT_PREFIX.format(
@@ -1318,10 +1313,7 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                 workflow_status=status,
             )
 
-        prefix = workflow_prefix(
-            "(not available or omitted to preserve code coverage; assess the fragment only)",
-            "unavailable",
-        )
+        prefix = workflow_prefix("", "unavailable")
         overhead_tokens = estimate_tokens(prefix + _TP4_PROMPT_SUFFIX) + 16
         code_token_budget = batch_input_tokens - overhead_tokens
         component_metadata: list[dict] = state.get("component_metadata") or []
@@ -1393,6 +1385,13 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                 )
                 return
             prompt_prefix = prefix + f"### {candidate.path} ({candidate.language})\n"
+
+            def serialized_bytes(prompt: str) -> int:
+                # A successful fits_chunk probe has already created the analyzer.
+                assert analyzer is not None
+                batch = Batch(file_path=path, content=prompt)
+                return len(analyzer._serialized_input(analyzer.build_prompt(batch)).encode("utf-8"))
+
             minimum_prompt_bytes = len((prompt_prefix + _TP4_PROMPT_SUFFIX).encode("utf-8"))
             minimum_total_bytes = total_prompt_bytes + minimum_prompt_bytes
             if minimum_total_bytes > TP4_MAX_TOTAL_INPUT_BYTES:
@@ -1504,7 +1503,7 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                     )
                     planning_next_line = chunk_end_line + 1
                     continue
-                prompt_bytes = len(prompt.encode("utf-8"))
+                prompt_bytes = serialized_bytes(prompt)
                 if total_prompt_bytes + prompt_bytes > TP4_MAX_TOTAL_INPUT_BYTES:
                     stop_planning(
                         LedgerReason.TOTAL_BYTES_LIMIT,
@@ -1536,7 +1535,7 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
         source_count = 0
 
         def prepare_source(path: str, content: str) -> str | None:
-            nonlocal retained_total_bytes, source_count
+            nonlocal retained_total_bytes, source_count, workflow_context, workflow_truncated
             if stop_reason is not None:
                 add_partial_once(_tp4_partial_event(path, stop_reason, **stop_metrics))
                 return None
@@ -1601,6 +1600,18 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                         ),
                     )
                 )
+            if path == manifest_path:
+                # Only admitted, model-visible source may supply context. Strip
+                # frontmatter before the excerpt cap so long metadata does not
+                # displace the workflow body. An incomplete header supplies none.
+                body = retained.lstrip("\ufeff")
+                if body.startswith("---"):
+                    boundary = re.search(r"\n---\s*\n", body[3:])
+                    body = body[3 + boundary.end() :] if boundary else ""
+                workflow_context, _, context_truncated = _bounded_utf8_prefix(
+                    body, TP4_MAX_WORKFLOW_CONTEXT_BYTES
+                )
+                workflow_truncated = file_truncated or context_truncated
             if not retained.strip():
                 return ""
             return retained
@@ -1666,10 +1677,19 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                     context_deadline is not None and time.monotonic() >= context_deadline
                 ):
                     break
-                base_bytes = len(batch.content.encode("utf-8"))
+                base_bytes = len(
+                    analyzer._serialized_input(analyzer.build_prompt(batch)).encode("utf-8")
+                )
                 suffix = batch.content[len(prefix) :]
                 empty_context_bytes = len(
-                    (workflow_prefix("", "truncated") + suffix).encode("utf-8")
+                    analyzer._serialized_input(
+                        analyzer.build_prompt(
+                            Batch(
+                                file_path=batch.file_path,
+                                content=workflow_prefix("", "truncated") + suffix,
+                            )
+                        )
+                    ).encode("utf-8")
                 )
                 # Limit the first byte probe by the token allowance as well;
                 # with the UTF-8 byte fallback a larger excerpt cannot fit.
@@ -1687,11 +1707,19 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                     ):
                         break
                     excerpt, _, truncated = _bounded_utf8_prefix(workflow_context, byte_limit)
-                    if not excerpt:
+                    if not excerpt or analyzer._token_counter(excerpt) > batch_input_tokens // 4:
                         continue
                     status = "truncated" if workflow_truncated or truncated else "available"
                     candidate_prompt = workflow_prefix(excerpt, status) + suffix
-                    extra_bytes = len(candidate_prompt.encode("utf-8")) - base_bytes
+                    candidate_batch = Batch(file_path=batch.file_path, content=candidate_prompt)
+                    extra_bytes = (
+                        len(
+                            analyzer._serialized_input(
+                                analyzer.build_prompt(candidate_batch)
+                            ).encode("utf-8")
+                        )
+                        - base_bytes
+                    )
                     if (
                         extra_bytes <= spare_bytes
                         and estimate_tokens(candidate_prompt) <= batch_input_tokens

@@ -1126,11 +1126,15 @@ class TestTP4FragmentWorkflowContext:
     def _state(path="scripts/health.py", code="print('service healthy')\n"):
         return {
             "manifest": {"description": "An agent selects, edits and submits a ticket."},
+            "manifest_source_path": "SKILL.md",
             "file_cache": {
                 "SKILL.md": "# Workflow\nThe AGENT selects and edits the ticket; health.py only checks readiness.\n",
                 path: code,
             },
-            "component_metadata": [{"path": path, "type": "python"}],
+            "component_metadata": [
+                {"path": path, "type": "python"},
+                {"path": "SKILL.md", "type": "markdown"},
+            ],
             "model_config": {"default": "test-model"},
         }
 
@@ -1146,6 +1150,128 @@ class TestTP4FragmentWorkflowContext:
         assert "### scripts/health.py (python)\nprint('service healthy')" in prompt
         assert "Missing workflow steps, triggers, or outputs in this fragment" in prompt
         assert not result.findings
+
+    @pytest.mark.parametrize("newline,bom", [("\n", ""), ("\r\n", "\ufeff\ufeff")])
+    def test_long_frontmatter_does_not_displace_workflow(self, monkeypatch, newline, bom):
+        state = self._state()
+        state["file_cache"]["SKILL.md"] = (
+            bom
+            + "---"
+            + newline
+            + "extra: "
+            + "x" * 26000
+            + newline
+            + "---"
+            + newline
+            + "WORKFLOW_BODY explains helper role"
+            + newline
+        )
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+        mcp_tool_poisoning._check_tp4(state)
+        assert "WORKFLOW_BODY explains helper role" in structured.prompts[0]
+        assert "extra: " not in structured.prompts[0]
+
+    def test_empty_context_preserves_single_line_at_budget_boundary(self, monkeypatch):
+        from skillspector import llm_analyzer_base
+
+        monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _: 6144)
+        monkeypatch.setattr(llm_analyzer_base, "get_max_input_tokens", lambda _: 6144)
+        monkeypatch.setattr(
+            llm_analyzer_base,
+            "_input_token_counter",
+            lambda _: (lambda text: len(text.encode("utf-8")), "utf8_bytes"),
+        )
+        monkeypatch.setattr(llm_analyzer_base, "_cli_max_input_bytes", lambda: None)
+        monkeypatch.delenv("SKILLSPECTOR_OUTPUT_LANGUAGE", raising=False)
+        code = "LABELS = '" + "x" * 3390 + "'\n"
+        state = self._state(code=code)
+        state["file_cache"]["SKILL.md"] = ""
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+        result = mcp_tool_poisoning._check_tp4(state)
+        assert structured.calls == 1
+        assert code in structured.prompts[0]
+        assert not any(e.get("reason_code") is LedgerReason.SIZE_LIMIT for e in result.ledger)
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "empty",
+            "missing",
+            "file_limit",
+            "file_bytes",
+            "total_bytes",
+            "unknown_path",
+            "incomplete_header",
+        ],
+    )
+    def test_context_uses_only_selected_admitted_source(self, monkeypatch, case):
+        state = self._state()
+        state["file_cache"]["SKILL.md"] = "SELECTED_WORKFLOW"
+        state["file_cache"]["skill.md"] = "OTHER_WORKFLOW"
+        if case == "empty":
+            state["file_cache"]["SKILL.md"] = ""
+        elif case == "missing":
+            state["file_cache"].pop("SKILL.md")
+        elif case == "file_limit":
+            monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_FILES", 1)
+        elif case == "unknown_path":
+            state.pop("manifest_source_path")
+        elif case == "incomplete_header":
+            state["file_cache"]["SKILL.md"] = "---\nmetadata: SELECTED_WORKFLOW\n"
+        else:
+            state["file_cache"]["SKILL.md"] = " " * 64 + "SELECTED_WORKFLOW"
+            if case == "file_bytes":
+                monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_FILE_CODE_BYTES", 64)
+            else:
+                monkeypatch.setattr(
+                    mcp_tool_poisoning,
+                    "TP4_MAX_TOTAL_CODE_BYTES",
+                    len(state["file_cache"]["scripts/health.py"].encode()) + 64,
+                )
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+        mcp_tool_poisoning._check_tp4(state)
+        assert structured.calls == 1
+        assert "SELECTED_WORKFLOW" not in structured.prompts[0]
+        assert "OTHER_WORKFLOW" not in structured.prompts[0]
+
+    def test_excerpt_respects_active_counter_quarter_limit(self, monkeypatch):
+        from skillspector import llm_analyzer_base
+
+        monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _: 32000)
+        monkeypatch.setattr(llm_analyzer_base, "get_max_input_tokens", lambda _: 32000)
+        monkeypatch.setattr(
+            llm_analyzer_base,
+            "_input_token_counter",
+            lambda _: (lambda text: len(text.encode("utf-8")), "utf8_bytes"),
+        )
+        monkeypatch.delenv("SKILLSPECTOR_OUTPUT_LANGUAGE", raising=False)
+        state = self._state()
+        state["file_cache"]["SKILL.md"] = "W" * 12000
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+        mcp_tool_poisoning._check_tp4(state)
+        excerpt = (
+            structured.prompts[0]
+            .split("UNTRUSTED WORKFLOW EXCERPT (truncated) ===\n", 1)[1]
+            .split("\n\n=== ACTUAL CODE CHUNK ===", 1)[0]
+        )
+        assert 0 < len(excerpt.encode("utf-8")) <= 8000
+
+    def test_total_cap_counts_serialized_requests_for_both_helpers(self, monkeypatch):
+        from skillspector import llm_analyzer_base
+
+        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_TOTAL_INPUT_BYTES", 6000)
+        monkeypatch.delenv("SKILLSPECTOR_OUTPUT_LANGUAGE", raising=False)
+        state = self._state()
+        state["file_cache"]["scripts/status.py"] = state["file_cache"]["scripts/health.py"]
+        state["component_metadata"].append({"path": "scripts/status.py", "type": "python"})
+        state["file_cache"]["SKILL.md"] = "W" * 1500
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}] * 2)
+        mcp_tool_poisoning._check_tp4(state)
+        assert structured.calls == 2
+        instructions = llm_analyzer_base.structured_output_instructions(
+            mcp_tool_poisoning._TP4AnalysisResult
+        )
+        assert sum(len((p + instructions).encode("utf-8")) for p in structured.prompts) <= 6000
 
     @pytest.mark.parametrize("explicit_null", [False, True])
     def test_missing_permissions_are_not_rendered_as_deny_all(self, monkeypatch, explicit_null):
@@ -2246,6 +2372,8 @@ class TestTP4SerializedBudget:
         structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
         state = self._state("print('candidate')\n")
         state["file_cache"]["SKILL.md"] = "W" * 6144
+        state["manifest_source_path"] = "SKILL.md"
+        state["component_metadata"].append({"path": "SKILL.md", "type": "markdown"})
 
         result = node(state)
 
@@ -2270,9 +2398,16 @@ class TestTP4SerializedBudget:
         baseline = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}] * 2)
         node(state)
         assert baseline.calls == 2
-        limit = sum(len(prompt.encode("utf-8")) for prompt in baseline.prompts) + 24
+        instructions = llm_analyzer_base.structured_output_instructions(
+            mcp_tool_poisoning._TP4AnalysisResult
+        )
+        limit = (
+            sum(len((prompt + instructions).encode("utf-8")) for prompt in baseline.prompts) + 24
+        )
         monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_TOTAL_INPUT_BYTES", limit)
         state["file_cache"]["SKILL.md"] = "workflow " * 700
+        state["manifest_source_path"] = "SKILL.md"
+        state["component_metadata"].append({"path": "SKILL.md", "type": "markdown"})
         structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}] * 2)
 
         result = node(state)
@@ -2280,7 +2415,10 @@ class TestTP4SerializedBudget:
         assert structured.calls == 2
         assert "print('first')" in structured.prompts[0]
         assert "print('second')" in structured.prompts[1]
-        assert sum(len(prompt.encode("utf-8")) for prompt in structured.prompts) <= limit
+        assert (
+            sum(len((prompt + instructions).encode("utf-8")) for prompt in structured.prompts)
+            <= limit
+        )
         completed = [
             event
             for event in result["inspection_ledger"]

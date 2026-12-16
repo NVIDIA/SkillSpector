@@ -1291,6 +1291,32 @@ def test_build_context_parses_manifest_with_utf8_bom(tmp_path: Path) -> None:
     assert result["manifest"]["description"] == "has a leading BOM"
 
 
+@pytest.mark.parametrize("selected", ["SKILL.md", "skill.md"])
+def test_build_context_retains_selected_manifest_path(tmp_path: Path, selected: str) -> None:
+    (tmp_path / selected).write_text(
+        "---\nname: selected\ndescription: selected declaration\n---\nSELECTED_WORKFLOW\n"
+    )
+    result = build_context({"skill_path": str(tmp_path)})
+    assert result["manifest_source_path"] == selected
+    assert result["manifest"]["description"] == "selected declaration"
+
+
+def test_manifest_reader_selects_exact_cached_path(tmp_path: Path) -> None:
+    from skillspector.nodes.build_context import _parse_manifest
+
+    selected: list[str] = []
+    manifest, _ = _parse_manifest(
+        tmp_path,
+        raw_file_cache={
+            "SKILL.md": b"---\nname: selected\ndescription: selected declaration\n---\n",
+            "skill.md": b"---\nname: other\ndescription: other declaration\n---\n",
+        },
+        selected_paths=selected,
+    )
+    assert selected == ["SKILL.md"]
+    assert manifest["description"] == "selected declaration"
+
+
 def test_build_context_parses_manifest_without_bom_identically(tmp_path: Path) -> None:
     """Regression guard: the BOM-free sibling of the fixture above parses identically."""
     (tmp_path / "SKILL.md").write_bytes(

@@ -213,6 +213,12 @@ def test_graph_surfaces_degraded_llm_stage(tmp_path: Path, monkeypatch: pytest.M
         def build_prompt(self, batch: Batch) -> str:
             return batch.content
 
+        def _serialized_input(self, prompt: str) -> str:
+            return prompt
+
+        def _token_counter(self, text: str) -> int:
+            return len(text.encode("utf-8"))
+
         def _prompt_fits_budget(self, prompt: str) -> bool:
             return bool(prompt)
 
