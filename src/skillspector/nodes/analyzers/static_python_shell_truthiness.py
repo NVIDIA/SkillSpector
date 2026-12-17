@@ -280,6 +280,29 @@ class _DirectBindingCollector:
             pending.extend(ast.iter_child_nodes(current))
 
 
+def _is_main_guard(test: ast.expr, bound_names: set[str]) -> bool:
+    """Return whether *test* is ``__name__ == "<str>"`` on the untouched module name."""
+    return (
+        isinstance(test, ast.Compare)
+        and isinstance(test.left, ast.Name)
+        and test.left.id == "__name__"
+        and "__name__" not in bound_names
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], (ast.Eq, ast.NotEq))
+        and isinstance(test.comparators[0], ast.Constant)
+        and isinstance(test.comparators[0].value, str)
+    )
+
+
+def _block_is_inert(statements: list[ast.stmt]) -> bool:
+    """Return whether a block only holds ``pass`` and bare constants."""
+    return all(
+        isinstance(item, ast.Pass)
+        or (isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant))
+        for item in statements
+    )
+
+
 def _direct_bound_names(node: ast.AST) -> set[str]:
     """Return names bound by *node* without entering deferred nested scopes."""
     candidates: set[str] = set()
@@ -1808,12 +1831,13 @@ class _Analyzer:
         nested_function_trusted_names: set[str] | None = None,
         nested_function_trusted_at_call: dict[int, set[str]] | None = None,
         cached_subprocess: _CachedSubprocessState | None = None,
+        initial_facts: dict[str, bool] | None = None,
     ) -> None:
         previous_cached = self.cached_subprocess
         self.cached_subprocess = (cached_subprocess or previous_cached).copy()
         initial_cached = self.cached_subprocess.copy()
         trusted_names = set(_DIRECT_CALL_NAMES if trusted_names is None else trusted_names)
-        facts: dict[str, bool] = {}
+        facts: dict[str, bool] = dict(initial_facts or {})
         bound_names = set(initial_bound_names or ())
         finalizer_safe_names: set[str] = set()
         unknown_unsafe_bindings = [False]
@@ -2129,11 +2153,29 @@ class _Analyzer:
                         _class_body_changed_direct_names(statement, trusted_names)
                     )
             else:
-                facts.clear()
-                finalizer_safe_names.clear()
-                bound_names.update(_direct_bound_names(statement))
-                trusted_names.clear()
-                unknown_unsafe_bindings[0] = True
+                inert_if = False
+                if isinstance(statement, ast.If) and (
+                    isinstance(statement.test, ast.Constant)
+                    or _is_main_guard(statement.test, bound_names)
+                ):
+                    # The test cannot run user code (constant or main guard): each branch starts from the
+                    # current state and never sees the other branch's bindings.
+                    for branch in (statement.body, statement.orelse):
+                        if branch:
+                            self._scan_block(
+                                branch,
+                                trusted_names=set(trusted_names),
+                                initial_bound_names=set(bound_names),
+                                cached_subprocess=self.cached_subprocess,
+                                initial_facts=dict(facts),
+                            )
+                    inert_if = _block_is_inert(statement.body) and _block_is_inert(statement.orelse)
+                if not inert_if:
+                    facts.clear()
+                    finalizer_safe_names.clear()
+                    bound_names.update(_direct_bound_names(statement))
+                    trusted_names.clear()
+                    unknown_unsafe_bindings[0] = True
 
             self.cached_subprocess.advance(statement)
 
