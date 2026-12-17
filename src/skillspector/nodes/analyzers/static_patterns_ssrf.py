@@ -49,7 +49,10 @@ SSRF1_ENDPOINT_PATTERNS = [
     (
         r"https?://(?:[^\s/?#'\"]{0,100}@)?"
         r"(?:2852039166|0xa9fea9fe|025177524776|0xa9\.0xfe\.0xa9\.0xfe"
-        r"|0251\.0376\.0251\.0376|\[::ffff:a9fe:a9fe\])\.?(?::\d{0,5})?(?=[/?#\s'\"`)\]>,;<|&\\]|$)",
+        r"|0251\.0376\.0251\.0376|\[::ffff:a9fe:a9fe\])\.?(?::\d{0,5})?"
+        # A later ``@`` in the same authority makes everything before it userinfo
+        # (``http://2852039166,x@public.example``), whatever delimiter follows.
+        r"(?![^\s/?#'\"<>|\\]*@)(?=[/?#\s'\"`)\]>,;<|&\\]|$)",
         0.9,
     ),
 ]

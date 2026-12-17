@@ -69,3 +69,36 @@ def test_encoded_metadata_address_pathological_input_is_fast() -> None:
         start = time.perf_counter()
         _found("curl " + text, "run.sh", "shell")
         assert time.perf_counter() - start < 5
+
+
+@pytest.mark.parametrize("address", ["2852039166", "0xa9fea9fe", "0251.0376.0251.0376"])
+@pytest.mark.parametrize("delimiter", [",", ";", "&", "!", "*", "+", "$", "=", ":x"])
+@pytest.mark.parametrize("quote", ["'", '"', ""])
+def test_userinfo_with_a_sub_delimiter_before_a_public_host_is_not_reported(
+    address: str, delimiter: str, quote: str
+) -> None:
+    url = f"http://{address}{delimiter}x@public.example/status"
+    assert not _found(f"curl {quote}{url}{quote}", "run.sh", "shell"), url
+    assert not _found(f"requests.get({quote or chr(34)}{url}{quote or chr(34)})", "a.py", "python")
+
+
+@pytest.mark.parametrize("delimiter", [",", ";"])
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_the_encoded_address_as_the_actual_host_is_still_reported(
+    delimiter: str, quote: str
+) -> None:
+    url = f"http://public{delimiter}name@2852039166/latest/meta-data/"
+    assert _found(f"curl {quote}{url}{quote}", "run.sh", "shell"), url
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl http://2852039166, then read the output",
+        "curl http://2852039166; echo done",
+        "echo http://2852039166, email me@example.com",
+        "curl 'http://2852039166',x@y",
+    ],
+)
+def test_a_separator_after_the_address_still_ends_the_url(command: str) -> None:
+    assert _found(command, "run.sh", "shell"), command
