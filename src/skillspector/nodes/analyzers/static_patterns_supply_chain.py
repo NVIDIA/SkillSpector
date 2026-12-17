@@ -143,10 +143,11 @@ SC1_PROSE_PATTERNS = [
 SC1_PATTERNS = SC1_CODE_PATTERNS + SC1_PROSE_PATTERNS
 # One level of nested parentheses: ``(url, {headers: f()})``.
 _SC2_CALL_ARGS = r"\((?:[^()]|\([^()]*\))*\)"
-# ``)`` closing ``(await fetch(url)`` then ``.text(``.
-_SC2_TEXT_READ = r"\s*\)\s*\.\s*text\s*\("
+# ``)`` closing ``(await fetch(url)`` then ``.text(``. ``.json(`` counts too: a
+# decoded body can itself be a string, which the evaluator then runs.
+_SC2_TEXT_READ = r"\s*\)\s*\.\s*(?:text|json)\s*\("
 # ``fetch(url).then(r => r.text())``.
-_SC2_THEN_TEXT = r"\s*\.\s*then\s*\((?:[^()]|\([^()]*\))*\.\s*text\s*\("
+_SC2_THEN_TEXT = r"\s*\.\s*then\s*\((?:[^()]|\([^()]*\))*\.\s*(?:text|json)\s*\("
 _SC2_CURL_EXEC_EVAL = r"\beval\s*\(\s*curl_exec\s*\("
 _SC2_RETURN_TRANSFER = re.compile(
     r"\bCURLOPT_RETURNTRANSFER\b\s*(?:,|=>)\s*(?:true|1)\b", re.IGNORECASE
