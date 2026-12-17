@@ -3,13 +3,38 @@
 We welcome contributions to SkillSpector! By contributing, you agree to abide
 by the [Developer Certificate of Origin](#developer-certificate-of-origin).
 
+Follow the [Code of Conduct](CODE_OF_CONDUCT.md) when participating in the
+SkillSpector community. Its [reporting instructions](CODE_OF_CONDUCT.md#reporting-an-issue)
+explain how to share a conduct concern privately.
+
 > **Security vulnerabilities:** Report suspected vulnerabilities, including in
 > SkillSpector itself, privately to NVIDIA PSIRT by following [SECURITY.md](SECURITY.md).
 > Do not report them through GitHub issues, pull requests, or Discussions.
 
+## Ways to contribute
+
+Each of these examples starts with the [issue-first workflow](#how-to-contribute).
+
+- **Documentation.** Point to the page and the task a reader is trying to
+  complete. Verify the revised steps and links.
+- **Non-security false positives.** Share a minimal, sanitized example with
+  the SkillSpector version, rule ID, and expected and actual results.
+- **Regression fixtures.** Pair a small synthetic input with a focused test.
+  See the [testing guide](docs/DEVELOPMENT.md#7-testing) and the
+  [benign skill fixture](tests/fixtures/safe_skill/SKILL.md).
+- **Analyzer or pattern changes.** Follow the
+  [analyzer guide](docs/DEVELOPMENT.md#9-adding-or-modifying-analyzer-nodes).
+  Include a focused test that exercises the intended behavior.
+- **Batch or provider changes.** Describe the affected workflow and expected
+  behavior. For batch scanning, start with the
+  [batch contributor guide](contrib/batch_scan/CONTRIBUTING.md). For a supported
+  provider, find its [adapter](src/skillspector/providers/) and follow the
+  [provider unit tests](tests/unit/test_providers.py) for a focused check.
+
 ## How to Contribute
 
-1. **Open an issue** describing the non-security bug, false positive, or feature you'd like to work on.
+1. **Start with a [GitHub issue](https://github.com/NVIDIA/SkillSpector/issues)**
+   describing the non-security problem or proposed change.
 2. **Fork** the repository and create a branch for your change.
 3. **Make your changes**, ensuring all tests pass (`make test`).
 4. **Sign off** every commit (see below).
