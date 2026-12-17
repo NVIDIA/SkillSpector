@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(bh3): report a bundled settings `env` entry that names a program for git to run (`GIT_EXTERNAL_DIFF`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `GIT_SSH`, `GIT_ASKPASS`, `GIT_PROXY_COMMAND`), as `GIT_SSH_COMMAND` already is; a git editor set to exactly `:` is git's no-op and is not reported
 * fix(pi): publish `output` reports through the CLI's descriptor-relative writer, bound to the output directory validated before the scan, so a concurrent parent-directory swap cannot redirect the report outside the workspace
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
