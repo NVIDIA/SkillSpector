@@ -3138,11 +3138,18 @@ def _has_shell_execution_call(
                 if alias not in names:
                     names.add(alias)
                     pending_names.append(alias)
+    # Accessor discovery must not depend on how the separator after the
+    # get/set keyword is spelled: any JavaScript whitespace (tab, newline,
+    # NBSP, line separator, ...) or a comment is valid there, so gate on the
+    # accessor token in the syntax tree rather than a literal "get "/"set ".
     invoked_hooks = (
         _template_invoked_hooks(program, check_runtime)
-        if any(
-            hook in program.content
-            for hook in ("Proxy", "toString", "valueOf", "toPrimitive", "get ", "set ")
+        if any(hook in program.content for hook in ("Proxy", "toString", "valueOf", "toPrimitive"))
+        or any(
+            node.type == "method_definition"
+            and bool(node.children)
+            and node.children[0].type in {"get", "set"}
+            for node in program.nodes
         )
         else set()
     )

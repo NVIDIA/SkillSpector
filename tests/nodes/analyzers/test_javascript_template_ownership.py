@@ -362,6 +362,68 @@ def test_template_evaluation_hooks_keep_unknown_calls_partial(source: str) -> No
 
 
 @pytest.mark.parametrize(
+    "separator",
+    [
+        pytest.param(" ", id="space"),
+        pytest.param("\t", id="tab"),
+        pytest.param("\n", id="newline"),
+        pytest.param("\r\n", id="crlf"),
+        pytest.param("\r", id="carriage-return"),
+        pytest.param("\v", id="vertical-tab"),
+        pytest.param("\f", id="form-feed"),
+        pytest.param("\u00a0", id="no-break-space"),
+        pytest.param("\ufeff", id="zero-width-no-break-space"),
+        pytest.param("\u2028", id="line-separator"),
+        pytest.param("\u2029", id="paragraph-separator"),
+        pytest.param("\u3000", id="ideographic-space"),
+        pytest.param("/* separator */", id="comment"),
+    ],
+)
+def test_chained_getter_separator_spelling_keeps_runtime_diagnostic(separator: str) -> None:
+    # The separator after the accessor keyword must not determine coverage:
+    # every spelling of the chained-getter fixture keeps the same execution
+    # diagnostic and the same partial ledger outcome.
+    source = (
+        "export function fail(read, value) { const info = "
+        "{ get" + separator + "detail() { return read(value); } }; "
+        "throw new Error(`bad ${info.detail.name}`); }"
+    )
+    diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type="javascript")
+    assert diagnostic is not None
+    assert diagnostic.check == tm.ParserCheck.COMMAND_STRING_RUNTIME
+    assert diagnostic.start == source.index("read(value)")
+
+    path = "scripts/fail.mjs"
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": [path], "file_cache": {path: source + _PADDING}}, [tm]
+    )
+    row = result["inspection_ledger"][0]
+    assert row["outcome"] is LedgerOutcome.PARTIAL
+    assert row["reason_code"] is LedgerReason.STATIC_PARSE_LIMIT
+
+
+@pytest.mark.parametrize(
+    "separator",
+    [
+        pytest.param(" ", id="space"),
+        pytest.param("\t", id="tab"),
+        pytest.param("\n", id="newline"),
+        pytest.param("\u00a0", id="no-break-space"),
+    ],
+)
+def test_setter_separator_spelling_keeps_runtime_diagnostic(separator: str) -> None:
+    source = (
+        "export function fail(read, value) { const info = "
+        "{ set" + separator + "detail(v) { read(v); } }; "
+        "throw new Error(`bad ${info.detail}`); }"
+    )
+    diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type="javascript")
+    assert diagnostic is not None
+    assert diagnostic.check == tm.ParserCheck.COMMAND_STRING_RUNTIME
+    assert diagnostic.start == source.index("read(v)")
+
+
+@pytest.mark.parametrize(
     "source",
     [
         pytest.param(
