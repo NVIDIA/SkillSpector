@@ -233,7 +233,9 @@ class _FakeChatModel:
     def __init__(self, structured_llm: _FakeStructuredLLM) -> None:
         self.structured_llm = structured_llm
 
-    def with_structured_output(self, schema: type[BaseModel]) -> _FakeStructuredLLM:
+    def with_structured_output(
+        self, schema: type[BaseModel], **_kwargs: object
+    ) -> _FakeStructuredLLM:
         self.structured_llm.response_schema = schema
         return self.structured_llm
 
@@ -2647,10 +2649,9 @@ class TestTP4Concurrency:
             "model_config": {"default": "test-model"},
         }
         monkeypatch.setenv("SKILLSPECTOR_MAX_LLM_CONCURRENCY", "2")
-        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 512)
+        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 4096)
         monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCHES", 4)
-        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MIN_CODE_TOKENS", 1)
-        monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _model: 2048)
+        monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _model: 8192)
         structured = _mock_tp4_structured_llm(
             monkeypatch, [{"is_mismatch": False} for _ in range(4)]
         )
@@ -3259,10 +3260,9 @@ class TestResourceBounds:
             "use_llm": True,
             "model_config": {"default": "test-model"},
         }
-        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 512)
+        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 4096)
         monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCHES", 3)
-        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MIN_CODE_TOKENS", 1)
-        monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _model: 2048)
+        monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _model: 8192)
         structured = _mock_tp4_structured_llm(
             monkeypatch,
             [{"is_mismatch": False} for _ in range(3)],

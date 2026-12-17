@@ -945,6 +945,7 @@ class _TP4Analyzer(LLMAnalyzerBase):
         timeout: float | None | Callable[[], float | None] = None,
     ) -> None:
         super().__init__(base_prompt="", model=model, node=ANALYZER_ID, timeout=timeout)
+        self._input_budget = min(self._input_budget, TP4_MAX_BATCH_INPUT_TOKENS)
 
     def build_prompt(self, batch: Batch, **_kwargs: object) -> str:
         """Use TP4's purpose-built prompt without the generic file wrapper."""

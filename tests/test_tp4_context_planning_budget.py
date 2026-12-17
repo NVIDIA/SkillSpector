@@ -71,3 +71,32 @@ def test_long_workflow_retains_excerpt_under_byte_fallback(monkeypatch):
     )
     assert len(serialized.encode("utf-8")) + llm_analyzer_base.REQUEST_FRAMING_TOKENS <= 6144
     assert outcome.record["ok"] is True
+
+
+def test_optional_context_cannot_overflow_tp4_on_a_larger_model(monkeypatch):
+    from skillspector import llm_analyzer_base
+
+    monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _: 64000)
+    monkeypatch.setattr(llm_analyzer_base, "get_max_input_tokens", lambda _: 64000)
+    monkeypatch.setattr(
+        llm_analyzer_base,
+        "_input_token_counter",
+        lambda _: (lambda text: len(text.encode("utf-8")), "utf8_bytes"),
+    )
+    monkeypatch.setattr(llm_analyzer_base, "_cli_max_input_bytes", lambda: None)
+    monkeypatch.delenv("SKILLSPECTOR_OUTPUT_LANGUAGE", raising=False)
+    code = "LABELS = '" + "x" * 26000 + "'\n"
+    state = helpers.TestTP4FragmentWorkflowContext._state(code=code)
+    state["file_cache"]["SKILL.md"] = "W" * 8000
+    structured = helpers._mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+
+    outcome = mcp_tool_poisoning._check_tp4(state)
+
+    assert outcome.record["ok"] is True
+    assert len(structured.prompts) == 1
+    prompt = structured.prompts[0]
+    assert code in prompt
+    serialized = prompt + llm_analyzer_base.structured_output_instructions(
+        mcp_tool_poisoning._TP4AnalysisResult
+    )
+    assert len(serialized.encode("utf-8")) + llm_analyzer_base.REQUEST_FRAMING_TOKENS <= 32000
