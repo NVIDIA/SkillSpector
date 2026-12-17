@@ -90,7 +90,7 @@ def resolve_input(state: SkillspectorState) -> dict[str, object]:
             ):
                 shipped = discover_baseline(resolved)
                 if shipped is not None:
-                    # In-package baseline: wildcard rules are ignored.
+                    # In-package baseline: only narrow exact rules are retained.
                     update["baseline"] = load_baseline(shipped, shipped=True)
                     update["baseline_path"] = str(shipped)
             return update

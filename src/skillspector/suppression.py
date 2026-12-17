@@ -335,18 +335,36 @@ class SuppressedFinding:
         return data
 
 
-def _is_universal_glob(pattern: str | None) -> bool:
-    """True when *pattern* glob-matches every non-empty value (``*``, ``**``, ``?*``)."""
-    if not pattern or "*" not in pattern:
+# The glob metacharacters _match_glob honours through fnmatch: ``*`` and
+# ``?`` match arbitrary text and ``[...]`` is a character class, so a
+# selector containing any of them can match more than the one value it
+# names (``[A-Z]*`` matches every rule id, ``SQP-*`` a whole family,
+# ``*.md`` every Markdown file, ``*e*`` almost any message).
+_GLOB_METACHARACTERS = "*?["
+
+
+def _is_literal_selector(value: str | None) -> bool:
+    """True when *value* names exactly one thing, with no glob syntax."""
+    return bool(value) and not any(char in _GLOB_METACHARACTERS for char in value)
+
+
+def _is_narrow_shipped_rule(rule: SuppressionRule) -> bool:
+    """True when a shipped rule is scoped tightly enough to retain.
+
+    A baseline inside the scanned skill is author-controlled, so a shipped
+    rule is retained only when it names one exact rule id in one exact
+    file: both ``id`` and ``path`` must be present and literal, and any
+    ``message`` or ``detector_message`` selector must be literal too.
+    Anything broader (a glob in any selector, or a lone ``id``, ``path``
+    or ``message`` that would suppress across files or rule types) is
+    ignored. Exact fingerprints are unaffected, as are operator-supplied
+    baselines, which never pass through this check.
+    """
+    if not _is_literal_selector(rule.rule_id) or not _is_literal_selector(rule.path):
         return False
-    return all(char in "*?" for char in pattern)
-
-
-def _has_universal_glob(rule: SuppressionRule) -> bool:
-    """True when any field of *rule* is a universal glob such as ``id: '*'``."""
-    return any(
-        _is_universal_glob(value)
-        for value in (rule.rule_id, rule.path, rule.message, rule.detector_message)
+    return all(
+        value is None or _is_literal_selector(value)
+        for value in (rule.message, rule.detector_message)
     )
 
 
@@ -357,7 +375,7 @@ class Baseline:
     rules: list[SuppressionRule] = field(default_factory=list)
     fingerprints: dict[str, str] = field(default_factory=dict)  # hash -> reason
     scanner_version: str | None = None
-    # Wildcard rules dropped while loading a shipped (in-package) baseline.
+    # Broad rules dropped while loading a shipped (in-package) baseline.
     ignored_shipped_wildcard_rules: int = 0
 
     def reason_for(
@@ -408,10 +426,11 @@ def baseline_from_dict(data: dict[str, Any], *, shipped: bool = False) -> Baseli
     """Build a :class:`Baseline` from a parsed mapping (YAML/JSON).
 
     With ``shipped=True`` the baseline came from inside the scanned skill, so
-    rules carrying a universal glob (``id: '*'``, ``path: '*'`` and the like)
-    are ignored and counted on the returned baseline for the caller to warn
-    about: the skill author must not be able to wildcard-suppress every
-    finding in their own package. Scoped shipped rules and
+    only narrow rules are retained (see :func:`_is_narrow_shipped_rule`): an
+    exact literal ``id`` and ``path``, with any message selector literal too.
+    Broader rules are ignored and counted on the returned baseline for the
+    caller to warn about: the skill author must not be able to
+    wildcard-suppress findings in their own package. Exact fingerprints and
     operator-supplied baselines are unaffected.
     """
     if not isinstance(data, dict):
@@ -475,7 +494,7 @@ def baseline_from_dict(data: dict[str, Any], *, shipped: bool = False) -> Baseli
                 "a baseline rule must set at least one of: id, path, message, detector_message "
                 f"(offending rule: {raw!r})"
             )
-        if shipped and _has_universal_glob(rule):
+        if shipped and not _is_narrow_shipped_rule(rule):
             # Counted on the Baseline so the caller can warn the operator;
             # the rule itself never suppresses anything.
             ignored_shipped_wildcard_rules += 1
@@ -515,7 +534,7 @@ def load_baseline(path: str | Path, *, shipped: bool = False) -> Baseline:
 
     Raises FileNotFoundError if *path* is missing, ValueError if it is malformed.
     ``shipped=True`` marks a baseline discovered inside the scanned skill;
-    its wildcard rules are ignored (see :func:`baseline_from_dict`).
+    only its narrow exact rules are retained (see :func:`baseline_from_dict`).
     """
     p = Path(path)
     if not p.exists():

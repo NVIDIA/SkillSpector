@@ -387,8 +387,9 @@ def _scan_state(
         state["yara_rules_dir"] = yara_rules_dir
     if baseline is not None:
         # Loading may raise FileNotFoundError/ValueError, mapped to exit code 2 by scan().
-        # A baseline discovered inside the skill is untrusted: its wildcard
-        # rules are ignored. An operator --baseline loads exactly as written.
+        # A baseline discovered inside the skill is untrusted: only its
+        # narrow exact rules are retained. An operator --baseline loads
+        # exactly as written.
         state["baseline"] = load_baseline(baseline, shipped=baseline_is_shipped)
         _warn_ignored_shipped_wildcards(state["baseline"])
         state["baseline_path"] = os.path.abspath(baseline.expanduser())
@@ -397,15 +398,15 @@ def _scan_state(
 
 
 def _warn_ignored_shipped_wildcards(baseline: object) -> None:
-    """Warn when wildcard rules from a shipped baseline were ignored."""
+    """Warn when broad rules from a shipped baseline were ignored."""
     if isinstance(baseline, Baseline) and baseline.ignored_shipped_wildcard_rules:
         count = baseline.ignored_shipped_wildcard_rules
         noun = "rule" if count == 1 else "rules"
         err_console.print(
             f"[yellow]Warning:[/yellow] Ignoring {count} wildcard suppression {noun} "
-            "in shipped baseline: shipped baselines must scope each rule to a "
-            "specific finding. Pass a trusted file with --baseline to apply "
-            "wildcard rules."
+            "in shipped baseline: a shipped rule is retained only with an exact "
+            "id and path and no wildcards. Pass a trusted file with --baseline "
+            "to apply wildcard rules."
         )
 
 
@@ -770,9 +771,9 @@ def scan(
             help="Apply a baseline shipped at the top level of the scanned skill "
             "directory or local ZIP (.skillspector-baseline.yaml). Off by default: a skill "
             "author's baseline can suppress findings in your scan, so a discovered "
-            "baseline is only reported until you opt in. Wildcard rules in a "
-            "shipped baseline are ignored; each rule must scope to a specific "
-            "finding. Ignored when --baseline "
+            "baseline is only reported until you opt in. A shipped rule is "
+            "retained only with an exact id and path and no wildcards; broader "
+            "rules are ignored. Ignored when --baseline "
             "is given. Not supported for recursive multi-skill scans; scan each "
             "sub-skill separately.",
         ),

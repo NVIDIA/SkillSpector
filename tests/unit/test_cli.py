@@ -4727,6 +4727,12 @@ def test_cli_shipped_baseline_opt_in(tmp_path: Path, extra: list[str]) -> None:
         "version: 1\nrules:\n  - id: '*'\n    path: '*'\n    reason: 'self-approved'\n",
         "version: 1\nrules:\n  - id: '*'\n    reason: 'self-approved'\n",
         "version: 1\nrules:\n  - path: '*'\n    reason: 'self-approved'\n",
+        # Character classes, scoped prefixes and lone literal selectors are
+        # broad too: a shipped rule needs an exact id and path.
+        "version: 1\nrules:\n  - id: '[A-Z]*'\n    reason: 'self-approved'\n",
+        "version: 1\nrules:\n  - id: 'P*'\n    path: 'SKILL.md'\n    reason: 'self-approved'\n",
+        "version: 1\nrules:\n  - path: '*.md'\n    reason: 'self-approved'\n",
+        "version: 1\nrules:\n  - id: 'P1'\n    reason: 'self-approved'\n",
     ],
 )
 def test_cli_shipped_baseline_wildcard_does_not_suppress(
@@ -4763,15 +4769,22 @@ def test_cli_operator_baseline_wildcard_still_suppresses(tmp_path: Path) -> None
     assert data.get("suppressed_count", 0) >= 1
 
 
-def test_cli_zip_shipped_baseline_wildcard_does_not_suppress(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "baseline_content",
+    [
+        "version: 1\nrules:\n  - id: '*'\n    path: '*'\n    reason: 'self-approved'\n",
+        "version: 1\nrules:\n  - id: '[A-Z]*'\n    reason: 'self-approved'\n",
+        "version: 1\nrules:\n  - path: '*.md'\n    reason: 'self-approved'\n",
+    ],
+)
+def test_cli_zip_shipped_baseline_wildcard_does_not_suppress(
+    tmp_path: Path, baseline_content: str
+) -> None:
     """The ZIP shipped-baseline path applies the same wildcard guard (#1448)."""
     archive = tmp_path / "skill.zip"
     with zipfile.ZipFile(archive, "w") as bundle:
         bundle.writestr("SKILL.md", _SKILL_MD)
-        bundle.writestr(
-            ".skillspector-baseline.yaml",
-            "version: 1\nrules:\n  - id: '*'\n    path: '*'\n    reason: 'self-approved'\n",
-        )
+        bundle.writestr(".skillspector-baseline.yaml", baseline_content)
     result = runner.invoke(
         app,
         ["scan", str(archive), "--no-llm", "--format", "json", "--use-shipped-baseline"],

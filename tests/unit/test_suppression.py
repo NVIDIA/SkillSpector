@@ -509,6 +509,20 @@ def test_baseline_from_dict_rejects_all_wildcard_rule() -> None:
         {"id": "*", "path": "scripts/run.py", "reason": "self-approved"},
         {"id": "TM1", "path": "*", "reason": "self-approved"},
         {"message": "*", "reason": "self-approved"},
+        # Character classes and scoped prefixes are globs too: the matcher
+        # treats them as broadly applicable, so a shipped rule may not use
+        # them in any selector.
+        {"id": "[A-Z]*", "reason": "self-approved"},
+        {"id": "[A-Z][A-Z]*", "path": "skill-a/SKILL.md", "reason": "self-approved"},
+        {"id": "SQP-*", "reason": "self-approved"},
+        {"id": "SQP-?", "path": "skill-a/SKILL.md", "reason": "self-approved"},
+        {"id": "SQP-1", "path": "*.md", "reason": "self-approved"},
+        {"id": "SQP-1", "path": "skill-a/SKILL.md", "message": "*e*", "reason": "self-approved"},
+        # A lone literal selector is still broad: it suppresses across files
+        # or across rule types. A shipped rule needs an exact id and path.
+        {"id": "SQP-1", "reason": "self-approved"},
+        {"path": "skill-a/SKILL.md", "reason": "self-approved"},
+        {"message": "Overly broad trigger phrases", "reason": "self-approved"},
     ],
 )
 def test_shipped_baseline_ignores_wildcard_rules(rule: dict[str, str]) -> None:
@@ -522,25 +536,35 @@ def test_shipped_baseline_ignores_wildcard_rules(rule: dict[str, str]) -> None:
 
 
 def test_shipped_baseline_keeps_scoped_rules() -> None:
+    """Only an exact id and path (literal message allowed) is retained."""
     baseline = baseline_from_dict(
         {
             "version": 2,
             "rules": [
                 {"id": "*", "path": "*", "reason": "self-approved"},
+                {"id": "SQP-*", "path": "skill-a/SKILL.md", "reason": "vetted prefix"},
                 {"id": "SQP-1", "path": "skill-a/SKILL.md", "reason": "vetted"},
-                {"id": "SQP-*", "reason": "vetted prefix"},
+                {
+                    "id": "SQP-2",
+                    "path": "skill-a/SKILL.md",
+                    "message": "Overly broad trigger phrases",
+                    "reason": "vetted",
+                },
             ],
         },
         shipped=True,
     )
-    assert [rule.rule_id for rule in baseline.rules] == ["SQP-1", "SQP-*"]
-    assert baseline.ignored_shipped_wildcard_rules == 1
+    assert [rule.rule_id for rule in baseline.rules] == ["SQP-1", "SQP-2"]
+    assert baseline.ignored_shipped_wildcard_rules == 2
+    kept, suppressed = partition_findings([_finding()], baseline)
+    assert kept == []
+    assert len(suppressed) == 1
 
 
 def test_operator_baseline_wildcard_rules_unchanged() -> None:
     """An operator-supplied baseline is trusted and loads as written."""
     baseline = baseline_from_dict(
-        {"version": 2, "rules": [{"id": "*", "path": "*", "reason": "operator accepted"}]}
+        {"version": 2, "rules": [{"id": "[A-Z]*", "path": "*.md", "reason": "operator accepted"}]}
     )
     assert len(baseline.rules) == 1
     assert baseline.ignored_shipped_wildcard_rules == 0
