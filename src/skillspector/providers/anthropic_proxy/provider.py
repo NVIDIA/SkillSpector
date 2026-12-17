@@ -42,9 +42,10 @@ from __future__ import annotations
 
 import json
 import os
+import ssl
 from functools import cached_property
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import anthropic
 import httpx
@@ -108,7 +109,7 @@ class _ProxyTransport(httpx.BaseTransport):
         endpoint_url: str,
         bearer_token: str,
         *,
-        verify: bool | str = True,
+        verify: Literal[True] | ssl.SSLContext = True,
     ):
         self._endpoint_url = endpoint_url
         self._bearer_token = bearer_token
@@ -134,7 +135,7 @@ class _ProxyAsyncTransport(httpx.AsyncBaseTransport):
         endpoint_url: str,
         bearer_token: str,
         *,
-        verify: bool | str = True,
+        verify: Literal[True] | ssl.SSLContext = True,
     ):
         self._endpoint_url = endpoint_url
         self._bearer_token = bearer_token
@@ -152,14 +153,14 @@ class _ProxyAsyncTransport(httpx.AsyncBaseTransport):
         await self._inner.aclose()
 
 
-def _ssl_verify() -> bool | str:
-    """Return the SSL verification setting from ``SKILLSPECTOR_SSL_VERIFY``."""
-    val = os.environ.get("SKILLSPECTOR_SSL_VERIFY", "").strip().lower()
-    if val == "false":
-        return False
-    if val and val != "true":
-        return val
-    return True
+def _ssl_verify() -> Literal[True] | ssl.SSLContext:
+    """Use the default trust store or a configured CA file for the proxy."""
+    value = os.environ.get("SKILLSPECTOR_SSL_VERIFY", "").strip()
+    if value.lower() == "false":
+        raise ValueError("Set SKILLSPECTOR_SSL_VERIFY to true or the path to a trusted CA bundle")
+    if not value or value.lower() == "true":
+        return True
+    return ssl.create_default_context(cafile=value)
 
 
 class _ChatAnthropicProxy(ChatAnthropic):
@@ -167,13 +168,16 @@ class _ChatAnthropicProxy(ChatAnthropic):
 
     _proxy_endpoint_url: str = ""
     _proxy_bearer_token: str = ""
-    _proxy_ssl_verify: bool | str = True
+    _proxy_ssl_verify: Literal[True] | ssl.SSLContext = True
 
     def __init__(self, *, proxy_endpoint_url: str, proxy_bearer_token: str, **kwargs: Any):
+        if httpx.URL(proxy_endpoint_url).scheme != "https":
+            raise ValueError("ANTHROPIC_PROXY_ENDPOINT_URL must use HTTPS")
+        verify = _ssl_verify()
         super().__init__(**kwargs)
         object.__setattr__(self, "_proxy_endpoint_url", proxy_endpoint_url)
         object.__setattr__(self, "_proxy_bearer_token", proxy_bearer_token)
-        object.__setattr__(self, "_proxy_ssl_verify", _ssl_verify())
+        object.__setattr__(self, "_proxy_ssl_verify", verify)
 
     @cached_property
     def _client(self) -> anthropic.Client:  # type: ignore[override]

@@ -31,6 +31,7 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from functools import partial
 from hashlib import sha256
+from heapq import nsmallest
 from pathlib import Path
 from stat import S_ISDIR
 from time import monotonic
@@ -79,7 +80,7 @@ from skillspector.multi_skill import (
 )
 from skillspector.report_outputs import parse_reports
 from skillspector.sarif_models import SARIF_SCHEMA_URI, validate_sarif_report
-from skillspector.scan_policy import RISK_THRESHOLD
+from skillspector.scan_policy import RISK_THRESHOLD, has_active_critical
 from skillspector.semantic_runtime import (
     has_semantic_runtime_event,
     semantic_runtime_intent,
@@ -104,6 +105,8 @@ from skillspector.suppression import (
 from skillspector.terminal_text import visible_terminal_text as _visible_terminal_text
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
     from langchain_core.runnables import RunnableConfig
 
     from skillspector.state import SkillspectorState
@@ -255,6 +258,7 @@ class _CachedTransitiveResult:
     execution_successful: bool
     meta_review_required: bool
     refs: list[str]
+    findings_limited: bool = False
 
 
 @dataclass(slots=True)
@@ -556,6 +560,21 @@ def _validate_min_coverage(value: float | None) -> float | None:
     return value
 
 
+def _has_inspection_budget_gap(result: dict[str, object]) -> bool:
+    """Identify partial inspection caused by scanner runtime or output limits."""
+    completeness = result.get("analysis_completeness")
+    if not isinstance(completeness, dict) or completeness.get("is_complete") is not False:
+        return False
+    return any(
+        isinstance(event, dict)
+        and event.get("outcome") != LedgerOutcome.COMPLETED
+        and event.get("reason_code") in (LedgerReason.RUNTIME_LIMIT, LedgerReason.OUTPUT_LIMIT)
+        for events in (completeness.get("ledger_exceptions"), result.get("inspection_ledger"))
+        if isinstance(events, list)
+        for event in events
+    )
+
+
 def _coverage_below_threshold(result: dict[str, object], threshold: float | None) -> bool:
     """Compare finalized canonical coverage with the requested threshold."""
     if threshold is None:
@@ -776,6 +795,13 @@ def scan(
             help=("Skip transitive targets matching any canonical prefix. Repeatable."),
         ),
     ] = None,
+    allow_budget_limits: Annotated[
+        bool,
+        typer.Option(
+            "--allow-budget-limits",
+            help="Allow scanner runtime or output limits to pass the default CLI gate. Explicit coverage gates still apply.",
+        ),
+    ] = False,
     fail_on_incomplete: Annotated[
         bool,
         typer.Option(
@@ -1037,6 +1063,8 @@ def scan(
                     if inspect_dependencies
                     else _scan_multi_skill
                 )
+                if allow_budget_limits:
+                    scan_multi_skill = partial(scan_multi_skill, allow_budget_limits=True)
                 if additional_reports:
                     scan_multi_skill = partial(scan_multi_skill, reports=additional_reports)
                 scan_multi_skill(
@@ -1149,9 +1177,12 @@ def scan(
             if isinstance(completeness_value, dict)
             else True
         )
+        if not allow_budget_limits and _has_inspection_budget_gap(result):
+            raise typer.Exit(code=1)
         if fail_on_incomplete and not is_complete:
             raise typer.Exit(code=1)
-        if fail_on_findings and effective_findings(result):
+        active = effective_findings(result)
+        if has_active_critical(active) or (fail_on_findings and active):
             raise typer.Exit(code=1)
         if _coverage_below_threshold(result, min_coverage) or _omissions_fail_threshold(
             recursive_omitted_skills, min_coverage
@@ -1591,10 +1622,94 @@ def _transitive_limit_event(
     return dict(event)
 
 
+def _retain_transitive_findings(
+    raw: list[Finding],
+    filtered: list[Finding],
+    limit: int,
+    *,
+    baseline: Baseline | None,
+    file_cache: Mapping[str, str],
+    scope: Callable[[Finding], Finding] | None = None,
+) -> tuple[list[Finding], list[Finding], bool]:
+    """Preserve canonical findings and their filtered projection under one shared cap."""
+    candidates = {item.finding_id: item for item in raw}
+    for item in filtered:
+        candidates.setdefault(item.finding_id, item)
+    if len(candidates) <= limit:
+        return list(candidates.values()), filtered, False
+
+    from skillspector.nodes.report import _sanitize_finding
+    from skillspector.suppression import _component_content
+
+    severity = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+
+    def priority(item: Finding) -> tuple:
+        suppressed = False
+        if baseline and not baseline.is_empty():
+            bound = _sanitize_finding(scope(item) if scope else item)
+            content = _component_content(
+                file_cache,
+                bound.file,
+                source_identity=bound.source_identity,
+                source_url=bound.source_url,
+            )
+            suppressed = (
+                baseline.reason_for(bound, file_content=content, scanner_version=__version__)
+                is not None
+            )
+        return (
+            suppressed,
+            severity.get((item.severity or "LOW").upper(), 4),
+            -item.confidence,
+            item.source_identity or "",
+            item.file,
+            item.start_line,
+            item.start_column if item.start_column is not None else -1,
+            item.end_line or item.start_line,
+            item.end_column if item.end_column is not None else -1,
+            item.rule_id,
+            item.match_fingerprint or item.matched_text or item.finding or "",
+            item.message,
+            item.finding_id,
+        )
+
+    retained = nsmallest(limit, candidates.values(), key=priority)
+    filtered_by_id = {item.finding_id: item for item in filtered}
+    return (
+        retained,
+        [filtered_by_id[item.finding_id] for item in retained if item.finding_id in filtered_by_id],
+        True,
+    )
+
+
+def _retained_finding_ids(findings: list[Finding]) -> set[str]:
+    ids = {item.finding_id for item in findings}
+    ids.update(
+        occurrence_id
+        for item in findings
+        for occurrence in item.occurrences
+        if isinstance((occurrence_id := occurrence.get(OCCURRENCE_FINDING_ID_KEY)), str)
+    )
+    return ids
+
+
+def _limit_ledger_finding_ids(events: list[dict[str, object]], retained_ids: set[str]) -> None:
+    for event in events:
+        for key in ("input_finding_ids", "emitted_finding_ids"):
+            ids = event.get(key)
+            if isinstance(ids, list):
+                event[key] = [
+                    item for item in ids if isinstance(item, str) and item in retained_ids
+                ]
+
+
 def _cache_transitive_result(
     target: str,
     child_result: dict[str, object],
     traversal: _TransitiveTraversalState,
+    *,
+    baseline: Baseline | None = None,
+    depth: int = 1,
 ) -> _CachedTransitiveResult:
     child_local_cache = _coerce_file_cache(
         child_result.get("local_file_cache") or child_result.get("file_cache")
@@ -1635,17 +1750,24 @@ def _cache_transitive_result(
             occurrences=occurrences,
         )
 
-    scoped_filtered = [_scope_finding(item) for item in child_filtered[:_TRANSITIVE_MAX_FINDINGS]]
-    scoped_findings = [_scope_finding(item) for item in child_findings[:_TRANSITIVE_MAX_FINDINGS]]
-    scoped_finding_ids = {item.finding_id for item in scoped_findings}
-    scoped_findings.extend(
-        item for item in scoped_filtered if item.finding_id not in scoped_finding_ids
+    scoped_cache = _source_aware_file_cache(child_local_cache, source_identity)
+    retained, filtered, findings_limited = _retain_transitive_findings(
+        child_findings,
+        child_filtered,
+        _TRANSITIVE_MAX_FINDINGS,
+        baseline=baseline,
+        file_cache=scoped_cache,
+        scope=lambda item: replace(
+            item,
+            source_identity=source_identity,
+            source_digest=source_digest,
+            source_url=target,
+            transitive_depth=depth,
+        ),
     )
-    scoped_findings = scoped_findings[:_TRANSITIVE_MAX_FINDINGS]
-    if (
-        len(child_filtered) > _TRANSITIVE_MAX_FINDINGS
-        or len(child_findings) > _TRANSITIVE_MAX_FINDINGS
-    ):
+    scoped_filtered = [_scope_finding(item) for item in filtered]
+    scoped_findings = [_scope_finding(item) for item in retained]
+    if findings_limited:
         traversal.note_truncation(
             f"finding budget {_TRANSITIVE_MAX_FINDINGS} reached for {source_identity}"
         )
@@ -1658,14 +1780,8 @@ def _cache_transitive_result(
         finding_id_map=finding_id_map,
     )
     required_failure_events = _distinct_failed_ledger_events(scoped_ledger)
-    retained_finding_ids = {item.finding_id for item in scoped_findings}
-    for event in scoped_ledger:
-        for id_field in ("input_finding_ids", "emitted_finding_ids"):
-            ids = event.get(id_field)
-            if isinstance(ids, list):
-                event[id_field] = [
-                    item for item in ids if isinstance(item, str) and item in retained_finding_ids
-                ]
+    retained_finding_ids = _retained_finding_ids(scoped_findings)
+    _limit_ledger_finding_ids(scoped_ledger, retained_finding_ids)
     extraction_deadline = monotonic() + traversal.remaining_seconds()
     extraction = transitive.extract_external_refs_with_metadata(
         child_local_cache,
@@ -1729,9 +1845,11 @@ def _cache_transitive_result(
         filtered_findings=scoped_filtered,
         findings=scoped_findings,
         effective_finding_ids=[
-            finding_id_map.get(item, _scoped_finding_id(source_identity, item))
-            for item in _effective_finding_ids(child_result)[:_TRANSITIVE_MAX_FINDINGS]
-        ],
+            finding_id_map[item]
+            for item in _effective_finding_ids(child_result)
+            if finding_id_map[item] in retained_finding_ids
+        ][:_TRANSITIVE_MAX_FINDINGS],
+        findings_limited=findings_limited,
         inspection_ledger=scoped_ledger,
         analyzer_status_events=scoped_statuses,
         llm_call_log=_source_aware_llm_call_log(
@@ -1744,7 +1862,7 @@ def _cache_transitive_result(
         components=_source_aware_components(child_components, source_identity),
         component_metadata=child_metadata,
         file_cache=_source_aware_file_cache(child_file_cache, source_identity),
-        local_file_cache=_source_aware_file_cache(child_local_cache, source_identity),
+        local_file_cache=scoped_cache,
         artifact_inventory=_source_aware_inventory(
             child_result.get("artifact_inventory"),
             source_url=target,
@@ -1829,6 +1947,7 @@ def _run_graph_scan(
     exclude_patterns: list[str] | None = None,
     inspect_dependencies: bool = False,
     use_shipped_baseline: bool = False,
+    allow_git_credentials: bool = True,
 ) -> dict[str, object]:
     state = _scan_state(
         input_path=input_path,
@@ -1841,6 +1960,7 @@ def _run_graph_scan(
         exclude_patterns=exclude_patterns,
         use_shipped_baseline=use_shipped_baseline,
     )
+    state["allow_git_credentials"] = allow_git_credentials
     if inspect_dependencies:
         state["inspect_dependencies"] = True
     if transitive_traversal is not None:
@@ -1953,11 +2073,14 @@ def _run_graph_scan_for_source(
     exclude_patterns: list[str] | None = None,
     inspect_dependencies: bool = False,
     use_shipped_baseline: bool = False,
+    allow_git_credentials: bool = True,
 ) -> dict[str, object]:
     """Invoke a scan without widening the legacy call contract for public sources."""
     run_graph_scan = (
         partial(_run_graph_scan, stream_progress=True) if stream_progress else _run_graph_scan
     )
+    if not allow_git_credentials:
+        run_graph_scan = partial(run_graph_scan, allow_git_credentials=False)
     if exclude_patterns:
         run_graph_scan = partial(run_graph_scan, exclude_patterns=exclude_patterns)
     if inspect_dependencies:
@@ -2331,21 +2454,29 @@ def _scan_transitive(
     elif scan_cache is not None and traversal.cache is not scan_cache:
         traversal.cache = scan_cache
     transitive_sources: set[str] = set()
-    merged_filtered_findings = _coerce_findings_list(initial_result.get("filtered_findings"))[
-        : traversal.budget.max_findings
-    ]
-    merged_findings = _coerce_findings_list(initial_result.get("findings"))[
-        : traversal.budget.max_findings
-    ]
+    root_baseline = initial_result.get("baseline", baseline)
+    selection_baseline = root_baseline if isinstance(root_baseline, Baseline) else None
+    merged_findings, merged_filtered_findings, findings_limited = _retain_transitive_findings(
+        _coerce_findings_list(initial_result.get("findings")),
+        _coerce_findings_list(initial_result.get("filtered_findings")),
+        traversal.budget.max_findings,
+        baseline=selection_baseline,
+        file_cache=_coerce_file_cache(
+            initial_result.get("local_file_cache") or initial_result.get("file_cache")
+        ),
+    )
+    if findings_limited:
+        traversal.note_truncation(f"finding budget {traversal.budget.max_findings} reached at root")
     merged_llm_call_log = _coerce_llm_call_log(initial_result.get("llm_call_log"))[
         :MAX_INSPECTION_LEDGER_EVENTS
     ]
     merged_inference_usage = _coerce_dict_list(initial_result.get("inference_usage"))[
         :MAX_INSPECTION_LEDGER_EVENTS
     ]
-    merged_effective_finding_ids = _effective_finding_ids(initial_result)[
-        : traversal.budget.max_findings
-    ]
+    retained_ids = _retained_finding_ids(merged_findings)
+    merged_effective_finding_ids = [
+        item for item in _effective_finding_ids(initial_result) if item in retained_ids
+    ][: traversal.budget.max_findings]
     root_inspection_ledger = _coerce_dict_list(initial_result.get("inspection_ledger"))
     required_root_failure_events = _distinct_failed_ledger_events(root_inspection_ledger)
     merged_inspection_ledger = _merge_bounded_ledger(
@@ -2465,9 +2596,15 @@ def _scan_transitive(
                 # pass or leak provider-derived state into a local-only scan.
                 cache_key = (target, source_local_only)
                 cached = traversal.cache.get(cache_key)
-                if cached is None:
+                # A truncated cache entry may have discarded a finding that a different
+                # source-bound baseline or depth would retain. Re-evaluate that selection.
+                exact_baseline = selection_baseline is not None and bool(
+                    selection_baseline.fingerprints
+                )
+                if cached is None or (cached.findings_limited and exact_baseline):
                     traversal.record_scan()
                     child_result = scan_child(
+                        allow_git_credentials=False,
                         input_path=target,
                         format=format,
                         no_llm=no_llm,
@@ -2480,8 +2617,15 @@ def _scan_transitive(
                         transitive_traversal=traversal,
                         source_local_only=source_local_only,
                     )
-                    cached = _cache_transitive_result(target, child_result, traversal)
-                    traversal.cache[cache_key] = cached
+                    cached = _cache_transitive_result(
+                        target,
+                        child_result,
+                        traversal,
+                        baseline=selection_baseline,
+                        depth=current_depth,
+                    )
+                    if not (cached.findings_limited and exact_baseline):
+                        traversal.cache[cache_key] = cached
                 if not cached.execution_successful:
                     traversal.note_child_scan_failure(target)
                     if not any(
@@ -2567,35 +2711,48 @@ def _scan_transitive(
                     source_digest=cached.source_digest,
                     transitive_depth=current_depth,
                 )
-                _bounded_extend(
-                    merged_filtered_findings,
-                    annotated_filtered,
-                    limit=traversal.budget.max_findings,
+                _bounded_cache_update(
+                    merged_local_file_cache,
+                    cached.local_file_cache,
+                    limit=traversal.budget.max_components,
                     traversal=traversal,
-                    resource="finding",
+                    resource="local cache",
                 )
-                _bounded_extend(
-                    merged_findings,
-                    annotated_findings,
-                    limit=traversal.budget.max_findings,
-                    traversal=traversal,
-                    resource="finding",
-                )
-                _bounded_extend(
-                    merged_effective_finding_ids,
-                    [
-                        item
-                        for item in cached.effective_finding_ids
-                        if item
-                        in {
-                            finding.finding_id
-                            for finding in [*annotated_findings, *annotated_filtered]
-                        }
-                    ],
-                    limit=traversal.budget.max_findings,
-                    traversal=traversal,
-                    resource="effective finding",
-                )
+                if (
+                    len(merged_findings) + len(annotated_findings) <= traversal.budget.max_findings
+                    and len(merged_effective_finding_ids) + len(cached.effective_finding_ids)
+                    <= traversal.budget.max_findings
+                ):
+                    merged_findings.extend(annotated_findings)
+                    merged_filtered_findings.extend(annotated_filtered)
+                    merged_effective_finding_ids.extend(cached.effective_finding_ids)
+                    findings_limited |= cached.findings_limited
+                else:
+                    merged_findings, merged_filtered_findings, clipped = (
+                        _retain_transitive_findings(
+                            [*merged_findings, *annotated_findings],
+                            [*merged_filtered_findings, *annotated_filtered],
+                            traversal.budget.max_findings,
+                            baseline=selection_baseline,
+                            file_cache=merged_local_file_cache,
+                        )
+                    )
+                    if clipped:
+                        traversal.note_truncation(
+                            f"aggregate finding budget {traversal.budget.max_findings} reached"
+                        )
+                    findings_limited |= clipped or cached.findings_limited
+                    retained_ids = _retained_finding_ids(merged_findings)
+                    merged_effective_finding_ids = list(
+                        dict.fromkeys(
+                            item
+                            for item in [
+                                *merged_effective_finding_ids,
+                                *cached.effective_finding_ids,
+                            ]
+                            if item in retained_ids
+                        )
+                    )[: traversal.budget.max_findings]
 
                 _bounded_extend(
                     component_metadata,
@@ -2621,13 +2778,6 @@ def _scan_transitive(
                     limit=traversal.budget.max_components,
                     traversal=traversal,
                     resource="provider cache",
-                )
-                _bounded_cache_update(
-                    merged_local_file_cache,
-                    cached.local_file_cache,
-                    limit=traversal.budget.max_components,
-                    traversal=traversal,
-                    resource="local cache",
                 )
                 _bounded_extend(
                     merged_artifact_inventory,
@@ -2732,6 +2882,10 @@ def _scan_transitive(
         limit=traversal.budget.max_status_events,
     )
 
+    if findings_limited:
+        # Cached events can be reused by another recursive root with a different selection.
+        merged_inspection_ledger = [dict(event) for event in merged_inspection_ledger]
+        _limit_ledger_finding_ids(merged_inspection_ledger, _retained_finding_ids(merged_findings))
     merged_result: dict[str, object] = {
         **initial_result,
         "filtered_findings": merged_filtered_findings,
@@ -3076,10 +3230,11 @@ def _multi_skill_risk_assessment(
     *,
     execution_failed: bool,
     analysis_incomplete: bool,
+    has_critical: bool = False,
 ) -> dict[str, object]:
     """Return bounded aggregate risk evidence independent of child retention."""
     severity, recommendation = risk_severity_and_recommendation(max_score)
-    if execution_failed:
+    if execution_failed or has_critical:
         recommendation = "DO_NOT_INSTALL"
     elif analysis_incomplete and recommendation == "SAFE":
         recommendation = "CAUTION"
@@ -3259,6 +3414,7 @@ def _scan_multi_skill(
     yara_dir: str | None = None,
     verbose: bool = False,
     fail_on_incomplete: bool = False,
+    allow_budget_limits: bool = False,
     min_coverage: float | None = None,
     fail_on_findings: bool = False,
     max_skills: int | None = None,
@@ -3296,6 +3452,7 @@ def _scan_multi_skill(
     transitive_sources: set[str] = set()
     analysis_incomplete = not detection.complete
     has_findings = False
+    has_critical = False
     aggregate_limitations = [
         f"recursive discovery {limitation.resource} limit reached"
         for limitation in detection.limitations[:256]
@@ -3368,7 +3525,10 @@ def _scan_multi_skill(
                 source_local_only=skill.local_only,
             )
             child_failed = result.get("execution_successful") is False
-            if not child_failed and _coverage_below_threshold(result, min_coverage):
+            if not child_failed and (
+                _coverage_below_threshold(result, min_coverage)
+                or (not allow_budget_limits and _has_inspection_budget_gap(result))
+            ):
                 coverage_failed = True
             completeness_value = result.get("analysis_completeness")
             child_partial = (
@@ -3392,7 +3552,9 @@ def _scan_multi_skill(
             result_body = _result_body(result)
             result_characters = len(result_body)
             result_records = _multi_skill_public_record_count(result)
-            child_has_findings = bool(effective_findings(result))
+            active = effective_findings(result)
+            child_has_findings = bool(active)
+            has_critical = has_critical or has_active_critical(active)
             exceeds_record_limit = (
                 retained_public_records + result_records > _MULTI_SKILL_MAX_PUBLIC_RECORDS
             )
@@ -3502,6 +3664,7 @@ def _scan_multi_skill(
     analysis_incomplete = not bool(aggregate_completeness["is_complete"])
     aggregate_risk_assessment = _multi_skill_risk_assessment(
         max_score,
+        has_critical=has_critical,
         execution_failed=execution_failed,
         analysis_incomplete=analysis_incomplete,
     )
@@ -3661,6 +3824,7 @@ def _scan_multi_skill(
                         "execution_successful": not execution_failed,
                         "risk_recommendation": _multi_skill_risk_assessment(
                             max_score,
+                            has_critical=has_critical,
                             execution_failed=execution_failed,
                             analysis_incomplete=True,
                         )["recommendation"],
@@ -3705,6 +3869,7 @@ def _scan_multi_skill(
                     )
                     aggregate_risk_assessment = _multi_skill_risk_assessment(
                         max_score,
+                        has_critical=has_critical,
                         execution_failed=execution_failed,
                         analysis_incomplete=True,
                     )
@@ -3740,6 +3905,7 @@ def _scan_multi_skill(
                     )
                     aggregate_risk_assessment = _multi_skill_risk_assessment(
                         max_score,
+                        has_critical=has_critical,
                         execution_failed=execution_failed,
                         analysis_incomplete=True,
                     )
@@ -3768,7 +3934,7 @@ def _scan_multi_skill(
         raise typer.Exit(code=2)
     if fail_on_incomplete and primary_incomplete:
         raise typer.Exit(code=1)
-    if fail_on_findings and has_findings:
+    if has_critical or (fail_on_findings and has_findings):
         raise typer.Exit(code=1)
     if coverage_failed:
         raise typer.Exit(code=1)
