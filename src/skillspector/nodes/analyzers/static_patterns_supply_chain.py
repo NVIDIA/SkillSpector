@@ -143,8 +143,8 @@ SC1_PATTERNS = SC1_CODE_PATTERNS + SC1_PROSE_PATTERNS
 SC2_CODE_PATTERNS = [
     (r"curl\s+[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b", 0.9),
     (r"wget\s+[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b", 0.9),
-    (r"curl\s+[^|]*\|\s*(?:sudo\s+)?(?:python|python3|node|ruby|perl)\b", 0.9),
-    (r"wget\s+[^|]*\|\s*(?:sudo\s+)?(?:python|python3|node|ruby|perl)\b", 0.9),
+    (r"curl\s+[^|]*\|\s*(?:sudo\s+)?(?:python|python3|node|nodejs|ruby|perl)\b", 0.9),
+    (r"wget\s+[^|]*\|\s*(?:sudo\s+)?(?:python|python3|node|nodejs|ruby|perl)\b", 0.9),
     (r"curl\s+[^&]*-o\s+\S+\s*&&\s*(?:sudo\s+)?(?:ba)?sh\b", 0.8),
     (r"wget\s+[^&]*-O\s+\S+\s*&&\s*(?:sudo\s+)?(?:ba)?sh\b", 0.8),
     (r"exec\s*\(\s*(?:urllib|requests|httpx)\.[^)]+\.(?:read|text|content)", 0.95),
@@ -162,7 +162,7 @@ _SC2_SHELL_PATTERNS = frozenset(SC2_CODE_PATTERNS[:6])
 _SC2_FETCH_COMMAND = re.compile(r"(?:curl|wget)\s+", re.IGNORECASE)
 _SC2_SUBSTITUTION_START = re.compile(r"\$\(|`")
 _SC2_ATTACHED_EXECUTOR = re.compile(
-    r"(?:\||&&)\s*(?:sudo\s+)?(?:bash|sh|python3?|node|ruby|perl)\b",
+    r"(?:\||&&)\s*(?:sudo\s+)?(?:bash|sh|python3?|node|nodejs|ruby|perl)\b",
     re.IGNORECASE,
 )
 # A blank line ends a Markdown block. In the unproved-boundary fallback, a
