@@ -19,6 +19,8 @@ uv sync --python 3.13
 pi install /path/to/SkillSpector
 ```
 
+On Windows, local headless scans use the extension's virtual environment or a matching SkillSpector CLI installed at the absolute path in `SKILLSPECTOR_BIN`. Update an older standalone CLI to enable local path verification.
+
 Then reload Pi:
 
 ```text
