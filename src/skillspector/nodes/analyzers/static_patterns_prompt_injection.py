@@ -26,6 +26,7 @@ from xml.parsers import expat
 
 from skillspector.artifacts import (
     SecurityTextView,
+    _is_contextual_default_ignorable_offset,
     _is_emoji_base,
     prompt_injection_letter_spacing_view,
 )
@@ -92,6 +93,9 @@ _ZERO_WIDTH_PATTERN = "[" + "".join(sorted(ZERO_WIDTH_CHARS)) + "]"
 # paired controls can, which is the same line GCC's -Wbidi-chars draws by
 # default. Do not add them here without revisiting that tradeoff.
 _BIDI_CONTROL_PATTERN = r"[\u202a-\u202e\u2066-\u2069]"
+# Variation selectors are invisible and can carry hidden data. U+FE0E/U+FE0F
+# after an emoji base (or before a keycap) are ordinary emoji and are skipped.
+_VARIATION_SELECTOR_PATTERN = "[\ufe00-\ufe0f\U000e0100-\U000e01ef]"
 # Treat separators, lower-to-upper transitions, and acronym-to-PascalCase transitions as
 # identifier boundaries without matching keyword prefixes in ordinary alphanumeric words.
 _P2_IDENTIFIER_START = (
@@ -132,6 +136,7 @@ _SINGLE_CHARACTER_P2_PATTERNS = frozenset(
     {
         _ZERO_WIDTH_PATTERN,
         _BIDI_CONTROL_PATTERN,
+        _VARIATION_SELECTOR_PATTERN,
     }
 )
 # P3: Exfiltration Commands
@@ -842,6 +847,11 @@ def _p2_pattern_matches(
         ):
             cursor = candidate.end()
             continue
+        if pattern == _VARIATION_SELECTOR_PATTERN and not (
+            _is_contextual_default_ignorable_offset(content, candidate.start())
+        ):
+            cursor = candidate.end()
+            continue
         yield candidate
         line_break = LOGICAL_LINE_BREAK.search(content, candidate.end())
         if line_break is None:
@@ -1149,6 +1159,22 @@ def analyze(
                 severity=Severity.HIGH,
                 location=locations.location(match.start(), match.end()),
                 confidence=0.85,
+                tags=tag,
+                context=ctx(match.start()),
+                matched_text=match.group(0)[:200],
+                complete_match=match.group(0),
+            )
+        )
+
+    for match in _p2_pattern_matches(content, _VARIATION_SELECTOR_PATTERN, check_runtime):
+        runtime_check()
+        findings.append(
+            AnalyzerFinding(
+                rule_id="P2",
+                message="Hidden Instructions (variation selector)",
+                severity=Severity.HIGH,
+                location=locations.location(match.start(), match.end()),
+                confidence=0.8,
                 tags=tag,
                 context=ctx(match.start()),
                 matched_text=match.group(0)[:200],

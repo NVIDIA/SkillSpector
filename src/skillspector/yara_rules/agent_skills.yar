@@ -109,7 +109,7 @@ rule agent_skill_mcp_tool_poisoning_metadata
         $rtl_rle = { E2 80 AB }
         $rtl_pdf = { E2 80 AC }
         $rtl_isolates = { E2 81 (A6 | A7 | A8 | A9) }
-        $variation_selector_bmp = { EF B8 8? }
+        $variation_selector_bmp = { EF B8 (80 | 81 | 82 | 83 | 84 | 85 | 86 | 87 | 88 | 89 | 8A | 8B | 8C | 8D) }
         $variation_selector_sup = { F3 A0 ( (84 | 85 | 86) ?? | 87 (8? | 9? | A?) ) }
     condition:
         any of ($schema_*) and

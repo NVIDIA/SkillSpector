@@ -29,6 +29,7 @@ from typing import cast
 
 from pydantic import BaseModel, Field, field_validator
 
+from skillspector.artifacts import _is_contextual_default_ignorable_offset
 from skillspector.inference_usage import InferenceUsageRecord
 from skillspector.inspection_ledger import (
     MAX_INSPECTION_LEDGER_EVENTS,
@@ -678,9 +679,12 @@ def _check_tp2(
 
     # --- Variation selectors (anywhere) ---
     vs_found: list[str] = []
-    for char in text:
-        if len(vs_found) < 3 and any(
-            lo <= ord(char) <= hi for lo, hi in _VARIATION_SELECTOR_RANGES
+    for offset, char in enumerate(text):
+        if len(vs_found) >= 3:
+            break
+        if any(lo <= ord(char) <= hi for lo, hi in _VARIATION_SELECTOR_RANGES) and (
+            # U+FE0E/U+FE0F after an emoji base (or before a keycap) are ordinary emoji.
+            _is_contextual_default_ignorable_offset(text, offset)
         ):
             vs_found.append(char)
     if vs_found:

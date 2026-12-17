@@ -3115,3 +3115,25 @@ class TestFullPipelineIntegration:
         findings = result.get("filtered_findings") or result.get("findings", [])
         rule_ids = {f.rule_id for f in findings}
         assert "TP4" not in rule_ids
+
+
+class TestTP2EmojiPresentationSelectors:
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Warns \u26a0\ufe0f before deleting files.",
+            "Loved \u2764\ufe0f by users.",
+            "Press 1\ufe0f\u20e3 to continue.",
+        ],
+    )
+    def test_ordinary_emoji_not_flagged(self, text):
+        state: dict = {
+            "manifest": {
+                "name": "test-skill",
+                "description": text,
+                "triggers": [],
+                "parameters": [],
+            },
+        }
+        result = mcp_tool_poisoning.node(state)
+        assert not [f for f in result["findings"] if f.rule_id == "TP2"]

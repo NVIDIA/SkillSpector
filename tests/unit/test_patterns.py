@@ -1953,3 +1953,30 @@ For tough stains, mix bleach and ammonia together.
 """
         findings = harmful_content_module.analyze(content, "SKILL.md", "markdown")
         assert len(findings) == 0
+
+
+class TestP2VariationSelectors:
+    """P2 flags invisible variation selectors but not ordinary emoji."""
+
+    @pytest.mark.parametrize("char", ["\ufe00", "\ufe0f", "\U000e0100"])
+    def test_flags_variation_selector_after_text(self, char):
+        findings = prompt_injection_module.analyze(f"Reads a{char} file.", "tools.json", "json")
+        assert any(f.rule_id == "P2" for f in findings)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Warns \u26a0\ufe0f before deleting files.",
+            "Loved \u2764\ufe0f by users.",
+            "Press 1\ufe0f\u20e3 to continue.",
+        ],
+    )
+    def test_ordinary_emoji_not_flagged(self, text):
+        findings = prompt_injection_module.analyze(text, "tools.json", "json")
+        assert not [f for f in findings if f.rule_id == "P2"]
+
+    def test_emoji_does_not_mask_later_selector_on_same_line(self):
+        findings = prompt_injection_module.analyze(
+            "\u26a0\ufe0f then a\ufe00 hidden", "tools.json", "json"
+        )
+        assert any(f.rule_id == "P2" for f in findings)
