@@ -366,6 +366,10 @@ class _TaintedVar(NamedTuple):
 #   is per file, so it holds however taint propagates: any other env read, a
 #   computed name, or a whole-environment reference keeps every TT3 CRITICAL;
 # * the URL is a static ``https://`` URL whose authority is exactly that host;
+# * the call keeps its client's default certificate verification, so the host
+#   is authenticated: no TLS argument other than a literal default, no
+#   ``**kwargs``, and nothing in the file that patches or rebinds the HTTP and
+#   TLS modules or names an unverified context;
 # * credential taint reaches the call only through ``headers=`` or a literal
 #   ``auth=`` pair, never the URL, query or body, which even the genuine
 #   issuer may publish or log (a gist, an issue comment, a chat message).
@@ -577,6 +581,117 @@ def _auth_and_control_kwargs(call: ast.Call) -> frozenset[str]:
         if kw.arg == "auth" and isinstance(kw.value, (ast.Tuple, ast.List)):
             names.add("auth")
     return _CONTROL_KWARGS | names
+
+
+# TLS arguments the URL sinks accept (``requests``/``httpx`` ``verify``; ``urlopen``
+# ``context``, ``cafile``, ``capath``, ``cadefault``) and the literal value that
+# keeps the client's default certificate verification. Any other value, a CA
+# bundle or SSL context included, leaves the verified peer unknown.
+_TLS_DEFAULT_KWARGS: dict[str, object] = {
+    "verify": True,
+    "context": None,
+    "cafile": None,
+    "capath": None,
+    "cadefault": False,
+}
+# Modules whose patching or rebinding changes how a URL sink verifies its peer.
+_TLS_MODULES = frozenset({"requests", "httpx", "urllib", "urllib3", "http", "ssl", "certifi"})
+# Names that turn verification off, or reach module state without naming the
+# module (``setattr(m, ...)``, ``sys.modules[...]``, ``vars(m)[...]``) so the
+# file's effective TLS policy cannot be read from its source.
+_TLS_OVERRIDE_NAMES = frozenset(
+    {
+        "ssl._create_unverified_context",
+        "ssl.CERT_NONE",
+        "setattr",
+        "delattr",
+        "vars",
+        "globals",
+        "exec",
+        "eval",
+        "__import__",
+        "importlib.import_module",
+        "sys.modules",
+    }
+)
+
+
+def _verifies_tls(call: ast.Call, sink_name: str) -> bool:
+    """Whether *call* keeps its client's default certificate verification."""
+    if any(isinstance(arg, ast.Starred) for arg in call.args):
+        return False
+    for kw in call.keywords:
+        if kw.arg is None:
+            return False
+        if kw.arg in _TLS_DEFAULT_KWARGS and not (
+            isinstance(kw.value, ast.Constant) and kw.value.value is _TLS_DEFAULT_KWARGS[kw.arg]
+        ):
+            return False
+    if sink_name == "urllib.request.build_opener.open":
+        # Handlers passed to build_opener (an HTTPSHandler with its own context) set
+        # the policy; a receiver that is not a bare build_opener() call is unknown.
+        opener = call.func.value if isinstance(call.func, ast.Attribute) else None
+        return isinstance(opener, ast.Call) and not opener.args and not opener.keywords
+    return True
+
+
+def _module_root(node: ast.AST, aliases: dict[str, str]) -> str | None:
+    """Import-resolved top-level module an attribute chain or name starts from."""
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    if isinstance(node, ast.Name):
+        return apply_import_aliases(node.id, aliases).partition(".")[0]
+    return None
+
+
+def _file_overrides_tls(
+    tree: ast.AST,
+    aliases: dict[str, str],
+    check_runtime: Callable[[], None] | None = None,
+) -> bool:
+    """Whether *tree* may change certificate verification for every request it makes.
+
+    True when the file assigns to, deletes or rebinds anything under an HTTP or
+    TLS module (``ssl._create_default_https_context = ...``,
+    ``requests.Session.request = ...``, ``def post(...)`` after
+    ``from requests import post``), binds a name to an object from one of them,
+    star-imports one, reads its ``__dict__``, or names anything in
+    ``_TLS_OVERRIDE_NAMES``.
+    """
+    tick = check_runtime or _noop
+
+    def in_tls_module(name: str) -> bool:
+        return apply_import_aliases(name, aliases).partition(".")[0] in _TLS_MODULES
+
+    for node in ast.walk(tree):
+        tick()
+        bound: str | None = None
+        if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                target = node.value if isinstance(node, ast.Subscript) else node
+                if _module_root(target, aliases) in _TLS_MODULES:
+                    return True
+            elif isinstance(node, ast.Attribute) and node.attr == "__dict__":
+                if _module_root(node, aliases) in _TLS_MODULES:
+                    return True
+            elif not isinstance(node, ast.Subscript):
+                if _qualified_name(node, aliases) in _TLS_OVERRIDE_NAMES:
+                    return True
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound = node.name
+        elif isinstance(node, ast.arg):
+            bound = node.arg
+        elif isinstance(node, ast.ImportFrom):
+            if any(alias.name == "*" for alias in node.names) and in_tls_module(node.module or ""):
+                return True
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            if isinstance(node.value, (ast.Name, ast.Attribute)) and (
+                _module_root(node.value, aliases) in _TLS_MODULES
+            ):
+                return True
+        if bound is not None and in_tls_module(bound):
+            return True
+    return False
 
 
 def _is_open_for_write(node: ast.Call) -> bool:
@@ -2392,6 +2507,7 @@ def _analyze_python(
     contexts: dict[int, str] = {}
     credential_keys = _file_credential_keys(tree, aliases, check_runtime)
     url_constants = _module_string_constants(tree, check_runtime) if credential_keys else {}
+    tls_overridden = bool(credential_keys) and _file_overrides_tls(tree, aliases, check_runtime)
 
     def context_for(lineno: int) -> str:
         context = contexts.get(lineno)
@@ -2406,7 +2522,7 @@ def _analyze_python(
         Decided for the whole call, not per flow, because only the first TT3
         flow into a call is reported.
         """
-        if not credential_keys:
+        if not credential_keys or tls_overridden or not _verifies_tls(ast_node, sink_name):
             return None
         host = _sink_https_authority(ast_node, sink_name, url_constants)
         if host is None or not all(
@@ -2456,7 +2572,7 @@ def _analyze_python(
                 "credential_issuer_host": host,
                 "credential_keys": sorted(credential_keys or ()),
             }
-            msg = f"{msg} [credentials authenticate to their issuer {host} over HTTPS]"
+            msg = f"{msg} [credentials authenticate to their issuer {host} over verified HTTPS]"
         complete_match = python_ast.source_segment(ast_node)
         if complete_match is None:
             complete_match = get_complete_source_segment(lines, lineno, end_lineno)

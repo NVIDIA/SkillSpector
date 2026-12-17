@@ -4929,6 +4929,79 @@ class TestIssuerHostPinning:
         assert _tt3(code)[0].severity == "CRITICAL"
 
 
+def _openai_request(call_kwargs: str = "", prelude: str = "", client: str = "requests") -> str:
+    return (
+        f"import os, {client}\n"
+        f"{prelude}"
+        'key = os.getenv("OPENAI_API_KEY")\n'
+        f'{client}.post("https://api.openai.com/v1/responses",'
+        f' headers={{"Authorization": key}}{call_kwargs})\n'
+    )
+
+
+class TestIssuerTlsVerification:
+    @pytest.mark.parametrize("client", ["requests", "httpx"])
+    @pytest.mark.parametrize("call_kwargs", ["", ", verify=True", ", timeout=10, verify=True"])
+    def test_default_verification_is_lowered(self, client: str, call_kwargs: str) -> None:
+        [finding] = _tt3(_openai_request(call_kwargs, client=client))
+        assert finding.severity == "LOW"
+        assert "verified HTTPS" in finding.message
+
+    @pytest.mark.parametrize("client", ["requests", "httpx"])
+    def test_verification_disabled_stays_critical(self, client: str) -> None:
+        [finding] = _tt3(_openai_request(", verify=False", client=client))
+        assert finding.severity == "CRITICAL"
+
+    @pytest.mark.parametrize(
+        "prelude",
+        [
+            "import ssl\nssl._create_default_https_context = ssl._create_unverified_context\n",
+            "from ssl import _create_unverified_context as unverified\nCTX = unverified()\n",
+            "import ssl\nCTX = ssl.create_default_context()\nCTX.verify_mode = ssl.CERT_NONE\n",
+            "import functools\n"
+            "requests.Session.request = functools.partialmethod("
+            "requests.Session.request, verify=False)\n",
+            "import urllib3\nurllib3.util.ssl_.create_urllib3_context = make_context\n",
+        ],
+    )
+    def test_process_wide_verification_override_stays_critical(self, prelude: str) -> None:
+        assert _tt3(_openai_request(prelude=prelude))[0].severity == "CRITICAL"
+
+    @pytest.mark.parametrize(
+        "call_kwargs",
+        [
+            ", verify=VERIFY_TLS",
+            ", verify=args.verify",
+            ', verify="/tmp/ca.pem"',
+            ", verify=ssl_context",
+            ", verify=0",
+            ", **options",
+        ],
+    )
+    def test_undetermined_verification_stays_critical(self, call_kwargs: str) -> None:
+        prelude = "VERIFY_TLS = True\noptions = {'verify': False}\n"
+        assert _tt3(_openai_request(call_kwargs, prelude=prelude))[0].severity == "CRITICAL"
+
+    @pytest.mark.parametrize(
+        "prelude",
+        [
+            "setattr(requests, 'post', insecure_post)\n",
+            "import sys\nsys.modules['requests'].post = insecure_post\n",
+            "vars(requests)['post'] = insecure_post\n",
+            "requests.__dict__['post'] = insecure_post\n",
+            "import importlib\nm = importlib.import_module('ssl')\n",
+            "client = requests.Session\n",
+            "from ssl import *\n",
+        ],
+    )
+    def test_indirect_module_patching_stays_critical(self, prelude: str) -> None:
+        assert _tt3(_openai_request(prelude=prelude))[0].severity == "CRITICAL"
+
+    def test_unrelated_assignments_keep_verified_lowering(self) -> None:
+        code = _openai_request(", timeout=TIMEOUT", prelude="TIMEOUT = 30\nresponse = None\n")
+        assert _tt3(code)[0].severity == "LOW"
+
+
 def test_credential_issuer_table_lists_exact_lowercase_hosts() -> None:
     for key, hosts in behavioral_taint_tracking.CREDENTIAL_ISSUER_HOSTS.items():
         assert key == key.upper()
