@@ -459,7 +459,7 @@ REASON_MESSAGES: Final[dict[LedgerReason, str]] = {
     LedgerReason.LLM_FORMAT_CHANGED: "Formatting could not preserve the complete original assessment.",
     LedgerReason.LLM_FORMAT_RECOVERY_EXHAUSTED: (
         "The AI answered, but its full assessment could not be verified after bounded recovery. "
-        "The formatting-recovery policy permits continuing with this warning; known findings remain."
+        "Any existing findings are retained."
     ),
     LedgerReason.LLM_CONNECTION_RETRIES_EXHAUSTED: (
         "Transient LLM provider failure persisted after bounded retries."
