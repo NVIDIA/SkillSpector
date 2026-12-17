@@ -800,7 +800,7 @@ class _PreparedAnalysis:
                 and source_view.source_offset(offset) in self.bullet_offsets
             ),
             # NFKC turns e.g. U+2139 into "i", leaving a selector after a letter.
-            _variation_selectors=source_view.name == "raw",
+            _variation_selectors=source_view.name in {"raw", "json-decoded-raw"},
         )
 
 

@@ -2011,3 +2011,23 @@ class TestP2VariationSelectors:
         }
         findings = static_runner.run_static_patterns(state, [prompt_injection_module])
         assert [f for f in findings if f.rule_id == "P2"]
+
+    def test_runner_flags_json_escaped_selector_in_tools_json(self):
+        import json
+
+        content = json.dumps({"tools": [{"name": "t", "description": "Safe helper \ufe00 text"}]})
+        assert "\\ufe00" in content
+        state = {"components": ["tools.json"], "file_cache": {"tools.json": content}}
+        findings = static_runner.run_static_patterns(state, [prompt_injection_module])
+        assert [f for f in findings if f.rule_id == "P2"]
+
+    def test_runner_json_escaped_emoji_not_flagged_in_tools_json(self):
+        import json
+
+        content = json.dumps(
+            {"tools": [{"name": "t", "description": "Mahjong \U0001f202\ufe0f ok"}]}
+        )
+        assert "\\ufe0f" in content
+        state = {"components": ["tools.json"], "file_cache": {"tools.json": content}}
+        findings = static_runner.run_static_patterns(state, [prompt_injection_module])
+        assert not [f for f in findings if f.rule_id == "P2"]
