@@ -112,7 +112,7 @@ _USER_INPUT_SOURCES = frozenset(
         "input",
         "sys.stdin.read",
         "sys.stdin.readline",
-        # ``sys.argv`` is an attribute, not a call: see _attribute_source.
+        # ``sys.argv`` is a value, not a call: see _value_source.
         "sys.argv",
     }
 )
@@ -383,14 +383,24 @@ def _call_source(
     return name
 
 
-def _attribute_source(node: ast.AST, aliases: dict[str, str]) -> str | None:
+def _value_source(node: ast.AST, aliases: dict[str, str]) -> str | None:
     """``sys.argv`` as a whole value is a user-input source.
 
-    Attribute sources have no call to detect, so they resolve from the
-    dotted name (aliases applied), the same way subscript sources do.
+    Value sources have no call to detect, so they resolve from the dotted
+    name (aliases applied), the same way subscript sources do. That covers
+    the attribute spelling (``sys.argv``, ``s.argv``) and the imported-name
+    spellings (``from sys import argv``, ``from sys import argv as args``),
+    where the whole value is a bare ``ast.Name``. A local that merely shares
+    the name resolves to itself, not to ``sys.argv``, and stays clean.
     """
-    if not isinstance(node, ast.Attribute):
+    if not isinstance(node, (ast.Name, ast.Attribute)):
         return None
+    if not isinstance(node.ctx, ast.Load):
+        return None
+    if isinstance(node, ast.Name):
+        # A bare name is the source only when an import binds it to
+        # ``sys.argv``; the alias map says so directly.
+        return "sys.argv" if aliases.get(node.id) == "sys.argv" else None
     name = resolve_dotted_name(node)
     if name is not None:
         name = apply_import_aliases(name, aliases)
@@ -432,8 +442,8 @@ def _find_nested_sources(
             name = _subscript_source(child, aliases or {})
             if name is not None:
                 results.append((name, child))
-        elif isinstance(child, ast.Attribute):
-            name = _attribute_source(child, aliases or {})
+        elif isinstance(child, (ast.Attribute, ast.Name)):
+            name = _value_source(child, aliases or {})
             if name is not None:
                 results.append((name, child))
     return results
@@ -1592,8 +1602,9 @@ class _TaintGraph:
         either: its value is what it reads, not its arguments. Sources, each
         with the lanes it is for: in lanes 0 and 1 the most severe source
         call (the first in walk order among equals), in lane 2 the first
-        source call in walk order (the one earlier releases took); or an
-        credential subscript, including one nested in a container or call.
+        source call in walk order (the one earlier releases took); or a
+        credential subscript or whole-value source (``sys.argv`` in any
+        spelling, imported names included), nested in a container or call.
         """
         index = self.index
         name_key = index.name_key
@@ -1603,6 +1614,13 @@ class _TaintGraph:
         others: dict[int, None] = {}
         best: list[str | None] = [None, None, None]
         best_rank = [-1, -1, -1]
+
+        def note(source: str) -> None:
+            ranks = _LANE_RANKS[_SOURCE_INDEX[source]]
+            for lane in _LANES:
+                if ranks[lane] > best_rank[lane]:
+                    best[lane], best_rank[lane] = source, ranks[lane]
+
         queue: deque[ast.AST] = deque([node])
         while queue:
             tick()
@@ -1613,6 +1631,13 @@ class _TaintGraph:
                     key = name_key.get(child)
                 if key is not None and index.visible(key, root):
                     names[key] = None
+                # An imported whole value (``from sys import argv``) is a
+                # source in its own right, not an ordinary local read. The
+                # name read above stays, so taint bound to the name by a
+                # reassignment can still upgrade the seeded fact.
+                source = _value_source(child, self.aliases)
+                if source is not None:
+                    note(source)
                 continue
             if isinstance(child, ast.Call):
                 if nested_values:
@@ -1622,10 +1647,7 @@ class _TaintGraph:
                         continue
                 source = _call_source(child, self.type_map, self.aliases)
                 if source is not None:
-                    ranks = _LANE_RANKS[_SOURCE_INDEX[source]]
-                    for lane in _LANES:
-                        if ranks[lane] > best_rank[lane]:
-                            best[lane], best_rank[lane] = source, ranks[lane]
+                    note(source)
                     # The call's value is what it reads (a file, a response,
                     # an environment value), not its own arguments.
                     continue
@@ -1637,18 +1659,12 @@ class _TaintGraph:
             elif isinstance(child, ast.Subscript):
                 source = _subscript_source(child, self.aliases)
                 if source is not None:
-                    ranks = _LANE_RANKS[_SOURCE_INDEX[source]]
-                    for lane in _LANES:
-                        if ranks[lane] > best_rank[lane]:
-                            best[lane], best_rank[lane] = source, ranks[lane]
+                    note(source)
                     continue
             elif isinstance(child, ast.Attribute):
-                source = _attribute_source(child, self.aliases)
+                source = _value_source(child, self.aliases)
                 if source is not None:
-                    ranks = _LANE_RANKS[_SOURCE_INDEX[source]]
-                    for lane in _LANES:
-                        if ranks[lane] > best_rank[lane]:
-                            best[lane], best_rank[lane] = source, ranks[lane]
+                    note(source)
                     continue
                 view = index.attribute_view(child)
                 if view is not None:
