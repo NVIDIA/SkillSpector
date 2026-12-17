@@ -799,6 +799,8 @@ class _PreparedAnalysis:
                 and content[offset] == "\u200b"
                 and source_view.source_offset(offset) in self.bullet_offsets
             ),
+            # NFKC turns e.g. U+2139 into "i", leaving a selector after a letter.
+            _variation_selectors=source_view.name == "raw",
         )
 
 
@@ -998,6 +1000,7 @@ def analyze(
     check_runtime: Callable[[], None] | None = None,
     *,
     _safe_zero_width: Callable[[int], bool] | None = None,
+    _variation_selectors: bool = True,
 ) -> list[AnalyzerFinding]:
     """Analyze content for prompt injection patterns (P1–P4, P9)."""
     findings: list[AnalyzerFinding] = []
@@ -1166,7 +1169,11 @@ def analyze(
             )
         )
 
-    for match in _p2_pattern_matches(content, _VARIATION_SELECTOR_PATTERN, check_runtime):
+    for match in (
+        _p2_pattern_matches(content, _VARIATION_SELECTOR_PATTERN, check_runtime)
+        if _variation_selectors
+        else ()
+    ):
         runtime_check()
         findings.append(
             AnalyzerFinding(

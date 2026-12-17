@@ -1984,3 +1984,30 @@ class TestP2VariationSelectors:
             "\u26a0\ufe0f then a\ufe00 hidden", "tools.json", "json"
         )
         assert any(f.rule_id == "P2" for f in findings)
+
+    @pytest.mark.parametrize(
+        "emoji",
+        [
+            "\u2139\ufe0f",
+            "\u2122\ufe0f",
+            "\u203c\ufe0f",
+            "\u2049\ufe0f",
+            "\u24c2\ufe0f",
+            "\u3297\ufe0f",
+        ],
+    )
+    def test_runner_normalized_views_do_not_flag_ordinary_emoji(self, emoji):
+        state = {
+            "components": ["SKILL.md"],
+            "file_cache": {"SKILL.md": f"# Skill\n\nUseful {emoji} note.\n"},
+        }
+        findings = static_runner.run_static_patterns(state, [prompt_injection_module])
+        assert not [f for f in findings if f.rule_id == "P2"]
+
+    def test_runner_still_flags_later_selector_after_letter(self):
+        state = {
+            "components": ["SKILL.md"],
+            "file_cache": {"SKILL.md": "# Skill\n\nReads a\ufe00 file.\n"},
+        }
+        findings = static_runner.run_static_patterns(state, [prompt_injection_module])
+        assert [f for f in findings if f.rule_id == "P2"]
