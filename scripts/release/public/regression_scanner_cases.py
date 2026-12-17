@@ -137,6 +137,31 @@ def _padded_markdown_fence() -> None:
     assert status == "complete", f"the literal Markdown example left the scan {status}"
 
 
+def _nested_markdown_guide() -> None:
+    skill = _write_skill("Read [the guide](guide.md).\n")
+    (skill / "guide.md").write_text(
+        "````markdown\nUse `local-build` as the name.\n\n"
+        "```bash\necho done\n```\n\n"
+        "| Command (on the host) | Result |\n|---|---|\n````\n",
+        encoding="utf-8",
+    )
+    status = _report(skill)["analysis_completeness"]["status"]
+    assert status == "complete", f"the closed Markdown guide left the scan {status}"
+
+
+def _brace_quoted_command() -> None:
+    # This is Markdown input for the scanner. The fixture is never executed.
+    skill = _write_skill("prefix{'rm' -rf /\n")
+    issues = _report(skill)["issues"]
+    assert any(
+        issue["id"] == "TM1"
+        and issue["severity"] == "HIGH"
+        and issue["location"]["file"] == "SKILL.md"
+        and issue["location"]["start_line"] == 6
+        for issue in issues
+    ), "the scanner missed the quoted command at its source line"
+
+
 _SPREADSHEET_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _RELATIONSHIP_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _PART_RELATIONSHIP_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
@@ -238,6 +263,8 @@ CASES: dict[str, Callable[[], None]] = {
     "json-command-location": _json_command_location,
     "python-command-uncertainty": _python_command_uncertainty,
     "padded-markdown-fence": _padded_markdown_fence,
+    "nested-markdown-guide": _nested_markdown_guide,
+    "brace-quoted-command": _brace_quoted_command,
     "excel-large-worksheet": _excel_large_worksheet,
     "excel-printer-settings": _excel_printer_settings,
 }

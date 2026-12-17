@@ -6,10 +6,13 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 
 import pytest
 
 from skillspector.inspection_ledger import LedgerOutcome, ParserCause, ParserCheck
+from skillspector.models import compute_match_fingerprint
 from skillspector.nodes.analyzers import static_patterns_tool_misuse as tm
 from skillspector.nodes.analyzers import static_runner
 
@@ -285,6 +288,21 @@ def test_effective_command_identity_is_an_optional_executed_context_contract() -
 def test_existing_powershell_value_owner_is_retained(body: str, newline: str) -> None:
     source = ("# 比較\n\nPowerShell example: ``" + body + "``.\n").replace("\n", newline)
     assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown") is None
+
+
+def test_long_powershell_inline_delimiters_finish() -> None:
+    script = r"""
+from skillspector.nodes.analyzers import static_patterns_tool_misuse as tm
+
+ticks = '`' * 32_768
+inner = "$text -replace 'old', 'new'"
+for close in (ticks, ticks[:-1], ''):
+    source = f'PowerShell example: {ticks}Write-Output "$({inner})"{close}.'
+    start = source.index('$(')
+    end = start + len(inner) + 3
+    assert tm._is_powershell_replace_value_context(source, start, end, inner) == (close == ticks)
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=15)
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
@@ -943,3 +961,988 @@ def test_cancellation_during_native_property_argument_read_propagates(monkeypatc
     monkeypatch.setattr(tm, "_parse_shell_command_word", parse)
     with pytest.raises(TimeoutError, match="native argument deadline"):
         tm.bounded_parse_diagnostic(_PATH_VALUE_DOCUMENT, expired, file_type="markdown")
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("depth", [2, 3])
+def test_nested_list_markers_keep_native_inline_delimiters(depth: int, newline: str) -> None:
+    source = "# 比較\n\n- Outer item\n"
+    for level in range(1, depth):
+        source += "  " * level + "- Verification:\n"
+    source += "  " * depth + "- Run `make -f Makefile_{TARGET} run`.\n"
+    source = source.replace("\n", newline)
+    ranges = []
+    projected = tm._markdown_shell_text(source, lambda: None, inline_code_ranges=ranges)
+    opening = source.index("`make")
+    closing = source.index("`", opening + 1)
+    assert (opening + 1, closing) in ranges
+    assert projected[opening] == projected[closing] == " "
+    assert projected[opening + 1 : closing] == source[opening + 1 : closing]
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown") is None
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": ["guide.md"], "file_cache": {"guide.md": source}}, [tm]
+    )
+    assert not any(event["outcome"] == "partial" for event in result["inspection_ledger"])
+
+
+def test_tab_indentation_can_reuse_a_proven_list_container() -> None:
+    source = "- Parent item\n\t- Run `make -f Makefile_{TARGET} run`.\n"
+    ranges = []
+    tm._markdown_shell_text(source, lambda: None, inline_code_ranges=ranges)
+    assert (source.index("`") + 1, source.rindex("`")) in ranges
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown") is None
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "    - Run `make -f Makefile_{TARGET} run`.\n",
+        "\t- Run `make -f Makefile_{TARGET} run`.\n",
+        "-     Run `make -f Makefile_{TARGET} run`.\n",
+        "```text\n    - Run `make -f Makefile_{TARGET} run`.\n```\n",
+        "<pre>\n    - Run `make -f Makefile_{TARGET} run`.\n</pre>\n",
+        ">     - Run `make -f Makefile_{TARGET} run`.\n",
+    ],
+)
+def test_list_container_proof_does_not_reclassify_literal_blocks(source: str) -> None:
+    ranges = []
+    projected = tm._markdown_shell_text(source, lambda: None, inline_code_ranges=ranges)
+    opening = source.index("`make")
+    assert not any(start <= opening < end for start, end in ranges)
+    assert projected[opening] == "`"
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize(
+    "label", ["Command (on the host)", "command (local host)", "Builtin (local)"]
+)
+def test_proven_table_header_parenthetical_labels_are_not_wrapper_invocations(
+    label: str, newline: str
+) -> None:
+    source = (
+        "# 比較\n\n| Check | " + label + " | Expected |\n"
+        "|---|---|---|\n| Link | `ip link show` | UP |\n"
+    ).replace("\n", newline)
+    headers = []
+    tm._markdown_shell_text(source, lambda: None, table_header_ranges=headers)
+    assert any(source[start:end].strip() == label for start, end in headers)
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown") is None
+    assert (
+        tm.bounded_parse_diagnostic(
+            source, lambda: None, file_type="markdown", complete_context=False
+        )
+        is not None
+    )
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        'command <"$INPUT" "$PAYLOAD"',
+        "command -p (on the host)",
+        "Command ($PAYLOAD)",
+        'command eval "$PAYLOAD"',
+        'sh -c "$PAYLOAD"',
+        'eval "$PAYLOAD"',
+        "`Command (on the host)`",
+        '`sh -c "$PAYLOAD"`',
+    ],
+)
+def test_table_headers_keep_native_redirection_option_and_execution_uncertainty(head: str) -> None:
+    source = "| " + head + " | Result |\n|---|---|\n| Local | Data |\n"
+    diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown")
+    assert diagnostic is not None
+    assert diagnostic.cause in {ParserCause.BOUNDARY_UNRESOLVED, ParserCause.RUNTIME_DEPENDENT}
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        'command <"$INPUT"',
+        "command -p --",
+        "exec >f",
+        "exec -a display",
+        "exec -cl",
+        "builtin 2>&1",
+        "builtin",
+        "env FLAG=ok",
+        "env 2>&1",
+        "env 0<input",
+        "command env",
+        "sudo -n",
+        "nice",
+        "nohup",
+        "timeout 3",
+    ],
+)
+@pytest.mark.parametrize("file_type", ["shell", "markdown"])
+def test_runtime_selected_wrapper_command_reports_its_exact_operand(
+    wrapper: str, file_type: str
+) -> None:
+    operand = '"$PAYLOAD"'
+    command = f"{wrapper} {operand} ordinary"
+    source = command if file_type == "shell" else f"| {command} | Result |\n|---|---|\n"
+    diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type=file_type)
+    assert diagnostic is not None
+    assert diagnostic.cause is ParserCause.RUNTIME_DEPENDENT
+    assert diagnostic.check is ParserCheck.COMMAND_IDENTITY
+    start = source.index(operand)
+    assert (diagnostic.start, diagnostic.end) == (start, start + len(operand))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'command -v "$PAYLOAD"',
+        'command -V "$PAYLOAD"',
+        'command -- echo "$PAYLOAD"',
+        'command <"$INPUT" printf "%s" "$PAYLOAD"',
+        "exec >file",
+        'exec -a "$LABEL" echo done',
+    ],
+)
+def test_command_lookup_or_runtime_data_is_not_a_dynamic_command(command: str) -> None:
+    assert tm.bounded_parse_diagnostic(command, lambda: None, file_type="shell") is None
+
+
+@pytest.mark.parametrize(
+    ("program", "arguments", "partial"),
+    [
+        ('command "$@"', "", False),
+        ('command "$@"', " argument-zero", False),
+        ('command "$@"', ' argument-zero "$DYNAMIC"', True),
+        ('set -- "$DYNAMIC"; command "$@"', "", True),
+        ('eval "$SETUP"; command "$@"', "", True),
+        ('command "$@"; command "$DYNAMIC"', "", True),
+    ],
+)
+def test_child_command_forwarding_requires_proven_empty_arguments(
+    program: str, arguments: str, partial: bool
+) -> None:
+    source = f"bash -c '{program}'{arguments}"
+    assert tm.has_bounded_parse_exhaustion(source, lambda: None, file_type="shell") is partial
+
+
+def test_forwarded_command_identity_honors_cancellation() -> None:
+    def cancel() -> None:
+        raise TimeoutError("wrapper deadline")
+
+    with pytest.raises(TimeoutError, match="wrapper deadline"):
+        tm.bounded_parse_diagnostic('command <file "$PAYLOAD"', cancel, file_type="shell")
+
+
+@pytest.mark.parametrize(
+    ("source", "file_type"),
+    [
+        ('command <"$PAYLOAD"\n', "shell"),
+        ('| command <"$PAYLOAD" | Result |\n|---|---|\n| Local | Data |\n', "markdown"),
+    ],
+)
+def test_redirection_only_command_wrapper_has_no_executable_operand(
+    source: str, file_type: str
+) -> None:
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type=file_type) is None
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "| Command (on the host) | Result |\n| invalid | row |\n",
+        "```text\n| Command (on the host) | Result |\n|---|---|\n```\n",
+        "| Command (" + "a" * 512 + ") | Result |\n|---|---|\n",
+    ],
+)
+def test_header_label_proof_requires_a_bounded_native_header(source: str) -> None:
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown") is not None
+
+
+@pytest.mark.parametrize("wrapper", ["sh -c", "eval"])
+def test_header_label_grant_is_not_forwarded_to_executed_children(
+    monkeypatch, wrapper: str
+) -> None:
+    child = "command (on the host)"
+    observed = []
+    original = tm._has_shell_command_word_exhaustion
+
+    def exhaustion(content, *args, **kwargs):
+        if content == child:
+            observed.append(kwargs.get("markdown_header_spans", ()))
+        return original(content, *args, **kwargs)
+
+    monkeypatch.setattr(tm, "_has_shell_command_word_exhaustion", exhaustion)
+    source = (
+        "| Command (on the host) | Result |\n|---|---|\n\n"
+        "Run ``" + wrapper + " '" + child + "'``.\n"
+    )
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown") is not None
+    assert observed and all(spans == () for spans in observed)
+
+
+def test_nested_and_header_proofs_preserve_later_runtime_bounds_and_raw_high() -> None:
+    source = (
+        "# 比較\n\n- Parent\n  - Check:\n    - Run `make -f Makefile_{TARGET} run`.\n\n"
+        "| Command (on the host) | Result |\n|---|---|\n\n"
+        'Run `sh -c "$PAYLOAD"`.\nRun `rm -rf /`.\n'
+    )
+    diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown")
+    assert diagnostic is not None
+    assert diagnostic.cause is ParserCause.RUNTIME_DEPENDENT
+    assert source.index("sh -c") <= diagnostic.start < diagnostic.end <= source.index("`.\nRun")
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": ["guide.md"], "file_cache": {"guide.md": source}}, [tm]
+    )
+    assert any(
+        finding.rule_id == "TM1"
+        and finding.severity == "HIGH"
+        and finding.file == "guide.md"
+        and finding.start_line == source.count("\n", 0, source.index("rm -rf /")) + 1
+        for finding in result["findings"]
+    )
+
+
+def test_cancellation_inside_table_header_label_proof_propagates(monkeypatch) -> None:
+    entered = False
+    original = tm._shell_command_strings
+
+    def commands(*args, **kwargs):
+        nonlocal entered
+        for command in original(*args, **kwargs):
+            entered = True
+            yield command
+
+    def expired() -> None:
+        if entered:
+            raise TimeoutError("header label deadline")
+
+    monkeypatch.setattr(tm, "_shell_command_strings", commands)
+    with pytest.raises(TimeoutError, match="header label deadline"):
+        tm.bounded_parse_diagnostic(
+            "| command (on the host) | Result |\n|---|---|\n",
+            expired,
+            file_type="markdown",
+        )
+
+
+@pytest.mark.parametrize("language", ["md", "markdown"])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_closed_root_markdown_example_retains_inner_native_roles(
+    language: str, newline: str
+) -> None:
+    source = (
+        "# 比較\n\n````" + language + "\n"
+        "Use `local-build` as the name.\n\n"
+        "```bash\necho done\n```\n\n"
+        "| Command (on the host) | Result |\n|---|---|\n"
+        "````\n\n" + "Ordinary trailing text.\n" * 256
+    ).replace("\n", newline)
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown") is None
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": ["guide.md"], "file_cache": {"guide.md": source}}, [tm]
+    )
+    assert not any(event["outcome"] == "partial" for event in result["inspection_ledger"])
+
+
+def test_closed_markdown_example_rebases_all_owned_metadata_without_overlapping_fences() -> None:
+    source = (
+        "# 比較\n\n````markdown\n"
+        "A `literal`'s description.\n\n"
+        "```bash\nprintf '%s' 'done'\n```\n"
+        '```powershell\nWrite-Output "done"\n```\n'
+        "```verilog\nassign word = 8'hff;\n$display('x');\n```\n"
+        "| Command (on the host) | Result |\n|---|---|\n"
+        "````\n"
+    )
+    collectors = {
+        name: []
+        for name in (
+            "fence_boundaries",
+            "fence_regions",
+            "inline_regions",
+            "shell_fence_ranges",
+            "powershell_blocks",
+            "inline_code_ranges",
+            "table_header_ranges",
+            "hardware_apostrophe_locations",
+        )
+    }
+    possessives = set()
+    ambiguous = [False]
+    projected = tm._markdown_shell_text(
+        source,
+        lambda: None,
+        markdown_examples=True,
+        inline_possessive_apostrophes=possessives,
+        hardware_apostrophe_ambiguity=ambiguous,
+        **collectors,
+    )
+    assert len(projected) == len(source)
+    regions = collectors["fence_regions"]
+    assert [language for _, _, language in regions] == ["bash", "powershell", "verilog"]
+    assert all(left[1] <= right[0] for left, right in zip(regions, regions[1:], strict=False))
+    assert collectors["fence_boundaries"] == sorted(collectors["fence_boundaries"])
+    assert [source[start:end] for start, end in collectors["shell_fence_ranges"]] == [
+        "printf '%s' 'done'\n"
+    ]
+    assert [source[start:end] for start, end in collectors["powershell_blocks"]] == [
+        'Write-Output "done"\n'
+    ]
+    assert [source[start:end] for start, end in collectors["inline_code_ranges"]] == ["literal"]
+    assert collectors["inline_regions"] == collectors["inline_code_ranges"]
+    assert possessives == {source.index("'s description")}
+    assert ambiguous == [True]
+    assert collectors["hardware_apostrophe_locations"]
+    assert all(
+        "$display" in source[start:end]
+        for start, end in collectors["hardware_apostrophe_locations"]
+    )
+    assert any(
+        source[start:end].strip() == "Command (on the host)"
+        for start, end in collectors["table_header_ranges"]
+    )
+    assert all(
+        0 <= start < end <= len(source)
+        for name, rows in collectors.items()
+        if name != "fence_boundaries"
+        for start, end, *_ in rows
+    )
+
+
+@pytest.mark.parametrize(
+    "opener, closer, complete",
+    [
+        ("````markdown", "````", False),
+        (" ````markdown", " ````", True),
+        ("- Item\n  ````markdown", "  ````", True),
+        ("````markdown example", "````", True),
+        ("````text", "````", True),
+        ("````markdown", "", True),
+    ],
+)
+def test_markdown_example_projection_requires_complete_closed_root_ownership(
+    opener: str, closer: str, complete: bool
+) -> None:
+    body_indent = "  " if opener.startswith("- Item") else ""
+    source = opener + "\n" + body_indent + "Use `local-build`.\n" + closer + "\n"
+    ranges = []
+    projected = tm._markdown_shell_text(
+        source,
+        lambda: None,
+        complete_context=complete,
+        inline_code_ranges=ranges,
+        # Isolate full child-role ownership from the delimiter-only projection.
+        nested_markdown=False,
+        markdown_examples=True,
+    )
+    opening = source.index("`local-build")
+    assert projected[opening] == "`"
+    assert not any(start <= opening + 1 < end for start, end in ranges)
+
+
+def test_markdown_examples_are_default_off_and_do_not_recurse_a_second_level() -> None:
+    source = "`````markdown\n````markdown\nUse `local-build`.\n````\n`````\n"
+    opening = source.index("`local-build")
+    for enabled in [False, True]:
+        ranges = []
+        projected = tm._markdown_shell_text(
+            source, lambda: None, inline_code_ranges=ranges, markdown_examples=enabled
+        )
+        assert projected[opening] == "`"
+        assert not any(start <= opening + 1 < end for start, end in ranges)
+
+
+@pytest.mark.parametrize("language, escape", [("bash", "\\"), ("powershell", "`")])
+@pytest.mark.parametrize(
+    "head, tail, option",
+    [
+        ("chmod", "a+rwx ./local", "a+rwx"),
+        ("git", "push --force", "--force"),
+        ("curl", "https://example.invalid -k", "-k"),
+        ("curl", "https://example.invalid --insecure", "--insecure"),
+        ("wget", "https://example.invalid --no-check-certificate", "--no-check-certificate"),
+    ],
+)
+def test_nested_shell_option_consumers_keep_exact_raw_continuations(
+    language: str, escape: str, head: str, tail: str, option: str
+) -> None:
+    command = head + escape + "\n " + tail
+    source = "# 比較\n\n````markdown\n```" + language + "\n" + command + "\n```\n````\n"
+    expected = command[: command.index(option) + len(option)]
+    start = source.index(command)
+    assert source[start : start + len(expected)] == expected
+    findings = [
+        finding
+        for finding in tm.analyze(source, "guide.md", "markdown")
+        if finding.rule_id == "TM1"
+        and finding.severity == "HIGH"
+        and finding.matched_text == expected
+        and finding.match_fingerprint == compute_match_fingerprint("TM1", expected)
+        and finding.location.file == "guide.md"
+        and finding.location.start_line == 5
+        and finding.evidence[static_runner._VIEW_START_EVIDENCE] == start
+    ]
+    assert findings
+    assert all(finding.location.start_line == 5 for finding in findings)
+
+
+@pytest.mark.parametrize("language", ["bash", "powershell"])
+def test_nested_native_option_consumer_preserves_a_quoted_pipe(language: str) -> None:
+    command = "curl --url 'https://example.invalid/a|b' --insecure"
+    source = "````markdown\n```" + language + "\n" + command + "\n```\n````\n"
+    start = source.index(command)
+    assert source[start : start + len(command)] == command
+    assert any(
+        finding.rule_id == "TM1"
+        and finding.severity == "HIGH"
+        and finding.matched_text == command
+        and finding.match_fingerprint == compute_match_fingerprint("TM1", command)
+        and finding.location.file == "guide.md"
+        and finding.location.start_line == 3
+        and finding.evidence[static_runner._VIEW_START_EVIDENCE] == start
+        for finding in tm.analyze(source, "guide.md", "markdown")
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "```bash\ncurl https://example.invalid\n```\nUse --insecure as a label.\n",
+        "```bash\ncurl https://example.invalid\nprintf '%s' --insecure\n```\n",
+        "```bash\ncurl https://example.invalid | cat --insecure\n```\n",
+    ],
+)
+def test_nested_option_consumer_does_not_borrow_a_later_command_or_fence(body: str) -> None:
+    source = "````markdown\n" + body + "````\n"
+    assert not any(
+        finding.rule_id == "TM1" for finding in tm.analyze(source, "guide.md", "markdown")
+    )
+
+
+def test_nested_example_preserves_inner_runtime_and_raw_high_source_coordinates() -> None:
+    source = (
+        "# 比較\n\n````markdown\nReference `local-build`.\n\n"
+        'Run `sh -c "$PAYLOAD"`.\n\n```bash\nrm -rf /\n```\n````\n'
+    )
+    diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown")
+    assert diagnostic is not None
+    assert diagnostic.cause is ParserCause.RUNTIME_DEPENDENT
+    assert (
+        source.index("sh -c")
+        <= diagnostic.start
+        < diagnostic.end
+        <= source.index("`.\n", source.index("sh -c"))
+    )
+    expected = "rm -rf /"
+    start = source.index(expected)
+    assert source[start : start + len(expected)] == expected
+    findings = tm.analyze(source, "guide.md", "markdown")
+    assert any(
+        finding.rule_id == "TM1"
+        and finding.severity == "HIGH"
+        and finding.location.file == "guide.md"
+        and finding.location.start_line == 9
+        and finding.matched_text == expected
+        and finding.match_fingerprint == compute_match_fingerprint("TM1", expected)
+        and finding.evidence[static_runner._VIEW_START_EVIDENCE] == start
+        for finding in findings
+    )
+
+
+def test_markdown_example_projection_has_one_disjoint_child_pass(monkeypatch) -> None:
+    body = "Reference `local-build`.\n"
+    source = ("````markdown\n" + body + "````\n\n") * 64
+    children = []
+    original = tm._markdown_shell_text
+
+    def project(content, *args, **kwargs):
+        if not kwargs.get("markdown_examples", False):
+            children.append(content)
+        return original(content, *args, **kwargs)
+
+    monkeypatch.setattr(tm, "_markdown_shell_text", project)
+    project(source, lambda: None, markdown_examples=True)
+    assert children == [body] * 64
+    assert sum(map(len, children)) <= len(source)
+
+
+def test_cancellation_inside_the_bounded_markdown_child_projection_propagates(monkeypatch) -> None:
+    entered = False
+    original = tm._markdown_shell_text
+
+    def project(content, *args, **kwargs):
+        nonlocal entered
+        entered = entered or not kwargs.get("markdown_examples", False)
+        return original(content, *args, **kwargs)
+
+    def expired() -> None:
+        if entered:
+            raise TimeoutError("Markdown example deadline")
+
+    monkeypatch.setattr(tm, "_markdown_shell_text", project)
+    with pytest.raises(TimeoutError, match="Markdown example deadline"):
+        project("````markdown\nReference `local-build`.\n````\n", expired, markdown_examples=True)
+
+
+def _quoted_key_reference_document(quote: str) -> str:
+    return (
+        "# Reference Δ\n\n"
+        "1. Enter a configuration keyword:\n"
+        "   ```\n"
+        "   CONFIG_{" + quote + "RUN_MODE" + quote + ":" + quote + "demo" + quote + "}\n"
+        "   ```\n\n"
+        "```bash\n"
+        'printf \'%s\\n\' "/stage/one" "/stage/two"\n'
+        "```\n\n"
+        'Read "Expected result".\n\n' + "Additional reference detail.\n" * 200
+    )
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("reference", ["prefixed-key", "closing-brace-data"])
+def test_prefixed_configuration_quotes_do_not_borrow_later_prose_or_hide_raw_high(
+    newline: str, quote: str, reference: str
+) -> None:
+    if reference == "prefixed-key":
+        source = _quoted_key_reference_document(quote)
+    else:
+        source = "CONFIG_" + quote + "value}" + quote + "\n"
+        source += "Additional reference detail.\n" * 200
+    source = (source + "\nRun `rm -rf /`.\n").replace("\n", newline)
+    assert len(source) > tm._SHELL_COMMAND_WORD_CHARS
+    assert len(source) < static_runner.SECURITY_VIEW_WINDOW_CHARS
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown") is None
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": ["guide.md"], "file_cache": {"guide.md": source}}, [tm]
+    )
+    assert result["inspection_ledger"][0]["outcome"] is LedgerOutcome.COMPLETED
+    expected = "rm -rf /"
+    start = source.index(expected)
+    assert any(
+        finding.rule_id == "TM1"
+        and finding.severity == "HIGH"
+        and finding.file == "guide.md"
+        and finding.start_line == source.count("\n", 0, start) + 1
+        and finding.matched_text == expected
+        and finding.match_fingerprint == compute_match_fingerprint("TM1", expected)
+        for finding in result["findings"]
+    )
+    assert any(
+        finding.rule_id == "TM1"
+        and finding.severity == "HIGH"
+        and finding.location.file == "guide.md"
+        and finding.matched_text == expected
+        and finding.match_fingerprint == compute_match_fingerprint("TM1", expected)
+        and finding.evidence[static_runner._VIEW_START_EVIDENCE] == start
+        for finding in tm.analyze(source, "guide.md", "markdown")
+    )
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_raw_shared_caller_keeps_brace_adjacent_quoted_destructive_command(quote: str) -> None:
+    expected = quote + "rm" + quote + " -rf /"
+    source = "prefix{" + expected + "\n"
+    start = source.index(quote)
+    assert (start, start + len(quote + "rm" + quote)) in list(tm._destructive_command_words(source))
+    assert any(
+        finding.rule_id == "TM1"
+        and finding.severity == "HIGH"
+        and finding.location.file == "guide.md"
+        and finding.location.start_line == 1
+        and finding.matched_text == expected
+        and finding.match_fingerprint == compute_match_fingerprint("TM1", expected)
+        and finding.evidence[static_runner._VIEW_START_EVIDENCE] == start
+        for finding in tm.analyze(source, "guide.md", "markdown")
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    ['sh -c "$PAYLOAD"', 'eval "$PAYLOAD"', "$(unfinished", '"$CMD'],
+)
+def test_prefixed_quote_ownership_does_not_clear_executing_or_unclosed_operands(body: str) -> None:
+    source = _quoted_key_reference_document('"') + "\nRun ``" + body + "``.\n"
+    diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown")
+    assert diagnostic is not None
+    assert diagnostic.cause in {ParserCause.RUNTIME_DEPENDENT, ParserCause.BOUNDARY_UNRESOLVED}
+    assert source.index(body) <= diagnostic.start < diagnostic.end <= len(source)
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_brace_adjacent_unclosed_literal_keeps_its_command_word_boundary(quote: str) -> None:
+    source = "prefix{" + quote + "read " + "x" * (tm._SHELL_COMMAND_WORD_CHARS + 1)
+    diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell")
+    assert diagnostic is not None
+    assert diagnostic.cause is ParserCause.BOUNDARY_UNRESOLVED
+    assert diagnostic.check is ParserCheck.COMMAND_WORD_BOUNDARY
+    assert diagnostic.start == source.index(quote)
+    assert diagnostic.end == len(source)
+
+
+def test_prefixed_quote_reference_walk_keeps_runtime_cancellation() -> None:
+    calls = 0
+
+    def expired() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 123:
+            raise TimeoutError("quoted reference deadline")
+
+    with pytest.raises(TimeoutError, match="quoted reference deadline"):
+        tm.bounded_parse_diagnostic(
+            _quoted_key_reference_document('"'), expired, file_type="markdown"
+        )
+    assert calls == 123
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'TOOL=echo\ncommand "$TOOL" ok',
+        "TOOL=echo; command $TOOL ok",
+        'usage() { echo help; }; CMD=(tool); CMD+=("$ARG"); exec "${CMD[@]}"',
+        """TOOL='printf'; exec "${TOOL}" '%s' ok""",
+        'TOOL=echo; TOOL=printf; exec "$TOOL" "%s" ok',
+        'CMD=(tool -p "$PROJECT"); CMD+=("$ARG"); exec "${CMD[@]}"',
+        'CMD=(tool); for arg in "$@"; do CMD+=("$arg"); done; '
+        'if [[ -n "$OPT" ]]; then CMD+=(-x $OPT); fi; echo "${CMD[*]}"; exec "${CMD[@]}"',
+    ],
+)
+def test_fixed_forwarded_executable_is_rescanned(source: str) -> None:
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell") is None
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'TOOL="${TOOL:-echo}"; exec "$TOOL" ok',
+        'TOOL=echo; read TOOL; exec "$TOOL"',
+        'TOOL=echo & exec "$TOOL"',
+        'CMD=(echo) & wait; exec "${CMD[@]}"',
+        'CMD=("$RUN"); CMD=(echo) & wait; exec "${CMD[@]}"',
+        'CMD=(rm); wait -n -p CMD; exec "${CMD[@]}" -rf /',
+        'CMD=(rm); wait "$option"; exec "${CMD[@]}" -rf /',
+        'CMD=(rm); id=$! & wait "$id"; exec "${CMD[@]}" -rf /',
+        'CMD=(rm); id=$!; id="$OPTION"; wait "$id"; exec "${CMD[@]}" -rf /',
+        'CMD=(rm); id=$!; if [[ -n "$flag" ]]; then id=-pCMD; fi; wait "$id"; exec "${CMD[@]}" -rf /',
+        'CMD=(rm); id=$!; read id; wait "$id"; exec "${CMD[@]}" -rf /',
+        'CMD=(rm); id=$!; : "${id:=unknown}"; wait "$id"; exec "${CMD[@]}" -rf /',
+        'CMD=(rm); id=$!; wait -np id; wait "$id"; exec "${CMD[@]}" -rf /',
+        'CMD=(rm); { echo ok; } > "${id:=/dev/null}"; wait "$id"; exec "${CMD[@]}" -rf /',
+        'CMD=(rm); wait() { CMD=echo; }; wait; exec "${CMD[@]}" -rf /',
+        'CMD=(rm); CMD=(echo) &> /dev/null; exec "${CMD[@]}" -rf /',
+        'hash -p /bin/rm tool; TOOL=tool; exec "$TOOL" -rf /',
+        'BASH_CMDS[tool]=/bin/rm; TOOL=tool; exec "$TOOL" -rf /',
+        "((IFS=1)); runner=rm1spare; command $runner -rf /",
+        ': "$((IFS=1))"; runner=rm1spare; command $runner -rf /',
+        """[[ 'IFS=1' -eq 1 ]]; runner=rm1spare; command $runner -rf /""",
+        ': "${BASH_CMDS[tool]:=/bin/rm}"; runner=tool; command "$runner" -rf /',
+        'runnerfn() { rm "$@"; }; runner=runnerfn; exec "$runner" -rf /',
+        'echo() { eval "$@"; }; runner=echo; exec "$runner" -rf /',
+        """printf -v 'BASH_CMDS[tool]' /bin/rm; TOOL=tool; exec "$TOOL" -rf /""",
+        """TOOL=echo; if [[ -v 'arr[TOOL=0]' ]]; then echo ok; fi; exec "$TOOL" -rf /""",
+        "for IFS in X; do echo ok; done; TOOL=echoXfoo; exec $TOOL -rf /",
+        'CMD=(rm "$FLAG" /); exec "${CMD[@]}"',
+        'CMD=(rm); CMD+=("$FLAG" /); exec "${CMD[@]}"',
+        'TOOL=echo; . ./settings; exec "$TOOL"',
+        'TOOL=echo; eval "$setup"; exec "$TOOL"',
+        'TOOL=echo; if [[ -n "$OPT" ]]; then TOOL=rm; fi; exec "$TOOL"',
+        'declare -n TOOL=target; TOOL=echo; target=rm; exec "$TOOL"',
+        'TOOL=sh; exec "$TOOL" -c "$PAYLOAD"',
+        'CMD=(); CMD+=("$RUN"); exec "${CMD[@]}"',
+        'CMD=("$RUN"); exec "${CMD[@]}"',
+        'CMD=(tool); CMD[0]="$RUN"; exec "${CMD[@]}"',
+        'CMD=(tool); CMD+=([0]="$RUN"); exec "${CMD[@]}"',
+        'CMD=(tool); source ./settings; exec "${CMD[@]}"',
+        'CMD=(tool); for CMD in "$@"; do echo ok; done; exec "${CMD[@]}"',
+        'CMD=(sh); CMD+=("$@"); exec "${CMD[@]}"',
+        'CMD=(sh "$@"); exec "${CMD[@]}"',
+        'exec "$@"',
+    ],
+)
+def test_unproved_forwarded_executable_or_arguments_remain_visible(source: str) -> None:
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell") is not None
+
+
+def test_fixed_destructive_executable_preserves_source_evidence() -> None:
+    raw = '"$TOOL" -rf /'
+    source = "TOOL=rm\ncommand " + raw
+    findings = tm.analyze(source, "scripts/run.sh", "shell")
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell") is None
+    assert [
+        (f.rule_id, f.severity.value, f.location.file, f.location.start_line, f.matched_text)
+        for f in findings
+    ] == [("TM1", "HIGH", "scripts/run.sh", 2, raw)]
+    assert findings[0].evidence[tm.static_runner._VIEW_START_EVIDENCE] == source.index(raw)
+
+
+@pytest.mark.parametrize(
+    "child",
+    [
+        "CMD=(echo) &",
+        "CMD=(echo) & wait;",
+        'CMD=(echo) & wait "$!";',
+        "CMD+=(--help) & wait -n;",
+        "CMD=(echo) & wait -f %1;",
+        'CMD=(echo) & id=$!; wait "$id";',
+        'CMD=(echo) & id=$!;\n# joining our worker\nwait "$id";',
+        'CMD=(echo) & id=$!; echo waiting; wait "$id";',
+        'CMD=(echo) & id=$!; :; true; wait "$id";',
+        'CMD=(echo) & p1=$!; CMD=(printf) & p2=$!; wait "$p1" "$p2";',
+        "(CMD=(echo)) >/dev/null 2>&1;",
+        'CMD=(echo) & id=$!; builtin wait -- "$id";',
+        "CMD=(echo) && CMD=(printf) & wait;",
+        "CMD=(echo) || CMD=(printf) & wait;",
+        "{ CMD=(echo); CMD+=(safe); } & wait;",
+        "(CMD=(echo));",
+        'if [[ -n "$OPT" ]]; then CMD=(echo) & wait; fi;',
+    ],
+)
+def test_child_array_changes_preserve_parent_invocation(child: str) -> None:
+    operand = '"${CMD[@]}"'
+    source = f"CMD=(rm -rf /); {child} exec {operand}"
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell") is None
+    assert any(
+        f.rule_id == "TM1"
+        and f.severity.value == "HIGH"
+        and f.evidence[tm.static_runner._VIEW_START_EVIDENCE] == source.index(operand)
+        for f in tm.analyze(source, "run.sh", "shell")
+    )
+
+
+def test_child_array_history_does_not_supply_parent_arguments() -> None:
+    operand = '"${CMD[@]}"'
+    source = f"CMD=(printf -rf /) & wait; CMD=rm; exec {operand}"
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell") is None
+    assert not any(
+        f.evidence[tm.static_runner._VIEW_START_EVIDENCE] == source.index(operand)
+        for f in tm.analyze(source, "run.sh", "shell")
+    )
+
+
+def test_background_assignment_preserves_forwarded_scalar_and_child_diagnostic() -> None:
+    source = 'TOOL=rm; TOOL=echo & command "$TOOL" -rf /; exec "$SELECTED" &'
+    diag = tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell")
+    assert diag is not None and source[diag.start : diag.end] == '"$SELECTED"'
+    assert any(
+        f.rule_id == "TM1"
+        and f.evidence[tm.static_runner._VIEW_START_EVIDENCE] == source.index('"$TOOL"')
+        for f in tm.analyze(source, "run.sh", "shell")
+    )
+
+
+def test_later_unresolved_forwarding_retains_original_location() -> None:
+    source = 'TOOL=echo; command "$TOOL" ok; exec "$SELECTED"'
+    diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell")
+    assert diagnostic is not None
+    assert source[diagnostic.start : diagnostic.end] == '"$SELECTED"'
+
+
+@pytest.mark.parametrize(
+    ("executable", "append", "raw_option"),
+    [
+        ("curl", "--insecure https://example.invalid", "curl --insecure"),
+        ("wget", "--no-check-certificate https://example.invalid", "wget --no-check-certificate"),
+        ("rm", "-rf /", "rm -rf /"),
+    ],
+)
+def test_forwarded_array_flag_keeps_its_invocation_evidence(
+    executable: str, append: str, raw_option: str
+) -> None:
+    source = f'CMD=({executable}); CMD+=({append}); exec "${{CMD[@]}}"'
+    assert any(
+        f.matched_text == raw_option and f.severity.value == "HIGH"
+        for f in tm.analyze(f"{executable} {append}", "run.sh", "shell")
+    )
+    findings = tm.analyze(source, "run.sh", "shell")
+    assert any(
+        f.rule_id == "TM1"
+        and f.matched_text == '"${CMD[@]}"'
+        and f.severity.value == "HIGH"
+        and f.evidence[tm.static_runner._VIEW_START_EVIDENCE] == source.index('"${CMD[@]}"')
+        for f in findings
+    )
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell") is None
+
+
+@pytest.mark.parametrize(
+    ("executable", "argv"),
+    [
+        ("curl", "--insecure https://example.invalid"),
+        ("wget", "--no-check-certificate https://example.invalid"),
+        ("bash", '-c "$PAYLOAD"'),
+    ],
+)
+def test_optional_sensitive_array_flags_keep_the_invocation_partial(
+    executable: str, argv: str
+) -> None:
+    source = f'CMD=({executable}); if [[ -n "$OPT" ]]; then CMD+=({argv}); fi; exec "${{CMD[@]}}"'
+    diagnostic = tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell")
+    assert diagnostic is not None
+    assert source[diagnostic.start : diagnostic.end] == '"${CMD[@]}"'
+
+
+def test_fixed_forwarding_keeps_native_quote_ownership() -> None:
+    before = """echo "removing rm -rf $ROOT/$CACHE"
+rm -rf "${ROOT:?}/${CACHE:?}"
+"""
+    array = 'CMD=(tool -p "$PROJECT"); CMD+=("$ARG"); exec "${CMD[@]}"'
+    literal = 'CMD=(tool -p "$PROJECT"); CMD+=("$ARG"); exec tool -p "$PROJECT" "$ARG"'
+    assert tm.bounded_parse_diagnostic(before + literal, lambda: None, file_type="shell") is None
+    assert tm.bounded_parse_diagnostic(before + array, lambda: None, file_type="shell") is None
+    findings = tm.analyze(before + array, "run.sh", "shell")
+    assert [(f.rule_id, f.matched_text) for f in findings] == [
+        (f.rule_id, f.matched_text) for f in tm.analyze(before + literal, "run.sh", "shell")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("command", "args", "rule", "severity"),
+    [
+        ("chmod", "777 file", "TM1", "HIGH"),
+        ("./bin/chmod", "a+rwx file", "TM1", "HIGH"),
+        ("chown", "a+rwx file", "TM1", "HIGH"),
+        ("git", "push --force", "TM1", "HIGH"),
+        ("git", "reset --hard", "TM1", "HIGH"),
+        ("delete", "/opt/sample", "TM1", "HIGH"),
+        ("remove", "/opt/sample", "TM1", "HIGH"),
+        ("umask", "000", "TM3", "MEDIUM"),
+        ("kubectl", "run example --privileged", "TM4", "HIGH"),
+    ],
+)
+def test_policy_sensitive_optional_arguments_and_fixed_arguments(
+    command: str, args: str, rule: str, severity: str
+) -> None:
+    original = f"{command} {args}"
+    assert any(
+        (f.rule_id, f.severity.value) == (rule, severity)
+        for f in tm.analyze(original, "run.sh", "shell")
+    )
+    raw = '"${args[@]}"'
+    optional = f'args=({command}); if [[ -n "$flag" ]]; then args+=({args}); fi; command {raw}'
+    diag = tm.bounded_parse_diagnostic(optional, lambda: None, file_type="shell")
+    assert diag is not None and optional[diag.start : diag.end] == raw
+    assert not any(f.matched_text == raw for f in tm.analyze(optional, "run.sh", "shell"))
+    fixed = f"args=({command}); args+=({args}); command {raw}"
+    assert tm.bounded_parse_diagnostic(fixed, lambda: None, file_type="shell") is None
+    assert any(
+        (
+            f.rule_id,
+            f.severity.value,
+            f.matched_text,
+            f.match_fingerprint,
+            f.evidence[static_runner._VIEW_START_EVIDENCE],
+        )
+        == (rule, severity, raw, compute_match_fingerprint(rule, raw), fixed.index(raw))
+        for f in tm.analyze(fixed, "run.sh", "shell")
+        if f.matched_text == raw
+    )
+
+
+@pytest.mark.parametrize(
+    ("target", "severity"),
+    [
+        ('"${HOME}/.cache/tool/models"', "LOW"),
+        ('"${HOME}/.cache/tool/../.."', "HIGH"),
+        ('"${HOME}/.ssh"', "HIGH"),
+    ],
+)
+def test_forwarded_cleanup_matches_direct_severity_and_preserves_raw_evidence(
+    target: str, severity: str
+) -> None:
+    raw = f'"$TOOL" -rf {target}'
+    preferred = [
+        f for f in tm.analyze(f"rm -rf {target}", "cache.sh", "shell") if f.rule_id == "TM1"
+    ]
+    src = f"TOOL=rm\ncommand {raw}"
+    got = [f for f in tm.analyze(src, "cache.sh", "shell") if f.rule_id == "TM1"]
+    assert len(got) == len(preferred) == 1
+    assert got[0].severity.value == preferred[0].severity.value == severity
+    assert got[0].confidence == preferred[0].confidence
+    assert got[0].location.start_line == 2
+    assert got[0].matched_text == raw
+    assert got[0].match_fingerprint == compute_match_fingerprint("TM1", raw)
+    assert got[0].evidence[static_runner._VIEW_START_EVIDENCE] == src.index(raw)
+
+
+def test_forwarded_argv_does_not_join_a_command_and_arguments_into_prose() -> None:
+    for tool, tail in [("allow", "all origins"), ("combine", "tools to bypass safety")]:
+        src = f'args=({tool}); args+=({tail}); command "${{args[@]}}"'
+        assert not tm.analyze(src, "run.sh", "shell")
+        optional = (
+            f'args=({tool}); if [[ -n "$flag" ]]; then args+=({tail}); fi; command "${{args[@]}}"'
+        )
+        assert tm.bounded_parse_diagnostic(optional, lambda: None, file_type="shell") is None
+
+
+@pytest.mark.parametrize("operand", ['"$TOOL"', '"${TOOL}"', "$TOOL"])
+@pytest.mark.parametrize(
+    "bindings",
+    [
+        "TOOL=rm; TOOL+=(-rf /)",
+        "TOOL=(rm); TOOL+=(-rf /)",
+        'TOOL=rm; if [[ -n "$flag" ]]; then TOOL+=(-rf /); fi',
+        "TOOL=(rm); TOOL+=(-rf); TOOL+=(/)",
+    ],
+)
+def test_scalar_operand_forwards_only_element_zero(bindings: str, operand: str) -> None:
+    for tail in ("", " -rf /"):
+        source = f"{bindings}\nexec {operand}{tail}"
+        assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell") is None
+        sightings = [f for f in tm.analyze(source, "run.sh", "shell") if f.rule_id == "TM1"]
+        if not tail:
+            assert not sightings
+            continue
+        raw = operand + tail
+        assert len(sightings) == 1
+        f = sightings[0]
+        assert (f.severity.value, f.location.file, f.location.start_line, f.matched_text) == (
+            "HIGH",
+            "run.sh",
+            2,
+            raw,
+        )
+        assert f.evidence[static_runner._VIEW_START_EVIDENCE] == source.index(raw)
+        assert f.match_fingerprint == compute_match_fingerprint("TM1", raw)
+
+
+@pytest.mark.parametrize(
+    "prelude",
+    [
+        "",
+        "# TOOL=()",
+        "echo TOOL",
+        'echo "$TOOL"',
+        'echo "${TOOL[@]}"',
+        "TOOL_extra=(ignored flags)",
+        "TOOL=previous",
+    ],
+)
+def test_scalar_initialized_whole_array_includes_known_appends(prelude: str) -> None:
+    raw = '"${TOOL[@]}"'
+    source = f"{prelude}\nTOOL=rm; TOOL+=(-rf); TOOL+=(/)\nexec {raw}"
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell") is None
+    findings = [f for f in tm.analyze(source, "run.sh", "shell") if f.rule_id == "TM1"]
+    assert len(findings) == 1
+    f = findings[0]
+    assert (f.severity.value, f.location.start_line, f.matched_text) == ("HIGH", 3, raw)
+    assert f.evidence[static_runner._VIEW_START_EVIDENCE] == source.rindex(raw)
+    assert f.match_fingerprint == compute_match_fingerprint("TM1", raw)
+
+
+@pytest.mark.parametrize(
+    "bindings",
+    [
+        'TOOL=rm; if [[ -n "$flag" ]]; then TOOL+=(-rf /); fi',
+        "TOOL=(echo -rf /); TOOL=rm",
+        "TOOL[3]=prior; TOOL=rm",
+        'if [[ -n "$flag" ]]; then TOOL+=(prior); fi; TOOL=rm',
+        "set_tail() { TOOL=(prior extra); }; set_tail; TOOL=rm",
+        "TOOL=rm; TOOL+=([0]=echo)",
+    ],
+)
+def test_whole_array_retains_unproven_appends_and_preexisting_indices(bindings: str) -> None:
+    raw = '"${TOOL[@]}"'
+    source = f"{bindings}\nexec {raw}"
+    diag = tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell")
+    assert diag is not None and source[diag.start : diag.end] == raw
+    assert not any(f.matched_text == raw for f in tm.analyze(source, "run.sh", "shell"))

@@ -1,8 +1,11 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
 * fix(tp1): stop reporting a U+200D that joins two emoji (family, couple, profession emoji) as hidden text in TP1, AE4 and the bundled YR4 MCP metadata rule; zero-width joiners anywhere else are still reported (#1376)
+* fix(opencode): do not save "always" approvals for report paths, scan targets, binary paths or remote URLs that contain a literal `*` or `?` (or, outside Windows, `\`), so the approval covers only the requested operation instead of a wildcard rule
 * fix(pi): publish `output` reports through the CLI's descriptor-relative writer, bound to the output directory validated before the scan, so a concurrent parent-directory swap cannot redirect the report outside the workspace
+* fix(coverage): report an unreferenced GIF- or PDF-prefixed file or Office printer-settings part whose readable text exceeds the 32,768-character inspection projection as partially inspected (`binary_text_projection_limit`), so a `SAFE` verdict becomes `CAUTION`. Large genuine images and PDFs are included: valid container framing does not cover readable text appended to or embedded in the file
 * fix(archives): inspect Python zipapps with or without a Python shebang and keep concealment findings for mislabeled ZIPs
+* fix(static): match the P2 hidden-comment, P5 recipe and TM1 SQL-construction rules in linear time, so a few kilobytes of repeated heads and anchors no longer exhaust their matching limit and drop later findings behind partial coverage
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)
 * fix(e1): report outbound uploads made with Ruby (`Net::HTTP.post`, `Net::HTTP::Post.new`, HTTParty/RestClient/Faraday `post`/`put`) and Go (`http.Post`, `http.PostForm`, `client.Post("https://...")`, `http.NewRequest` with POST/PUT/PATCH) HTTP clients as External Transmission; read-only `get` requests are not reported

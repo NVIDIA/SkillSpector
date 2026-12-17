@@ -157,7 +157,10 @@ class ShellArtifactAudit:
             return True, None
         if "/" in name:
             basename = posixpath.basename(name)
-            if name in {"/bin/" + basename, "/usr/bin/" + basename}:
+            if name in {
+                "/bin/" + basename,
+                "/usr/bin/" + basename,
+            } and self.store.external_path_unchanged(name):
                 return True, None
             path = self.path(name, command.cwd)
             artifact = self.store.read(path) if path is not None else None
@@ -187,7 +190,11 @@ class ShellArtifactAudit:
                 return False, None
             if self.store.exists(candidate) is not False:
                 return False, None
-        return True, None
+        # The trusted PATH tail can select either native directory.
+        unchanged = all(
+            self.store.external_path_unchanged(prefix + name) for prefix in ("/bin/", "/usr/bin/")
+        )
+        return unchanged, None
 
     def _origin(self, command: ShellEffectCommand) -> tuple[ShellSourceOrigin, ...]:
         source = self.context.sources.get(command.source_path)
