@@ -44,38 +44,67 @@ SkillSpector is part of the [NVIDIA Verified Skills pipeline](https://docs.nvidi
 > **Open-source software notice:** This project will download and install additional third-party open source software projects. Review the license terms of these open source projects before use.
 
 Use **Python 3.12 or 3.13** for installation with prebuilt YARA wheels on supported
-platforms. The examples below select 3.13 explicitly; see the
+platforms. The examples below select 3.13 explicitly. See the
 [Python installation notes](#python-installation-notes) for newer interpreters.
-For source installs, create and activate a virtual environment first (all `make`
-targets assume the venv is active). Use **uv** or **pip**; the Makefile uses `uv`
-if available, otherwise `pip`.
 
-Once a release is available on [PyPI](https://pypi.org/project/skillspector/),
-install or upgrade SkillSpector from a Python virtual environment:
+#### Stable release from PyPI
+
+Install the published [SkillSpector package](https://pypi.org/project/skillspector/).
 
 ```bash
-python -m pip install --upgrade skillspector
-# To include the optional MCP server:
-python -m pip install --upgrade 'skillspector[mcp]'
+uv tool install --python 3.13 skillspector
+skillspector --version
 ```
 
-Verify the installation with `skillspector --version`. The GitHub installation
-below works ahead of the first PyPI release and for users following development.
+If you have more than one installation, compare `command -v skillspector`
+with the launcher listed by `uv tool list --show-paths`.
 
-**Quick install with uv (CLI-only):**
+To install a specific release, use `'skillspector==<version>'` in the install
+command and replace `<version>` with the release number.
+Run `uv tool upgrade skillspector` for an unpinned uv installation, or install
+the new version explicitly to change a pin. If you use pip, run
+`python -m pip install --upgrade skillspector` in your active virtual environment.
+
+#### Add MCP to a release
+
+For a fresh installation with MCP, install the `mcp` extra from PyPI.
 
 ```bash
-uv tool install --python 3.13 git+https://github.com/NVIDIA/skillspector.git
-# Update later: uv tool update skillspector
+uv tool install --python 3.13 'skillspector[mcp]'
+skillspector --version
 ```
 
-If you plan to run `skillspector mcp`, install the MCP extra at install time:
+For pip, run `python -m pip install 'skillspector[mcp]'` in your active virtual
+environment. For an existing pipx install, use
+`pipx install --force 'skillspector[mcp]'`.
+
+To add MCP to an existing PyPI installation and keep its release, use the same
+installer and replace `'skillspector[mcp]'` with
+`'skillspector[mcp]==<version>'`. Get the release number from that installation's
+`skillspector --version` output. To upgrade a pinned uv install with MCP, rerun
+the command with the new release number. Configure your
+[MCP client](#mcp-server) to use the launcher from that installation.
+
+#### Install a Git revision for development
+
+Replace `<commit-sha>` with the full commit SHA for the build you want. If
+SkillSpector is already installed with uv, this switches that installation to
+the selected Git revision.
 
 ```bash
-uv tool install --python 3.13 'skillspector[mcp] @ git+https://github.com/NVIDIA/skillspector.git'
+uv tool install --python 3.13 'skillspector @ git+https://github.com/NVIDIA/SkillSpector.git@<commit-sha>'
 ```
 
-**From source:**
+To add MCP to a Git install, replace `skillspector @` with `skillspector[mcp] @`
+and keep the same commit SHA.
+
+Record the commit alongside `skillspector --version`. Several Git revisions
+can report the same package version. In the tool environment, the installed
+distribution's [`direct_url.json`](https://packaging.python.org/en/latest/specifications/direct-url-data-structure/)
+records the Git revision under `vcs_info.commit_id`.
+
+For a source checkout, create and activate a virtual environment before running
+`make`. The Makefile uses `uv` when available and falls back to `pip`.
 
 ```bash
 # Clone the repository
@@ -109,7 +138,7 @@ using the commands above. For a new CLI-only installation with `pipx`, first
 install Python 3.13 and make `python3.13` available on PATH, then run:
 
 ```bash
-pipx install --python python3.13 git+https://github.com/NVIDIA/skillspector.git
+pipx install --python python3.13 skillspector
 ```
 
 The upstream [wheel-build update](https://github.com/VirusTotal/yara-python/pull/281)
@@ -598,12 +627,10 @@ can call scanning as a tool and **gate skill/MCP installs on the
 result** — turning SkillSpector into a runtime guardrail instead of an
 out-of-band audit step.
 
-`skillspector mcp` requires `skillspector[mcp]`.
+Before starting the server, add the MCP extra to your
+[PyPI release](#add-mcp-to-a-release) or [pinned Git install](#install-a-git-revision-for-development).
 
 ```bash
-# Install, or reinstall if you already used the CLI-only path
-uv tool install --python 3.13 --force 'skillspector[mcp] @ git+https://github.com/NVIDIA/skillspector.git'
-
 # FastMCP stdio transport for local CLI agents
 skillspector mcp
 
