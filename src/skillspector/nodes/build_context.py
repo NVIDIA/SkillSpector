@@ -70,6 +70,7 @@ from skillspector.inspection_ledger import (
 )
 from skillspector.llm_provenance import capture_llm_provenance, capture_static_llm_provenance
 from skillspector.logging_config import get_logger
+from skillspector.mcp_config import parse_mcp_configs
 from skillspector.nested_artifacts import (
     PYTHON_ZIPAPP_SUFFIXES,
     expected_container_type,
@@ -3837,6 +3838,11 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
                 )
                 break
 
+    mcp_config = parse_mcp_configs(
+        local_file_cache,
+        deadline_reached=lambda: monotonic() >= processing_deadline,
+    )
+
     structured_candidates = sorted(dict.fromkeys([*cache_candidates, *ordinary_nested_components]))
     structured = extract_structured_skill_context_from_cache(
         skill_dir,
@@ -4065,6 +4071,7 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
         "python_ast_cache_key": python_ast_cache_key,
         "manifest": manifest,
         "manifest_version_source": manifest_version_source,
+        "mcp_config": mcp_config,
         "previous_manifest": None,
         "model_config": model_config,
         "llm_provenance": llm_provenance,

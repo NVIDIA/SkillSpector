@@ -40,6 +40,7 @@ from skillspector.inspection_ledger import (
     ledger_event,
 )
 from skillspector.logging_config import get_logger
+from skillspector.mcp_config import McpConfigSource
 from skillspector.models import Finding
 
 logger = get_logger(__name__)
@@ -305,6 +306,9 @@ class SkillspectorState(TypedDict, total=False):
     python_ast_cache_key: str | None
     manifest: dict[str, object]
     manifest_version_source: ManifestVersionSource | None
+    # Servers declared by .mcp.json, mcp.json and .vscode/mcp.json, kept apart from
+    # the SKILL.md manifest because hosts load them independently.
+    mcp_config: list[McpConfigSource]
     previous_manifest: dict[str, object] | None
 
     # Accumulated canonical findings. Same-ID meta updates replace in place.
