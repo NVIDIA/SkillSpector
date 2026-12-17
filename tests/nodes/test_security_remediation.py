@@ -4277,10 +4277,15 @@ def test_real_binary_structure_is_not_instruction_noise(
     else:
         # Valid framing does not cover printable text past the projection limit,
         # whether the file sits in the skill tree or inside an archive.
+        inventory = {row["path"]: row for row in result["artifact_inventory"]}
         if container:
             _assert_opaque_archive_member(
                 result, target, reason=LedgerReason.BINARY_TEXT_PROJECTION_LIMIT.value
             )
+            assert inventory["assets.zip"]["reason"] == LedgerReason.ARCHIVE_MEMBER_INCOMPLETE
+        else:
+            assert inventory[target]["disposition"] == ArtifactDisposition.PARTIAL
+            assert inventory[target]["reason"] == LedgerReason.BINARY_TEXT_PROJECTION_LIMIT
         assert result["risk_recommendation"] == "CAUTION"
         assert result["analysis_completeness"]["is_complete"] is False
         assert any(
