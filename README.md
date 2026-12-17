@@ -120,8 +120,8 @@ uv venv --python 3.13 .venv && source .venv/bin/activate
 make install
 ```
 
-To contribute, follow the [Development setup](#setup) for a supported Python
-interpreter and development dependencies.
+To contribute, read [CONTRIBUTING.md](CONTRIBUTING.md) and follow the
+[Development setup](#setup) for the Python environment and dependencies.
 
 ### Python installation notes
 
@@ -163,6 +163,18 @@ Workarounds until signed wheels are available (tracked in
   [Docker](#docker-no-python-required)).
 - Ask your administrator to allowlist the SkillSpector install directory
   (or the `ormsgpack` and `yara-python` wheels) in the WDAC policy.
+
+### Choose a scan mode
+
+- **Static analysis** runs with `--no-llm` in the CLI or `use_llm=false` in MCP.
+  Start here to scan without model credentials.
+- **Static and semantic analysis** is requested by default. Configure an
+  [LLM provider](#llm-analysis) first. Semantic analyzers send eligible file
+  contents to the configured model.
+
+Static scans can still send dependency names and versions to OSV.dev. See the
+[trust model](#trust-model-and-data-egress) and
+[offline OSV setup](#offline-osv-snapshots) before scanning sensitive inputs.
 
 ### Docker (no Python required)
 
@@ -226,19 +238,49 @@ skillspector-docker scan ./my-skill/ --no-llm
 
 ### Basic Usage
 
-```bash
-# Scan a local skill directory
-skillspector scan ./my-skill/
+Try a static scan in a new scratch directory. The example writes a harmless
+skill and scans it without model credentials.
 
+```bash
+mkdir my-skill && cat > my-skill/SKILL.md <<'EOF'
+---
+name: my-skill
+description: Format a short checklist.
+---
+# Format a checklist
+
+Turn a list of tasks into a Markdown checklist.
+EOF
+
+skillspector scan ./my-skill/ --no-llm
+```
+
+The report shows the risk recommendation, findings, and inspection completeness.
+Use the [installation gate](#recommended-gate-mapping) when another tool needs
+to act on a result.
+
+You can scan the sample file on its own. For a repository or archive,
+substitute your target URL or path.
+
+```bash
 # Scan a single SKILL.md file
-skillspector scan ./SKILL.md
+skillspector scan ./my-skill/SKILL.md --no-llm
 
 # Scan a Git repository
-skillspector scan https://github.com/user/my-skill
+skillspector scan https://github.com/user/my-skill --no-llm
 
 # Scan a zip file
-skillspector scan ./my-skill.zip
+skillspector scan ./my-skill.zip --no-llm
 ```
+
+For semantic analysis, configure a [provider](#llm-analysis) and scan without
+`--no-llm`. For example, with `OPENAI_API_KEY` configured for OpenAI, run
+`SKILLSPECTOR_PROVIDER=openai skillspector scan ./my-skill/`.
+
+If the provider or model is unavailable, check the provider selection, model,
+credentials, and reported diagnostic. Correct the configuration and rerun if
+you need semantic analysis. If static analysis meets your policy, request it
+explicitly with `--no-llm`.
 
 #### Size limits
 
@@ -253,16 +295,16 @@ Note that the per-file 1 MB analysis cap (`MAX_FILE_BYTES`) is a separate, downs
 
 ```bash
 # Terminal output (default) - pretty formatted
-skillspector scan ./my-skill/
+skillspector scan ./my-skill/ --no-llm
 
 # JSON output - machine readable
-skillspector scan ./my-skill/ --format json --output report.json
+skillspector scan ./my-skill/ --no-llm --format json --output report.json
 
 # Markdown output - for documentation
-skillspector scan ./my-skill/ --format markdown --output report.md
+skillspector scan ./my-skill/ --no-llm --format markdown --output report.md
 
 # SARIF output - for CI/CD integration and IDE tooling
-skillspector scan ./my-skill/ --format sarif --output report.sarif
+skillspector scan ./my-skill/ --no-llm --format sarif --output report.sarif
 ```
 
 Use repeatable `--report FORMAT=PATH` options to write additional file reports
@@ -271,7 +313,7 @@ report (stdout when `--output` is omitted). Each destination must be distinct;
 additional reports do not support `PATH=-`.
 
 ```bash
-skillspector scan ./my-skill/ --format json --output report.json \
+skillspector scan ./my-skill/ --no-llm --format json --output report.json \
   --report markdown=report.md --report sarif=report.sarif
 skillspector scan ./my-skills/ --recursive --no-llm \
   --report json=collection.json --report markdown=collection.md
@@ -325,14 +367,10 @@ and resilience, provided the keys don't share an account-level rate limit.
 
 See the [contrib guide](contrib/batch_scan/docs/) for details.
 
-> **Note on LLM support:** The default configuration targets DeepSeek as the
-> cheapest public option. DeepSeek-Chat is
-> [expected to sunset](https://api-docs.deepseek.com/), and the contributor
-> does not have hardware to test against local models. The batch scanner was
-> originally tested with OpenAI-compatible endpoints — DeepSeek's lack of
-> structured-output support required manual JSON-parsing patches. If you can
-> contribute a more universal backend (Ollama, vLLM, or a different provider),
-> PRs are very welcome.
+For batch provider improvements, start with an issue describing the backend
+and expected behavior. Follow [CONTRIBUTING.md](CONTRIBUTING.md) for the
+contribution workflow and DCO sign-off, and use the
+[batch contributor guide](contrib/batch_scan/CONTRIBUTING.md) for module tests.
 
 ### Comparing MCP Registry snapshots
 
@@ -654,9 +692,14 @@ The server exposes a single tool:
 - **`scan_skill(target, use_llm=true, output_format="json", include_report=true)`** — scans a Git
   URL, file URL, `.zip`, `.md` file, or directory and returns a structured
   verdict: `risk_score` (0-100), `severity`, `recommendation`,
-  `safe_to_install`, and `findings`. It also reports `llm_used` / `scan_mode`
-  so a low score from a static-only scan is never mistaken for a clean full
-  scan.
+  `safe_to_install`, and `findings`.
+
+For your first local scan over stdio, pass the absolute path to the directory
+from [Basic Usage](#basic-usage), for example
+`{"target": "/absolute/path/to/my-skill", "use_llm": false}`. Choose
+[`use_llm` based on the analysis you need](#choose-a-scan-mode). After the call,
+check the response's `llm_requested`, `llm_used`, and coverage alongside the
+[caller installation policy](#recommended-gate-mapping).
 
 Set `include_report=false` when you only need the structured verdict. This
 omits the rendered `report` string and retains every other response field,
@@ -920,7 +963,14 @@ to make an installation decision.
 | 51-80 | HIGH | DO NOT INSTALL |
 | 81-100 | CRITICAL | DO NOT INSTALL |
 
-Any active CRITICAL finding changes the installation recommendation to DO NOT INSTALL, even at an aggregate score of 50 or lower. Baseline-suppressed findings do not trigger this rule. The CLI exits 1 and MCP returns `safe_to_install=false`. A low score without an active CRITICAL still requires the existing execution, coverage, and requested-analysis checks to pass before MCP permits installation.
+An active CRITICAL finding forces DO NOT INSTALL even at a low score. On a
+successful scan, the CLI exits 1 and MCP returns `safe_to_install=false`.
+Baseline-suppressed findings are excluded from this rule.
+
+A complete scan can score 20 and report SAFE with an active HIGH finding.
+MCP can also return `safe_to_install=true` in that case. Use the findings
+alongside the recommendation and verdict in your
+[installation policy](#recommended-gate-mapping).
 
 An incomplete or degraded scan can change a base recommendation of SAFE
 to CAUTION while keeping the score and severity.
@@ -1058,17 +1108,24 @@ SkillSpector is built to be driven by other tools (CI pipelines, install gates, 
 |------|---------|
 | `0` | Scan completed with `risk_score` ≤ 50, no active CRITICAL finding, and no applicable inspection budget or enabled strict gate triggered |
 | `1` | Scan completed with an active CRITICAL finding, `risk_score` > 50, or an inspection runtime/output budget gap unless `--allow-budget-limits` is set. Also returned when an enabled `--fail-on-findings`, `--fail-on-incomplete`, or `--min-coverage` gate triggers |
-| `2` | Error (bad input, unreadable source, internal failure) |
+| `2` | Scan failed, for example because of bad input, unreadable source, or unavailable required analysis |
 
 > An incomplete target with a scanner runtime or output limit now exits 1 even when the score is low. This applies to budget-only and mixed inspection gaps, including in recursive child scans. A budget-only gap keeps its partial coverage and CAUTION recommendation without adding a scored finding; ordinary MCP installation remains blocked. Use `--allow-budget-limits` to restore the previous CLI budget behavior. Risk and explicitly requested coverage gates still apply. Use `--fail-on-findings` to gate on any active finding, `--fail-on-incomplete` to gate on incomplete coverage, `--min-coverage PERCENT` to gate on a coverage floor, or read the JSON `recommendation` field for custom policy.
 
+An exit of 1 can accompany a valid scan report. An exit of 2 can come with a
+failure report or with no JSON output. Hold installation in either case and
+use the report or stderr to diagnose the failure.
+
 ### Machine-readable output
 
-`--format json` produces a JSON report; with no `--output`/`-o` it is written to stdout:
+`--format json` writes a report to stdout when you omit `--output`/`-o`.
 
 ```bash
-skillspector scan ./my-skill/ --format json
+skillspector scan ./my-skill/ --no-llm --format json
 ```
+
+If you write JSON to a file for automation, use a new destination for each scan
+and check its exit status before using the report in an installation decision.
 
 The top-level shape is (this example shows a full LLM-backed scan; with `--no-llm`, `metadata.llm_requested` is `false`):
 
@@ -1146,56 +1203,92 @@ provenance instead of being rebased into the local skill directory.
 
 ### Recommended gate mapping
 
-For an install gate, check that the scan succeeded and completed the requested
-analysis before applying your recommendation policy. This example allows only
-complete, `SAFE` static scans:
+Require fresh output from a successful scan of the requested scope before
+applying your installation policy. This example allows only complete static
+scans with a `SAFE` recommendation and active findings no higher than MEDIUM.
 
 ```bash
-python - ./my-skill <<'PYTHON'
+python3 - ./my-skill <<'PYTHON'
 import json
 import subprocess
 import sys
 
 scan = subprocess.run(
     ["skillspector", "scan", "--no-llm", "--format", "json", "--fail-on-incomplete", "--", sys.argv[1]],
-    capture_output=True,
-    text=True,
+    stdout=subprocess.PIPE,
 )
 if scan.returncode not in (0, 1):
-    raise SystemExit(scan.stderr.strip() or f"SkillSpector failed (exit {scan.returncode})")
+    raise SystemExit(f"SkillSpector failed (exit {scan.returncode})")
 
 try:
     report = json.loads(scan.stdout)
-except json.JSONDecodeError:
-    raise SystemExit("SkillSpector did not return a valid JSON report")
+except (json.JSONDecodeError, UnicodeDecodeError):
+    raise SystemExit("SkillSpector did not return a valid JSON report") from None
 
-if report.get("execution_successful") is not True:
+if not isinstance(report, dict) or report.get("execution_successful") is not True:
     raise SystemExit("SkillSpector could not complete the scan")
-if report.get("metadata", {}).get("llm_requested") is not False:
+metadata = report.get("metadata")
+if not isinstance(metadata, dict) or metadata.get("llm_requested") is not False:
     raise SystemExit("SkillSpector did not report the requested static-only scope")
-if report.get("analysis_completeness", {}).get("is_complete") is not True:
+coverage = report.get("analysis_completeness")
+if not isinstance(coverage, dict) or coverage.get("is_complete") is not True:
     raise SystemExit("SkillSpector analysis is incomplete")
-if scan.returncode != 0 or report.get("risk_assessment", {}).get("recommendation") != "SAFE":
+risk = report.get("risk_assessment")
+if scan.returncode != 0 or not isinstance(risk, dict) or risk.get("recommendation") != "SAFE":
     raise SystemExit("SkillSpector blocked installation")
+
+issues = report.get("issues")
+if not isinstance(issues, list) or any(
+    not isinstance(issue, dict) or issue.get("severity") not in ("LOW", "MEDIUM")
+    for issue in issues
+):
+    raise SystemExit("Hold installation for findings review")
 PYTHON
 ```
 
-For a semantic gate, configure your provider, omit `--no-llm`, and require
-`metadata.llm_requested` to be `true`. Keep the completeness check so a provider
-failure blocks installation. For `--recursive` scans, the combined report carries
-execution and completeness at the top level and reports the recommendation and
-analysis scope for each child under `skills`. Check each child's requested scope
-and recommendation before allowing installation.
+If the gate reports incomplete analysis, rerun the same target and scope with
+`--format json` and inspect `analysis_completeness.ledger_exceptions` and
+`analysis_completeness.limitations`. When there is no report, check stderr.
 
-Once execution and coverage pass, map the recommendation to an action:
+Use `--fail-on-findings` if your policy holds on **any** active finding.
+For semantic scans, configure the provider, omit `--no-llm`, and require
+`metadata.llm_requested` and `metadata.llm_available` to be `true` alongside
+the execution and completeness checks. Rerun after resolving provider errors
+when your policy requires semantic analysis. If it also requires an observed
+model call, check analyzer statuses and
+[call evidence](docs/INFERENCE_USAGE.md). Some analyzers can be inapplicable
+when there are no findings.
+
+For a recursive collection, require successful execution and complete coverage
+on the combined report. Require every expected child under `skills` and apply
+the same execution, requested-scope, completeness, recommendation and
+`issues` checks to each child. Hold on an error, missing result, or omission.
+
+For MCP, hold installation if the tool call fails or returns no structured
+result. Apply the same policy to the current result. Require
+`execution_successful=true`, a matching `llm_requested` value,
+`analysis_completeness.is_complete=true`, `recommendation="SAFE"`, and
+`safe_to_install=true`. Apply the severity check to `findings`. When semantic
+analysis is required, also require `llm_available=true`. The `llm_used`
+field records whether a model call succeeded. Coverage tracks completion.
+
+The scanner can accept certain recovered model responses under a narrow
+[format-recovery policy](docs/ANALYSIS_RESOURCE_BOUNDS.md#fail-closed-partial-behavior).
+MCP can report `accepted_by_policy=true` and `safe_to_install=true` while
+coverage remains partial. The example above requires `is_complete=true`,
+so it holds on accepted recoveries as well.
+
+Once execution and coverage pass, use the recommendation in your policy.
 
 | `recommendation` | Suggested action |
 |------------------|------------------|
-| `SAFE` | allow |
-| `CAUTION` | prompt / warn the user |
+| `SAFE` | apply the caller's findings policy before allowing installation |
+| `CAUTION` | hold for review |
 | `DO_NOT_INSTALL` | block |
 
-SkillSpector computes the score band and recommendation; how strict the gate is (e.g. whether `CAUTION` blocks in CI) is a policy decision for the integrating tool.
+The integrating tool makes the installation decision. NVIDIA's
+[publication guidance](https://docs.nvidia.com/skills/scanning-agent-skills#triage-policy)
+describes a separate policy for triage and publication.
 
 ## Development
 
@@ -1373,7 +1466,7 @@ data-exfiltration, privilege-escalation, and supply-chain patterns. See
 SkillSpector is defense-in-depth, not a sandbox. Know what it does and does not do before relying on it:
 
 - **It never executes the scanned skill.** All analysis is static (regex, Python AST, YARA) plus optional LLM evaluation of file *contents* — the skill's code is never run.
-- **LLM analysis sends analyzer-eligible file contents to the configured provider.** When LLM analysis is enabled (the default), file contents are sent to the active `SKILLSPECTOR_PROVIDER` endpoint. DSSE payloads and readable signing metadata are included. Use `--no-llm` to keep contents local (static analysis only).
+- **LLM analysis sends analyzer-eligible file contents to the configured provider.** When LLM analysis is enabled (the default), file contents are sent to the active `SKILLSPECTOR_PROVIDER` endpoint. DSSE payloads and readable signing metadata are included. Use `--no-llm` to disable model submission.
 - **SC4 sends dependency names to OSV.dev by default.** The supply-chain check queries [OSV.dev](https://osv.dev) with the package names and versions the skill declares, to look up known CVEs. This is fundamental to the check and runs even with `--no-llm`. It sends dependency coordinates (not file contents), requires no API key, and falls back to a bundled list when OSV.dev is unreachable. Configure `SKILLSPECTOR_OSV_DB_PATH` to keep SC4 lookups local.
 - **It does not sandbox the host.** SkillSpector flags risky patterns *before* you install a skill; it does not contain or isolate a skill you choose to install anyway.
 
@@ -1432,10 +1525,14 @@ Report suspected security vulnerabilities, including vulnerabilities in SkillSpe
 itself, privately to NVIDIA PSIRT by following [SECURITY.md](SECURITY.md). Do not
 report them through GitHub issues, pull requests, or Discussions.
 
-Contributions are welcome! Please read our contributing guidelines and submit pull requests.
+For other contributions, start with an issue and follow
+[CONTRIBUTING.md](CONTRIBUTING.md). Reference the issue in your pull request
+and [sign off every commit](CONTRIBUTING.md#commit-sign-off).
 
 ## Support
 
+- For **scanning and interpreting results**, start with the [first scan](#basic-usage)
+  and use the [installation gate](#recommended-gate-mapping) for automation.
 - **Security vulnerabilities**: Follow [SECURITY.md](SECURITY.md) to report privately
   to NVIDIA PSIRT. Do not report them through GitHub issues, pull requests, or Discussions.
 - **Issues**: [GitHub Issues](https://github.com/NVIDIA/skillspector/issues) for

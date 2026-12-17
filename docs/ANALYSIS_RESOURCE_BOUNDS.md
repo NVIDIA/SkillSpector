@@ -442,19 +442,33 @@ When relevant analysis is incomplete:
 
 - A recommendation that would otherwise be `SAFE` is raised to at least `CAUTION`.
 - Terminal, JSON, Markdown, and SARIF reports expose the incomplete status and its bounded reason.
-- `skillspector scan --fail-on-incomplete` exits with status 1. Without this option, the CLI retains
-  its compatibility behavior and still applies its ordinary risk-score exit policy. Execution
-  failures exit with status 2.
+- An unsuccessful scan exits with status 2. For a successful scan, a partial
+  inspection with a scanner `runtime_limit` or `output_limit` exits 1 by default.
+  This applies to an individual scan or a child of a recursive collection.
+  `--allow-budget-limits` disables only this automatic budget check. Risk and
+  explicitly requested gates still apply.
+- `skillspector scan --fail-on-incomplete` exits 1 whenever a successful scan
+  reports incomplete analysis. Other incomplete results, including omissions
+  recorded only at the collection level, can exit 0 without this option.
 - `skillspector scan --min-coverage PERCENT` exits with status 1 when canonical coverage is below
   `PERCENT`; equality passes. Recursive scans check each scanned child's own coverage, not the
   aggregate `analysis_completeness.coverage_percent`, and any omitted or unscanned skill fails a
   positive threshold. Skills that discovery never found because it stopped early are not counted;
   add `--fail-on-incomplete` to catch that case.
-- MCP responses set `safe_to_install` to `false` when analysis is incomplete, any relevant file is
-  entirely uninspected, execution failed, or the risk score exceeds the installation threshold.
+- The MCP verdict considers execution, inspection coverage, requested semantic
+  analysis, risk score, and active CRITICAL findings. If semantic analysis was
+  requested, provider unavailability blocks the verdict. The
+  [passive image policy](passive-documentation-images.md) can omit a format-only
+  finding for a corroborated documentation image while keeping the coverage
+  gap and `safe_to_install=false`.
 
-A low score or zero findings must not be interpreted as complete coverage when
-`analysis_completeness.is_complete` is false.
+For a narrowly accepted model format recovery, MCP can return
+`accepted_by_policy=true` and `safe_to_install=true` while
+`analysis_completeness.is_complete` remains false. The report retains the warning.
+This policy covers recognized response-format recovery after model calls.
+Provider unavailability and independent inspection gaps still block.
+Callers that require complete inspection should enforce
+`analysis_completeness.is_complete` in their [own gate](../README.md#recommended-gate-mapping).
 
 
 ## Configuring the aggregate workflow deadline
