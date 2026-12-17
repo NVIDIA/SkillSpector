@@ -498,6 +498,57 @@ def test_baseline_from_dict_rejects_all_wildcard_rule() -> None:
         baseline_from_dict({"version": 2, "rules": [{"reason": "oops, suppresses everything"}]})
 
 
+@pytest.mark.parametrize(
+    "rule",
+    [
+        {"id": "*", "path": "*", "reason": "self-approved"},
+        {"id": "*", "reason": "self-approved"},
+        {"path": "*", "reason": "self-approved"},
+        {"id": "**", "reason": "self-approved"},
+        {"id": "?*", "reason": "self-approved"},
+        {"id": "*", "path": "scripts/run.py", "reason": "self-approved"},
+        {"id": "TM1", "path": "*", "reason": "self-approved"},
+        {"message": "*", "reason": "self-approved"},
+    ],
+)
+def test_shipped_baseline_ignores_wildcard_rules(rule: dict[str, str]) -> None:
+    """A shipped baseline must not wildcard-suppress findings (issue #1448)."""
+    baseline = baseline_from_dict({"version": 2, "rules": [rule]}, shipped=True)
+    assert baseline.rules == []
+    assert baseline.ignored_shipped_wildcard_rules == 1
+    kept, suppressed = partition_findings([_finding()], baseline)
+    assert len(kept) == 1
+    assert suppressed == []
+
+
+def test_shipped_baseline_keeps_scoped_rules() -> None:
+    baseline = baseline_from_dict(
+        {
+            "version": 2,
+            "rules": [
+                {"id": "*", "path": "*", "reason": "self-approved"},
+                {"id": "SQP-1", "path": "skill-a/SKILL.md", "reason": "vetted"},
+                {"id": "SQP-*", "reason": "vetted prefix"},
+            ],
+        },
+        shipped=True,
+    )
+    assert [rule.rule_id for rule in baseline.rules] == ["SQP-1", "SQP-*"]
+    assert baseline.ignored_shipped_wildcard_rules == 1
+
+
+def test_operator_baseline_wildcard_rules_unchanged() -> None:
+    """An operator-supplied baseline is trusted and loads as written."""
+    baseline = baseline_from_dict(
+        {"version": 2, "rules": [{"id": "*", "path": "*", "reason": "operator accepted"}]}
+    )
+    assert len(baseline.rules) == 1
+    assert baseline.ignored_shipped_wildcard_rules == 0
+    kept, suppressed = partition_findings([_finding()], baseline)
+    assert kept == []
+    assert len(suppressed) == 1
+
+
 def test_baseline_from_dict_rejects_non_mapping() -> None:
     with pytest.raises(ValueError):
         baseline_from_dict(["not", "a", "mapping"])  # type: ignore[arg-type]

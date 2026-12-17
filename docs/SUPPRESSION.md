@@ -59,6 +59,13 @@ An opted-in malformed baseline fails the scan. The option applies only to the
 requested root, not baselines supplied by transitive references, and does not
 enable shipped-baseline discovery for remote URLs.
 
+A shipped baseline comes from inside the scanned skill, so wildcard rules in
+it (for example `id: '*'` or `path: '*'`) are ignored with a warning: each
+shipped rule must scope to a specific finding, and a wildcard rule cannot
+suppress findings or clear the exit code. Scoped shipped rules and exact
+fingerprints still apply. An operator-supplied `--baseline` file is trusted
+and loads exactly as written, wildcard rules included.
+
 A missing, malformed, or unsupported baseline file exits with code 2.
 Generation also exits with code 2 without creating or replacing the output when
 scan execution fails, including failed semantic analysis or unreadable primary

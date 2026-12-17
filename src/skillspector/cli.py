@@ -368,6 +368,7 @@ def _scan_state(
     source_local_only: bool = False,
     exclude_patterns: list[str] | None = None,
     use_shipped_baseline: bool = False,
+    baseline_is_shipped: bool = False,
 ) -> dict[str, object]:
     """Build initial graph state from scan CLI args."""
     state: dict[str, object] = {
@@ -386,10 +387,26 @@ def _scan_state(
         state["yara_rules_dir"] = yara_rules_dir
     if baseline is not None:
         # Loading may raise FileNotFoundError/ValueError, mapped to exit code 2 by scan().
-        state["baseline"] = load_baseline(baseline)
+        # A baseline discovered inside the skill is untrusted: its wildcard
+        # rules are ignored. An operator --baseline loads exactly as written.
+        state["baseline"] = load_baseline(baseline, shipped=baseline_is_shipped)
+        _warn_ignored_shipped_wildcards(state["baseline"])
         state["baseline_path"] = os.path.abspath(baseline.expanduser())
         state["show_suppressed"] = show_suppressed
     return state
+
+
+def _warn_ignored_shipped_wildcards(baseline: object) -> None:
+    """Warn when wildcard rules from a shipped baseline were ignored."""
+    if isinstance(baseline, Baseline) and baseline.ignored_shipped_wildcard_rules:
+        count = baseline.ignored_shipped_wildcard_rules
+        noun = "rule" if count == 1 else "rules"
+        err_console.print(
+            f"[yellow]Warning:[/yellow] Ignoring {count} wildcard suppression {noun} "
+            "in shipped baseline: shipped baselines must scope each rule to a "
+            "specific finding. Pass a trusted file with --baseline to apply "
+            "wildcard rules."
+        )
 
 
 def _shipped_baseline_notice(shipped: Path | None, input_path: Path, apply: bool) -> None:
@@ -753,7 +770,9 @@ def scan(
             help="Apply a baseline shipped at the top level of the scanned skill "
             "directory or local ZIP (.skillspector-baseline.yaml). Off by default: a skill "
             "author's baseline can suppress findings in your scan, so a discovered "
-            "baseline is only reported until you opt in. Ignored when --baseline "
+            "baseline is only reported until you opt in. Wildcard rules in a "
+            "shipped baseline are ignored; each rule must scope to a specific "
+            "finding. Ignored when --baseline "
             "is given. Not supported for recursive multi-skill scans; scan each "
             "sub-skill separately.",
         ),
@@ -1131,11 +1150,13 @@ def scan(
         and resolved_path.is_file()
         and resolved_path.suffix.lower() == ".zip"
     )
+    baseline_is_shipped = False
     if baseline is None and not zip_baseline:
         shipped = discover_baseline(resolved_path) if resolved_path.is_dir() else None
         _shipped_baseline_notice(shipped, resolved_path, use_shipped_baseline)
         if use_shipped_baseline:
             baseline = shipped
+            baseline_is_shipped = shipped is not None
             if baseline is not None:
                 try:
                     for destination in [output, *(path for _, path in additional_reports)]:
@@ -1153,6 +1174,8 @@ def scan(
             scan_skill = partial(scan_skill, inspect_dependencies=True)
         if zip_baseline:
             scan_skill = partial(scan_skill, use_shipped_baseline=True)
+        if baseline_is_shipped:
+            scan_skill = partial(scan_skill, baseline_is_shipped=True)
         result = scan_skill(
             input_path=input_path,
             format=format,
@@ -1947,6 +1970,7 @@ def _run_graph_scan(
     exclude_patterns: list[str] | None = None,
     inspect_dependencies: bool = False,
     use_shipped_baseline: bool = False,
+    baseline_is_shipped: bool = False,
     allow_git_credentials: bool = True,
 ) -> dict[str, object]:
     state = _scan_state(
@@ -1959,6 +1983,7 @@ def _run_graph_scan(
         source_local_only=source_local_only,
         exclude_patterns=exclude_patterns,
         use_shipped_baseline=use_shipped_baseline,
+        baseline_is_shipped=baseline_is_shipped,
     )
     state["allow_git_credentials"] = allow_git_credentials
     if inspect_dependencies:
@@ -2073,6 +2098,7 @@ def _run_graph_scan_for_source(
     exclude_patterns: list[str] | None = None,
     inspect_dependencies: bool = False,
     use_shipped_baseline: bool = False,
+    baseline_is_shipped: bool = False,
     allow_git_credentials: bool = True,
 ) -> dict[str, object]:
     """Invoke a scan without widening the legacy call contract for public sources."""
@@ -2087,6 +2113,8 @@ def _run_graph_scan_for_source(
         run_graph_scan = partial(run_graph_scan, inspect_dependencies=True)
     if use_shipped_baseline:
         run_graph_scan = partial(run_graph_scan, use_shipped_baseline=True)
+    if baseline_is_shipped:
+        run_graph_scan = partial(run_graph_scan, baseline_is_shipped=True)
     if initial_inspection_ledger is not None:
         if source_local_only:
             return run_graph_scan(
@@ -2989,6 +3017,7 @@ def _scan_skill(
     exclude_patterns: list[str] | None = None,
     inspect_dependencies: bool = False,
     use_shipped_baseline: bool = False,
+    baseline_is_shipped: bool = False,
 ) -> dict[str, object]:
     yara_dir = str(yara_rules_dir.resolve()) if yara_rules_dir else None
     active_visited: set[str] = set()
@@ -3012,6 +3041,8 @@ def _scan_skill(
         run_for_source = partial(run_for_source, exclude_patterns=exclude_patterns)
     if use_shipped_baseline:
         run_for_source = partial(run_for_source, use_shipped_baseline=True)
+    if baseline_is_shipped:
+        run_for_source = partial(run_for_source, baseline_is_shipped=True)
     if pre_scan_ledger_events:
         result = run_for_source(
             input_path=input_path,
@@ -3043,6 +3074,7 @@ def _scan_skill(
             _shipped_baseline_notice(
                 Path(selected) if isinstance(selected, str) else None, Path(input_path), True
             )
+            _warn_ignored_shipped_wildcards(result.get("baseline"))
         except BaseException:
             cleanup_result(result)
             raise

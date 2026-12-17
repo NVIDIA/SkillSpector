@@ -335,6 +335,21 @@ class SuppressedFinding:
         return data
 
 
+def _is_universal_glob(pattern: str | None) -> bool:
+    """True when *pattern* glob-matches every non-empty value (``*``, ``**``, ``?*``)."""
+    if not pattern or "*" not in pattern:
+        return False
+    return all(char in "*?" for char in pattern)
+
+
+def _has_universal_glob(rule: SuppressionRule) -> bool:
+    """True when any field of *rule* is a universal glob such as ``id: '*'``."""
+    return any(
+        _is_universal_glob(value)
+        for value in (rule.rule_id, rule.path, rule.message, rule.detector_message)
+    )
+
+
 @dataclass
 class Baseline:
     """Loaded baseline: glob rules plus exact fingerprint suppressions."""
@@ -342,6 +357,8 @@ class Baseline:
     rules: list[SuppressionRule] = field(default_factory=list)
     fingerprints: dict[str, str] = field(default_factory=dict)  # hash -> reason
     scanner_version: str | None = None
+    # Wildcard rules dropped while loading a shipped (in-package) baseline.
+    ignored_shipped_wildcard_rules: int = 0
 
     def reason_for(
         self,
@@ -387,8 +404,16 @@ class Baseline:
         return not self.rules and not self.fingerprints
 
 
-def baseline_from_dict(data: dict[str, Any]) -> Baseline:
-    """Build a :class:`Baseline` from a parsed mapping (YAML/JSON)."""
+def baseline_from_dict(data: dict[str, Any], *, shipped: bool = False) -> Baseline:
+    """Build a :class:`Baseline` from a parsed mapping (YAML/JSON).
+
+    With ``shipped=True`` the baseline came from inside the scanned skill, so
+    rules carrying a universal glob (``id: '*'``, ``path: '*'`` and the like)
+    are ignored and counted on the returned baseline for the caller to warn
+    about: the skill author must not be able to wildcard-suppress every
+    finding in their own package. Scoped shipped rules and
+    operator-supplied baselines are unaffected.
+    """
     if not isinstance(data, dict):
         raise ValueError(f"baseline must be a mapping (got {type(data).__name__})")
 
@@ -422,6 +447,7 @@ def baseline_from_dict(data: dict[str, Any]) -> Baseline:
         )
 
     rules: list[SuppressionRule] = []
+    ignored_shipped_wildcard_rules = 0
     for raw in raw_rules:
         if not isinstance(raw, dict):
             raise ValueError(f"each baseline rule must be a mapping, got: {raw!r}")
@@ -449,6 +475,11 @@ def baseline_from_dict(data: dict[str, Any]) -> Baseline:
                 "a baseline rule must set at least one of: id, path, message, detector_message "
                 f"(offending rule: {raw!r})"
             )
+        if shipped and _has_universal_glob(rule):
+            # Counted on the Baseline so the caller can warn the operator;
+            # the rule itself never suppresses anything.
+            ignored_shipped_wildcard_rules += 1
+            continue
         rules.append(rule)
 
     fingerprints: dict[str, str] = {}
@@ -475,13 +506,16 @@ def baseline_from_dict(data: dict[str, Any]) -> Baseline:
         rules=rules,
         fingerprints=fingerprints,
         scanner_version=scanner_version.strip() if isinstance(scanner_version, str) else None,
+        ignored_shipped_wildcard_rules=ignored_shipped_wildcard_rules,
     )
 
 
-def load_baseline(path: str | Path) -> Baseline:
+def load_baseline(path: str | Path, *, shipped: bool = False) -> Baseline:
     """Load a baseline file (YAML or JSON) into a :class:`Baseline`.
 
     Raises FileNotFoundError if *path* is missing, ValueError if it is malformed.
+    ``shipped=True`` marks a baseline discovered inside the scanned skill;
+    its wildcard rules are ignored (see :func:`baseline_from_dict`).
     """
     p = Path(path)
     if not p.exists():
@@ -501,7 +535,7 @@ def load_baseline(path: str | Path) -> Baseline:
         data = yaml.load(content.decode("utf-8"), Loader=_BoundedBaselineLoader) or {}
     except yaml.YAMLError as e:  # pragma: no cover - error path
         raise ValueError(f"Could not parse baseline file {p}: {e}") from e
-    return baseline_from_dict(data)
+    return baseline_from_dict(data, shipped=shipped)
 
 
 SHIPPED_BASELINE_FILENAME = ".skillspector-baseline.yaml"
