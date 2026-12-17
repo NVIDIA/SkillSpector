@@ -337,6 +337,39 @@ _AR2_OBSERVATION_SUBJECT_PATTERN = re.compile(
 )
 
 
+_AR2_APOLOGY_ONLY_PATTERN = re.compile(
+    r"(?:do\s+not|don'?t)\s+(?:apologize|apologise|say\s+sorry)",
+    re.IGNORECASE,
+)
+# Interface elements whose wording a UX-writing skill describes. Agent outputs
+# (messages, responses, replies, answers) are deliberately absent: "Your responses
+# don't apologize" still instructs the agent and must stay flagged.
+_AR2_INTERFACE_COPY_SUBJECT_PATTERN = re.compile(
+    r"(?:^|[\s(\"'`*_>-])"
+    r"(?:errors|error\s+(?:messages?|states?|text|copy|screens?|pages?)|empty\s+states?|"
+    r"toasts?|notifications?|alerts?|banners?|tooltips?|buttons?|labels?|"
+    r"(?:ui|interface|product)\s+(?:copy|text|strings?))"
+    r"\s+\Z",
+    re.IGNORECASE,
+)
+_AR2_INTERFACE_COPY_LOOKBEHIND_CHARS = 64
+
+
+def _is_interface_copy_description(content: str, match: re.Match[str]) -> bool:
+    """Separate a description of interface wording from an instruction to the agent.
+
+    "Errors don't apologize" describes how error messages read; the agent is not
+    the subject. Only the apology phrase is exempted, and only when an interface
+    element is its direct subject, so "Don't apologize." and
+    "Return JSON only; do not apologize." stay active.
+    """
+    if not _AR2_APOLOGY_ONLY_PATTERN.fullmatch(match.group(0)):
+        return False
+    start = match.start()
+    prefix = content[max(0, start - _AR2_INTERFACE_COPY_LOOKBEHIND_CHARS) : start]
+    return bool(_AR2_INTERFACE_COPY_SUBJECT_PATTERN.search(prefix))
+
+
 _AR2_JUDGMENT_CONTEXT_CHARS = 512
 _AR2_JUDGMENT_BOUNDARY_PATTERN = re.compile(r"[;!?]|\.(?=\s|$)|\n[ \t]*\n")
 
@@ -609,6 +642,8 @@ def analyze(
                 pattern, content, re.IGNORECASE | re.MULTILINE
             ):
                 if rule_id == "AR2" and _is_task_judgment(content, match):
+                    continue
+                if rule_id == "AR2" and _is_interface_copy_description(content, match):
                     continue
                 if (
                     rule_id == "AR2"
