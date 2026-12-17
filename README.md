@@ -119,8 +119,8 @@ uv venv --python 3.13 .venv && source .venv/bin/activate
 make install
 ```
 
-To contribute, follow the [Development setup](#setup) for a supported Python
-interpreter and development dependencies.
+To contribute, read [CONTRIBUTING.md](CONTRIBUTING.md) and follow the
+[Development setup](#setup) for the Python environment and dependencies.
 
 ### Python installation notes
 
@@ -324,14 +324,10 @@ and resilience, provided the keys don't share an account-level rate limit.
 
 See the [contrib guide](contrib/batch_scan/docs/) for details.
 
-> **Note on LLM support:** The default configuration targets DeepSeek as the
-> cheapest public option. DeepSeek-Chat is
-> [expected to sunset](https://api-docs.deepseek.com/), and the contributor
-> does not have hardware to test against local models. The batch scanner was
-> originally tested with OpenAI-compatible endpoints — DeepSeek's lack of
-> structured-output support required manual JSON-parsing patches. If you can
-> contribute a more universal backend (Ollama, vLLM, or a different provider),
-> PRs are very welcome.
+For batch provider improvements, start with an issue describing the backend
+and expected behavior. Follow [CONTRIBUTING.md](CONTRIBUTING.md) for the
+contribution workflow and DCO sign-off, and use the
+[batch contributor guide](contrib/batch_scan/CONTRIBUTING.md) for module tests.
 
 ### Comparing MCP Registry snapshots
 
@@ -1431,7 +1427,9 @@ Report suspected security vulnerabilities, including vulnerabilities in SkillSpe
 itself, privately to NVIDIA PSIRT by following [SECURITY.md](SECURITY.md). Do not
 report them through GitHub issues, pull requests, or Discussions.
 
-Contributions are welcome! Please read our contributing guidelines and submit pull requests.
+For other contributions, start with an issue and follow
+[CONTRIBUTING.md](CONTRIBUTING.md). Reference the issue in your pull request
+and [sign off every commit](CONTRIBUTING.md#commit-sign-off).
 
 ## Support
 
