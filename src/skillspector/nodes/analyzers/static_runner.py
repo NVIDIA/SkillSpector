@@ -1829,6 +1829,9 @@ def _bounded_parser_incomplete(
             path, view.text, check
         )
         kwargs["python_stdlib_check"] = python_import_bounds.allows_stdlib
+        kwargs["python_docstring_check"] = lambda check: (
+            python_import_bounds.allows_isolated_docstrings(path, view.text, check)
+        )
     detailed_hook = _explicit_analysis_hook(module, "bounded_parse_diagnostic")
     if detailed_hook is not None:
         diagnostic = detailed_hook(view.text, check_runtime, **kwargs)
