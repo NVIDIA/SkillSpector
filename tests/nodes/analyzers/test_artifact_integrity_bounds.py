@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from skillspector.nodes.analyzers import artifact_integrity
 
 
@@ -91,3 +93,51 @@ def test_finding_cap_stops_construction_and_marks_affected_suffix_partial(
     assert result["inspection_ledger"][0]["observed_findings"] == 3
     assert result["inspection_ledger"][0]["limit_findings"] == 2
     assert result["analyzer_status_events"][0]["status"] == "degraded"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "instructions.md",
+        "scripts/big.py",
+        "scripts/big.js",
+        "scripts/big.mjs",
+        "scripts/big.cjs",
+        "scripts/big.ts",
+        "scripts/big.sh",
+        "scripts/big.bash",
+        "scripts/big.zsh",
+        "scripts/big.ps1",
+        "config.json",
+        "config.yaml",
+        "config.yml",
+        "config.toml",
+    ],
+)
+def test_ae5_flags_oversized_script_and_config_artifacts(monkeypatch, path: str) -> None:
+    monkeypatch.setattr(artifact_integrity, "MAX_PYTHON_AST_SOURCE_CHARS", 100)
+    result = artifact_integrity.node(
+        {
+            "components": [path],
+            "local_file_cache": {path: "x" * 200},
+            "artifact_inventory": [{"path": path}],
+        }
+    )
+
+    ae5 = [finding for finding in result["findings"] if finding.rule_id == "AE5"]
+    assert len(ae5) == 1
+    assert ae5[0].severity == "HIGH"
+    assert ae5[0].file == path
+
+
+def test_ae5_ignores_oversized_binary_and_small_script(monkeypatch) -> None:
+    monkeypatch.setattr(artifact_integrity, "MAX_PYTHON_AST_SOURCE_CHARS", 100)
+    result = artifact_integrity.node(
+        {
+            "components": ["data.bin", "scripts/small.py"],
+            "local_file_cache": {"data.bin": "x" * 200, "scripts/small.py": "x" * 50},
+            "artifact_inventory": [{"path": "data.bin"}, {"path": "scripts/small.py"}],
+        }
+    )
+
+    assert not any(finding.rule_id == "AE5" for finding in result["findings"])
