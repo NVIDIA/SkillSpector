@@ -458,6 +458,15 @@ class TestFixedArgvSeverity:
             'subprocess.run(["git", "log", branch], cwd="/tmp", env={"PATH": "/usr/bin"})',
             'subprocess.run(["find", ".", "-name", branch])',
             'subprocess.run(["git", *branch])',
+            # Positional control arguments bind to the Popen signature:
+            # bufsize, executable, stdin, stdout, stderr, preexec_fn,
+            # close_fds, shell. A literal fixed executable and shell=False
+            # in those positions classify exactly like the keyword form.
+            'subprocess.Popen(["log", branch], -1, "/usr/bin/git")',
+            'subprocess.Popen(["git", "log", branch], -1, None, None, None, None, None, True, False)',
+            'subprocess.run(["git", "log", branch], -1, "/usr/bin/git", None, None, None, None, True, False)',
+            'subprocess.call(["git", "log", branch], -1, None, None, None, None, None, True, False)',
+            'subprocess.Popen(["git", "log", branch], executable=None, shell=False)',
         ],
     )
     def test_fixed_program_argument_taint_is_high(self, call):
@@ -502,6 +511,30 @@ class TestFixedArgvSeverity:
             'subprocess.run(["git", "log", branch], executable=input())',
             'subprocess.run(["git", "log", branch], executable="/bin/bash")',
             'subprocess.run(["git", "log", "main"], cwd=branch)',
+            # Positional executable (3rd) and shell (9th) get the same
+            # checks as the keyword form, for Popen and for the wrappers
+            # that forward positional arguments to it.
+            'subprocess.Popen(["git", "log", branch], -1, None, None, None, None, None, True, True)',
+            'subprocess.run(["git", "log", branch], -1, None, None, None, None, None, True, True)',
+            'subprocess.Popen(["log", branch], -1, "/bin/bash")',
+            'subprocess.Popen(["git", "log", branch], -1, branch)',
+            'subprocess.Popen(["git", "log", branch], -1, None, None, None, None, None, True, branch)',
+            # Taint in a positional execution-environment parameter
+            # (preexec_fn 7th, cwd 10th, env 11th) stays CRITICAL.
+            'subprocess.Popen(["git", "log", "main"], -1, None, None, None, None, branch)',
+            'subprocess.Popen(["git", "log", "main"], -1, None, None, None, None, None, True, False, branch)',
+            'subprocess.Popen(["git", "log", "main"], -1, None, None, None, None, None, True, False, None, {"LD_PRELOAD": branch})',
+            # Unmodeled call shapes fail closed: a starred argument could
+            # supply executable/shell positionally, excess positional
+            # arguments and a positional/keyword duplicate do not bind
+            # against the supported signature, an unknown keyword is not
+            # part of it, and check_output already forces stdout=PIPE.
+            'subprocess.Popen(["git", "log", branch], *rest)',
+            'subprocess.run(["git", "log", branch], *rest)',
+            'subprocess.Popen(["git", "log", branch], -1, None, None, None, None, None, True, False, None, None, None, None, 0, True, False, (), "extra")',
+            'subprocess.Popen(["git", "log", branch], -1, None, None, None, None, None, True, False, shell=False)',
+            'subprocess.Popen(["git", "log", branch], bogus=True)',
+            'subprocess.check_output(["git", "log", branch], -1, None, None, subprocess.PIPE)',
         ],
     )
     def test_shell_or_unknown_program_stays_critical(self, call):
@@ -512,6 +545,7 @@ class TestFixedArgvSeverity:
             'prog = "git"\n'
             "flag = False\n"
             "opts = {}\n"
+            "rest = ()\n"
             f"{call}\n"
         )
         assert _tt5_severities(code) == ["CRITICAL"]

@@ -162,6 +162,53 @@ _SUBPROCESS_SINKS = frozenset(
     }
 )
 
+# The supported ``subprocess.Popen`` signature, in positional order. The
+# ``run``/``call``/``check_call``/``check_output`` wrappers forward their
+# positional arguments to ``Popen`` unchanged (``*popenargs``), so one
+# binding table covers every subprocess sink: the ninth positional argument
+# is ``shell`` and the third is ``executable``, exactly as if they had been
+# passed by keyword. Parameters after ``pass_fds`` are keyword-only.
+_POPEN_POSITIONAL_PARAMETERS = (
+    "args",
+    "bufsize",
+    "executable",
+    "stdin",
+    "stdout",
+    "stderr",
+    "preexec_fn",
+    "close_fds",
+    "shell",
+    "cwd",
+    "env",
+    "universal_newlines",
+    "startupinfo",
+    "creationflags",
+    "restore_signals",
+    "start_new_session",
+    "pass_fds",
+)
+_POPEN_PARAMETERS = frozenset(_POPEN_POSITIONAL_PARAMETERS) | {
+    "user",
+    "group",
+    "extra_groups",
+    "encoding",
+    "errors",
+    "text",
+    "umask",
+    "pipesize",
+    "process_group",
+}
+# Keyword arguments each wrapper accepts on top of the ``Popen`` parameters
+# it forwards. A keyword outside the supported signature is an unmodeled
+# call shape and fails closed.
+_SUBPROCESS_WRAPPER_KEYWORDS: dict[str, frozenset[str]] = {
+    "subprocess.run": frozenset({"input", "capture_output", "timeout", "check"}),
+    "subprocess.call": frozenset({"timeout"}),
+    "subprocess.check_call": frozenset(),
+    "subprocess.check_output": frozenset({"timeout"}),
+    "subprocess.Popen": frozenset(),
+}
+
 # Programs that execute their arguments (shells, interpreters, and launchers
 # that run another program named or described by an argument). Tainted input
 # reaching one of these as an argument is still code execution, so a fixed
@@ -510,34 +557,53 @@ def _is_executing_program(program: str) -> bool:
     return name in _EXECUTING_PROGRAMS
 
 
-def _fixed_argv_program(node: ast.Call) -> tuple[str, frozenset[int]] | None:
+def _fixed_argv_program(node: ast.Call, sink_name: str) -> tuple[str, frozenset[int]] | None:
     """Classify a subprocess call whose program is provably fixed.
 
-    Returns ``(program, critical_ids)`` when the call runs a fixed,
+    Arguments are first bound against the supported ``Popen`` signature
+    (see ``_POPEN_POSITIONAL_PARAMETERS``; the wrappers forward positional
+    arguments to ``Popen`` unchanged), so a positional ``executable`` or
+    ``shell`` gets exactly the checks its keyword form gets. Returns
+    ``(program, critical_ids)`` when the bound call runs a fixed,
     non-interpreter literal program without a shell: an argv list/tuple
-    whose first element is a literal (or a literal ``executable=``), no
-    truthy or computed ``shell=``, and no ``**kwargs`` that could hide
-    either. ``critical_ids`` holds the ids of every AST node in a position
-    where taint still means code execution (the callable itself, argv[0],
-    ``executable=``, ``shell=``, and the execution-environment keywords
-    ``env=``, ``cwd=``, ``preexec_fn=``, ``user=``, ``group=``,
-    ``extra_groups=``); taint reaching
-    only the remaining arguments is argument injection into that fixed
-    program. Returns ``None`` for every other shape (string command,
+    whose first element is a literal (or a literal ``executable``), and no
+    truthy or computed ``shell``. ``critical_ids`` holds the ids of every
+    AST node in a position where taint still means code execution (the
+    callable itself, argv[0], ``executable``, ``shell``, and the
+    execution-environment parameters ``env``, ``cwd``, ``preexec_fn``,
+    ``user``, ``group``, ``extra_groups``, however each was passed); taint
+    reaching only the remaining arguments is argument injection into that
+    fixed program. Returns ``None`` for every other shape (string command,
     variable or empty argv, tainted or computed program, shell, interpreter
-    or launcher), which the caller keeps at CRITICAL: classification fails
-    closed whenever the program is not provably fixed.
+    or launcher) and for every unmodeled call shape (a starred argument or
+    ``**kwargs`` that could hide ``shell``/``executable``, more positional
+    arguments than the signature takes, a parameter bound both positionally
+    and by keyword, or a keyword outside the supported signature), which
+    the caller keeps at CRITICAL: classification fails closed whenever the
+    program is not provably fixed.
     """
-    keywords: dict[str, ast.expr] = {}
+    if any(isinstance(arg, ast.Starred) for arg in node.args):
+        return None
+    if len(node.args) > len(_POPEN_POSITIONAL_PARAMETERS):
+        return None
+    bound: dict[str, ast.expr] = dict(zip(_POPEN_POSITIONAL_PARAMETERS, node.args, strict=False))
+    allowed_keywords = _POPEN_PARAMETERS | _SUBPROCESS_WRAPPER_KEYWORDS[sink_name]
     for keyword in node.keywords:
-        if keyword.arg is None:  # **kwargs could hide shell=/executable=
+        # **kwargs could hide shell=/executable=; a keyword outside the
+        # supported signature, or one duplicating a positional binding,
+        # is a call shape this classification does not model.
+        if keyword.arg is None or keyword.arg not in allowed_keywords or keyword.arg in bound:
             return None
-        keywords[keyword.arg] = keyword.value
-    shell = keywords.get("shell")
+        bound[keyword.arg] = keyword.value
+    if sink_name == "subprocess.check_output" and "stdout" in bound:
+        # check_output forces stdout=PIPE; binding stdout as well, in
+        # either form, cannot run as written and is not modeled.
+        return None
+    shell = bound.get("shell")
     if shell is not None and not (isinstance(shell, ast.Constant) and not shell.value):
         return None
-    argv = node.args[0] if node.args else keywords.get("args")
-    if argv is None or (node.args and "args" in keywords):
+    argv = bound.get("args")
+    if argv is None:
         return None
     if not isinstance(argv, (ast.List, ast.Tuple)) or not argv.elts:
         return None
@@ -545,8 +611,11 @@ def _fixed_argv_program(node: ast.Call) -> tuple[str, frozenset[int]] | None:
     if not argv0:
         return None
     program = argv0
-    executable = keywords.get("executable")
-    if executable is not None:
+    executable = bound.get("executable")
+    if executable is not None and not (
+        isinstance(executable, ast.Constant) and executable.value is None
+    ):
+        # executable=None is the default: argv[0] names the program.
         literal_executable = _literal_string(executable)
         if not literal_executable:
             return None
@@ -564,7 +633,7 @@ def _fixed_argv_program(node: ast.Call) -> tuple[str, frozenset[int]] | None:
         "group",
         "extra_groups",
     ):
-        value = keywords.get(name)
+        value = bound.get(name)
         if value is not None:
             critical.append(value)
     critical_ids = frozenset(id(child) for subtree in critical for child in ast.walk(subtree))
@@ -2489,7 +2558,7 @@ def _analyze_python(
         # whole call CRITICAL, since one finding is emitted per rule.
         fixed_program: str | None = None
         if sink_name in _SUBPROCESS_SINKS:
-            fixed = _fixed_argv_program(ast_node)
+            fixed = _fixed_argv_program(ast_node, sink_name)
             if fixed is not None:
                 program, critical_ids = fixed
                 occurrences = [src_node for _, src_node in nested_sources] + [
