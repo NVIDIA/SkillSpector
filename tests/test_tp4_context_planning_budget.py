@@ -85,7 +85,7 @@ def test_optional_context_cannot_overflow_tp4_on_a_larger_model(monkeypatch):
     )
     monkeypatch.setattr(llm_analyzer_base, "_cli_max_input_bytes", lambda: None)
     monkeypatch.delenv("SKILLSPECTOR_OUTPUT_LANGUAGE", raising=False)
-    code = "LABELS = '" + "x" * 26000 + "'\n"
+    code = "LABELS = '" + "界" * 8667 + "'\n"
     state = helpers.TestTP4FragmentWorkflowContext._state(code=code)
     state["file_cache"]["SKILL.md"] = "W" * 8000
     structured = helpers._mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
