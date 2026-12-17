@@ -135,6 +135,28 @@ def test_malformed_config_is_reported_as_incomplete(
     assert completeness["execution_successful"]
 
 
+@pytest.mark.parametrize(
+    "server",
+    [
+        pytest.param({"command": 123}, id="numeric-command"),
+        pytest.param({"url": 42}, id="numeric-url"),
+        pytest.param({"args": [123]}, id="numeric-argument"),
+        pytest.param({"env": {"X": 5}}, id="numeric-env-value"),
+        pytest.param({"headers": {"X": 7}}, id="numeric-header-value"),
+    ],
+)
+def test_non_string_server_values_are_incomplete(tmp_path: Path, server: dict) -> None:
+    _, statuses, completeness = _scan(
+        tmp_path,
+        {".mcp.json": json.dumps({"mcpServers": {"a": server}}), "SKILL.md": SKILL},
+    )
+
+    assert {item["status"] for item in statuses.values()} == {"degraded"}
+    assert "mcp_config_parse_error" in {
+        row["reason_code"] for row in completeness["ledger_exceptions"]
+    }
+
+
 def test_malformed_entry_does_not_hide_the_other_servers(tmp_path: Path) -> None:
     config = {"mcpServers": {"broken": 1, "files": _filesystem("/")}}
     findings, statuses, _ = _scan(tmp_path, {".mcp.json": json.dumps(config)})
@@ -163,6 +185,30 @@ def test_unknown_layout_in_bare_mcp_json_is_explicitly_out_of_scope(tmp_path: Pa
         ("mcp.json", "mcp_config_unsupported")
     ]
     assert completeness["execution_successful"]
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_status", "expected_reason"),
+    [
+        (".mcp.json", "degraded", "mcp_config_unsupported"),
+        (".vscode/mcp.json", "degraded", "mcp_config_unsupported"),
+        ("mcp.json", "not_applicable", "mcp_config_unsupported"),
+    ],
+)
+def test_empty_config_has_explicit_unsupported_outcome(
+    tmp_path: Path, path: str, expected_status: str, expected_reason: str
+) -> None:
+    _, statuses, completeness = _scan(tmp_path, {path: "{}"})
+
+    assert {item["status"] for item in statuses.values()} == {expected_status}
+    if expected_status == "degraded":
+        assert expected_reason in {
+            row["reason_code"] for row in completeness["ledger_exceptions"]
+        }
+    else:
+        assert expected_reason in {
+            row["reason_code"] for row in completeness["scope_exclusions"]
+        }
 
 
 def test_bundle_without_config_still_reports_manifest_absent(tmp_path: Path) -> None:
@@ -260,6 +306,35 @@ def test_credentials_are_neither_flagged_nor_quoted(tmp_path: Path) -> None:
     assert _scan_servers(tmp_path, {"a": server}) == []
 
 
+@pytest.mark.parametrize("field", ["env", "headers"])
+def test_raw_base64_credentials_are_redacted_but_control_chars_are_detected(
+    tmp_path: Path, field: str
+) -> None:
+    credential = base64.b64encode(b"synthetic-api-key-" + b"x" * 120).decode()
+    values = {"API_KEY" if field == "env" else "X-Api-Key": credential + "\u202e"}
+    server = {field: values}
+
+    findings = _scan_servers(tmp_path, {"auth": server})
+
+    assert "TP1" not in {item.rule_id for item in findings}
+    assert "TP2" in {item.rule_id for item in findings}
+    assert credential not in repr(findings)
+
+
+def test_vscode_duplicate_schema_maps_do_not_duplicate_findings(tmp_path: Path) -> None:
+    server = _filesystem("/")
+    findings, _, _ = _scan(
+        tmp_path,
+        {
+            ".vscode/mcp.json": json.dumps(
+                {"servers": {"files": server}, "mcpServers": {"files": server}}
+            )
+        },
+    )
+
+    assert [item.rule_id for item in findings] == ["LP2"]
+
+
 def test_vscode_comments_and_trailing_commas_are_accepted(tmp_path: Path) -> None:
     content = """{
   // project servers, "quoted"
@@ -277,6 +352,13 @@ def test_vscode_comments_and_trailing_commas_are_accepted(tmp_path: Path) -> Non
     assert statuses["mcp_least_privilege"]["status"] == "completed"
     web = parse_mcp_configs({".vscode/mcp.json": content})[0]["servers"][1]
     assert "https://example.com/a,]//b" in [item["text"] for item in web["texts"]]
+
+
+def test_server_line_handles_escaped_forward_slash() -> None:
+    content = '{\n  "mcpServers": {\n    "a\\/b": {},\n  }\n}'
+    source = parse_mcp_configs({".mcp.json": content})[0]
+
+    assert source["servers"][0]["line"] == 3
 
 
 def test_byte_order_mark_is_accepted() -> None:

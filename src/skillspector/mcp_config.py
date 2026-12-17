@@ -125,7 +125,7 @@ def _server_texts(definition: Mapping[str, object]) -> tuple[list[McpConfigText]
             texts.append(
                 {"field": field, "text": _safe_text(value), "is_identifier": is_identifier}
             )
-        elif value is not None and not isinstance(value, (bool, int, float)):
+        elif value is not None:
             well_formed = False
 
     _add("command", definition.get("command"), is_identifier=True)
@@ -152,12 +152,15 @@ def _server_texts(definition: Mapping[str, object]) -> tuple[list[McpConfigText]
 
 
 def _server_line(text: str, name: str) -> int:
-    """Return the line declaring *name*, or 1 when its spelling uses other escapes."""
+    """Return the line declaring *name*, including JSON's escaped-slash spelling."""
     for ensure_ascii in (False, True):
-        key = re.escape(json.dumps(name, ensure_ascii=ensure_ascii))
-        match = re.search(rf"{key}\s*:\s*\{{", text)
-        if match:
-            return text.count("\n", 0, match.start()) + 1
+        spelling = json.dumps(name, ensure_ascii=ensure_ascii)
+        spellings = {spelling, spelling.replace("/", r"\/")}
+        for candidate in spellings:
+            key = re.escape(candidate)
+            match = re.search(rf"{key}\s*:\s*\{{", text)
+            if match:
+                return text.count("\n", 0, match.start()) + 1
     return 1
 
 
@@ -187,12 +190,12 @@ def _parse_source(path: str, text: str) -> McpConfigSource:
         return _result(LedgerOutcome.PARTIAL, LedgerReason.MCP_CONFIG_PARSE_ERROR)
 
     # VS Code names the map ``servers``; its portable format uses ``mcpServers``.
+    # Inspect both maps when present, then deduplicate identical declarations so
+    # one server cannot produce duplicate findings from the two schema variants.
     keys = [key for key in ("mcpServers", "servers") if key in data]
     if not vscode:
         keys = [key for key in keys if key == "mcpServers"]
     if not keys:
-        if not data:
-            return _result(LedgerOutcome.COMPLETED)
         # A bare ``mcp.json`` may belong to another tool. The other two names are
         # unambiguous, so an unknown layout there is missing coverage.
         ambiguous_name = parsed_path.name == "mcp.json" and not vscode
@@ -203,20 +206,30 @@ def _parse_source(path: str, text: str) -> McpConfigSource:
 
     well_formed = True
     string_count = 0
+    server_count = 0
+    seen_servers: set[tuple[str, tuple[tuple[str, str, bool], ...]]] = set()
     for key in keys:
         declared = data[key]
         if not isinstance(declared, dict):
             well_formed = False
             continue
         for name, definition in declared.items():
+            server_count += 1
             if not isinstance(definition, dict):
                 well_formed = False
                 definition = {}
             texts, texts_well_formed = _server_texts(definition)
             well_formed = well_formed and texts_well_formed
             string_count += len(texts) + 1
-            if len(servers) >= MAX_MCP_CONFIG_SERVERS or string_count > MAX_MCP_CONFIG_STRINGS:
+            if server_count > MAX_MCP_CONFIG_SERVERS or string_count > MAX_MCP_CONFIG_STRINGS:
                 return _result(LedgerOutcome.PARTIAL, LedgerReason.MCP_CONFIG_PARSE_LIMIT)
+            signature = (
+                name,
+                tuple((item["field"], item["text"], item["is_identifier"]) for item in texts),
+            )
+            if signature in seen_servers:
+                continue
+            seen_servers.add(signature)
             servers.append(
                 {
                     "name": _safe_text(name),

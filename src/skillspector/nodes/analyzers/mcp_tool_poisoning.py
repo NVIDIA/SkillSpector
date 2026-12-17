@@ -1880,6 +1880,21 @@ _CONFIG_CREDENTIAL_RE = re.compile(
     r"|\b(?:basic|bearer)\s+[A-Za-z0-9+/=._~-]+(?!\S)",
     re.IGNORECASE,
 )
+_CONFIG_BASE64_CREDENTIAL_RE = re.compile(
+    r"(?<![A-Za-z0-9_+/=-])[A-Za-z0-9_+/-]{50,}={0,2}(?![A-Za-z0-9_+/=-])"
+)
+
+
+def _redact_mcp_config_text(item: dict[str, object]) -> str:
+    """Mask credential-shaped values before detectors can quote them as evidence."""
+    text = _CONFIG_CREDENTIAL_RE.sub("<credential>", str(item["text"]))
+    field = str(item["field"])
+    # Environment and header values are routinely secrets. Mask long raw/base64
+    # tokens there, but leave surrounding text and control characters in place
+    # so TP1/TP2 can still inspect the rest of the configuration value.
+    if field.startswith(("env[", "headers[")) and not field.endswith(" name"):
+        text = _CONFIG_BASE64_CREDENTIAL_RE.sub("<credential>", text)
+    return text
 
 
 def _check_mcp_config(
@@ -1893,7 +1908,7 @@ def _check_mcp_config(
         for item in server["texts"]:
             if check_runtime():
                 return LedgerReason.RUNTIME_LIMIT
-            text = _CONFIG_CREDENTIAL_RE.sub("<credential>", item["text"])
+            text = _redact_mcp_config_text(item)
             label = f"MCP server {display_name(server['name'])} {item['field']}"
             for check in checks:
                 if check is _check_p9_padding and item["is_identifier"]:

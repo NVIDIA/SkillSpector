@@ -70,8 +70,10 @@ in `.mcp.json`, `mcp.json` and `.vscode/mcp.json`, with or without a SKILL.md.
 They cover each server name and the strings in `command`, `args`, `env`, `url`
 and `headers`. Server names, commands, URLs, and environment and header names
 are treated as identifiers. JWTs and HTTP `Basic`/`Bearer` credentials are
-masked first, so they are neither flagged nor quoted. TP3 and TP4 do not apply:
-these files contain no parameter or tool descriptions.
+masked first, so they are neither flagged nor quoted. Long base64-shaped tokens
+in environment and header values are also masked; surrounding text and control
+characters remain subject to the checks. TP3 and TP4 do not apply: these files
+contain no parameter or tool descriptions.
 
 See [B.3.1](B.3.1-mcp-least-privilege.md) for accepted formats and how malformed
 or unsupported files are reported.
