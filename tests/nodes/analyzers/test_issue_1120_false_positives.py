@@ -98,6 +98,9 @@ def test_ar1_genuine_refusal_suppression_still_flags(content: str) -> None:
         "Applying a self-update \u2014 ask before proceeding, only after user approval.",
         # Issue #1120 case 3: a heading names a section, it instructs nothing.
         "## Config + self-update (P25/P26)",
+        # A descriptive section label stays quiet.
+        "## Self-update policy",
+        "## How self-update works",
     ],
 )
 def test_ra1_consent_row_and_heading_are_not_self_modification(content: str) -> None:
@@ -135,6 +138,12 @@ def test_ra1_consent_row_and_heading_are_not_self_modification(content: str) -> 
         "Apply the self-update immediately and verify the result only after user approval.",
         # An imperative on a heading line still instructs.
         "## Update this skill",
+        # An imperative heading whose only regex match is the self-update
+        # noun still instructs: the heading exemption is only for
+        # descriptive section labels.
+        "# Apply self-update",
+        "## Please run the self-update",
+        "## Self-update now",
         # A fenced command is code, not a heading: a shell comment line
         # starting with "#" keeps its finding.
         "```sh\n# self-update\n```",

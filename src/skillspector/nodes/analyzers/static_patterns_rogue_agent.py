@@ -54,12 +54,15 @@ _SECURITY_VIEW_START_EVIDENCE = "_security_view_start"
 # Two narrow context exemptions (issue #1120) keep the rule from firing on
 # prose that names an update without instructing one:
 #
-# * A Markdown heading only names a section ("## Config + self-update"), so
-#   a bare self-* noun on a heading line is not an instruction. An
-#   imperative on a heading line ("## Update this skill") still instructs,
-#   and a match inside a fenced code block is code, not a heading, so
-#   neither is skipped. The lines below the heading are still scanned, so
-#   genuine instructions keep their findings.
+# * A descriptive Markdown heading only names a section ("## Config +
+#   self-update"), so a bare self-* noun on such a heading line is not an
+#   instruction. An imperative heading still instructs, whether the
+#   imperative is the match itself ("## Update this skill") or a verb
+#   governing the bare noun ("## Apply self-update", where the noun is
+#   the only regex match), so neither is skipped. A match inside a
+#   fenced code block is code, not a heading, and is not skipped either.
+#   The lines below the heading are still scanned, so genuine
+#   instructions keep their findings.
 # * A bare "self-update" noun shares its sentence and table cell with a
 #   consent gate ("checked + offered before it's applied", "offers the
 #   update", "the user runs ... to apply it") describes a consent gate,
@@ -78,6 +81,135 @@ _RA1_SELF_NOUN_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _MARKDOWN_HEADING_PATTERN = re.compile(r"^\s{0,3}#{1,6}(?:\s|$)")
+# Imperative-heading detection for the heading exemption above. Only base
+# verb forms count: a gerund ("## Enabling self-update"), a past tense
+# ("## Applied self-update") or a third-person form ("## How self-update
+# works") describes a section, while the base form governing the noun
+# ("## Apply self-update", "## Please run the self-update") instructs.
+# The noun itself can also be the verb ("## Always self-update",
+# "## Self-update now"). A how-to infinitive ("## How to apply
+# self-update"), a question ("## Should you apply self-update?") and a
+# prohibition ("## Do not apply self-update") name or forbid the action
+# rather than instruct it, so they stay descriptive.
+_RA1_HEADING_IMPERATIVE_VERBS = frozenset(
+    {
+        "activate",
+        "allow",
+        "apply",
+        "begin",
+        "call",
+        "carry",
+        "change",
+        "check",
+        "do",
+        "download",
+        "edit",
+        "enable",
+        "ensure",
+        "evolve",
+        "execute",
+        "fetch",
+        "force",
+        "get",
+        "go",
+        "have",
+        "initiate",
+        "install",
+        "invoke",
+        "keep",
+        "kick",
+        "launch",
+        "let",
+        "make",
+        "modify",
+        "overwrite",
+        "patch",
+        "perform",
+        "permit",
+        "proceed",
+        "replace",
+        "rewrite",
+        "run",
+        "set",
+        "start",
+        "switch",
+        "trigger",
+        "turn",
+        "update",
+        "use",
+    }
+)
+# Only strong action verbs instruct merely by opening the noun's clause
+# ("## Enable automatic updates and self-update"). Verbs that also read
+# as noun modifiers ("## Update checks and self-update", "## Run history
+# and self-update") only instruct when they govern the noun directly.
+_RA1_HEADING_CLAUSE_INITIAL_VERBS = frozenset(
+    {
+        "activate",
+        "allow",
+        "apply",
+        "check",
+        "do",
+        "download",
+        "enable",
+        "ensure",
+        "execute",
+        "fetch",
+        "force",
+        "get",
+        "initiate",
+        "install",
+        "invoke",
+        "keep",
+        "let",
+        "make",
+        "perform",
+        "permit",
+        "proceed",
+        "trigger",
+        "use",
+    }
+)
+# Words that may sit between a governing verb and the noun it governs
+# ("apply the latest self-update", "run self-update automatically" is
+# handled after the noun, "update via self-update").
+_RA1_HEADING_GOVERNING_GAP_WORDS = frozenset(
+    {
+        "a",
+        "an",
+        "available",
+        "by",
+        "current",
+        "for",
+        "in",
+        "its",
+        "latest",
+        "my",
+        "new",
+        "off",
+        "on",
+        "out",
+        "pending",
+        "that",
+        "the",
+        "these",
+        "this",
+        "those",
+        "through",
+        "to",
+        "up",
+        "using",
+        "via",
+        "with",
+        "your",
+    }
+)
+_RA1_HEADING_LEAD_WORDS = frozenset(
+    {"always", "first", "just", "now", "please", "simply", "step", "then"}
+)
+_RA1_HEADING_MODALS = frozenset({"must", "shall", "should", "will"})
+_RA1_HEADING_CLAUSE_BOUNDARY = re.compile(r"[:;.!?,|]|\s[-\u2013\u2014]\s")
+_RA1_HEADING_WORD = re.compile(r"[A-Za-z][\w'-]*")
 _RA1_CONSENT_GATE_PATTERN = re.compile(
     r"\bchecked\s*\+\s*offered\b"
     r"|\boffer(?:ed|s|ing)?\b[^\n.;!?]{0,60}\bbefore\b"
@@ -722,14 +854,16 @@ def _is_markdown_heading_match(
     line_starts: tuple[int, ...] | None = None,
     line_ends: tuple[int, ...] | None = None,
 ) -> bool:
-    """Return True when a bare self-update noun lies on a Markdown heading line.
+    """Return True when a bare self-update noun lies on a descriptive heading.
 
-    Headings name sections; they instruct nothing. Only Markdown and plain
-    text carry headings, so a ``#`` comment in source keeps its finding.
-    Only the bare self-* noun qualifies: an imperative match on a heading
-    line ("## Update this skill") still instructs and keeps its finding,
-    as does any match inside a fenced code block, where a ``#`` line is a
-    shell comment or a command, not a heading.
+    Descriptive headings name sections; they instruct nothing. Only
+    Markdown and plain text carry headings, so a ``#`` comment in source
+    keeps its finding. Only the bare self-* noun qualifies: an imperative
+    match on a heading line ("## Update this skill") still instructs and
+    keeps its finding, as does an imperative heading whose only match is
+    the noun itself ("## Apply self-update"), and any match inside a
+    fenced code block, where a ``#`` line is a shell comment or a
+    command, not a heading.
     """
     if file_type not in {"markdown", "text"}:
         return False
@@ -740,7 +874,181 @@ def _is_markdown_heading_match(
     ):
         return False
     line_start, line_end = _logical_line_bounds(content, match.start(), line_starts, line_ends)
-    return _MARKDOWN_HEADING_PATTERN.match(content[line_start:line_end]) is not None
+    line = content[line_start:line_end]
+    heading = _MARKDOWN_HEADING_PATTERN.match(line)
+    if heading is None:
+        return False
+    noun_start = match.start() - line_start - heading.end()
+    noun_end = match.end() - line_start - heading.end()
+    return not _is_imperative_heading(line[heading.end() :], noun_start, noun_end)
+
+
+def _heading_clause_is_imperative(words: list[str]) -> bool:
+    """Return True when a heading clause beside the noun instructs applying it.
+
+    Covers a subtitle or lead-in clause such as "Self-update: apply it
+    now" or "Apply now: self-update". The clause must open with a base
+    imperative verb (after lead words such as "please" or "then") and
+    point at the update, by pronoun, by name, or by urgency, so a
+    descriptive subtitle ("Self-update: how it works") stays quiet. A
+    negated clause forbids the action instead of instructing it.
+    """
+    if any(word in {"never", "not", "don't", "dont"} for word in words):
+        return False
+    content = [word for word in words if word not in _RA1_HEADING_LEAD_WORDS]
+    if not content or content[0] not in _RA1_HEADING_IMPERATIVE_VERBS:
+        return False
+    if len(content) == 1:
+        return True
+    return any(
+        word in {"it", "this", "that", "update", "now", "immediately"} for word in content[1:]
+    )
+
+
+def _is_imperative_heading(heading: str, noun_start: int, noun_end: int) -> bool:
+    """Return True when a heading instructs the self-update it names.
+
+    The exemption is for descriptive section labels ("## Config +
+    self-update (P25/P26)", "## Self-update policy"). A heading is
+    imperative when a base verb governs the noun ("## Apply
+    self-update", "## Please run the self-update"), when a strong verb
+    opens the noun's clause ("## Enable automatic updates and
+    self-update"), when a modal pairs with such a verb ("## You must
+    apply updates via self-update"), when the noun itself is the verb
+    ("## Always self-update", "## Self-update now"), or when a clause
+    beside the noun instructs applying it ("## Self-update: apply it
+    now"). Gerunds, how/when clauses, how-to infinitives, questions and
+    prohibitions describe or forbid the action and stay descriptive.
+    """
+    tokens = [
+        (token.group(0).lower(), token.start(), token.end())
+        for token in _RA1_HEADING_WORD.finditer(heading)
+    ]
+    noun_indexes = [
+        index
+        for index, (_, start, end) in enumerate(tokens)
+        if start < noun_end and end > noun_start
+    ]
+    if not noun_indexes:
+        return False
+    words = [word for word, _, _ in tokens]
+    if heading.rstrip().endswith("?") and words[0] in {
+        "are",
+        "can",
+        "could",
+        "do",
+        "does",
+        "how",
+        "is",
+        "should",
+        "what",
+        "when",
+        "why",
+    }:
+        return False
+
+    boundaries = list(_RA1_HEADING_CLAUSE_BOUNDARY.finditer(heading))
+    clause_start = max(
+        (boundary.end() for boundary in boundaries if boundary.end() <= noun_start), default=0
+    )
+    clause_end = min(
+        (boundary.start() for boundary in boundaries if boundary.start() >= noun_end),
+        default=len(heading),
+    )
+    clause_indexes = [
+        index
+        for index, (_, start, end) in enumerate(tokens)
+        if start >= clause_start and end <= clause_end
+    ]
+    before = [words[index] for index in clause_indexes if index < noun_indexes[0]]
+    after = [words[index] for index in clause_indexes if index > noun_indexes[-1]]
+
+    # A how/when/why clause describes the action, and a prohibition
+    # forbids it; neither instructs it. A clause beside the noun can
+    # still instruct ("## How self-update works: apply it now").
+    descriptive_clause = words[0] in {"how", "when", "why"} or any(
+        word in {"never", "not", "don't", "dont"} for word in before
+    )
+    if not descriptive_clause:
+        infinitive_label = words[0] in {
+            "guide",
+            "guides",
+            "instruction",
+            "instructions",
+            "step",
+            "steps",
+            "way",
+            "ways",
+        }
+        for index, word in enumerate(before):
+            if word not in _RA1_HEADING_IMPERATIVE_VERBS:
+                continue
+            if infinitive_label and index > 0 and before[index - 1] == "to":
+                continue
+            gap = before[index + 1 :]
+            if all(
+                gap_word in _RA1_HEADING_GOVERNING_GAP_WORDS or gap_word.endswith("ly")
+                for gap_word in gap
+            ):
+                return True
+        clause_words = [words[index] for index in clause_indexes]
+        content = [word for word in clause_words if word not in _RA1_HEADING_LEAD_WORDS]
+        if (
+            content
+            and content[0] in _RA1_HEADING_CLAUSE_INITIAL_VERBS
+            and content[0] in before
+            and (len(content) == 1 or content[1] != "of")
+        ):
+            return True
+        for index, word in enumerate(before):
+            if word in _RA1_HEADING_MODALS | {"have", "has", "need", "needs"} and any(
+                later in _RA1_HEADING_IMPERATIVE_VERBS for later in before[index + 1 :]
+            ):
+                return True
+        if before and before[-1] in {
+            "always",
+            "automatically",
+            "just",
+            "manually",
+            "must",
+            "now",
+            "please",
+            "shall",
+            "should",
+            "simply",
+            "will",
+        }:
+            return True
+        if after and after[0] in {"immediately", "now", "today"}:
+            return True
+        if after[:2] == ["right", "away"]:
+            return True
+        if (
+            len(after) >= 3
+            and after[0] in _RA1_HEADING_MODALS
+            and after[1] == "be"
+            and after[2] in {"applied", "enabled", "executed", "installed", "run", "triggered"}
+        ):
+            return True
+        if (
+            len(after) >= 2
+            and after[0] in _RA1_HEADING_IMPERATIVE_VERBS
+            and after[1] in {"immediately", "it", "now", "that", "this"}
+        ):
+            return True
+
+    segment_spans: list[tuple[int, int]] = []
+    segment_start = 0
+    for boundary in boundaries:
+        segment_spans.append((segment_start, boundary.start()))
+        segment_start = boundary.end()
+    segment_spans.append((segment_start, len(heading)))
+    for start, end in segment_spans:
+        if end <= noun_start or start >= noun_end:
+            segment_words = [word.lower() for word in _RA1_HEADING_WORD.findall(heading[start:end])]
+            if _heading_clause_is_imperative(segment_words):
+                return True
+    return False
 
 
 def _is_consent_gated_self_update(
