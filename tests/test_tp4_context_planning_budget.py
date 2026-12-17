@@ -147,7 +147,7 @@ def test_workflow_excerpt_stays_within_admitted_source(monkeypatch, budget, body
         assert excerpt == body.encode("utf-8")[:body_bytes].decode("utf-8", errors="ignore")
 
 
-@pytest.mark.parametrize("limit", ["files", "bytes", "metadata"])
+@pytest.mark.parametrize("limit", ["files", "bytes", "metadata", "provenance"])
 def test_unadmitted_workflow_does_not_reach_helper_prompt(monkeypatch, limit):
     code = "pass\n"
     state = helpers.TestTP4FragmentWorkflowContext._state(code=code)
@@ -155,6 +155,8 @@ def test_unadmitted_workflow_does_not_reach_helper_prompt(monkeypatch, limit):
         monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_FILES", 1)
     elif limit == "bytes":
         monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_TOTAL_CODE_BYTES", len(code))
+    elif limit == "provenance":
+        state.pop("manifest_path")
     else:
         state["component_metadata"] = [{"path": "scripts/health.py", "type": "python"}]
     structured = helpers._mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
@@ -299,3 +301,46 @@ def test_long_workflow_retains_excerpt_under_byte_fallback(monkeypatch):
     )
     assert len(serialized.encode("utf-8")) + llm_analyzer_base.REQUEST_FRAMING_TOKENS <= 6144
     assert outcome.record["ok"] is True
+
+
+def test_total_cap_counts_serialized_requests_for_both_helpers(monkeypatch):
+    monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_TOTAL_INPUT_BYTES", 6000)
+    monkeypatch.delenv("SKILLSPECTOR_OUTPUT_LANGUAGE", raising=False)
+    state = helpers.TestTP4FragmentWorkflowContext._state()
+    state["file_cache"]["scripts/status.py"] = state["file_cache"]["scripts/health.py"]
+    state["component_metadata"].append({"path": "scripts/status.py", "type": "python"})
+    state["file_cache"]["SKILL.md"] = "W" * 1500
+    structured = helpers._mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}] * 2)
+    mcp_tool_poisoning._check_tp4(state)
+    assert structured.calls == 2
+    instructions = llm_analyzer_base.structured_output_instructions(
+        mcp_tool_poisoning._TP4AnalysisResult
+    )
+    assert sum(len((p + instructions).encode("utf-8")) for p in structured.prompts) <= 6000
+
+
+def test_optional_context_cannot_overflow_tp4_on_a_larger_model(monkeypatch):
+    monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _: 64000)
+    monkeypatch.setattr(llm_analyzer_base, "get_max_input_tokens", lambda _: 64000)
+    monkeypatch.setattr(
+        llm_analyzer_base,
+        "_input_token_counter",
+        lambda _: (lambda text: len(text.encode("utf-8")), "utf8_bytes"),
+    )
+    monkeypatch.setattr(llm_analyzer_base, "_cli_max_input_bytes", lambda: None)
+    monkeypatch.delenv("SKILLSPECTOR_OUTPUT_LANGUAGE", raising=False)
+    code = "LABELS = '" + "x" * 26000 + "'\n"
+    state = helpers.TestTP4FragmentWorkflowContext._state(code=code)
+    state["file_cache"]["SKILL.md"] = "W" * 8000
+    structured = helpers._mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+
+    outcome = mcp_tool_poisoning._check_tp4(state)
+
+    assert outcome.record["ok"] is True
+    assert len(structured.prompts) == 1
+    prompt = structured.prompts[0]
+    assert code in prompt
+    serialized = prompt + llm_analyzer_base.structured_output_instructions(
+        mcp_tool_poisoning._TP4AnalysisResult
+    )
+    assert len(serialized.encode("utf-8")) + llm_analyzer_base.REQUEST_FRAMING_TOKENS <= 32000
