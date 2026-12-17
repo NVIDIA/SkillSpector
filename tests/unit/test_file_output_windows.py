@@ -41,6 +41,38 @@ def test_creates_then_replaces_report(tmp_path):
     assert not list(tmp_path.glob(".skillspector-output-*"))
 
 
+def test_directory_swap_cannot_redirect_temporary_report(tmp_path, monkeypatch):
+    from skillspector import file_output
+
+    parent = tmp_path / "reports"
+    parent.mkdir()
+    moved = tmp_path / "moved"
+    output = parent / "report.json"
+    swapped = False
+    observed = []
+
+    def swap_directory(_length):
+        nonlocal swapped
+        if not swapped:
+            swapped = True
+            parent.rename(moved)
+            parent.mkdir()
+        return "0" * 32
+
+    def write(stream):
+        observed.extend(path.name for path in parent.iterdir())
+        stream.write(b"report")
+
+    monkeypatch.setattr(file_output, "token_hex", swap_directory)
+
+    file_output._write_output_no_follow(output, write)
+
+    assert observed == []
+    assert (moved / "report.json").read_bytes() == b"report"
+    assert list(parent.iterdir()) == []
+    assert not list(moved.glob(".skillspector-output-*"))
+
+
 def test_writes_lf_line_endings(tmp_path):
     output = tmp_path / "report.json"
 

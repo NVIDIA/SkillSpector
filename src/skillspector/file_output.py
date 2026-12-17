@@ -238,10 +238,11 @@ def _write_output_no_follow_windows(
 
     The parent directory is opened once with ``FILE_FLAG_OPEN_REPARSE_POINT`` and
     its canonical path is compared with the requested one. The temporary report
-    is created for exclusive sharing, filled by ``write``, and the rename pins
-    the opened parent as ``RootDirectory``, so a path swap cannot redirect the
-    write. When ``parent_identity`` is given, the opened directory's volume
-    serial number and file index must still match it.
+    is created relative to that same directory handle with ``NtCreateFile`` and
+    exclusively shared, filled by ``write``, and the rename pins the opened
+    parent as ``RootDirectory``, so a path swap cannot redirect the write.
+    When ``parent_identity`` is given, the opened directory's volume serial
+    number and file index must still match it.
 
     ``SetFileInformationByHandle(FileRenameInfo)`` rejects a non-NULL
     ``RootDirectory`` with ``ERROR_INVALID_PARAMETER``; ``NtSetInformationFile``
@@ -278,6 +279,23 @@ def _write_output_no_follow_windows(
         _fields_ = [
             ("VolumeSerialNumber", ctypes.c_ulonglong),
             ("FileId", ctypes.c_ubyte * 16),
+        ]
+
+    class _UnicodeString(ctypes.Structure):
+        _fields_ = [
+            ("Length", ctypes.c_ushort),
+            ("MaximumLength", ctypes.c_ushort),
+            ("Buffer", wintypes.LPWSTR),
+        ]
+
+    class _ObjectAttributes(ctypes.Structure):
+        _fields_ = [
+            ("Length", wintypes.ULONG),
+            ("RootDirectory", wintypes.HANDLE),
+            ("ObjectName", ctypes.POINTER(_UnicodeString)),
+            ("Attributes", wintypes.ULONG),
+            ("SecurityDescriptor", ctypes.c_void_p),
+            ("SecurityQualityOfService", ctypes.c_void_p),
         ]
 
     class _IoStatusBlock(ctypes.Structure):
@@ -334,6 +352,21 @@ def _write_output_no_follow_windows(
         ctypes.c_int,
     ]
     nt_set_information.restype = ctypes.c_long
+    nt_create_file = ntdll.NtCreateFile
+    nt_create_file.argtypes = [
+        ctypes.POINTER(wintypes.HANDLE),
+        wintypes.ULONG,
+        ctypes.POINTER(_ObjectAttributes),
+        ctypes.POINTER(_IoStatusBlock),
+        ctypes.c_void_p,
+        wintypes.ULONG,
+        wintypes.ULONG,
+        wintypes.ULONG,
+        wintypes.ULONG,
+        ctypes.c_void_p,
+        wintypes.ULONG,
+    ]
+    nt_create_file.restype = ctypes.c_long
     nt_status_to_error = ntdll.RtlNtStatusToDosError
     nt_status_to_error.argtypes = [ctypes.c_long]
     nt_status_to_error.restype = wintypes.ULONG
@@ -342,10 +375,10 @@ def _write_output_no_follow_windows(
     error_path_not_found = 3
     generic_write = 0x40000000
     delete_access = 0x00010000
+    synchronize_access = 0x00100000
     file_read_attributes = 0x80
     file_share_all = 0x00000001 | 0x00000002 | 0x00000004
     open_existing = 3
-    create_new = 1
     file_attribute_normal = 0x80
     file_attribute_directory = 0x10
     file_attribute_device = 0x40
@@ -356,6 +389,10 @@ def _write_output_no_follow_windows(
     file_rename_information = 10
     file_disposition_info = 4
     file_id_info = 18
+    obj_case_insensitive = 0x40
+    file_create = 2
+    file_non_directory_file = 0x40
+    file_synchronous_io_nonalert = 0x20
 
     def _last_error() -> OSError:
         return ctypes.WinError(ctypes.get_last_error())
@@ -378,6 +415,42 @@ def _write_output_no_follow_windows(
             ctypes.sizeof(disposition),
         ):
             raise _last_error()
+
+    def _create_temporary_file(directory: int, name: str) -> int:
+        name_buffer = ctypes.create_unicode_buffer(name)
+        encoded_name = name.encode("utf-16-le")
+        object_name = _UnicodeString(
+            Length=len(encoded_name),
+            MaximumLength=len(encoded_name),
+            Buffer=ctypes.cast(name_buffer, wintypes.LPWSTR),
+        )
+        attributes = _ObjectAttributes(
+            Length=ctypes.sizeof(_ObjectAttributes),
+            RootDirectory=directory,
+            ObjectName=ctypes.pointer(object_name),
+            Attributes=obj_case_insensitive,
+            SecurityDescriptor=None,
+            SecurityQualityOfService=None,
+        )
+        handle = wintypes.HANDLE()
+        io_status = _IoStatusBlock()
+        # FILE_SYNCHRONOUS_IO_NONALERT requires SYNCHRONIZE; CreateFileW adds it implicitly.
+        status = nt_create_file(
+            ctypes.byref(handle),
+            generic_write | delete_access | synchronize_access,
+            ctypes.byref(attributes),
+            ctypes.byref(io_status),
+            None,
+            file_attribute_normal,
+            0,
+            file_create,
+            file_non_directory_file | file_synchronous_io_nonalert,
+            None,
+            0,
+        )
+        if status < 0:
+            raise ctypes.WinError(nt_status_to_error(status))
+        return handle.value
 
     def _rename(stream: object) -> None:
         file_handle = msvcrt.get_osfhandle(stream.fileno())  # type: ignore[attr-defined]
@@ -475,32 +548,7 @@ def _write_output_no_follow_windows(
                 close_handle(target_handle)
 
         candidate = f".skillspector-output-{token_hex(16)}"
-        temporary_path = Path(final_parent) / candidate
-        temporary_handle = create_file(
-            os.fspath(temporary_path),
-            generic_write | delete_access,
-            0,
-            None,
-            create_new,
-            file_attribute_normal | file_flag_open_reparse_point,
-            None,
-        )
-        if temporary_handle == invalid_handle_value:
-            raise _last_error()
-        try:
-            if _windows_normalized_path(_final_path(temporary_handle)) != _windows_normalized_path(
-                os.fspath(temporary_path)
-            ):
-                raise ValueError(
-                    f"Could not write output {str(path)!r}: the output directory changed."
-                )
-        except BaseException:
-            try:
-                _dispose(temporary_handle)
-            except OSError:
-                pass
-            close_handle(temporary_handle)
-            raise
+        temporary_handle = _create_temporary_file(directory_handle, candidate)
         try:
             descriptor = msvcrt.open_osfhandle(temporary_handle, os.O_WRONLY | os.O_BINARY)
         except OSError:
