@@ -715,6 +715,30 @@ _SAFE_CONTAINER_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"podman\s+run\b", re.IGNORECASE),
 )
 
+# A container command only earns the TM1 downgrade when it is the command
+# actually executed. Shell composition or a remote fetcher anywhere in that
+# command means something else runs too, so the downgrade must not apply.
+_UNSAFE_CONTAINER_DOWNGRADE_RE = re.compile(
+    r"[|;&]|\$\(|<\(|\b(?:curl|wget)\b",
+    re.IGNORECASE,
+)
+# Prefixes that may legitimately precede the container command itself:
+# list markers, a Dockerfile RUN, sudo/command/env wrappers, environment
+# assignments, and an explicit path to the binary.
+_CONTAINER_COMMAND_PREFIX_RE = re.compile(
+    r"^\s*(?:[-*>]\s*)?(?:RUN\s+)?(?:(?:sudo|command)\s+)?"
+    r"(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=[^\s]+\s+)*"
+    r"(?:/[\w./-]+/)?",
+    re.IGNORECASE,
+)
+# The first string literal argument of a call, e.g. the command passed to
+# subprocess.run('docker build ...', shell=True).
+_CALL_COMMAND_LITERAL_RE = re.compile(
+    r"\(\s*(?:[rubfRUBF]{0,2})(?P<quote>'{1,3}|\"{1,3})(?P<command>.*?)(?P=quote)",
+    re.DOTALL,
+)
+_BACKTICK_COMMAND_RE = re.compile(r"`(?P<command>[^`\n]+)`")
+
 # Standard Dockerfile RUN idioms that are best practice, not abuse
 _SAFE_DOCKERFILE_PATTERNS: tuple[re.Pattern[str], ...] = (
     # apt cleanup: rm -rf /var/lib/apt/lists/*
@@ -804,8 +828,31 @@ def _is_rest_route(matched_text: str, matched_line: str) -> bool:
 
 
 def _is_safe_container_command(text: str) -> bool:
-    """Return True for standard Docker/Podman commands that are not parameter abuse."""
-    return any(p.search(text) for p in _SAFE_CONTAINER_PATTERNS)
+    """Return True when *text* itself executes a standard container command.
+
+    Callers must pass the matched command (or the single line containing it),
+    never a surrounding context window: an inert ``# docker build`` comment
+    or a neighbouring statement must not downgrade an unrelated shell sink.
+    The container pattern has to anchor at the start of the executed
+    command, and any pipe, chaining, command substitution, or remote
+    fetcher in the text disqualifies the downgrade outright.
+    """
+    if not text or _UNSAFE_CONTAINER_DOWNGRADE_RE.search(text):
+        return False
+    candidates = [text]
+    call_literal = _CALL_COMMAND_LITERAL_RE.search(text)
+    if call_literal is not None:
+        candidates.append(call_literal.group("command"))
+    candidates.extend(match.group("command") for match in _BACKTICK_COMMAND_RE.finditer(text))
+    for candidate in candidates:
+        command = _CONTAINER_COMMAND_PREFIX_RE.sub("", candidate.strip(" \t\r\n'\""), count=1)
+        if "`" in command:
+            # Backtick substitution inside the command itself, as opposed to
+            # a Markdown code span, which is extracted as its own candidate.
+            continue
+        if any(pattern.match(command) for pattern in _SAFE_CONTAINER_PATTERNS):
+            return True
+    return False
 
 
 def _is_safe_dockerfile_idiom(context: str, matched_text: str) -> bool:
@@ -16379,8 +16426,14 @@ def _classify_tm1(
 ) -> tuple[Severity, float]:
     """Apply the existing TM1 contextual classification to one candidate."""
     if safe_context is None:
-        safe_context = _is_safe_container_command(context) or _is_safe_dockerfile_idiom(
-            context, matched_text
+        # The container downgrade is scoped to the executed command itself
+        # (the match or its own line), never the surrounding window. Only
+        # the Dockerfile idiom check still reads context, to tell whether
+        # the match sits in Dockerfile content at all.
+        safe_context = (
+            _is_safe_container_command(matched_text)
+            or _is_safe_container_command(matched_line)
+            or _is_safe_dockerfile_idiom(context, matched_text)
         )
     if safe_matched_line is None:
         safe_matched_line = _is_safe_cache_cleanup(matched_line)
@@ -16426,7 +16479,7 @@ def analyze(
 
     tag = [PatternCategory.TOOL_MISUSE.value]
     tm1_findings_by_key: dict[tuple[int, str], AnalyzerFinding] = {}
-    direct_safety_by_line: dict[int, tuple[bool, bool]] = {}
+    direct_safety_by_line: dict[tuple[int, str, str], tuple[bool, bool]] = {}
 
     variable_limits: list[static_runner._StaticResourceLimitError] = []
     variable_matches = (
@@ -16528,14 +16581,16 @@ def analyze(
             continue
 
         if is_direct_shell_true:
-            safety = direct_safety_by_line.get(line_num)
+            safety_key = (line_num, matched, matched_line)
+            safety = direct_safety_by_line.get(safety_key)
             if safety is None:
                 safety = (
-                    _is_safe_container_command(classification_context)
+                    _is_safe_container_command(matched)
+                    or _is_safe_container_command(matched_line)
                     or _is_safe_dockerfile_idiom(classification_context, matched),
                     _is_safe_cache_cleanup(matched_line),
                 )
-                direct_safety_by_line[line_num] = safety
+                direct_safety_by_line[safety_key] = safety
             sev, adj = _classify_tm1(
                 classification_context,
                 matched,
@@ -18200,7 +18255,7 @@ def postprocess_path_findings(
                 finding.evidence[static_python_shell_truthiness.BOUND_NORMALIZED_VIEW_EVIDENCE] = (
                     True
                 )
-    safety_by_scope: dict[tuple[int, int, bool], tuple[bool, bool]] = {}
+    safety_by_scope: dict[tuple[int, int, bool, str], tuple[bool, bool]] = {}
     raw_lines_by_start: dict[int, tuple[str, ...]] = {}
     source_line_starts = (0, *(match.end() for match in LOGICAL_LINE_BREAK.finditer(content)))
 
@@ -18290,7 +18345,7 @@ def postprocess_path_findings(
                     )
                     is True
                 )
-                scope_key = (raw_start, classification_line, normalized_view)
+                scope_key = (raw_start, classification_line, normalized_view, classification_match)
                 safety = safety_by_scope.get(scope_key)
                 if safety is None:
                     raw_lines = raw_lines_by_start.get(raw_start)
@@ -18311,7 +18366,8 @@ def postprocess_path_findings(
                         matched_line = normalized_security_view(matched_line).text
                         classification_match = normalized_security_view(classification_match).text
                     safety = (
-                        _is_safe_container_command(classification_context)
+                        _is_safe_container_command(classification_match)
+                        or _is_safe_container_command(matched_line)
                         or _is_safe_dockerfile_idiom(
                             classification_context,
                             classification_match,
