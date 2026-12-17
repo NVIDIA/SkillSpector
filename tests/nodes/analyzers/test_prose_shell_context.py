@@ -996,6 +996,46 @@ def test_quoted_fence_markers_need_an_explicit_matching_close():
         assert [source[a:b] for a, b in spans.fence_markers] == expected
 
 
+@pytest.mark.parametrize("mark", ["```", "~~~"])
+@pytest.mark.parametrize("ending", ["longer", "shorter", "other depth", "trailing text"])
+def test_nested_quote_fence_source_offsets(mark: str, ending: str) -> None:
+    from skillspector.markdown_tokens import quoted_list_spans
+
+    prefix = "  >   > "
+    closing = {
+        "longer": prefix + mark + mark[0],
+        "shorter": prefix + mark[:2],
+        "other depth": "> " + mark,
+        "trailing text": prefix + mark + " tail",
+    }[ending]
+    source = f"Before `example`.\r\n{prefix}{mark}text\r\n{prefix}example\r\n{closing}\r\n"
+    spans = quoted_list_spans(source, lambda: None)
+    assert spans is not None
+    if ending == "longer":
+        opening = source.index(mark)
+        close = source.rindex(mark + mark[0])
+        assert spans.fence_markers == ((opening, opening + 3), (close, close + 4))
+    else:
+        assert spans.fence_markers == ()
+
+
+def test_quote_fence_at_source_limit() -> None:
+    script = r"""
+from skillspector.markdown_tokens import _MAX_SOURCE_CHARS, quoted_list_spans
+
+opening = '> ```text\n'
+for closed in (True, False):
+    prefix = opening + ('> ```' if closed else '> ')
+    tail = ' ' if closed else '> '
+    size = _MAX_SOURCE_CHARS - len(prefix)
+    source = prefix + (tail * size)[:size]
+    spans = quoted_list_spans(source, lambda: None)
+    assert spans is not None
+    assert len(spans.fence_markers) == (2 if closed else 0)
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=15)
+
+
 @pytest.mark.parametrize("name", ["gen2's", "2's"])
 def test_alphanumeric_possessive_in_documentation(name: str):
     source = f"Use {name} ordinary output.\n\n> Read `guide.md` in this guide.\n"
@@ -1025,8 +1065,28 @@ def test_documentation_can_quote_a_path_in_console_output():
     "content",
     [
         "- `` ```chart `` blocks → native charts.\n",
+        "| Markdown | Wiki markup |\n|---|---|\n| ` ```code``` ` | `{code}...{code}` |\n",
+        pytest.param(
+            "| Markdown | Wiki markup |\n|---|---|\n| `` ```code``` `` | `{code}...{code}` |\n",
+            id="wiki-format-fence-double-delimited",
+        ),
         "No line starts with\n`command (`.\n".lower(),
         'The output is wrapped as `{"<key>": "<value>", "result": <code>}`.\n',
+        pytest.param(
+            'The service returns true HTTP `401` plus `{"error":"unauthorized"}` for invalid credentials.\n\n'
+            + _OBSERVATIONS,
+            id="http-json-response",
+        ),
+        pytest.param(
+            'The service returns true HTTP ``401`` plus `{"error":"unauthorized"}` for invalid credentials.\n\n'
+            + _OBSERVATIONS,
+            id="http-status-double-delimited",
+        ),
+        pytest.param(
+            'The service returns true HTTP `401` plus ``{"error":"unauthorized"}`` for invalid credentials.\n\n'
+            + _OBSERVATIONS,
+            id="http-json-response-double-delimited",
+        ),
         "```\n[ ] Uses `core`, not `extension`.\n[ ] Data types match.\n```\n",
         '| Signature (grep -E) | Name |\n|---|---|\n| `Value="[^"]+"` | Example |\n',
     ],

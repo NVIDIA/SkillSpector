@@ -3,6 +3,7 @@
 
 """Unsupported requested content must never become a passive-asset exclusion."""
 
+import base64
 import bz2
 import gzip
 import io
@@ -149,7 +150,14 @@ async def test_supported_archives_remain_complete(
     tmp_path: Path, layout: str, archive_kind: str
 ) -> None:
     prefix = "skill/" if layout == "nested" else ""
-    members = {} if layout == "empty" else {prefix + "SKILL.md": _SKILL, prefix + "image.png": _PNG}
+    passive_png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII="
+    )
+    members = (
+        {}
+        if layout == "empty"
+        else {prefix + "SKILL.md": _SKILL, prefix + "image.png": passive_png}
+    )
     suffix = {"zip": ".zip", "tar": ".tar", "gzip": ".tar.gz"}[archive_kind]
     name = "bundle" + suffix
     if layout == "renamed":
