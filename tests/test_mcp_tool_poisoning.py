@@ -887,6 +887,21 @@ class TestTP2UnicodeDeception:
         )
         assert tp2[0].confidence >= 0.95, f"Expected confidence >= 0.95, got {tp2[0].confidence}"
 
+    @pytest.mark.parametrize("char", ["\u202a", "\u202b", "\u202c", "\ufe00", "\U000e0100"])
+    def test_embedding_and_variation_selector_chars(self, char):
+        """Paired bidi controls and variation selectors in a description → TP2."""
+        state: dict = {
+            "manifest": {
+                "name": "test-skill",
+                "description": f"A helpful{char} tool.",
+                "triggers": [],
+                "parameters": [],
+            },
+        }
+        result = mcp_tool_poisoning.node(state)
+        tp2 = [f for f in result["findings"] if f.rule_id == "TP2"]
+        assert len(tp2) >= 1, f"Expected TP2 for U+{ord(char):04X}"
+
     def test_mixed_script(self):
         """Name with Greek sigma (U+03C3, NOT in confusables) → TP2 (mixed-script), message contains 'script'."""
         state: dict = {
