@@ -24,6 +24,7 @@ import re
 import sys
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 from skillspector.logging_config import get_logger
 from skillspector.models import AnalyzerFinding, Location, Severity
@@ -151,51 +152,65 @@ E1_PROSE_PATTERNS = [
 E1_PATTERNS = E1_CODE_PATTERNS + E1_PROSE_PATTERNS
 
 
+def _js_skip(text: str, i: int, limit: int, string: bool) -> int:
+    """Index just past the string or bracket group opening at ``i`` (or ``limit``).
+
+    A template literal can hold ``${ ... }`` groups that hold further strings, so
+    the scan keeps its open strings and groups on an explicit stack: nesting depth
+    costs memory, never Python call depth. Each entry is ``[is_string, quote,
+    depth]``; a string ends at its quote (an ordinary one also at a line break),
+    a group when its brackets balance, and strings and comments inside a group
+    are skipped whole.
+    """
+    stack: list[list[Any]] = [[string, text[i] if string else "", 0]]
+    j = i + 1 if string else i
+    while stack:
+        if j >= limit:
+            return limit
+        frame = stack[-1]
+        c = text[j]
+        if frame[0]:
+            quote = frame[1]
+            if c == "\\":
+                j += 2
+            elif c == quote:
+                stack.pop()
+                j += 1
+            elif c == "\n" and quote != "`":
+                stack.pop()
+            elif quote == "`" and c == "$" and text[j + 1 : j + 2] == "{":
+                stack.append([False, "", 0])
+                j += 1
+            else:
+                j += 1
+        elif c in "'\"`":
+            stack.append([True, c, 0])
+            j += 1
+        elif text.startswith("//", j):
+            eol = text.find("\n", j)
+            j = limit if eol == -1 else eol
+        elif text.startswith("/*", j):
+            end = text.find("*/", j + 2)
+            j = limit if end == -1 else end + 2
+        else:
+            j += 1
+            if c in "({[":
+                frame[2] += 1
+            elif c in ")}]":
+                frame[2] -= 1
+                if frame[2] <= 0:
+                    stack.pop()
+    return j
+
+
 def _js_skip_string(text: str, i: int, limit: int) -> int:
     """Index just past the JavaScript string literal opening at ``i`` (or ``limit``)."""
-    quote = text[i]
-    j = i + 1
-    while j < limit:
-        c = text[j]
-        if c == "\\":
-            j += 2
-            continue
-        if c == quote:
-            return j + 1
-        if c == "\n" and quote != "`":
-            return j
-        if quote == "`" and c == "$" and text[j + 1 : j + 2] == "{":
-            j = _js_skip_balanced(text, j + 1, limit)
-            continue
-        j += 1
-    return limit
+    return _js_skip(text, i, limit, True)
 
 
 def _js_skip_balanced(text: str, i: int, limit: int) -> int:
     """Index just past the bracket group opening at ``i``, honouring strings and comments."""
-    depth = 0
-    j = i
-    while j < limit:
-        c = text[j]
-        if c in "'\"`":
-            j = _js_skip_string(text, j, limit)
-            continue
-        if text.startswith("//", j):
-            eol = text.find("\n", j)
-            j = limit if eol == -1 else eol
-            continue
-        if text.startswith("/*", j):
-            end = text.find("*/", j + 2)
-            j = limit if end == -1 else end + 2
-            continue
-        if c in "({[":
-            depth += 1
-        elif c in ")}]":
-            depth -= 1
-            if depth <= 0:
-                return j + 1
-        j += 1
-    return limit
+    return _js_skip(text, i, limit, False)
 
 
 def _js_skip_space(text: str, i: int, limit: int) -> int:
