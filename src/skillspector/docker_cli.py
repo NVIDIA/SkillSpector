@@ -56,6 +56,8 @@ _DOCKER_OPTIONS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
 _SHELL_WORD_RE = re.compile(
     r"""(?:[^\s"'\\|&;()<>`$]+|\$(?:\([^()\n]*\))?|\\(?:\r?\n|.)|"(?:[^"\\\n]|\\(?:\r?\n|.))*"|'[^'\n]*')+"""
 )
+# A literal optionally enclosed in one pair of matching quotes needs no shell expansion.
+_SHELL_LITERAL_WORD_RE = re.compile(r"""(["']?)(?P<word>[A-Za-z0-9_./:@%+=,-]+)\1""")
 _SHELL_WORD_GAP_RE = re.compile(r"(?:[ \t]+|\\\r?\n)+")
 # A redirection operator with its optional file descriptor (2>, >>, 2>&, <<<, {fd}>).
 # `&>` and `&>>` take none: in `2&>log` the shell passes `2` as an argument. The
@@ -453,8 +455,12 @@ def docker_image_operand(
         if word_match is None:
             return None, pos
         pos = word_match.end()
-        word = _unquote_word(word_match.group(0))
+        raw_word = word_match.group(0)
+        literal = _SHELL_LITERAL_WORD_RE.fullmatch(raw_word)
+        word = literal["word"] if literal else _unquote_word(raw_word)
         if not value_for and (end_of_options or not word.startswith("-") or word == "-"):
+            if literal:
+                return _DockerImage(word, False, False), pos
             # If this is the last argument, any successful invocation must use
             # it as the image. Otherwise a leading expansion may hide an option.
             gap = _SHELL_WORD_GAP_RE.match(text, pos)
@@ -468,11 +474,11 @@ def docker_image_operand(
             else:
                 at_end = not truncated
             return _docker_image_known_text(
-                word_match.group(0), may_be_option=not end_of_options and not at_end
+                raw_word, may_be_option=not end_of_options and not at_end
             ), pos
         # An option or value that splits into several arguments, or none, moves the
         # image to another word (-e $ENV with ENV='A=1 ubuntu').
-        if not _shell_word_is_one_argument(word_match.group(0)):
+        if not literal and not _shell_word_is_one_argument(raw_word):
             return None, pos
         if value_for:
             if privileges is not None and option_match is not None:
