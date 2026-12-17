@@ -2521,7 +2521,12 @@ def _printf_redefinition_facts(content: str) -> _PrintfRedefinitionFacts:
     run is itself an anchor, so blank lines before a command still match
     through the last newline, while a ``\\s*`` there backtracks over the
     whole run at every anchor and turns a whitespace-only source
-    quadratic.
+    quadratic. Bash makes the parentheses optional when the ``function``
+    keyword is present (``function sed { ...; }``, with the brace
+    possibly on a later line), so that branch matches the declared name
+    itself; the terminator check keeps ``function printf-foo`` from
+    counting as a printf redefinition. The bare form still requires the
+    parentheses.
     """
     return _PrintfRedefinitionFacts(
         path_assignment=(
@@ -2533,7 +2538,8 @@ def _printf_redefinition_facts(content: str) -> _PrintfRedefinitionFacts:
         ),
         function_definition=(
             re.search(
-                r"(?:^|[;\n])[ \t]*(?:function[ \t]+)?(?:printf|sed|tr|head|grep)[ \t]*\([ \t]*\)",
+                r"(?:^|[;\n])[ \t]*(?:function[ \t]+(?:printf|sed|tr|head|grep)(?![\w.-])"
+                r"|(?:printf|sed|tr|head|grep)[ \t]*\([ \t]*\))",
                 content,
             )
             is not None

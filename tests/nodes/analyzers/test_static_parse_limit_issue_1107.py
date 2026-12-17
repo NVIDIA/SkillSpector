@@ -99,6 +99,38 @@ def test_cronq_idiom_reaches_completed_ledger_outcome() -> None:
 
 
 @pytest.mark.parametrize(
+    "definition",
+    [
+        pytest.param("function printf { :; }\n", id="function-printf-no-parens"),
+        pytest.param("function sed { :; }\n", id="function-sed-no-parens"),
+        pytest.param("function sed\n{ :; }\n", id="function-sed-newline-before-brace"),
+    ],
+)
+def test_function_keyword_redefinition_keeps_coverage_warning(definition: str) -> None:
+    """Review #1109 (rng1995): Bash allows ``function name { ...; }``.
+
+    The parentheses are optional when the ``function`` keyword is
+    present, so that declaration form redefines the command just like
+    ``name() { ...; }`` and must disqualify the data-only exemption:
+    the runner keeps the incomplete-coverage diagnostic. The same
+    line with the ordinary built-in commands still completes.
+    """
+    path = "scripts/cron.sh"
+    line = """printf "'%s'" "$(printf '%s' "$1" | sed 's/a/b/')" """
+    cases = [
+        ("#!/bin/bash\n" + definition + line.strip() + "\n", LedgerOutcome.PARTIAL),
+        ("#!/bin/bash\n" + line.strip() + "\n", LedgerOutcome.COMPLETED),
+    ]
+    for source, outcome in cases:
+        result = static_runner.run_static_patterns_with_ledger(
+            {"components": [path], "file_cache": {path: source}}, [tm]
+        )
+        row = result["inspection_ledger"][0]
+        assert row["outcome"] is outcome
+        assert ("reason_code" in row) is (outcome is LedgerOutcome.PARTIAL)
+
+
+@pytest.mark.parametrize(
     "line",
     [
         pytest.param(
@@ -313,6 +345,12 @@ def test_redefinition_facts_stay_linear_on_whitespace_source() -> None:
     assert facts.redefined is False
     assert tm._printf_redefinition_facts(";\n\n  PATH=/x\n").path_assignment is True
     assert tm._printf_redefinition_facts("function printf() { :; }\n").function_definition is True
+    assert tm._printf_redefinition_facts("function printf { :; }\n").function_definition is True
+    assert tm._printf_redefinition_facts("function sed\n{ :; }\n").function_definition is True
+    assert (
+        tm._printf_redefinition_facts("function printf-foo { :; }\n").function_definition is False
+    )
+    assert tm._printf_redefinition_facts("function helper { :; }\n").function_definition is False
     assert tm._printf_redefinition_facts("alias grep=rg\n").alias_definition is True
 
 
