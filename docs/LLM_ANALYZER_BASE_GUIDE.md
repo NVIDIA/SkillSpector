@@ -37,7 +37,7 @@ Finding creation — is provided by the base class.
 
 from __future__ import annotations
 
-from skillspector.constants import SKILLSPECTOR_DEFAULT_MODEL
+from skillspector.constants import _SKILLSPECTOR_DEFAULT_MODEL
 from skillspector.llm_analyzer_base import LLMAnalyzerBase
 from skillspector.logging_config import get_logger
 from skillspector.state import AnalyzerNodeResponse, SkillspectorState
@@ -70,9 +70,7 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
 
     model_config = state.get("model_config") or {}
     model = (
-        model_config.get(ANALYZER_ID)
-        or model_config.get("default")
-        or SKILLSPECTOR_DEFAULT_MODEL
+        model_config.get(ANALYZER_ID) or model_config.get("default") or _SKILLSPECTOR_DEFAULT_MODEL
     )
 
     try:
