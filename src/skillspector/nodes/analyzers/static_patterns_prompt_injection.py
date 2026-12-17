@@ -26,8 +26,8 @@ from xml.parsers import expat
 
 from skillspector.artifacts import (
     SecurityTextView,
-    _is_contextual_default_ignorable_offset,
     _is_emoji_base,
+    _is_suspicious_variation_selector,
     prompt_injection_letter_spacing_view,
 )
 from skillspector.logging_config import get_logger
@@ -848,7 +848,7 @@ def _p2_pattern_matches(
             cursor = candidate.end()
             continue
         if pattern == _VARIATION_SELECTOR_PATTERN and not (
-            _is_contextual_default_ignorable_offset(content, candidate.start())
+            _is_suspicious_variation_selector(content, candidate.start())
         ):
             cursor = candidate.end()
             continue

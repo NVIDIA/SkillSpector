@@ -3124,6 +3124,10 @@ class TestTP2EmojiPresentationSelectors:
             "Warns \u26a0\ufe0f before deleting files.",
             "Loved \u2764\ufe0f by users.",
             "Press 1\ufe0f\u20e3 to continue.",
+            "\u25b6\ufe0f Run the build",
+            "\u23f1\ufe0f Takes a minute",
+            "Rated \u2b50\ufe0f highly.",
+            "Left \u2194\ufe0f right.",
         ],
     )
     def test_ordinary_emoji_not_flagged(self, text):
