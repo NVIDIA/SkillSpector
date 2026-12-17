@@ -868,7 +868,7 @@ def test_manifest_runtime_uses_tighter_caller_deadline(tmp_path: Path) -> None:
     events: list[dict[str, object]] = []
     timestamps = iter((10.0, 10.2))
 
-    manifest, version_source = build_context_module._parse_manifest(
+    manifest, version_source, _ = build_context_module._parse_manifest(
         tmp_path,
         raw_file_cache={"SKILL.md": raw},
         ledger_events=events,
