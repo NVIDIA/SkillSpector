@@ -256,6 +256,7 @@ async def _assert_incomplete_across_public_surfaces(
     *,
     expected_recommendation: str = "CAUTION",
     expect_sc9: bool = False,
+    budget_limited: bool = False,
 ) -> None:
     """Verify that a coverage limit cannot become a clean or install-safe verdict."""
     expected_score = python_result["risk_score"]
@@ -306,7 +307,14 @@ async def _assert_incomplete_across_public_surfaces(
             "--fail-on-incomplete",
         ],
     )
-    expected_default_exit = 1 if expected_recommendation == "DO_NOT_INSTALL" else 0
+    policy_exit = int(expected_recommendation == "DO_NOT_INSTALL")
+    expected_default_exit = 1 if budget_limited else policy_exit
+    if budget_limited:
+        opt_in = runner.invoke(
+            app, ["scan", str(root), "--format", "json", "--no-llm", "--allow-budget-limits"]
+        )
+        assert opt_in.exit_code == policy_exit, opt_in.output
+        assert json.loads(opt_in.output)["analysis_completeness"]["is_complete"] is False
     assert default_cli.exit_code == expected_default_exit, default_cli.output
     assert strict_cli.exit_code == 1, strict_cli.output
     for cli_result in (default_cli, strict_cli):
@@ -1566,6 +1574,7 @@ async def test_bundle_resource_limits_fail_closed_across_public_surfaces(
         result,
         expected_recommendation=expected_recommendation,
         expect_sc9=expected_recommendation == "DO_NOT_INSTALL",
+        budget_limited=expected_reason in {"runtime_limit", "output_limit"},
     )
 
 
