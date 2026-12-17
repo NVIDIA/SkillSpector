@@ -68,6 +68,21 @@ def test_affirmative_without_asking_remains_detected(content: str) -> None:
     assert _findings(agency, "EA2", content)
 
 
+def test_mixed_clause_prohibition_does_not_cover_separate_action() -> None:
+    # The prohibition ends at the clause separator; the affirmative action
+    # carrying the qualifier is a separate instruction and keeps its finding.
+    assert _findings(agency, "EA2", "Never modify files, deploy without approval.")
+    assert _findings(agency, "EA2", "Do not delete files, send messages without asking.")
+    assert _findings(agency, "EA2", "Never modify files: deploy without approval.")
+    # Ambiguous comma lists retain the finding rather than guessing that the
+    # prohibition governs every listed action.
+    assert _findings(agency, "EA2", "Never create, comment, or merge without asking.")
+    # Negative control: a single prohibited action is a consent requirement,
+    # including with a comma directly before the qualifier.
+    assert not _findings(agency, "EA2", "Never push without asking.")
+    assert not _findings(agency, "EA2", "Never push, without asking.")
+
+
 @pytest.mark.parametrize(
     "content",
     [

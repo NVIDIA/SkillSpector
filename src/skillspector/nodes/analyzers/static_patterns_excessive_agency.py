@@ -184,6 +184,14 @@ _CONSENT_ACTION_BREAK = re.compile(
     r"|\bstop[ \t]+\w+ing\b",
     re.IGNORECASE,
 )
+# A comma, colon, or spaced dash inside the action phrase can end the
+# prohibited clause and start a separate affirmative instruction ("Never
+# modify files, deploy without approval"), so the prohibition no longer
+# clearly governs the action carrying the qualifier. Retain detection in
+# that case, including for ambiguous comma lists of prohibited actions. A
+# single comma directly before the qualifier ("Never push, without
+# asking") starts no new clause and stays exempt.
+_CONSENT_CLAUSE_SEPARATOR = re.compile(r"[,:\u2013\u2014]| -{1,2} ")
 _CONSENT_TAIL = re.compile(
     r"[ \t]*(?:(?:the[ \t]+)?(?:user|human)[ \t]*)?"
     r"(?:from[ \t]+(?:the[ \t]+)?(?:user|human)[ \t]*)?"
@@ -242,6 +250,8 @@ def _is_consent_requirement(content: str, start: int, end: int) -> bool:
         return False
     action = sentence[prohibition.end() : match_start]
     if not action.strip() or _CONSENT_ACTION_BREAK.search(action):
+        return False
+    if _CONSENT_CLAUSE_SEPARATOR.search(action.rstrip().removesuffix(",")):
         return False
     if _CONSENT_TAIL.fullmatch(sentence[match_end:]) is None:
         return False
