@@ -1356,3 +1356,461 @@ def test_batch_reports_reuse_results(tmp_path, monkeypatch, capsys):
     assert scan.call_count == 1
     assert markdown.read_text()
     assert json.loads(duplicate.read_text()) == json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("source", ["local", "remote"])
+@pytest.mark.parametrize(
+    "mode,primary",
+    [
+        ("non-transitive", cli.FormatChoice.terminal),
+        ("depth-zero", cli.FormatChoice.json),
+        ("merged", cli.FormatChoice.sarif),
+    ],
+)
+def test_cli_outputs_share_completed_snapshot(tmp_path, monkeypatch, source, mode, primary):
+    """Exercise both CLI orchestration paths, including a real transitive merge."""
+    from types import SimpleNamespace
+
+    report_module = import_module("skillspector.nodes.report")
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    manifest = skill / "SKILL.md"
+    helper = skill / "helper.py"
+    manifest.write_bytes(b"# Preserve manifest\r\n")
+    helper.write_bytes(b"print('preserve')\r\n")
+    baseline = tmp_path / "baseline.yaml"
+    baseline.write_bytes(b'version: 1\nrules:\n  - id: "ACCEPTED"\n    reason: "accepted"\n')
+    protected = {path: path.read_bytes() for path in (manifest, helper, baseline)}
+    target = "https://github.com/example/dependency"
+    source_path = str(skill) if source == "local" else "https://example.invalid/root"
+    graph_states = []
+
+    def invoke(state, config=None):
+        child = state["input_path"] == target
+        findings = [
+            Finding(
+                rule_id="CHILD" if child else "ROOT",
+                finding_id="child" if child else "root",
+                severity="LOW" if child else "MEDIUM",
+                confidence=1.0,
+                file="helper.py",
+                message="Child finding" if child else "Root finding",
+            )
+        ]
+        if not child:
+            findings.append(
+                Finding(
+                    rule_id="ACCEPTED",
+                    finding_id="accepted",
+                    severity="HIGH",
+                    file="SKILL.md",
+                    message="Accepted finding",
+                )
+            )
+        cache = {"SKILL.md": "# child" if child else target, "helper.py": "print('safe')"}
+        complete = {
+            **state,
+            "skill_path": str(skill),
+            "manifest": {"name": "deferred-fixture"},
+            "findings": findings,
+            "filtered_findings": findings,
+            "components": list(cache),
+            "component_metadata": [
+                {
+                    "path": name,
+                    "type": "python" if name.endswith(".py") else "markdown",
+                    "executable": name.endswith(".py"),
+                }
+                for name in cache
+            ],
+            "file_cache": cache,
+            "local_file_cache": dict(cache),
+            "has_executable_scripts": True,
+        }
+        complete.update(report_module.report(complete))
+        assert "report_body" in complete
+        graph_states.append(complete)
+        return complete
+
+    graph = Mock(side_effect=invoke)
+    monkeypatch.setattr(cli, "graph", SimpleNamespace(invoke=graph))
+    monkeypatch.setattr(InputHandler, "resolve", Mock(side_effect=AssertionError("no downloads")))
+    monkeypatch.setattr("socket.socket.connect", Mock(side_effect=AssertionError("no network")))
+    # Collection/assessment is independent of format; the existing renderer
+    # matrix covers every primary format. Count each semantic step here once.
+    assessments = {}
+    for name in (
+        "prepare_report",
+        "partition_findings",
+        "_compute_risk_score",
+        "semantic_runtime_accounting",
+    ):
+        assessments[name] = Mock(wraps=getattr(report_module, name))
+        monkeypatch.setattr(report_module, name, assessments[name])
+    render = Mock(wraps=cli._render_report)
+    monkeypatch.setattr(cli, "_render_report", render)
+    output = tmp_path / "primary"
+    paths = {choice: tmp_path / f"extra-{choice.value}" for choice in cli.FormatChoice}
+    args = [
+        "scan",
+        source_path,
+        "--no-llm",
+        "--baseline",
+        str(baseline),
+        "--show-suppressed",
+        "-f",
+        primary.value,
+        "-o",
+        str(output),
+    ]
+    if mode != "non-transitive":
+        args += ["--transitive", "--transitive-depth", "1" if mode == "merged" else "0"]
+    for choice, path in reversed(list(paths.items())):
+        args += ["--report", f"{choice.value}={path}"]
+    invocation = runner.invoke(cli.app, args)
+    assert invocation.exit_code == 0, invocation.output
+    assert graph.call_count == (2 if mode == "merged" else 1)
+    for name, assessment in assessments.items():
+        assert assessment.call_count == (3 if mode == "merged" else 1), name
+    expected_renders = [choice for choice in reversed(list(cli.FormatChoice)) if choice != primary]
+    if mode == "depth-zero":
+        expected_renders.insert(0, primary)
+    assert [call.args[1] for call in render.call_args_list] == expected_renders
+    snapshots = [call.args[0]["prepared_report"] for call in render.call_args_list]
+    assert all(snapshot is snapshots[0] for snapshot in snapshots)
+    assert (snapshots[0] is graph_states[0]["prepared_report"]) is (mode != "merged")
+    assert output.read_bytes() == paths[primary].read_bytes()
+    data = json.loads(paths[cli.FormatChoice.json].read_text())
+    assert data["risk_assessment"]["score"] == (19 if mode == "merged" else 13)
+    assert {item["id"] for item in data["issues"]} == (
+        {"ROOT", "CHILD"} if mode == "merged" else {"ROOT"}
+    )
+    assert data["suppressed_count"] == 1
+    assert data["metadata"]["has_executable_scripts"] is True
+    assert data["metadata"]["llm_requested"] is False
+    assert len(data["components"]) == (4 if mode == "merged" else 2)
+    assert "Root finding" in paths[cli.FormatChoice.markdown].read_text()
+    assert "Root finding" in paths[cli.FormatChoice.terminal].read_text()
+    validate_sarif_report(json.loads(paths[cli.FormatChoice.sarif].read_text()))
+    assert {path: path.read_bytes() for path in protected} == protected
+
+
+@pytest.mark.parametrize("primary", list(cli.FormatChoice))
+def test_recursive_format_orders_isolate_size_fallback(tmp_path, monkeypatch, primary):
+    """Permuting additional formats must not change the retained primary or fallback."""
+    from types import SimpleNamespace
+
+    module = import_module("skillspector.nodes.report")
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 11, 12, tzinfo=UTC)
+
+    monkeypatch.setattr(module, "datetime", FixedDatetime)
+    root = tmp_path / "skills"
+    protected = {}
+    for name in ("one", "two", "three"):
+        path = root / name / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"# Preserve recursive input\r\n")
+        protected[path] = path.read_bytes()
+
+    def invoke(state, config=None):
+        complete = {
+            **state,
+            "skill_path": state["input_path"],
+            "manifest": {"name": "recursive-fixture"},
+            "findings": [],
+        }
+        complete.update(report(complete))
+        assert "report_body" in complete
+        return complete
+
+    graph = Mock(side_effect=invoke)
+    monkeypatch.setattr(cli, "graph", SimpleNamespace(invoke=graph))
+    monkeypatch.setattr(cli, "_MULTI_SKILL_MAX_REPORT_CHARACTERS", 20_000)
+    large = (
+        cli.FormatChoice.markdown if primary != cli.FormatChoice.markdown else cli.FormatChoice.json
+    )
+    render = cli._render_report
+
+    def padded_render(state, choice):
+        rendered = render(state, choice)
+        if choice == large:
+            if choice == cli.FormatChoice.json:
+                payload = json.loads(rendered["report_body"])
+                payload["metadata"]["padding"] = ""
+                payload["metadata"]["padding"] = "x" * (12_000 - len(json.dumps(payload, indent=2)))
+                rendered["report_body"] = json.dumps(payload, indent=2)
+            else:
+                rendered["report_body"] += "x" * (12_000 - len(rendered["report_body"]))
+            assert len(rendered["report_body"]) == 12_000
+        return rendered
+
+    rendering = Mock(side_effect=padded_render)
+    monkeypatch.setattr(cli, "_render_report", rendering)
+    output = tmp_path / "primary"
+    paths = {choice: tmp_path / f"extra-{choice.value}" for choice in cli.FormatChoice}
+    others = [choice for choice in cli.FormatChoice if choice != primary]
+    previous = None
+    for order in permutations(others):
+        graph.reset_mock()
+        rendering.reset_mock()
+        args = [
+            "scan",
+            str(root),
+            "--recursive",
+            "--no-llm",
+            "--fail-on-incomplete",
+            "-f",
+            primary.value,
+            "-o",
+            str(output),
+            "--report",
+            f"{primary.value}={paths[primary]}",
+        ]
+        for choice in order:
+            args += ["--report", f"{choice.value}={paths[choice]}"]
+        invocation = runner.invoke(cli.app, args)
+        assert invocation.exit_code == 0, invocation.output
+        assert graph.call_count == len(protected)
+        assert all(call.args[1] != primary for call in rendering.call_args_list)
+        assert sum(call.args[1] == large for call in rendering.call_args_list) == 2
+        assert output.read_bytes() == paths[primary].read_bytes()
+        assert "recursive serialized report character budget" in paths[large].read_text()
+        assert len(paths[large].read_text()) <= 20_000
+        observed = {choice: path.read_bytes() for choice, path in paths.items()}
+        if previous is not None:
+            assert observed == previous
+        previous = observed
+        assert {path: path.read_bytes() for path in protected} == protected
+
+
+@pytest.mark.parametrize("kind", ["manifest", "zip"])
+@pytest.mark.parametrize("option", ["--output", "--report"])
+@pytest.mark.parametrize("alias", [False, True])
+def test_file_and_zip_destinations_preserve_input_before_scan(
+    tmp_path, monkeypatch, kind, option, alias
+):
+    """Both output policies reject direct and normalized aliases of file inputs."""
+    source = tmp_path / ("SKILL.md" if kind == "manifest" else "skill.zip")
+    if kind == "manifest":
+        source.write_bytes(b"# Preserve manifest\r\n")
+    else:
+        with zipfile.ZipFile(source, "w") as bundle:
+            bundle.writestr("SKILL.md", b"# Preserve archive member\r\n")
+    original = source.read_bytes()
+    destination = tmp_path / "missing" / ".." / source.name if alias else source
+    scan = Mock(side_effect=AssertionError("collision must precede scanning"))
+    monkeypatch.setattr(cli, "_scan_skill", scan)
+    result = runner.invoke(
+        cli.app,
+        [
+            "scan",
+            str(source),
+            "--no-llm",
+            option,
+            f"json={destination}" if option == "--report" else str(destination),
+        ],
+    )
+    assert result.exit_code == 2, result.output
+    assert "points to the input file" in result.output
+    assert source.read_bytes() == original
+    scan.assert_not_called()
+
+
+def test_transitive_child_format_failure_preserves_scan_failure_contract(tmp_path, monkeypatch):
+    """A child presentation failure stays inside its scan, before merge/output."""
+    from types import SimpleNamespace
+
+    report_module = import_module("skillspector.nodes.report")
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("# Root\n")
+    target = "https://github.com/example/dependency"
+    calls = []
+
+    def invoke(state, config=None):
+        calls.append(state["input_path"])
+        child = state["input_path"] == target
+        content = "# Child" if child else target
+        complete = {
+            **state,
+            "skill_path": str(skill),
+            "manifest": {"name": "child" if child else "root"},
+            "findings": [],
+            "components": ["SKILL.md"],
+            "file_cache": {"SKILL.md": content},
+            "local_file_cache": {"SKILL.md": content},
+        }
+        return {**complete, **report_module.report(complete)}
+
+    format_json = report_module._format_json
+
+    def format_with_child_failure(*args, **kwargs):
+        if kwargs["manifest"]["name"] == "child":
+            raise ValueError("private child rendering failure")
+        return format_json(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "graph", SimpleNamespace(invoke=invoke))
+    monkeypatch.setattr(report_module, "_format_json", format_with_child_failure)
+    output = tmp_path / "primary.json"
+    result = runner.invoke(
+        cli.app,
+        ["scan", str(skill), "--no-llm", "--transitive", "-f", "json", "-o", str(output)],
+    )
+    assert calls == [str(skill), target]
+    assert result.exit_code == 2, result.output
+    payload = json.loads(output.read_text())
+    assert payload["analysis_completeness"]["execution_successful"] is False
+    assert "transitive_child_scan_failed" in {
+        item["reason_code"] for item in payload["analysis_completeness"]["ledger_exceptions"]
+    }
+    assert "private child rendering failure" not in output.read_text()
+
+
+def test_transitive_child_rendering_consumes_the_existing_time_budget(tmp_path, monkeypatch):
+    """A slower child formatter can exhaust the budget before the next child."""
+    import time
+    from types import SimpleNamespace
+
+    report_module = import_module("skillspector.nodes.report")
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("# Root\n")
+    targets = ["https://github.com/example/dep-a", "https://github.com/example/dep-b"]
+    calls = []
+    phase = None
+    offset = 0
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(cli, "monotonic", lambda: real_monotonic() + offset)
+    render = report_module.render_report
+
+    def render_with_elapsed_time(prepared, format):
+        nonlocal offset
+        if phase == "child":
+            offset += 10_000
+        return render(prepared, format)
+
+    def invoke(state, config=None):
+        nonlocal phase
+        child = state["input_path"] in targets
+        phase = "child" if child else "root"
+        calls.append(state["input_path"])
+        content = "# Child" if child else "\n".join(targets)
+        complete = {
+            **state,
+            "skill_path": str(skill),
+            "manifest": {"name": phase},
+            "findings": [],
+            "components": ["SKILL.md"],
+            "file_cache": {"SKILL.md": content},
+            "local_file_cache": {"SKILL.md": content},
+        }
+        try:
+            return {**complete, **report_module.report(complete)}
+        finally:
+            phase = None
+
+    monkeypatch.setattr(cli, "graph", SimpleNamespace(invoke=invoke))
+    monkeypatch.setattr(report_module, "render_report", render_with_elapsed_time)
+    output = tmp_path / "primary.json"
+    result = runner.invoke(
+        cli.app,
+        [
+            "scan",
+            str(skill),
+            "--no-llm",
+            "--transitive",
+            "--fail-on-incomplete",
+            "-f",
+            "json",
+            "-o",
+            str(output),
+        ],
+    )
+    assert result.exit_code == 1, result.output
+    assert calls == [str(skill), targets[0]]
+    completeness = json.loads(output.read_text())["analysis_completeness"]
+    assert completeness["status"] == "partial"
+    assert any("time budget" in reason for reason in completeness["limitations"])
+
+
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+def test_transitive_finalization_failure_cleans_root_and_propagates(tmp_path, monkeypatch, error):
+    """Root cleanup owns failures raised by the merged report compatibility hook."""
+    root = {
+        "skill_path": str(tmp_path),
+        "output_format": "json",
+        "findings": [],
+        "filtered_findings": [],
+        "components": ["SKILL.md"],
+        "file_cache": {"SKILL.md": "# No dependencies"},
+        "local_file_cache": {"SKILL.md": "# No dependencies"},
+        "temp_dir_for_cleanup": "root-cleanup-token",
+        "use_llm": False,
+        "llm_requested": False,
+    }
+    monkeypatch.setattr(cli, "_run_graph_scan_for_source", Mock(return_value=root))
+    monkeypatch.setattr(cli, "report", Mock(side_effect=error("finalization stopped")))
+    cleanup = Mock()
+    monkeypatch.setattr(cli, "cleanup_result", cleanup)
+    with pytest.raises(error, match="finalization stopped"):
+        cli._scan_skill(
+            input_path=str(tmp_path),
+            format=cli.FormatChoice.json,
+            no_llm=True,
+            baseline=None,
+            yara_rules_dir=None,
+            verbose=False,
+            show_suppressed=False,
+            transitive_enabled=True,
+            transitive_depth=1,
+            transitive_allow_prefix=(),
+            transitive_deny_prefix=(),
+        )
+    cleanup.assert_called_once_with(root)
+
+
+@pytest.mark.parametrize("recursive", [False, True])
+@pytest.mark.parametrize("option", ["--output", "--report"])
+@pytest.mark.parametrize(
+    "alias", ["direct", "missing", "hardlink", "nested-hardlink", "hidden", "hidden-hardlink"]
+)
+def test_helper_destinations_rejected_before_scan(tmp_path, monkeypatch, recursive, option, alias):
+    """All output paths protect regular helper inputs, not just structured inputs."""
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    (skill / "SKILL.md").write_bytes(b"# Safe skill\r\n")
+    helper = skill / "helper.py"
+    if alias in {"nested-hardlink", "hidden", "hidden-hardlink"}:
+        directory = "scripts" if alias == "nested-hardlink" else ".scripts"
+        helper = skill / directory / "helper.py"
+        helper.parent.mkdir()
+    helper.write_bytes(b"print('preserve')\r\n")
+    destination = helper
+    if alias == "missing":
+        destination = skill / "missing" / ".." / helper.name
+    elif alias in {"hardlink", "nested-hardlink", "hidden-hardlink"}:
+        destination = tmp_path / "helper-link"
+        os.link(helper, destination)
+    protected = {
+        path: path.read_bytes()
+        for path in (skill / "SKILL.md", helper, destination)
+        if path.exists()
+    }
+    scan = Mock(return_value=scan_result(str(skill), cli.FormatChoice.json))
+    writer = Mock()
+    monkeypatch.setattr(cli, "_scan_skill", scan)
+    monkeypatch.setattr(cli, "write_text_no_follow", writer)
+    args = ["scan", str(tmp_path if recursive else skill), "--no-llm", "-f", "json"]
+    if recursive:
+        args.append("--recursive")
+    args += [option, f"json={destination}" if option == "--report" else str(destination)]
+    result = runner.invoke(cli.app, args)
+    assert result.exit_code == 2, result.output
+    assert "points to the input file" in result.output or "must not overwrite" in result.output
+    scan.assert_not_called()
+    writer.assert_not_called()
+    assert {path: path.read_bytes() for path in protected} == protected
