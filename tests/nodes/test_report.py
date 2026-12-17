@@ -2091,6 +2091,10 @@ def test_format_policy_reports_acceptance_without_claiming_complete_inspection(
         for warning in completeness["warnings"]
     )
     assert state["analysis_completeness"]["warnings"][0]["accepted_by_policy"] is True
+    if transitive_truncated:
+        assert "permits continuing" not in result["report_body"]
+        for row in completeness["ledger_exceptions"] + completeness["warnings"]:
+            assert "permits continuing" not in row["message"]
     assert completeness["is_complete"] is False
     assert completeness["status"] == "partial"
     assert result["risk_recommendation"] == "CAUTION"
