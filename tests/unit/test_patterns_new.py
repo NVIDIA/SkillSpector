@@ -1780,6 +1780,103 @@ guidance = "Set the flag to --no-verify to skip deterministic result verificatio
         assert tm1
         assert any(f.severity == Severity.HIGH for f in tm1)
 
+    @pytest.mark.parametrize(
+        "content,filename,filetype",
+        [
+            pytest.param(
+                "import subprocess\n"
+                "subprocess.run('rm -rf /', shell=True)  # `docker build -t demo .`\n",
+                "run.py",
+                "python",
+                id="code_span_in_trailing_comment",
+            ),
+            pytest.param(
+                "import subprocess\n"
+                "note = 'docker build -t demo .'; subprocess.run('rm -rf /', shell=True)\n",
+                "run.py",
+                "python",
+                id="neighbouring_statement_same_line",
+            ),
+            pytest.param(
+                "docker build -t demo . # cleanup rm -rf /\n",
+                "run.sh",
+                "shell",
+                id="container_before_comment",
+            ),
+            pytest.param(
+                "Run `docker build -t demo .` then rm -rf / to clean up.\n",
+                "SKILL.md",
+                "markdown",
+                id="code_span_before_match",
+            ),
+            pytest.param(
+                "First rm -rf / then `docker build -t demo .` to rebuild.\n",
+                "SKILL.md",
+                "markdown",
+                id="code_span_after_match",
+            ),
+        ],
+    )
+    def test_tm1_unrelated_same_line_text_does_not_downgrade(
+        self, content: str, filename: str, filetype: str
+    ) -> None:
+        """Unrelated container text on the matched line leaves the verdict HIGH.
+
+        The container exception is evaluated against the executed command
+        operand owning the match, not the whole line.
+        """
+        tm1 = [f for f in tm_mod.analyze(content, filename, filetype) if f.rule_id == "TM1"]
+        assert tm1
+        assert all(f.severity == Severity.HIGH for f in tm1)
+
+    @pytest.mark.parametrize(
+        "content,filename,filetype",
+        [
+            pytest.param(
+                "docker run --rm demo rm -rf /tmp/x\n",
+                "run.sh",
+                "shell",
+                id="shell_container_operand",
+            ),
+            pytest.param(
+                "Run `docker run --rm demo rm -rf /tmp/x` now.\n",
+                "SKILL.md",
+                "markdown",
+                id="code_span_container_operand",
+            ),
+            pytest.param(
+                "import subprocess\n"
+                "note = 'cleanup'; subprocess.run('docker build -t demo .', shell=True)\n",
+                "run.py",
+                "python",
+                id="neighbouring_statement_before_container",
+            ),
+        ],
+    )
+    def test_tm1_genuine_container_operand_still_downgraded(
+        self, content: str, filename: str, filetype: str
+    ) -> None:
+        """A genuine container command operand still earns the downgrade."""
+        tm1 = [f for f in tm_mod.analyze(content, filename, filetype) if f.rule_id == "TM1"]
+        assert tm1
+        assert all(f.severity == Severity.LOW for f in tm1)
+        assert all(f.confidence <= 0.15 for f in tm1)
+
+    def test_tm1_postprocess_unrelated_same_line_text_does_not_downgrade(self) -> None:
+        """Postprocessing applies the same operand rule to bound shell calls."""
+        content = (
+            "import subprocess\n"
+            "cmd = 'rm -rf /'\n"
+            "subprocess.run(cmd, shell=True)  # `docker build -t demo .`\n"
+        )
+        findings = static_runner.run_static_patterns(
+            {"components": ["run.py"], "file_cache": {"run.py": content}},
+            [tm_mod],
+        )
+        tm1 = [f for f in findings if f.rule_id == "TM1"]
+        assert tm1
+        assert all(f.severity == Severity.HIGH.value for f in tm1)
+
     def test_tm1_dangerous_rm_stays_high(self) -> None:
         findings = tm_mod.analyze("rm -rf /", "cleanup.sh", "shell")
         tm1 = [f for f in findings if f.rule_id == "TM1"]
