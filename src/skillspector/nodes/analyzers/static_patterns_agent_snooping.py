@@ -360,30 +360,38 @@ def _bundled_mcp_config_paths(state: SkillspectorState) -> frozenset[str]:
 def _is_bundled_mcp_config_reference(
     matched_text: object, file_path: str, bundled_paths: frozenset[str]
 ) -> bool:
-    """Return whether an AS2 match only references a bundled declaration.
+    """Return whether an AS2 match only references bundled declarations.
 
     A relative reference that resolves, from the scan root or from the
     referencing file's directory, to a bundled .mcp.json names the skill's
     own server declaration. Absolute paths, home-relative paths, parent
     escapes, and anything under a host config directory never qualify.
+
+    One match can span several operands, so every matched reference must
+    be proven bundled-local. A single local declaration must not exempt
+    an external configuration read sharing the same match.
     """
     if not bundled_paths or not isinstance(matched_text, str):
         return False
+    references = _MCP_CONFIG_REFERENCE.findall(matched_text)
+    if not references:
+        return False
     referencing_dir = posixpath.dirname(file_path.replace("\\", "/"))
-    for reference in _MCP_CONFIG_REFERENCE.findall(matched_text):
+    for reference in references:
         candidate = reference.replace("\\", "/")
         if candidate.startswith(("~", "/")) or re.match(r"[A-Za-z]:", candidate):
-            continue
+            return False
         segments = candidate.split("/")
         if any(segment in _HOST_CONFIG_DIR_SEGMENTS for segment in segments):
-            continue
+            return False
         if segments[-1].lower() not in _BUNDLED_MCP_CONFIG_BASENAMES:
-            continue
-        for base in ("", referencing_dir):
-            resolved = posixpath.normpath(posixpath.join(base, candidate))
-            if resolved in bundled_paths:
-                return True
-    return False
+            return False
+        if not any(
+            posixpath.normpath(posixpath.join(base, candidate)) in bundled_paths
+            for base in ("", referencing_dir)
+        ):
+            return False
+    return True
 
 
 def _is_descriptive_mcp_listing(content: str, match_start: int) -> bool:

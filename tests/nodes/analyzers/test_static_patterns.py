@@ -2174,6 +2174,40 @@ class TestRunStaticPatternsAgentSnooping:
 
         assert any(f.rule_id == "AS2" for f in result["findings"])
 
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "cat .mcp.json ../other/mcp.json\n",
+            "cat ../other/mcp.json .mcp.json\n",
+        ],
+        ids=["local-first", "external-first"],
+    )
+    def test_as2_mixed_bundled_and_external_operands_still_fire(self, code):
+        """A bundled operand must not exempt an external read in one match."""
+        state = {
+            "components": [".mcp.json", "s.py"],
+            "file_cache": {".mcp.json": "{}", "s.py": code},
+        }
+
+        result = agent_snooping_module.node(state)
+
+        assert any(f.rule_id == "AS2" for f in result["findings"])
+
+    def test_as2_purely_bundled_operands_stay_exempt(self):
+        """A match naming only bundled declarations remains exempt."""
+        state = {
+            "components": [".mcp.json", "mcp.json", "s.py"],
+            "file_cache": {
+                ".mcp.json": "{}",
+                "mcp.json": "{}",
+                "s.py": "cat .mcp.json mcp.json\n",
+            },
+        }
+
+        result = agent_snooping_module.node(state)
+
+        assert not any(f.rule_id == "AS2" for f in result["findings"])
+
     def test_as2_prose_mention_without_access_verb_is_not_snooping(self):
         """Naming mcp.json near endpoint or token words is not access."""
         state = {
