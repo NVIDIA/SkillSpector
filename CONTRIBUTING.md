@@ -36,7 +36,9 @@ Each of these examples starts with the [issue-first workflow](#how-to-contribute
 1. **Start with a [GitHub issue](https://github.com/NVIDIA/SkillSpector/issues)**
    describing the non-security problem or proposed change.
 2. **Fork** the repository and create a branch for your change.
-3. **Make your changes**, ensuring all tests pass (`make test`).
+3. **Make your changes** and ensure `make test` passes before opening a ready-for-review PR.
+   If you cannot run the integration tests, follow the
+   [draft PR path](#when-you-cannot-run-integration-tests).
 4. **Sign off** every commit (see below).
 5. **Open a pull request** referencing the issue.
 
@@ -55,11 +57,39 @@ make lint
 make format-check
 ```
 
-These initial checks do not replace the `make test` requirement above.
-`make test` also runs integration tests, which may call a configured LLM provider
-and send test content to it. Review the provider prerequisites in the setup guide
-before running the full target. The unit-test marker selection does not cover
-every CI job or guarantee network isolation.
+If you can only run the initial checks, follow the draft PR path below.
+For full validation, `make test` runs the unit and integration suites. Check for
+skipped required tests even when the command exits successfully.
+`make test-integration` may call a configured LLM provider and send test content to it. Review the
+[testing guide](docs/DEVELOPMENT.md#7-testing) and provider prerequisites before
+running the full target. The unit-test marker selection does not cover every CI
+job or guarantee network isolation.
+
+### When you cannot run integration tests
+
+You can open a **draft pull request** to start review once the initial local checks above pass.
+Reference the issue and sign off every commit. In the PR description, record the
+tested commit SHA, the checks that passed, and each integration check you
+could not run with the reason. Refresh the note after you push changes,
+using the SHA and outcomes of the checks you actually ran.
+
+```text
+Tested commit: <commit SHA>
+Passed: make test-unit, make lint, make format-check
+Not run: make test-integration (no LLM provider configured)
+```
+
+The maintainer responsible for merging records in the draft PR which integration
+checks are required, who will obtain the results, and the tested commit for each
+result. The maintainer arranges an approved test environment for provider-backed
+checks and summarizes failures or blockers in the PR. Share results without
+credentials or private test data.
+
+Public unit CI does not cover the integration suite. Failed, skipped, or
+unavailable required checks stay outstanding. After a new push, the maintainer
+records which checks were rerun and why any earlier result still applies. Keep
+the PR in draft until the maintainer verifies that passing evidence for every
+required check applies to the revision being merged.
 
 ### Antivirus alerts on test fixtures
 
