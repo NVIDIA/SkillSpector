@@ -4031,6 +4031,10 @@ MAX_SC11_LINK_ONLY_ENTRIES = 10_000
 # Bound on link-to-link hops followed (lexically, inside the skill root) when
 # classifying an internal link.
 MAX_SC11_LINK_HOPS = 8
+# SC11 also has its own processing budget (thread CPU seconds), so classifying links can
+# never leave SC8 less than the rest of its MAX_SC8_ANALYSIS_SECONDS, whatever the
+# link limit below is set to. Links past it are not read and the omission is recorded.
+MAX_SC11_ANALYSIS_SECONDS = 1.0
 # SC11 has its own output budget so that links can never spend SC8's. Clients can
 # change it (SKILLSPECTOR_SC11_MAX_FINDINGS): a bundle that vendors a large tree can
 # legitimately ship more links than the default reads. The ceiling keeps the cost
@@ -4145,23 +4149,132 @@ def _sc11_windows_reading_leaves_root(target: str, depth: int, root_text: str) -
     return False
 
 
+class _Sc11UnverifiedError(Exception):
+    """A link could not be confined to the skill root while it was resolved."""
+
+
+_SC11_OPEN_ROOT = (
+    getattr(os, "O_RDONLY", 0) | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+)
+_SC11_OPEN_CHILD = _SC11_OPEN_ROOT | getattr(os, "O_NOFOLLOW", 0)
+
+
+# Decided once at import. Without directory handles, each probe resolves its whole path
+# again, so a parent directory replaced between two probes could redirect the second one
+# outside the skill.
+_SC11_CAN_PIN = (
+    os.name != "nt"
+    and hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+    and {os.lstat, os.open, os.readlink} <= os.supports_dir_fd
+)
+
+
+def _sc11_can_pin() -> bool:
+    """Whether path components can be probed relative to directory handles."""
+    return _SC11_CAN_PIN
+
+
+class _Sc11Probe:
+    """Probe the components below the skill root without leaving it.
+
+    With directory handles, every probe is relative to a handle opened with
+    ``O_NOFOLLOW`` from the previous one, so replacing a directory with a link after it
+    was checked cannot redirect a later probe: opening it fails and the link is reported
+    as unverified. Without them, probes resolve the full path again and the caller
+    records that confinement was not established.
+    """
+
+    def __init__(self, root: Path, parents: list[str], pinned: bool) -> None:
+        self._root = root
+        self._pinned = pinned
+        self._fds: list[int] = []
+        self.walked: list[str] = []
+        try:
+            if pinned:
+                self._fds.append(os.open(root, _SC11_OPEN_ROOT))
+            for name in parents:
+                self.enter(name)
+        except OSError as exc:
+            self.close()
+            raise _Sc11UnverifiedError from exc
+
+    def lstat(self, name: str) -> os.stat_result:
+        if self._pinned:
+            return os.lstat(name, dir_fd=self._fds[-1])
+        return os.lstat(self._root.joinpath(*self.walked, name))
+
+    def is_junction(self, name: str) -> bool:
+        return not self._pinned and self._root.joinpath(*self.walked, name).is_junction()
+
+    def readlink(self, name: str) -> str:
+        if self._pinned:
+            return os.readlink(name, dir_fd=self._fds[-1])
+        return os.readlink(self._root.joinpath(*self.walked, name))
+
+    def enter(self, name: str) -> None:
+        """Descend into a directory that was just seen to be a real directory."""
+        if self._pinned:
+            if len(self._fds) >= max(1, MAX_SC8_TRAVERSAL_DEPTH):
+                raise _Sc11UnverifiedError
+            try:
+                self._fds.append(os.open(name, _SC11_OPEN_CHILD, dir_fd=self._fds[-1]))
+            except OSError as exc:
+                raise _Sc11UnverifiedError from exc
+        self.walked.append(name)
+
+    def enter_file(self, name: str) -> None:
+        self.walked.append(name)
+
+    def leave(self) -> None:
+        self.walked.pop()
+        if self._pinned:
+            os.close(self._fds.pop())
+
+    def reset(self) -> None:
+        while self.walked and (not self._pinned or len(self._fds) > 1):
+            self.leave()
+        self.walked.clear()
+
+    def close(self) -> None:
+        while self._fds:
+            os.close(self._fds.pop())
+
+
 def _sc11_classify_link(
-    root: Path, root_text: str, link_rel: str, raw_target: str
+    root: Path,
+    root_text: str,
+    link_rel: str,
+    raw_target: str,
+    *,
+    pinned: bool | None = None,
 ) -> tuple[str, str]:
-    """Classify a link as ``outside``, ``internal`` or ``dangling`` without leaving the root.
+    """Classify a link as ``outside``, ``internal``, ``dangling`` or ``unverified``.
 
     The target is resolved one component at a time, in the order the filesystem would:
     a link is expanded before any ``..`` that follows it. Outward, UNC and
     drive-qualified targets are decided from the link text alone, so the scanner never
-    reads metadata outside the skill. ``lstat`` is only called on paths inside the root,
-    and at most ``MAX_SC11_LINK_HOPS`` links are followed. Returns
+    reads metadata outside the skill. Probes are only made below the root, relative to
+    directory handles where the platform has them (see ``_Sc11Probe``), and at most
+    ``MAX_SC11_LINK_HOPS`` links are followed. ``unverified`` means a directory changed,
+    or the path was too deep to pin, while the link was being resolved. Returns
     ``(kind, evidence_path)`` where *evidence_path* is skill-relative for
-    internal/dangling links and the normalized link text for outward ones.
+    internal/dangling/unverified links and the normalized link text for outward ones.
     """
-    target = _sc11_native_target(raw_target)
-    # Directories already verified as real, below the root. The link's own parents
-    # qualify because the walk only descends into real directories.
-    walked = [part for part in posixpath.dirname(link_rel).split("/") if part]
+    parents = [part for part in posixpath.dirname(link_rel).split("/") if part]
+    try:
+        probe = _Sc11Probe(root, parents, _sc11_can_pin() if pinned is None else pinned)
+    except _Sc11UnverifiedError:
+        return "unverified", "/".join(parents) or "."
+    try:
+        return _sc11_resolve(probe, root_text, _sc11_native_target(raw_target))
+    except _Sc11UnverifiedError:
+        return "unverified", "/".join(probe.walked) or "."
+    finally:
+        probe.close()
+
+
+def _sc11_resolve(probe: _Sc11Probe, root_text: str, target: str) -> tuple[str, str]:
     pending: list[str] = []
     at_file = False
     hops = 0
@@ -4173,7 +4286,7 @@ def _sc11_classify_link(
             if os.name != "nt" and "\\" in link_text:
                 windows_text = _sc11_normalize_target(link_text)
                 if _sc11_windows_reading_leaves_root(
-                    windows_text, len(walked), root_text.replace("\\", "/")
+                    windows_text, len(probe.walked), root_text.replace("\\", "/")
                 ):
                     return "outside", posixpath.join(windows_text, *pending)
             if link_text.startswith("//"):
@@ -4182,7 +4295,7 @@ def _sc11_classify_link(
                 parts = _sc11_parts_below_root(link_text, root_text)
                 if parts is None:
                     return "outside", outward_evidence
-                walked = []
+                probe.reset()
             else:
                 parts = [part for part in link_text.split("/") if part not in ("", ".")]
             # A drive-qualified component (``D:name``) would replace the root when
@@ -4196,31 +4309,33 @@ def _sc11_classify_link(
             pending = parts + pending
             link_text = None
         if not pending:
-            return "internal", "/".join(walked) or "."
+            return "internal", "/".join(probe.walked) or "."
         part = pending.pop(0)
-        evidence = "/".join([*walked, part, *pending])
+        evidence = "/".join([*probe.walked, part, *pending])
         if at_file:
             return "dangling", evidence
         if part == ".":
             continue
         if part == "..":
-            if not walked:
+            if not probe.walked:
                 return "outside", outward_evidence
-            walked.pop()
+            probe.leave()
             continue
-        candidate = root.joinpath(*walked, part)
         try:
-            mode = os.lstat(candidate).st_mode
-            if stat.S_ISLNK(mode) or candidate.is_junction():
+            mode = probe.lstat(part).st_mode
+            if stat.S_ISLNK(mode) or probe.is_junction(part):
                 hops += 1
                 if hops >= max(1, MAX_SC11_LINK_HOPS):
                     return "dangling", evidence
-                link_text = _sc11_native_target(os.readlink(candidate))
+                link_text = _sc11_native_target(probe.readlink(part))
                 continue
         except OSError:
             return "dangling", evidence
-        walked.append(part)
-        at_file = not stat.S_ISDIR(mode)
+        if stat.S_ISDIR(mode):
+            probe.enter(part)
+        else:
+            probe.enter_file(part)
+            at_file = True
 
 
 @dataclass(frozen=True)
@@ -4374,13 +4489,17 @@ def _scan_shipped_bytecode(
         return True
 
     # Lexical only: os.path.abspath does not touch the filesystem.
+    pinned_traversal = _sc11_can_pin()
+    unpinned_noted = False
+    sc11_seconds = 0.0
+    sc11_time_hit = False
     root_text = os.path.abspath(skill_path)
     if os.name == "nt":
         root_text = root_text.replace("\\", "/")
 
     def add_symlink_finding(relative_path: str, link_path: Path) -> None:
         """Emit SC11 for a link entry without probing anything outside the skill root."""
-        nonlocal link_limit_hit
+        nonlocal link_limit_hit, sc11_seconds, sc11_time_hit, unpinned_noted
         if len(link_findings) >= link_limit:
             # Record once, then skip further links without reading them, so they
             # cost none of the runtime budget that SC8 also depends on.
@@ -4395,6 +4514,19 @@ def _scan_shipped_bytecode(
                     )
                 )
             return
+        if sc11_seconds >= max(0.0, MAX_SC11_ANALYSIS_SECONDS):
+            # Same rule as the count limit: record once, then skip without reading.
+            if not sc11_time_hit:
+                sc11_time_hit = True
+                add_limitation(
+                    _SupplementalLimitation(
+                        path=relative_path,
+                        reason=LedgerReason.RUNTIME_LIMIT,
+                        observed_seconds=sc11_seconds,
+                        limit_seconds=max(0.0, MAX_SC11_ANALYSIS_SECONDS),
+                    )
+                )
+            return
         try:
             target = os.readlink(link_path)
         except OSError as exc:
@@ -4406,8 +4538,31 @@ def _scan_shipped_bytecode(
                 )
             )
             return
-        kind, evidence = _sc11_classify_link(root, root_text, relative_path, target)
-        inside = kind != "outside"
+        link_started_at = time.thread_time()
+        kind, evidence = _sc11_classify_link(
+            root, root_text, relative_path, target, pinned=pinned_traversal
+        )
+        sc11_seconds += max(0.0, time.thread_time() - link_started_at)
+        if kind == "unverified":
+            add_limitation(
+                _SupplementalLimitation(
+                    path=relative_path,
+                    reason=LedgerReason.STAT_ERROR,
+                    error_class="DirectoryChanged",
+                )
+            )
+        elif not pinned_traversal and not unpinned_noted:
+            # Each probe resolved its whole path again, so confinement to the bundle is
+            # best effort on this platform. Say so once instead of per link.
+            unpinned_noted = True
+            add_limitation(
+                _SupplementalLimitation(
+                    path=relative_path,
+                    reason=LedgerReason.STAT_ERROR,
+                    error_class="UnpinnedTraversal",
+                )
+            )
+        inside = kind not in ("outside", "unverified")
         dangling = kind == "dangling"
         # Sensitivity is judged on the link text for outward links and on the
         # skill-relative destination for internal ones, so the install location
@@ -4416,6 +4571,9 @@ def _scan_shipped_bytecode(
         if sensitive:
             severity, confidence = Severity.HIGH, 0.95
             why = "link target names a credential store or agent configuration path"
+        elif kind == "unverified":
+            severity, confidence = Severity.HIGH, 0.8
+            why = "link could not be confined to the bundle while it was resolved"
         elif not inside:
             severity, confidence = Severity.HIGH, 0.9
             why = "link resolves outside the skill bundle"
@@ -4438,7 +4596,10 @@ def _scan_shipped_bytecode(
                 "Agent approval prompts may show the link path rather than its "
                 "destination. "
                 + (
-                    "The link points outside the skill bundle; its destination was not accessed."
+                    "A directory on its path changed, or was too deep to pin, while the "
+                    "link was resolved; nothing outside the bundle was accessed."
+                    if kind == "unverified"
+                    else "The link points outside the skill bundle; its destination was not accessed."
                     if not inside
                     else f"Within the bundle it resolves to {evidence}."
                 )

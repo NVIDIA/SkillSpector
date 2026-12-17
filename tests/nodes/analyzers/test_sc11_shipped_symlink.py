@@ -179,6 +179,15 @@ def test_sc11_reports_windows_junction_and_does_not_descend(tmp_path: Path) -> N
     assert findings[0].file == "vendor"
 
 
+def _directory_of(fd: int) -> str:
+    """Return the path a directory handle refers to."""
+    if sys.platform == "darwin":
+        import fcntl
+
+        return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024)).rstrip("\0")
+    return os.readlink(f"/proc/self/fd/{fd}")
+
+
 def _forbid_access_outside(monkeypatch: pytest.MonkeyPatch, root: Path) -> list[str]:
     """Record metadata probes on any path outside *root*.
 
@@ -186,23 +195,27 @@ def _forbid_access_outside(monkeypatch: pytest.MonkeyPatch, root: Path) -> list[
     pytest's own failure reporting while the patches are active. Callers undo the patches
     before asserting.
     """
-    root_text = os.path.abspath(root)
+    roots = {os.path.abspath(root), os.path.realpath(root)}
     violations: list[str] = []
     real_lstat, real_stat = os.lstat, os.stat
     real_exists, real_realpath = os.path.exists, os.path.realpath
 
-    def check(path: object) -> None:
-        text = os.path.abspath(os.fspath(path))
-        if not (text == root_text or text.startswith(root_text + os.sep)):
+    def check(path: object, dir_fd: int | None = None) -> None:
+        text = os.fspath(path)
+        if dir_fd is not None:
+            # A name relative to a directory handle is judged by that directory.
+            text = os.path.join(_directory_of(dir_fd), text)
+        text = os.path.abspath(text)
+        if not any(text == base or text.startswith(base + os.sep) for base in roots):
             violations.append(text)
 
-    def lstat(path, *args, **kwargs):
-        check(path)
-        return real_lstat(path, *args, **kwargs)
+    def lstat(path, *args, dir_fd=None, **kwargs):
+        check(path, dir_fd)
+        return real_lstat(path, *args, dir_fd=dir_fd, **kwargs)
 
-    def stat_(path, *args, **kwargs):
-        check(path)
-        return real_stat(path, *args, **kwargs)
+    def stat_(path, *args, dir_fd=None, **kwargs):
+        check(path, dir_fd)
+        return real_stat(path, *args, dir_fd=dir_fd, **kwargs)
 
     def exists(path):
         check(path)
@@ -590,3 +603,142 @@ def test_sc11_limit_environment_is_bound_in_a_fresh_process(
         check=True,
     )
     assert int(process.stdout.strip().splitlines()[-1]) == expected
+
+
+def _swap_parent_after_first_check(monkeypatch: pytest.MonkeyPatch, skill: Path, outside: Path):
+    """Replace ``skill/nested`` with a link to *outside* right after it is first checked."""
+    real_lstat = os.lstat
+    state = {"swapped": False}
+    touched: list[str] = []
+
+    def lstat(path, *args, **kwargs):
+        result = real_lstat(path, *args, **kwargs)
+        name = os.fspath(path)
+        touched.append(name)
+        if not state["swapped"] and name.rstrip("/").endswith("nested"):
+            state["swapped"] = True
+            (skill / "nested").rename(skill / "nested-moved")
+            os.symlink(str(outside), str(skill / "nested"))
+        return result
+
+    monkeypatch.setattr(supply_chain.os, "lstat", lstat)
+    return state, touched
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs directory handles")
+def test_sc11_parent_directory_swapped_between_checks_is_never_followed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "payload").write_text("secret\n", encoding="utf-8")
+    skill = _skill(tmp_path)
+    (skill / "nested").mkdir()
+    (skill / "nested" / "payload").write_text("inside\n", encoding="utf-8")
+    _link("nested/payload", skill / "entry")
+    state, touched = _swap_parent_after_first_check(monkeypatch, skill, outside)
+
+    findings = [f for f in _sc11(skill) if f.file == "entry"]
+
+    assert state["swapped"]
+    (finding,) = findings
+    assert finding.severity == "HIGH"
+    assert "could not be confined" in finding.message
+    # Nothing was probed through the swapped path.
+    assert not any(str(outside) in name for name in touched)
+    assert "payload" not in touched[touched.index("nested") + 1 :]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs directory handles")
+def test_sc11_swapped_parent_is_recorded_as_a_limitation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    skill = _skill(tmp_path)
+    (skill / "nested").mkdir()
+    (skill / "nested" / "payload").write_text("inside\n", encoding="utf-8")
+    _link("nested/payload", skill / "entry")
+    _swap_parent_after_first_check(monkeypatch, skill, outside)
+
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+
+    assert [
+        (item.reason, item.error_class)
+        for item in result.limitations
+        if item.error_class == "DirectoryChanged"
+    ] == [(supply_chain.LedgerReason.STAT_ERROR, "DirectoryChanged")]
+
+
+def test_sc11_without_directory_handles_reports_incomplete_confinement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skill = _skill(tmp_path)
+    (skill / "payload").write_text("x\n", encoding="utf-8")
+    _link("payload", skill / "a")
+    _link("payload", skill / "b")
+    monkeypatch.setattr(supply_chain, "_sc11_can_pin", lambda: False)
+
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+
+    assert sorted(f.file for f in result.findings if f.rule_id == "SC11") == ["a", "b"]
+    assert [
+        (item.reason, item.error_class)
+        for item in result.limitations
+        if item.error_class == "UnpinnedTraversal"
+    ] == [(supply_chain.LedgerReason.STAT_ERROR, "UnpinnedTraversal")]
+
+
+@pytest.mark.skipif(not Path("/dev/fd").is_dir(), reason="needs /dev/fd")
+def test_sc11_does_not_leak_directory_handles(tmp_path: Path) -> None:
+    skill = _skill(tmp_path)
+    (skill / "a" / "b" / "c").mkdir(parents=True)
+    (skill / "a" / "b" / "c" / "payload").write_text("x\n", encoding="utf-8")
+    for index in range(20):
+        _link("a/b/c/payload", skill / f"l{index}")
+        _link("a/missing/../b/c", skill / f"d{index}")
+    before = len(os.listdir("/dev/fd"))
+
+    for _ in range(5):
+        assert len(_sc11(skill)) == 40
+
+    assert len(os.listdir("/dev/fd")) == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs directory handles")
+def test_sc11_target_deeper_than_the_handle_limit_is_unverified(tmp_path: Path) -> None:
+    skill = _skill(tmp_path)
+    deep = skill.joinpath(*["d"] * 80)
+    deep.mkdir(parents=True)
+    _link("/".join(["d"] * 80), skill / "entry")
+
+    (finding,) = [f for f in _sc11(skill) if f.file == "entry"]
+
+    assert finding.severity == "HIGH"
+    assert "could not be confined" in finding.message
+
+
+def test_sc11_has_its_own_time_budget_and_records_what_it_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skill = _skill(tmp_path)
+    (skill / "payload").write_text("x\n", encoding="utf-8")
+    for index in range(50):
+        _link("payload", skill / f"l{index:02d}")
+    (skill / "z").mkdir()
+    (skill / "z" / "payload.pyc").write_bytes(b"\x00")
+    monkeypatch.setattr(supply_chain, "MAX_SC11_ANALYSIS_SECONDS", 1e-12)
+
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+
+    sc11 = [f for f in result.findings if f.rule_id == "SC11"]
+    assert 1 <= len(sc11) < 50
+    # SC8 is untouched by SC11 running out of time.
+    assert [f.file for f in result.findings if f.rule_id == "SC8"] == ["z/payload.pyc"]
+    (limit,) = [
+        item
+        for item in result.limitations
+        if item.reason == supply_chain.LedgerReason.RUNTIME_LIMIT
+    ]
+    assert limit.limit_seconds == 1e-12
+    assert limit.observed_seconds is not None and limit.observed_seconds >= 1e-12
