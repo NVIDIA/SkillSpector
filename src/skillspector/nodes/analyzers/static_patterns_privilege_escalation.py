@@ -47,6 +47,7 @@ from .common import (
     resolve_call_name,
 )
 from .pattern_defaults import PatternCategory
+from .python_argv_commands import ArgvCommandRule
 
 logger = get_logger(__name__)
 
@@ -1542,7 +1543,10 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
     """Run privilege_escalation patterns and return findings."""
     token = _scan_python_ast_cache_key.set(state.get("python_ast_cache_key"))
     try:
-        response = static_runner.run_static_patterns_with_ledger(state, [sys.modules[__name__]])
+        argv_rule = ArgvCommandRule(ANALYZER_ID, "PE2", analyze)
+        response = static_runner.run_static_patterns_with_ledger(
+            state, [sys.modules[__name__], argv_rule]
+        )
     finally:
         _scan_python_ast_cache_key.reset(token)
     logger.info("%s: %d findings", ANALYZER_ID, len(response["findings"]))
