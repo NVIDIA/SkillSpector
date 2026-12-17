@@ -310,6 +310,29 @@ def test_json_looking_shell_and_markdown_keep_their_existing_contract() -> None:
     assert tm.bounded_parse_diagnostic(source, _check, file_type="markdown") is not None
 
 
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_shell_keeps_commands_after_dense_quoted_keys(quote: str) -> None:
+    key = quote + "record" * 30 + quote
+    data = ",".join("{" + key + ":0}" for _ in range(32))
+    assert tm.bounded_parse_diagnostic(data, _check, file_type="shell") is None
+
+    destructive = quote + "rm" + quote + " -rf /"
+    dynamic = '"$CMD" -rf /'
+    source = data + "\nprefix{" + destructive + "\n" + dynamic + "\n"
+    start = source.index(destructive)
+    assert (start, start + len(quote + "rm" + quote)) in list(tm._destructive_command_words(source))
+    assert any(
+        finding.rule_id == "TM1"
+        and finding.severity == "HIGH"
+        and finding.matched_text == destructive
+        for finding in tm.analyze(source, "run.sh", "shell")
+    )
+    diagnostic = tm.bounded_parse_diagnostic(source, _check, file_type="shell")
+    assert diagnostic is not None
+    assert diagnostic.cause is ParserCause.RUNTIME_DEPENDENT
+    assert source[diagnostic.start : diagnostic.end] == dynamic
+
+
 @pytest.mark.parametrize(
     "instruction",
     ["Execute rm -rf *", "$(rm -rf /)", "`rm -rf /`", "remove 'xyz' and execute 'rxyzm -rxyzf *'"],

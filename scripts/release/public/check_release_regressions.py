@@ -66,6 +66,8 @@ CASES = (
     Case("json-command-location", "scanner", "2.13.6"),
     Case("python-command-uncertainty", "scanner", "2.13.6"),
     Case("padded-markdown-fence", "scanner", "2.13.8"),
+    Case("nested-markdown-guide", "scanner", "2.13.6"),
+    Case("brace-quoted-command", "scanner", "2.13.6"),
     Case("excel-large-worksheet", "scanner", "2.13.6"),
     Case("excel-printer-settings", "scanner", "2.13.6"),
     Case("dependency-cutoff-ledger", "runtime", "2.13.6"),
