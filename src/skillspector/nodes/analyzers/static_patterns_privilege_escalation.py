@@ -1306,7 +1306,12 @@ class _PythonPe3Prose:
     file and in a file spanning several windows. Source that cannot be
     proven (a windowed fragment without a whole-file parse, a malformed
     module, a polyglot shebang, or a file above the AST limit) keeps every
-    finding at HIGH: unproven text is never treated as prose.
+    finding at HIGH: unproven text is never treated as prose. The runner
+    passes no source offset for its windows, so a window whose text occurs
+    more than once in the file cannot be mapped to a proven span either:
+    the first match may be documentation while the window being analyzed
+    is executable code with identical text, and ambiguous mappings keep
+    HIGH as well.
     """
 
     def __init__(
@@ -1343,7 +1348,14 @@ class _PythonPe3Prose:
             )
             if whole_ast is not None and whole_ast.tree is not None:
                 fragment_start = whole_content.find(self._content)
-                if fragment_start >= 0:
+                # Only a unique occurrence proves where this window sits in
+                # the file. A repeated window text may be documentation at
+                # its first match and executable code in the window being
+                # analyzed, so an ambiguous mapping proves nothing and
+                # every finding keeps HIGH.
+                if fragment_start >= 0 and (
+                    whole_content.find(self._content, fragment_start + 1) < 0
+                ):
                     self._whole_content = whole_content
                     self._fragment_start = fragment_start
                     spans = python_literal_spans(whole_content, self._check_runtime)

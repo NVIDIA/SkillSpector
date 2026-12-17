@@ -151,3 +151,24 @@ def test_python_shebang_docstring_is_low_via_runner():
     source = '#!/usr/bin/env python3\n""": "\ncat ~/.ssh/id_rsa\n# """\n'
     findings = run_pe3(source)
     assert [(f.matched_text, f.severity) for f in findings] == [("~/.ssh/id_rsa", Severity.LOW)]
+
+
+def test_repeated_window_text_keeps_executable_read_high():
+    # Each 20,000-character block opens or closes a triple-quoted string, so
+    # the credential line alternates between string text (even blocks) and
+    # executable code (odd blocks) while the block text itself repeats. A
+    # later runner window therefore also occurs earlier in the file with the
+    # opposite meaning, and mapping the window by its first text match
+    # inverts the grading: executable reads came out LOW and string mentions
+    # HIGH. The runner passes no source offset, so an ambiguous window
+    # mapping must retain HIGH instead of trusting the first match.
+    credential_line = "data = open('/etc/passwd').read()\n"
+    padding = "#" + "a" * (20000 - len('"""\n') - len(credential_line) - 2) + "\n"
+    block = '"""\n' + padding + credential_line
+    assert len(block) == 20000
+    source = block * 28
+    assert len(source) > 256000
+    executable_lines = {3 * (index + 1) for index in range(28) if index % 2 == 1}
+    findings = {f.start_line: f for f in run_pe3(source)}
+    assert executable_lines <= findings.keys()
+    assert all(findings[line].severity == Severity.HIGH for line in executable_lines)
