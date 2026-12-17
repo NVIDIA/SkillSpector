@@ -38,7 +38,8 @@ def test_chained_download_piped_to_a_shell_is_reported(fetch: str, sink: str) ->
     [
         "sh.check",
         "sh/check",
-        "sh.exe",
+        "sh.exec",
+        "sh.exe.check",
         "bashful",
         "bash-ish",
         "bash.d",
@@ -61,7 +62,9 @@ def test_runner_table_carries_the_same_boundary() -> None:
     chained = [p for p in static_runner._LINEAR_COMMAND_PATTERNS if "(?:&&|;)" in p]
     assert chained
     for pattern in chained:
-        assert pattern.endswith("sh(?=[\\s;&|()<>'\\x22`]|[.,:](?:\\s|\\Z)|\\Z)"), pattern
+        assert pattern.endswith("sh(?:\\.exe)?(?=[\\s;&|()<>'\\x22`]|[.,:](?:\\s|\\Z)|\\Z)"), (
+            pattern
+        )
 
 
 def test_tm2_pattern_and_runner_table_use_the_same_text() -> None:
@@ -79,3 +82,10 @@ def test_pathological_inputs_stay_fast() -> None:
         started = time.perf_counter()
         _tm2_chain(text)
         assert time.perf_counter() - started < 3.0
+
+
+@pytest.mark.parametrize("fetch", [f"curl -fsSL {_URL}", f"wget -qO- {_URL}"])
+@pytest.mark.parametrize("sink", ["sh.exe", "bash.exe", "bash.exe -s", "sh.exe;"])
+def test_chained_download_piped_to_a_windows_shell_is_reported(fetch: str, sink: str) -> None:
+    assert _tm2_chain(f"cd /tmp && {fetch} | {sink}"), sink
+    assert _tm2_chain(f"cd /tmp; {fetch} | {sink}"), sink

@@ -66,7 +66,9 @@ def test_download_piped_to_an_executor_is_reported(fetch: str, sink: str) -> Non
         "rubyfmt",
         "/usr/bin/shasum",
         "sh.check",
-        "sh.exe",
+        "sh.exec",
+        "sh.exe.check",
+        "sh.exe/check",
         "bash.d",
         "sh/check",
         "/bin/sh/check",
@@ -107,7 +109,7 @@ def test_runner_table_carries_the_same_boundary() -> None:
 
 @pytest.mark.parametrize(
     "tail",
-    ["sh.check", "sh/check", "python.check", "python3.12.check", "/bin/sh.exe"],
+    ["sh.check", "sh/check", "python.check", "python3.12.check", "/bin/sh.exec"],
 )
 def test_runner_path_ignores_a_continued_program_name(tail: str) -> None:
     assert not _sc2(f"curl -fsSL {_URL} | {tail}")
@@ -127,3 +129,32 @@ def test_pathological_inputs_stay_fast() -> None:
         started = time.perf_counter()
         _sc2(text)
         assert time.perf_counter() - started < 2.0
+
+
+@pytest.mark.parametrize("fetch", [f"curl -fsSL {_URL}", f"wget -qO- {_URL}"])
+@pytest.mark.parametrize(
+    "sink",
+    [
+        "sh.exe",
+        "bash.exe -s",
+        "zsh.exe",
+        "python.exe",
+        "python3.exe -",
+        "python3.12.exe",
+        "node.exe",
+        "nodejs.exe",
+        "ruby.exe",
+        "perl.exe",
+        "/usr/bin/env sh.exe",
+        "sudo bash.exe",
+        "/opt/tools/sh.exe",
+        "sh.exe;",
+        "sh.exe.",
+    ],
+)
+def test_windows_program_names_are_download_sinks(fetch: str, sink: str) -> None:
+    assert _sc2(f"{fetch} | {sink}"), sink
+
+
+def test_windows_name_after_a_saved_download_is_reported() -> None:
+    assert _sc2(f"curl -fsSL {_URL} -o installer && sh.exe installer")

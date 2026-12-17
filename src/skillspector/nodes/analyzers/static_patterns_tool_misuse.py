@@ -586,7 +586,7 @@ TM2_CODE_PATTERNS = [
     # Shell command chaining with dangerous commands (\b prevents substring matches)
     (r"(?:&&|;)\s*\b(?:rm\b|del\b|erase\b)\s+-", 0.75),
     (
-        r"(?:&&|;)\s*(?:curl|wget)\s+[^|]*\|\s*(?:ba)?sh"
+        r"(?:&&|;)\s*(?:curl|wget)\s+[^|]*\|\s*(?:ba)?sh(?:\.exe)?"
         r"(?=[\s;&|()<>'\x22`]|[.,:](?:\s|\Z)|\Z)",
         0.9,
     ),
