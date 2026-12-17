@@ -178,6 +178,8 @@ _HEREDOC_END = {"'": "\n'@", '"': '\n"@'}
 # A redirection of the success stream: the value goes to a file, not down the
 # pipeline. ``2>`` and friends redirect other streams and keep it.
 _SUCCESS_REDIRECT = re.compile(r"^(?:[1*])?>")
+# Any stream redirection: ``>``, ``>>``, ``2>``, ``*>``, ``3>>``.
+_REDIRECTION = re.compile(r"(?:[1-6*])?>>?")
 # Stages that hand the text they receive on to the next stage unchanged.
 _PASSING_COMMANDS = frozenset(
     {
@@ -793,14 +795,31 @@ def _exec_operand(args: list[_Atom]) -> list[_Atom]:
     return operand
 
 
+def _without_redirections(args: list[_Atom]) -> list[_Atom]:
+    """``args`` without redirections (``2>$null``, ``> log.txt``) and their targets."""
+    kept: list[_Atom] = []
+    target_next = False
+    for atom in args:
+        word = atom.text if atom.kind == "word" else ""
+        if target_next:
+            target_next = False
+        elif _REDIRECTION.match(word):
+            # ``2>`` alone takes the next word; ``2>$null`` and ``2>&1`` carry theirs.
+            target_next = _REDIRECTION.fullmatch(word) is not None
+        else:
+            kept.append(atom)
+    return kept
+
+
 def _takes_pipeline_input(elem: _Element, prose: bool = False) -> bool:
     """True when ``Invoke-Expression`` here still has its command to bind.
 
-    ``-Command`` takes it, and in PowerShell source so does a string or a
-    variable. In a line of documentation or of another language, a quote after
-    ``iex`` usually belongs to the surrounding text.
+    ``-Command`` takes it, and in PowerShell source so does any positional
+    operand: a bare command word, a string, a variable or a group. In a line of
+    documentation or of another language, what follows ``iex`` usually belongs
+    to the surrounding text.
     """
-    args = elem[_command_index(elem) + 1 :]
+    args = _without_redirections(elem[_command_index(elem) + 1 :])
     operand = _exec_operand(args)
     if not operand:
         return True
@@ -808,7 +827,7 @@ def _takes_pipeline_input(elem: _Element, prose: bool = False) -> bool:
         param = atom.text[1:].partition(":")[0].lower() if atom.text.startswith("-") else ""
         if param and "command".startswith(param):
             return False
-    return prose or not (operand[0].kind == "str" or operand[0].text.startswith("$"))
+    return prose
 
 
 def _arguments(atoms: list[_Atom]) -> list[list[_Atom]]:
