@@ -455,6 +455,8 @@ def _check_rp1_docker(
     source_invocation: str | None = None,
 ) -> None:
     """Check Docker image operands within one source command context."""
+    line_num = source_line or 1
+    line_cursor = 0
     for m in _RP1_DOCKER_CMD.finditer(content):
         if argv_command and m.start() != 0:
             break
@@ -482,7 +484,9 @@ def _check_rp1_docker(
             # JSON permits escaped lone surrogates, which cannot be emitted as UTF-8.
             evidence = evidence.encode("utf-8", "backslashreplace").decode("utf-8")
             fingerprint_text = fingerprint_text.encode("utf-8", "backslashreplace").decode("utf-8")
-        line_num = source_line or _find_line(content, m.start())
+        else:
+            line_num += content.count("\n", line_cursor, m.start())
+            line_cursor = m.start()
         budget.emit(
             Finding(
                 rule_id="RP1",

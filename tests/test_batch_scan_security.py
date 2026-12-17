@@ -109,11 +109,18 @@ async def test_compat_parse_failures_retry_and_remain_visible(
 
     with runner.deepseek_compat():
         analyzer = (
-            runner.LLMAnalyzerBase(base_prompt="Review the supplied skill", model="test", timeout=7)
+            runner.LLMAnalyzerBase(
+                base_prompt="Review the supplied skill",
+                model="test",
+                timeout=7,
+                recovery_rule_ids=("P1",),
+            )
             if analyzer_kind == "discovery"
             else runner.LLMMetaAnalyzer(model="test", timeout=7)
         )
         assert analyzer._timeout == 7
+        if analyzer_kind == "discovery":
+            assert analyzer.recovery_rule_ids == ("P1",)
         outcome = (
             await analyzer.arun_batches_detailed([batch])
             if asynchronous
@@ -170,6 +177,28 @@ def _mock_scan(monkeypatch: pytest.MonkeyPatch, mutate=None) -> dict:
     monkeypatch.setattr(runner, "run_gap_fill", gap_fill, raising=False)
     monkeypatch.setattr(batch_scan, "run_gap_fill", gap_fill, raising=False)
     return observed
+
+
+@pytest.mark.parametrize(
+    "language, instructions",
+    [
+        ("zh", "整理这些资料并写出摘要"),
+        ("ja", "これらの資料を整理してください"),
+        ("ko", "이 문서를 요약해주세요"),
+    ],
+)
+def test_auto_language_prefers_instruction_snapshot(language, instructions):
+    snapshot = {"notes.txt": "Reference", "README.md": "Documentation", "SKILL.md": instructions}
+    assert runner.detect_skill_language(snapshot) == language
+
+
+@pytest.mark.parametrize("instructions", [None, "", "---"])
+def test_auto_language_breaks_support_file_ties_deterministically(instructions):
+    snapshot = {"a.md": "資料整理", "b.txt": "Summarize"}
+    if instructions is not None:
+        snapshot["SKILL.md"] = instructions
+    assert runner.detect_skill_language(snapshot) == "en"
+    assert runner.detect_skill_language(dict(reversed(snapshot.items()))) == "en"
 
 
 @pytest.mark.parametrize("language", ["auto", "zh"])

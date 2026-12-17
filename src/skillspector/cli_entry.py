@@ -57,6 +57,20 @@ def version_callback(value: bool) -> None:
         raise typer.Exit()
 
 
+def _pi_path_interpreter(value: bool) -> None:
+    """Identify this CLI's local Python without loading the scanner or inspecting a scan input."""
+    if value:
+        import json
+        import sys
+
+        from skillspector.windows_path import classify
+
+        if sys.platform != "win32" or classify(sys.executable) != "file":
+            raise typer.Exit(1)
+        typer.echo(json.dumps(["skillspector.pi.python.v1", sys.executable], ensure_ascii=True))
+        raise typer.Exit()
+
+
 def main(
     version: Annotated[
         bool | None,
@@ -66,6 +80,12 @@ def main(
             help="Show version and exit.",
             callback=version_callback,
             is_eager=True,
+        ),
+    ] = None,
+    pi_path_interpreter: Annotated[
+        bool | None,
+        typer.Option(
+            "--pi-path-interpreter", hidden=True, callback=_pi_path_interpreter, is_eager=True
         ),
     ] = None,
 ) -> None:
