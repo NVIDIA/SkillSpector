@@ -42,10 +42,13 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass
-from errno import ELOOP, ENOENT, ENOTDIR
+from errno import EINTR, ELOOP, ENOENT, ENOTDIR
+from functools import cache
 from pathlib import Path, PurePosixPath
 from stat import S_IFMT, S_ISDIR, S_ISLNK, S_ISREG
 from time import monotonic
@@ -61,6 +64,9 @@ logger = get_logger(__name__)
 
 _HAS_SECURE_DIR_FD = os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
 _IS_WINDOWS = os.name == "nt"
+_IS_MACOS = sys.platform == "darwin"
+
+_OpenAt = Callable[[str, int, int], int]
 
 ALLOWED_GIT_HOSTS = frozenset(
     {
@@ -304,22 +310,67 @@ def _open_regular_file_no_follow(file_path: Path) -> BinaryIO:
     """Open a regular file without following symlinks.
 
     Descriptor-relative opens protect every path component against replacement
-    races. Windows uses a reparse-point handle and validates the opened handle's
-    canonical path before exposing its contents.
+    races. Some macOS Python builds omit ``dir_fd`` support, so the same
+    traversal calls libc ``openat`` there. Windows uses a reparse-point handle
+    and validates the opened handle's canonical path before exposing its
+    contents.
     """
     absolute_path = _normalize_root_owned_alias(file_path)
     if _has_symlinked_parent(absolute_path):
         raise _UnsafeFileError(f"Could not safely open file: {file_path}")
     if _HAS_SECURE_DIR_FD:
-        return _open_regular_file_from_trusted_directory(absolute_path)
+        return _open_regular_file_from_trusted_directory(absolute_path, _os_open_at)
     if _IS_WINDOWS:
         return _open_regular_file_from_windows_handle(absolute_path)
+    macos_open_at = _macos_libc_open_at() if _IS_MACOS else None
+    if macos_open_at is not None:
+        return _open_regular_file_from_trusted_directory(absolute_path, macos_open_at)
     raise _UnsafeFileError(
         f"Secure no-follow file opens are unavailable on this platform: {file_path}"
     )
 
 
-def _open_regular_file_from_trusted_directory(file_path: Path) -> BinaryIO:
+def _os_open_at(name: str, flags: int, directory_fd: int) -> int:
+    """Open *name* relative to *directory_fd* through ``os.open``."""
+    return os.open(name, flags, dir_fd=directory_fd)
+
+
+@cache
+def _macos_libc_open_at() -> _OpenAt | None:
+    """Return libc ``openat`` for macOS Python builds that omit ``dir_fd`` support.
+
+    Such builds leave ``os.open(..., dir_fd=...)`` out at compile time even
+    though the running system provides ``openat``. Only the fixed arguments
+    are declared: these opens never create files, so the variadic mode
+    argument is never passed.
+    """
+    if not all(hasattr(os, flag) for flag in ("O_CLOEXEC", "O_DIRECTORY", "O_NOFOLLOW")):
+        return None
+    try:
+        import ctypes
+
+        libc_open_at = ctypes.CDLL(None, use_errno=True).openat
+    except (AttributeError, ImportError, OSError):
+        return None
+    libc_open_at.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    libc_open_at.restype = ctypes.c_int
+
+    def open_at(name: str, flags: int, directory_fd: int) -> int:
+        encoded_name = os.fsencode(name)
+        if b"\0" in encoded_name:
+            raise ValueError("embedded null byte")
+        while True:
+            descriptor = libc_open_at(directory_fd, encoded_name, flags | os.O_CLOEXEC)
+            if descriptor >= 0:
+                return descriptor
+            error = ctypes.get_errno()
+            if error != EINTR:
+                raise OSError(error, os.strerror(error), name)
+
+    return open_at
+
+
+def _open_regular_file_from_trusted_directory(file_path: Path, open_at: _OpenAt) -> BinaryIO:
     """Open *file_path* one non-symlinked component at a time."""
     # Traversal only needs search access on each component. Prefer O_PATH where it
     # exists (Linux); O_RDONLY additionally demands read access, which sandboxes
@@ -330,13 +381,13 @@ def _open_regular_file_from_trusted_directory(file_path: Path) -> BinaryIO:
     try:
         directory_fd = os.open(file_path.anchor, directory_flags)
         for part in file_path.parts[1:-1]:
-            next_directory_fd = os.open(part, directory_flags, dir_fd=directory_fd)
+            next_directory_fd = open_at(part, directory_flags, directory_fd)
             _close_fd_safely(directory_fd)
             directory_fd = next_directory_fd
-        source_fd = os.open(
+        source_fd = open_at(
             file_path.name,
             os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
-            dir_fd=directory_fd,
+            directory_fd,
         )
     except FileNotFoundError:
         raise FileNotFoundError(f"File not found: {file_path}") from None
