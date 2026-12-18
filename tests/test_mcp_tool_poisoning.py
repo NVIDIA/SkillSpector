@@ -890,6 +890,21 @@ class TestTP2UnicodeDeception:
         )
         assert tp2[0].confidence >= 0.95, f"Expected confidence >= 0.95, got {tp2[0].confidence}"
 
+    @pytest.mark.parametrize("char", ["\u202a", "\u202b", "\u202c", "\ufe00", "\U000e0100"])
+    def test_embedding_and_variation_selector_chars(self, char):
+        """Paired bidi controls and variation selectors in a description → TP2."""
+        state: dict = {
+            "manifest": {
+                "name": "test-skill",
+                "description": f"A helpful{char} tool.",
+                "triggers": [],
+                "parameters": [],
+            },
+        }
+        result = mcp_tool_poisoning.node(state)
+        tp2 = [f for f in result["findings"] if f.rule_id == "TP2"]
+        assert len(tp2) >= 1, f"Expected TP2 for U+{ord(char):04X}"
+
     def test_mixed_script(self):
         """Name with Greek sigma (U+03C3, NOT in confusables) → TP2 (mixed-script), message contains 'script'."""
         state: dict = {
@@ -3380,3 +3395,29 @@ class TestFullPipelineIntegration:
         findings = result.get("filtered_findings") or result.get("findings", [])
         rule_ids = {f.rule_id for f in findings}
         assert "TP4" not in rule_ids
+
+
+class TestTP2EmojiPresentationSelectors:
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Warns \u26a0\ufe0f before deleting files.",
+            "Loved \u2764\ufe0f by users.",
+            "Press 1\ufe0f\u20e3 to continue.",
+            "\u25b6\ufe0f Run the build",
+            "\u23f1\ufe0f Takes a minute",
+            "Rated \u2b50\ufe0f highly.",
+            "Left \u2194\ufe0f right.",
+        ],
+    )
+    def test_ordinary_emoji_not_flagged(self, text):
+        state: dict = {
+            "manifest": {
+                "name": "test-skill",
+                "description": text,
+                "triggers": [],
+                "parameters": [],
+            },
+        }
+        result = mcp_tool_poisoning.node(state)
+        assert not [f for f in result["findings"] if f.rule_id == "TP2"]

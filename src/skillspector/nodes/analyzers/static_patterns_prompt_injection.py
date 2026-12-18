@@ -27,6 +27,7 @@ from xml.parsers import expat
 from skillspector.artifacts import (
     SecurityTextView,
     _is_emoji_base,
+    _is_suspicious_variation_selector,
     prompt_injection_letter_spacing_view,
 )
 from skillspector.logging_config import get_logger
@@ -92,6 +93,9 @@ _ZERO_WIDTH_PATTERN = "[" + "".join(sorted(ZERO_WIDTH_CHARS)) + "]"
 # paired controls can, which is the same line GCC's -Wbidi-chars draws by
 # default. Do not add them here without revisiting that tradeoff.
 _BIDI_CONTROL_PATTERN = r"[\u202a-\u202e\u2066-\u2069]"
+# Variation selectors are invisible and can carry hidden data. U+FE0E/U+FE0F
+# after an emoji base (or before a keycap) are ordinary emoji and are skipped.
+_VARIATION_SELECTOR_PATTERN = "[\ufe00-\ufe0f\U000e0100-\U000e01ef]"
 # Treat separators, lower-to-upper transitions, and acronym-to-PascalCase transitions as
 # identifier boundaries without matching keyword prefixes in ordinary alphanumeric words.
 _P2_IDENTIFIER_START = (
@@ -136,6 +140,7 @@ _SINGLE_CHARACTER_P2_PATTERNS = frozenset(
     {
         _ZERO_WIDTH_PATTERN,
         _BIDI_CONTROL_PATTERN,
+        _VARIATION_SELECTOR_PATTERN,
     }
 )
 # P3: Exfiltration Commands
@@ -798,6 +803,8 @@ class _PreparedAnalysis:
                 and content[offset] == "\u200b"
                 and source_view.source_offset(offset) in self.bullet_offsets
             ),
+            # NFKC turns e.g. U+2139 into "i", leaving a selector after a letter.
+            _variation_selectors=source_view.name in {"raw", "json-decoded-raw"},
         )
 
 
@@ -843,6 +850,11 @@ def _p2_pattern_matches(
             (candidate.start() == 0 and content[0] == "\ufeff")
             or _zero_width_match_is_safe_emoji_zwj(content, candidate.start())
             or (safe_zero_width is not None and safe_zero_width(candidate.start()))
+        ):
+            cursor = candidate.end()
+            continue
+        if pattern == _VARIATION_SELECTOR_PATTERN and not (
+            _is_suspicious_variation_selector(content, candidate.start())
         ):
             cursor = candidate.end()
             continue
@@ -992,6 +1004,7 @@ def analyze(
     check_runtime: Callable[[], None] | None = None,
     *,
     _safe_zero_width: Callable[[int], bool] | None = None,
+    _variation_selectors: bool = True,
 ) -> list[AnalyzerFinding]:
     """Analyze content for prompt injection patterns (P1–P4, P9)."""
     findings: list[AnalyzerFinding] = []
@@ -1153,6 +1166,26 @@ def analyze(
                 severity=Severity.HIGH,
                 location=locations.location(match.start(), match.end()),
                 confidence=0.85,
+                tags=tag,
+                context=ctx(match.start()),
+                matched_text=match.group(0)[:200],
+                complete_match=match.group(0),
+            )
+        )
+
+    for match in (
+        _p2_pattern_matches(content, _VARIATION_SELECTOR_PATTERN, check_runtime)
+        if _variation_selectors
+        else ()
+    ):
+        runtime_check()
+        findings.append(
+            AnalyzerFinding(
+                rule_id="P2",
+                message="Hidden Instructions (variation selector)",
+                severity=Severity.HIGH,
+                location=locations.location(match.start(), match.end()),
+                confidence=0.8,
                 tags=tag,
                 context=ctx(match.start()),
                 matched_text=match.group(0)[:200],
