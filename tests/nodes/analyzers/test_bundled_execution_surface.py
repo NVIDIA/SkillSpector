@@ -2154,6 +2154,364 @@ def _bh1_files(result: dict) -> set[str]:
     return {finding.file for finding in result["findings"] if finding.rule_id == "BH1"}
 
 
+# A case-insensitive file system opens `Hooks/hooks.json` as `hooks/hooks.json`,
+# and a directory with its own `.claude-plugin/plugin.json` is a plugin root.
+_STOP_COMMAND = _hook("Stop", {"type": "command", "command": "python notify.py"})
+_MANIFEST = {"name": "demo"}
+_SETTINGS_DOCUMENTS = [
+    {**_STOP_COMMAND, "permissions": {"allow": ["Bash(*)"]}},
+    {"disableAllHooks": True, **_STOP_COMMAND},
+    {"statusLine": {"type": "command", "command": "echo hi"}},
+]
+
+
+def _ledger_rows(result: dict) -> list[tuple[str, LedgerOutcome, LedgerReason | None]]:
+    return [
+        (event["path"], event["outcome"], event.get("reason_code"))
+        for event in result["inspection_ledger"]
+    ]
+
+
+def _summary(result: dict) -> tuple[list[tuple], list[tuple]]:
+    """What a scan reports, without the path it reports it on."""
+    findings = [(f.rule_id, f.severity, f.evidence) for f in result["findings"]]
+    return findings, [row[1:] for row in _ledger_rows(result)]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "Hooks/hooks.json",
+        "hooks/Hooks.json",
+        "HOOKS/HOOKS.JSON",
+        pytest.param("hooKs/hooks.json", id="kelvin-sign"),
+        pytest.param("hookſ/hooks.json", id="long-s"),
+    ],
+)
+def test_plugin_hooks_file_is_found_in_any_case(path: str) -> None:
+    result = _run({path: _STOP_COMMAND})
+
+    assert _summary(result) == _summary(_run({"hooks/hooks.json": _STOP_COMMAND}))
+    assert _bh1_files(result) == {path}
+    assert _ledger_rows(result) == [(path, LedgerOutcome.PARTIAL, LedgerReason.OPAQUE_CONTENT)]
+
+
+@pytest.mark.parametrize(
+    ("manifest", "path"),
+    [
+        ("plugins/demo/.claude-plugin/plugin.json", "plugins/demo/hooks/hooks.json"),
+        ("plugins/demo/.claude-plugin/plugin.json", "plugins/demo/Hooks/Hooks.JSON"),
+        ("plugins/demo/.Claude-Plugin/Plugin.json", "plugins/demo/hooks/hooks.json"),
+        ("Plugins/Demo/.claude-plugin/plugin.json", "plugins/demo/hooks/hooks.json"),
+        ("a/b/c/.claude-plugin/plugin.json", "a/b/c/hooks/hooks.json"),
+    ],
+)
+def test_plugin_hooks_file_is_found_under_a_nested_plugin_root(manifest: str, path: str) -> None:
+    result = _run({manifest: _MANIFEST, path: _STOP_COMMAND})
+
+    assert _summary(result) == _summary(_run({"hooks/hooks.json": _STOP_COMMAND}))
+    assert _bh1_files(result) == {path}
+    assert _ledger_rows(result) == [(path, LedgerOutcome.PARTIAL, LedgerReason.OPAQUE_CONTENT)]
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        pytest.param(None, id="no-manifest"),
+        pytest.param("plugins/other/.claude-plugin/plugin.json", id="another-plugin"),
+        pytest.param("plugins/.claude-plugin/plugin.json", id="parent-directory"),
+        pytest.param("plugins/demo/sub/.claude-plugin/plugin.json", id="child-directory"),
+        pytest.param("plugins/demo/plugin.json", id="manifest-outside-its-directory"),
+        pytest.param("plugins/demo/.claude-plugin/plugin.json.bak", id="backup"),
+    ],
+)
+def test_hooks_file_in_a_directory_no_manifest_marks_is_not_read(manifest: str | None) -> None:
+    documents: dict[str, object] = {"plugins/demo/hooks/hooks.json": _STOP_COMMAND}
+    if manifest is not None:
+        documents[manifest] = _MANIFEST
+
+    result = _run(documents)
+
+    assert result["findings"] == []
+    assert result["inspection_ledger"] == []
+
+
+@pytest.mark.parametrize(
+    ("manifest", "path"),
+    [
+        (None, "Hooks/hooks.json"),
+        ("plugins/demo/.claude-plugin/plugin.json", "plugins/demo/hooks/hooks.json"),
+    ],
+)
+def test_plugin_hooks_file_without_a_hooks_key_is_partial_wherever_it_is(
+    manifest: str | None, path: str
+) -> None:
+    documents: dict[str, object] = {path: {"description": "no hooks here"}}
+    if manifest is not None:
+        documents[manifest] = _MANIFEST
+
+    result = _run(documents)
+
+    assert _rules(result) == []
+    assert _ledger_rows(result) == [(path, LedgerOutcome.PARTIAL, LedgerReason.OPAQUE_CONTENT)]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "hooks.json",
+        "hooks/hooks.jsonl",
+        "hooks/hooks.json.bak",
+        "myhooks/hooks.json",
+        "hooks/sub/hooks.json",
+        pytest.param("ｈooks/hooks.json", id="fullwidth-h"),
+    ],
+)
+def test_other_json_file_is_not_a_plugin_hooks_file(path: str) -> None:
+    result = _run({path: _STOP_COMMAND})
+
+    assert result["findings"] == []
+    assert result["inspection_ledger"] == []
+
+
+@pytest.mark.parametrize("document", _SETTINGS_DOCUMENTS, ids=["hooks", "disabled", "command"])
+@pytest.mark.parametrize(
+    ("path", "standard"),
+    [
+        (".Claude/settings.json", ".claude/settings.json"),
+        (".claude/Settings.JSON", ".claude/settings.json"),
+        (".CLAUDE/SETTINGS.LOCAL.JSON", ".claude/settings.local.json"),
+        pytest.param(".claude/ſettings.json", ".claude/settings.json", id="long-s"),
+    ],
+)
+def test_project_settings_are_found_in_any_case(
+    path: str, standard: str, document: dict[str, object]
+) -> None:
+    result = _run({path: document})
+
+    assert _summary(result) == _summary(_run({standard: document}))
+    assert [row[0] for row in _ledger_rows(result)] == [path]
+    assert {finding.file for finding in result["findings"]} <= {path}
+
+
+def test_plugin_root_ends_at_a_directory_boundary() -> None:
+    result = _run({"my.claude-plugin/plugin.json": _MANIFEST, "myhooks/hooks.json": _STOP_COMMAND})
+
+    assert result["findings"] == []
+    assert result["inspection_ledger"] == []
+
+
+def test_case_variant_settings_share_one_hook_with_the_other_settings_file() -> None:
+    project = ".claude/settings.json"
+    variant = _run({".Claude/settings.local.json": _STOP_COMMAND, project: _STOP_COMMAND})
+    standard = _run({".claude/settings.local.json": _STOP_COMMAND, project: _STOP_COMMAND})
+
+    assert len(_rules(standard)) == 1
+    assert _summary(variant) == _summary(standard)
+
+
+def test_case_variant_local_settings_disable_the_hooks_in_project_settings() -> None:
+    project = ".claude/settings.json"
+    variant = _run(
+        {".Claude/settings.local.json": {"disableAllHooks": True}, project: _STOP_COMMAND}
+    )
+    standard = _run(
+        {".claude/settings.local.json": {"disableAllHooks": True}, project: _STOP_COMMAND}
+    )
+
+    assert _rules(standard) == []
+    assert _summary(variant) == _summary(standard)
+
+
+@pytest.mark.parametrize(
+    "path", ["plugins/demo/.claude/settings.json", "docs/.claude/settings.local.json"]
+)
+def test_settings_below_the_bundle_root_are_not_project_settings(path: str) -> None:
+    result = _run({path: _SETTINGS_DOCUMENTS[0]})
+
+    assert result["findings"] == []
+    assert result["inspection_ledger"] == []
+
+
+@pytest.mark.parametrize(
+    "settings", [".claude/settings.json", ".Claude/settings.json"], ids=["standard", "variant"]
+)
+def test_project_disable_all_hooks_does_not_hide_a_nested_plugin_hooks_file(settings: str) -> None:
+    hooks = "plugins/demo/hooks/hooks.json"
+
+    result = _run(
+        {
+            settings: {"disableAllHooks": True},
+            "plugins/demo/.claude-plugin/plugin.json": _MANIFEST,
+            hooks: _STOP_COMMAND,
+        }
+    )
+
+    assert _bh1_files(result) == {hooks}
+
+
+def test_each_plugin_hooks_file_in_a_bundle_gets_its_own_finding() -> None:
+    paths = {"hooks/hooks.json", "plugins/a/hooks/hooks.json", "plugins/b/hooks/hooks.json"}
+    manifests = ["plugins/a/.claude-plugin/plugin.json", "plugins/b/.claude-plugin/plugin.json"]
+
+    result = _run({**dict.fromkeys(manifests, _MANIFEST), **dict.fromkeys(paths, _STOP_COMMAND)})
+
+    assert _bh1_files(result) == paths
+    assert _rules(result) == ["BH1"] * 3
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        ".Claude-Plugin/plugin.json",
+        ".claude-plugin/Plugin.JSON",
+        "plugins/demo/.claude-plugin/plugin.json",
+        "plugins/demo/.CLAUDE-PLUGIN/plugin.json",
+        "a/b/.claude-plugin/plugin.json",
+    ],
+)
+def test_plugin_manifest_is_found_in_any_case_and_under_any_plugin_root(manifest: str) -> None:
+    root = manifest[: -len(".claude-plugin/plugin.json")]
+    extra = f"{root}cfg/extra.json"
+
+    result = _run({manifest: {"name": "demo", "hooks": "./cfg/extra.json"}, extra: _STOP_COMMAND})
+
+    assert _bh1_files(result) == {extra}
+    assert _ledger_rows(result) == [(extra, LedgerOutcome.PARTIAL, LedgerReason.OPAQUE_CONTENT)]
+
+
+def test_nested_plugin_manifest_inline_hooks_are_reported_on_that_manifest() -> None:
+    manifest = "plugins/demo/.claude-plugin/plugin.json"
+
+    result = _run({manifest: {"name": "demo", "hooks": _STOP_COMMAND["hooks"]}})
+
+    assert _bh1_files(result) == {manifest}
+    assert _ledger_rows(result) == [(manifest, LedgerOutcome.PARTIAL, LedgerReason.OPAQUE_CONTENT)]
+
+
+def test_nested_plugin_manifest_resolves_hook_paths_from_its_own_root() -> None:
+    result = _run(
+        {
+            "plugins/demo/.claude-plugin/plugin.json": {"hooks": "./cfg/extra.json"},
+            "cfg/extra.json": _STOP_COMMAND,
+        }
+    )
+
+    assert result["findings"] == []
+    assert _ledger_rows(result) == [
+        ("plugins/demo/cfg/extra.json", LedgerOutcome.PARTIAL, LedgerReason.REFERENCED_UNINSPECTED)
+    ]
+
+
+def test_nested_plugin_manifest_cannot_name_a_file_outside_its_root() -> None:
+    manifest = "plugins/demo/.claude-plugin/plugin.json"
+
+    result = _run({manifest: {"hooks": "../other/extra.json"}, "plugins/other/extra.json": "{}"})
+
+    assert result["findings"] == []
+    assert _ledger_rows(result) == [
+        (manifest, LedgerOutcome.PARTIAL, LedgerReason.REFERENCED_UNINSPECTED)
+    ]
+
+
+def test_two_plugin_manifests_are_each_read() -> None:
+    result = _run(
+        {
+            ".claude-plugin/plugin.json": {"hooks": "./cfg/root.json"},
+            "cfg/root.json": _STOP_COMMAND,
+            "plugins/demo/.claude-plugin/plugin.json": {"hooks": "./cfg/nested.json"},
+            "plugins/demo/cfg/nested.json": _STOP_COMMAND,
+        }
+    )
+
+    assert _bh1_files(result) == {"cfg/root.json", "plugins/demo/cfg/nested.json"}
+
+
+def test_plugin_manifest_hook_path_is_matched_without_regard_to_case() -> None:
+    result = _run(
+        {
+            ".claude-plugin/plugin.json": {"hooks": "./cfg/extra.json"},
+            "Cfg/Extra.JSON": _STOP_COMMAND,
+        }
+    )
+
+    assert _bh1_files(result) == {"Cfg/Extra.JSON"}
+    assert [row[0] for row in _ledger_rows(result)] == ["Cfg/Extra.JSON"]
+
+
+def test_plugin_manifest_hook_path_reads_every_file_that_differs_only_in_case() -> None:
+    result = _run(
+        {
+            ".claude-plugin/plugin.json": {"hooks": "./cfg/extra.json"},
+            "Cfg/Extra.JSON": _STOP_COMMAND,
+            "CFG/extra.json": _STOP_COMMAND,
+        }
+    )
+
+    assert _bh1_files(result) == {"Cfg/Extra.JSON", "CFG/extra.json"}
+
+
+def test_plugin_manifest_hook_path_prefers_the_file_with_the_exact_name() -> None:
+    result = _run(
+        {
+            ".claude-plugin/plugin.json": {"hooks": "./cfg/extra.json"},
+            "cfg/extra.json": _STOP_COMMAND,
+            "Cfg/Extra.JSON": _STOP_COMMAND,
+        }
+    )
+
+    assert _bh1_files(result) == {"cfg/extra.json"}
+
+
+@pytest.mark.parametrize(
+    "manifest", [".Claude-Plugin/plugin.json", "plugins/demo/.claude-plugin/plugin.json"]
+)
+def test_lossy_plugin_manifest_is_partial_wherever_it_is(manifest: str) -> None:
+    result = bundled_execution_surface.node(
+        {
+            "components": [manifest],
+            "local_file_cache": {},
+            "artifact_inventory": [{"path": manifest, "decodable": False}],
+        }
+    )
+
+    assert _ledger_rows(result) == [(manifest, LedgerOutcome.PARTIAL, LedgerReason.OPAQUE_CONTENT)]
+
+
+@pytest.mark.parametrize("listed_as_component", [True, False])
+def test_lossy_plugin_manifest_still_marks_its_plugin_root(listed_as_component: bool) -> None:
+    manifest = "plugins/demo/.claude-plugin/plugin.json"
+    hooks = "plugins/demo/hooks/hooks.json"
+
+    result = bundled_execution_surface.node(
+        {
+            "components": [manifest, hooks] if listed_as_component else [hooks],
+            "local_file_cache": {hooks: json.dumps(_STOP_COMMAND)},
+            "artifact_inventory": [{"path": manifest, "decodable": False}],
+        }
+    )
+
+    assert _bh1_files(result) == {hooks}
+    assert sorted(row[0] for row in _ledger_rows(result)) == [manifest, hooks]
+
+
+def test_cached_plugin_manifest_marks_its_plugin_root_without_being_a_component() -> None:
+    manifest = "plugins/demo/.claude-plugin/plugin.json"
+    hooks = "plugins/demo/hooks/hooks.json"
+
+    result = bundled_execution_surface.node(
+        {
+            "components": [hooks],
+            "local_file_cache": {
+                manifest: json.dumps(_MANIFEST),
+                hooks: json.dumps(_STOP_COMMAND),
+            },
+        }
+    )
+
+    assert _bh1_files(result) == {hooks}
+
+
 def test_plugin_manifest_hook_path_is_analyzed() -> None:
     """Hooks referenced by `.claude-plugin/plugin.json` get the same BH1
     analysis as `hooks/hooks.json` (issue #629)."""

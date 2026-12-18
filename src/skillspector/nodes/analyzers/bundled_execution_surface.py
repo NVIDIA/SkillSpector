@@ -11,7 +11,7 @@ import math
 import posixpath
 import re
 import socket
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Final
 from urllib.parse import urlsplit
@@ -36,7 +36,8 @@ ANALYZER_ID = "bundled_execution_surface"
 logger = get_logger(__name__)
 
 _PROJECT_SETTINGS: Final = (".claude/settings.local.json", ".claude/settings.json")
-_APPLICABLE_PATHS: Final = frozenset(("hooks/hooks.json", *_PROJECT_SETTINGS))
+_PLUGIN_HOOKS_PATH: Final = "hooks/hooks.json"
+_APPLICABLE_PATHS: Final = frozenset((_PLUGIN_HOOKS_PATH, *_PROJECT_SETTINGS))
 # Claude Code also loads plugin hooks from the `hooks` field of
 # `.claude-plugin/plugin.json` (a path, a list of paths, or an inline object).
 _PLUGIN_MANIFEST_PATH: Final = ".claude-plugin/plugin.json"
@@ -1109,6 +1110,46 @@ def _permission_allow_declaration(value: str) -> _PermissionDeclaration | None:
     return None
 
 
+def _project_settings_path(path: str) -> str | None:
+    """Name the project settings file that a bundle path is opened as, if any.
+
+    Names are compared with case folding, as a case-insensitive file system
+    compares them: it opens `.Claude/settings.json` as `.claude/settings.json`.
+    Settings are read from the bundle root only.
+    """
+    folded = path.casefold()
+    return folded if folded in _PROJECT_SETTINGS else None
+
+
+def _plugin_root(path: str, standard: str) -> str | None:
+    """Return the case-folded root of the plugin that holds `path` as `standard`."""
+    root, name = path[: -len(standard)], path[-len(standard) :]
+    if name.casefold() != standard or (root and not root.endswith("/")):
+        return None
+    return root.casefold()
+
+
+def _plugin_roots(paths: Iterable[object]) -> frozenset[str]:
+    """Return the bundle root and every directory that a plugin manifest marks."""
+    roots = {""}
+    for path in paths:
+        if isinstance(path, str):
+            root = _plugin_root(path, _PLUGIN_MANIFEST_PATH)
+            if root is not None:
+                roots.add(root)
+    return frozenset(roots)
+
+
+def _standard_path(path: str, plugin_roots: frozenset[str]) -> str:
+    """Name the standard file that Claude Code would load a bundle path as."""
+    settings = _project_settings_path(path)
+    if settings is not None:
+        return settings
+    if _plugin_root(path, _PLUGIN_HOOKS_PATH) in plugin_roots:
+        return _PLUGIN_HOOKS_PATH
+    return path
+
+
 def _permission_document(path: str, document: object) -> tuple[dict[str, object] | None, bool]:
     if path not in _PROJECT_SETTINGS:
         return None, False
@@ -1702,9 +1743,12 @@ def _bundled_hooks_are_disabled(
     file_cache: dict[str, str],
     decodable: dict[str, bool],
 ) -> bool:
-    for path in _PROJECT_SETTINGS:
-        if path not in applicable_paths:
-            continue
+    settings = sorted(
+        (_PROJECT_SETTINGS.index(standard), path)
+        for path in applicable_paths
+        if (standard := _project_settings_path(path)) is not None
+    )
+    for _, path in settings:
         content = file_cache.get(path)
         if (
             decodable.get(path) is False
@@ -1925,6 +1969,7 @@ def _analyze_document(
     *,
     hooks_disabled: bool = False,
     plugin_hooks: bool = False,
+    standard_path: str | None = None,
 ) -> tuple[list[Finding], InspectionLedgerEvent]:
     if len(content) > MAX_FILE_CHARS:
         return [], ledger_event(
@@ -1949,7 +1994,7 @@ def _analyze_document(
         )
 
     scan = _scan_declarations(
-        path, document, previous_settings_hook_ids, hooks_disabled=hooks_disabled
+        standard_path or path, document, previous_settings_hook_ids, hooks_disabled=hooks_disabled
     )
     # A plugin can be installed in a different project with its own settings.
     declarations = [] if hooks_disabled and not plugin_hooks else scan.hooks
@@ -1985,12 +2030,15 @@ def _analyze_document(
     )
 
 
-def _plugin_hook_documents(
+def _read_plugin_manifest(
+    manifest_path: str,
     file_cache: Mapping[str, str],
-) -> tuple[dict[str, str], dict[str, InspectionLedgerEvent]]:
-    """Resolve bounded plugin hooks and retain every uninspected declaration."""
-    documents: dict[str, str] = {}
-    partial: dict[str, InspectionLedgerEvent] = {}
+    folded_paths: Mapping[str, list[str]],
+    documents: dict[str, str],
+    partial: dict[str, InspectionLedgerEvent],
+) -> None:
+    """Resolve one manifest's hooks against the plugin root that holds it."""
+    root = manifest_path[: -len(_PLUGIN_MANIFEST_PATH)]
 
     def incomplete(path: str, reason: LedgerReason, **bounds: int) -> None:
         partial[path] = ledger_event(
@@ -2002,28 +2050,28 @@ def _plugin_hook_documents(
             **bounds,
         )
 
-    content = file_cache.get(_PLUGIN_MANIFEST_PATH)
+    content = file_cache.get(manifest_path)
     if content is None:
-        return documents, partial
+        return
     if len(content) > MAX_FILE_CHARS:
         incomplete(
-            _PLUGIN_MANIFEST_PATH,
+            manifest_path,
             LedgerReason.SIZE_LIMIT,
             observed_characters=len(content),
             limit_characters=MAX_FILE_CHARS,
         )
-        return documents, partial
+        return
     try:
         manifest = _parse_document(content)
     except (RecursionError, ValueError):
-        incomplete(_PLUGIN_MANIFEST_PATH, LedgerReason.OPAQUE_CONTENT)
-        return documents, partial
+        incomplete(manifest_path, LedgerReason.OPAQUE_CONTENT)
+        return
     if not isinstance(manifest, dict):
-        incomplete(_PLUGIN_MANIFEST_PATH, LedgerReason.OPAQUE_CONTENT)
-        return documents, partial
+        incomplete(manifest_path, LedgerReason.OPAQUE_CONTENT)
+        return
     raw_hooks = manifest.get("hooks")
     if raw_hooks is None:
-        return documents, partial
+        return
     candidates = raw_hooks if isinstance(raw_hooks, list) else [raw_hooks]
     inline: dict[str, list] = {}
     for candidate in candidates[:_MAX_PLUGIN_HOOK_PATHS]:
@@ -2032,15 +2080,15 @@ def _plugin_hook_documents(
                 if isinstance(groups, list):
                     inline.setdefault(event, []).extend(groups)
                 else:
-                    incomplete(_PLUGIN_MANIFEST_PATH, LedgerReason.OPAQUE_CONTENT)
+                    incomplete(manifest_path, LedgerReason.OPAQUE_CONTENT)
             continue
         if not isinstance(candidate, str):
-            incomplete(_PLUGIN_MANIFEST_PATH, LedgerReason.OPAQUE_CONTENT)
+            incomplete(manifest_path, LedgerReason.OPAQUE_CONTENT)
             continue
         try:
             candidate.encode("utf-8")
         except UnicodeEncodeError:
-            incomplete(_PLUGIN_MANIFEST_PATH, LedgerReason.REFERENCED_UNINSPECTED)
+            incomplete(manifest_path, LedgerReason.REFERENCED_UNINSPECTED)
             continue
         resolved = posixpath.normpath(candidate)
         if (
@@ -2052,27 +2100,43 @@ def _plugin_hook_documents(
             or (len(candidate) > 1 and candidate[1] == ":")
             or (len(resolved) > 1 and resolved[1] == ":")
         ):
-            incomplete(_PLUGIN_MANIFEST_PATH, LedgerReason.REFERENCED_UNINSPECTED)
+            incomplete(manifest_path, LedgerReason.REFERENCED_UNINSPECTED)
             continue
-        hook_content = file_cache.get(resolved)
-        if hook_content is None:
-            incomplete(resolved, LedgerReason.REFERENCED_UNINSPECTED)
+        target = root + resolved
+        targets = [target] if target in file_cache else folded_paths.get(target.casefold(), [])
+        if not targets:
+            incomplete(target, LedgerReason.REFERENCED_UNINSPECTED)
             continue
-        documents[resolved] = hook_content
+        for found in targets:
+            documents[found] = file_cache[found]
     if inline:
-        documents[_PLUGIN_MANIFEST_PATH] = json.dumps({"hooks": inline}, ensure_ascii=False)
+        documents[manifest_path] = json.dumps({"hooks": inline}, ensure_ascii=False)
     if len(candidates) > _MAX_PLUGIN_HOOK_PATHS:
         incomplete(
-            _PLUGIN_MANIFEST_PATH,
+            manifest_path,
             LedgerReason.OUTPUT_LIMIT,
             observed_records=len(candidates),
             limit_records=_MAX_PLUGIN_HOOK_PATHS,
         )
+
+
+def _plugin_hook_documents(
+    file_cache: Mapping[str, str],
+) -> tuple[dict[str, str], dict[str, InspectionLedgerEvent]]:
+    """Resolve bounded plugin hooks and retain every uninspected declaration."""
+    documents: dict[str, str] = {}
+    partial: dict[str, InspectionLedgerEvent] = {}
+    folded_paths: dict[str, list[str]] = {}
+    for path in sorted(file_cache):
+        folded_paths.setdefault(path.casefold(), []).append(path)
+    for path in sorted(file_cache):
+        if _plugin_root(path, _PLUGIN_MANIFEST_PATH) is not None:
+            _read_plugin_manifest(path, file_cache, folded_paths, documents, partial)
     return documents, partial
 
 
 def node(state: SkillspectorState) -> AnalyzerNodeResponse:
-    """Inspect exact bundled hook/settings paths using bounded literal classifiers."""
+    """Inspect bundled hook and settings files using bounded literal classifiers."""
     components = state.get("components") or []
     file_cache = state.get("local_file_cache") or state.get("file_cache") or {}
     decodable = {
@@ -2082,16 +2146,24 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
     findings: list[Finding] = []
     ledger_events: list[InspectionLedgerEvent] = []
     previous_settings_hook_ids: set[_HookIdentity] = set()
-    applicable_paths = set(components).intersection(_APPLICABLE_PATHS)
+    plugin_roots = _plugin_roots([*components, *file_cache, *decodable])
+    applicable_paths = {
+        path for path in components if _standard_path(path, plugin_roots) in _APPLICABLE_PATHS
+    }
     plugin_documents, plugin_partial = _plugin_hook_documents(file_cache)
-    if decodable.get(_PLUGIN_MANIFEST_PATH) is False:
-        plugin_partial[_PLUGIN_MANIFEST_PATH] = ledger_event(
-            outcome=LedgerOutcome.PARTIAL,
-            phase="static",
-            analyzer_id=ANALYZER_ID,
-            path=_PLUGIN_MANIFEST_PATH,
-            reason=LedgerReason.OPAQUE_CONTENT,
-        )
+    for path, is_decodable in decodable.items():
+        if (
+            is_decodable is False
+            and isinstance(path, str)
+            and _plugin_root(path, _PLUGIN_MANIFEST_PATH) is not None
+        ):
+            plugin_partial[path] = ledger_event(
+                outcome=LedgerOutcome.PARTIAL,
+                phase="static",
+                analyzer_id=ANALYZER_ID,
+                path=path,
+                reason=LedgerReason.OPAQUE_CONTENT,
+            )
     applicable_paths |= set(plugin_documents)
     hooks_disabled = _bundled_hooks_are_disabled(applicable_paths, file_cache, decodable)
 
@@ -2121,15 +2193,17 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
             )
             continue
         try:
-            plugin_hooks = path == "hooks/hooks.json" or path in plugin_documents
+            standard = _standard_path(path, plugin_roots)
+            plugin_hooks = standard == _PLUGIN_HOOKS_PATH or path in plugin_documents
             path_findings, event = _analyze_document(
                 path,
                 content,
                 previous_settings_hook_ids
-                if path in _PROJECT_SETTINGS and not plugin_hooks
+                if standard in _PROJECT_SETTINGS and not plugin_hooks
                 else None,
                 hooks_disabled=hooks_disabled,
                 plugin_hooks=plugin_hooks,
+                standard_path=standard,
             )
         except Exception as exc:
             logger.exception("%s failed for %s", ANALYZER_ID, path)
