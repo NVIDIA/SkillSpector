@@ -33,7 +33,6 @@ from functools import partial
 from hashlib import sha256
 from heapq import nsmallest
 from pathlib import Path
-from stat import S_ISDIR
 from time import monotonic
 from typing import TYPE_CHECKING, Annotated, cast
 from urllib.parse import quote, urlsplit
@@ -46,6 +45,7 @@ from rich.text import Text
 from rich.tree import Tree
 
 from skillspector import __version__, transitive
+from skillspector import report_destinations as _report_destinations
 from skillspector.cleanup import TempDirTracker, cleanup_result
 from skillspector.cli_entry import create_app
 from skillspector.cli_entry import main as main
@@ -76,9 +76,19 @@ from skillspector.multi_skill import (
     SkillDirectory,
     _manifest_file,
     detect_skills,
-    is_skill_input_alias,
+)
+from skillspector.multi_skill import (
+    is_skill_input_alias as is_skill_input_alias,
+)
+from skillspector.multi_skill_reports import (
+    MultiSkillReportCallbacks,
+    MultiSkillReportContext,
+    _render_multi_skill_report,
 )
 from skillspector.report_outputs import parse_reports
+from skillspector.report_pipeline import _render_reports
+from skillspector.report_pipeline import _write_report as _write_rendered_report
+from skillspector.report_pipeline import _write_reports as _write_rendered_reports
 from skillspector.sarif_models import SARIF_SCHEMA_URI, validate_sarif_report
 from skillspector.scan_policy import RISK_THRESHOLD, has_active_critical
 from skillspector.semantic_runtime import (
@@ -105,7 +115,7 @@ from skillspector.suppression import (
 from skillspector.terminal_text import visible_terminal_text as _visible_terminal_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
     from langchain_core.runnables import RunnableConfig
 
@@ -428,46 +438,88 @@ def _result_body(result: dict) -> str:
 
 
 def _existing_report_destinations(output: Path | None) -> tuple[Path, ...]:
-    # The writer collapses lexical aliases (including missing/..). Retain the
-    # original-path check too: a symlink followed by .. can name a different file.
-    if output is None:
-        return ()
-    return tuple(
-        candidate
-        for candidate in dict.fromkeys((output, _normalize_root_owned_alias(output)))
-        if candidate.exists()
+    return _report_destinations._existing_report_destinations(
+        output, normalize=lambda path: _normalize_root_owned_alias(path)
     )
 
 
-def _validate_report_destination(input_path: Path, output: Path | None) -> None:
-    """Reject reports that would overwrite an input, including path aliases."""
-    if output is None:
-        return
-    # Reject an existing directory output before any scan work starts:
-    # write_text_no_follow() would refuse it only after the analysis has
-    # already consumed its tokens. Only directories are rejected here:
-    # symlinks and other non-regular paths are deliberately left to the
-    # existing downstream validation, which reports them with more
-    # specific messages (input-file alias, "must be a regular file").
-    # A missing path passes here and is still validated at write time.
-    try:
-        mode = os.lstat(output).st_mode
-    except FileNotFoundError:
-        pass
-    else:
-        if S_ISDIR(mode):
-            raise ValueError(
-                f"--output points to a non-regular path {str(output)!r}. "
-                "Choose a regular file path for the report."
-            )
-    for candidate in _existing_report_destinations(output):
-        aliases_input = (
-            is_skill_input_alias(input_path, candidate)
-            if input_path.is_dir()
-            else input_path.is_file() and candidate.samefile(input_path)
-        )
-        if aliases_input:
-            raise ValueError("--output points to the input file. Choose a different output path.")
+def _validate_report_destination(
+    input_path: Path, output: Path | None, *, include_helpers: bool = False
+) -> None:
+    _report_destinations._validate_report_destination(
+        input_path,
+        output,
+        alias_check=lambda source, destination: is_skill_input_alias(
+            source, destination, include_helpers=include_helpers
+        ),
+        existing_destinations=lambda path: _existing_report_destinations(path),
+    )
+
+
+def _validate_additional_report(input_path: Path, output: Path) -> None:
+    _report_destinations._validate_additional_report(
+        input_path,
+        output,
+        validate_destination=lambda source, path: _validate_report_destination(
+            source, path, include_helpers=True
+        ),
+    )
+
+
+def _validate_report_destinations(
+    input_path: Path | None,
+    output: Path | None,
+    reports: Sequence[tuple[object, Path]],
+    *,
+    additional_directory_rule: bool = True,
+) -> None:
+    _report_destinations._validate_report_destinations(
+        input_path,
+        output,
+        reports,
+        additional_directory_rule=additional_directory_rule,
+        validate_destination=lambda source, path: _validate_report_destination(
+            source, path, include_helpers=additional_directory_rule
+        ),
+        validate_additional=lambda source, path: _validate_additional_report(source, path),
+    )
+
+
+def _validate_recursive_report_destinations(
+    detection: MultiSkillDetectionResult,
+    output: Path | None,
+    reports: Sequence[tuple[object, Path]] | None,
+) -> None:
+    _report_destinations._validate_recursive_report_destinations(
+        detection,
+        output,
+        reports,
+        validate_destinations=lambda source, path, extras: _validate_report_destinations(
+            source, path, extras
+        ),
+        existing_destinations=lambda path: _existing_report_destinations(path),
+    )
+
+
+def _write_report(
+    report_body: str,
+    output: Path | None,
+    format: FormatChoice,
+    *,
+    is_primary: bool = True,
+) -> None:
+    """Write rendered content without accessing scan state."""
+    _write_rendered_report(
+        format,
+        output,
+        report_body,
+        is_primary,
+        console=console,
+        err_console=err_console,
+        writer=write_text_no_follow,
+        literal_line=_literal_line,
+        stdout_print=print,
+    )
 
 
 def _write_result(
@@ -475,19 +527,8 @@ def _write_result(
     output: Path | None,
     format: FormatChoice,
 ) -> None:
-    """Write report_body to file or stdout. Uses sarif_report if report_body missing."""
-    report_body = _result_body(result)
-    if output:
-        write_text_no_follow(output, report_body)
-        if format == FormatChoice.terminal:
-            console.print(Text.assemble("\n", _literal_line("Report saved to", "green", output)))
-        else:
-            console.print(_literal_line("Report saved to", "", output))
-    else:
-        if format == FormatChoice.terminal:
-            console.print(report_body, markup=False, emoji=False)
-        else:
-            print(report_body)
+    """Compatibility wrapper for callers supplying a report projection."""
+    _write_report(_result_body(result), output, format)
 
 
 def _render_report(result: dict[str, object], format: FormatChoice) -> dict[str, object]:
@@ -500,47 +541,37 @@ def _render_report(result: dict[str, object], format: FormatChoice) -> dict[str,
     return render_report(prepared, format.value)
 
 
-def _validate_additional_report(input_path: Path, output: Path) -> None:
-    _validate_report_destination(input_path, output)
-    if (
-        input_path.is_dir()
-        and output.exists()
-        and output.resolve().is_relative_to(input_path.resolve())
-    ):
-        raise ValueError("--report must not overwrite an existing file in the scan input.")
-
-
-def _validate_recursive_report_destinations(
-    detection: MultiSkillDetectionResult,
-    output: Path | None,
-    reports: list[tuple[FormatChoice, Path]] | None,
-) -> None:
-    additional_reports = reports or []
-    # Report known aliases first, including children that the scan budget can omit.
-    for skill in detection.skills:
-        _validate_report_destination(skill.path, output)
-        for _, destination in additional_reports:
-            _validate_additional_report(skill.path, destination)
-    if not detection.complete and any(
-        _existing_report_destinations(destination)
-        for destination in (output, *(path for _, path in additional_reports))
-    ):
-        raise ValueError(
-            "Cannot verify --output is separate from skill inputs. Choose a new output path."
-        )
-
-
 def _write_reports(
     result: dict[str, object],
     format: FormatChoice,
     output: Path | None,
     reports: list[tuple[FormatChoice, Path]],
 ) -> None:
+    # Preserve the long-standing primary-write compatibility hook and failure
+    # order; alternatives are still rendered and written one at a time.
     _write_result(result, output, format)
-    for report_format, report_output in reports:
-        rendered = result if report_format == format else _render_report(result, report_format)
-        write_text_no_follow(report_output, _result_body(rendered))
-        err_console.print(_literal_line("Report saved to", "", report_output))
+    rendered = _render_reports(
+        result,
+        format,
+        output,
+        reports,
+        render=lambda source, choice: _render_report(source, choice),
+        body=lambda source: _result_body(source),
+        include_primary=False,
+    )
+
+    def write_one(choice: str, destination: Path | None, body: str, is_primary: bool) -> None:
+        # Resolve patchable CLI hooks after each render, as the original loop did.
+        _write_report(body, destination, cast(FormatChoice, choice), is_primary=is_primary)
+
+    _write_rendered_reports(
+        rendered,
+        console=console,
+        err_console=err_console,
+        writer=write_text_no_follow,
+        literal_line=_literal_line,
+        write_one=write_one,
+    )
 
 
 def _exit_on_unsupported_llm_controls(no_llm: bool) -> None:
@@ -999,17 +1030,16 @@ def scan(
     resolved_path = Path(input_path)
     if baseline is not None:
         try:
-            for destination in [output, *(path for _, path in additional_reports)]:
-                _validate_report_destination(baseline, destination)
+            _validate_report_destinations(
+                baseline, output, additional_reports, additional_directory_rule=False
+            )
         except (OSError, ValueError) as e:
             err_console.print(_error_line(e))
             raise typer.Exit(code=2) from e
     if not input_path.startswith(("http://", "https://", "git@")):
         try:
             resolved_path = validate_local_input_path(resolved_path)
-            _validate_report_destination(resolved_path, output)
-            for _, destination in additional_reports:
-                _validate_additional_report(resolved_path, destination)
+            _validate_report_destinations(resolved_path, output, additional_reports)
         except (OSError, ValueError) as e:
             err_console.print(_error_line(e))
             raise typer.Exit(code=2) from e
@@ -1138,8 +1168,9 @@ def scan(
             baseline = shipped
             if baseline is not None:
                 try:
-                    for destination in [output, *(path for _, path in additional_reports)]:
-                        _validate_report_destination(baseline, destination)
+                    _validate_report_destinations(
+                        baseline, output, additional_reports, additional_directory_rule=False
+                    )
                 except (OSError, ValueError) as e:
                     err_console.print(_error_line(e))
                     raise typer.Exit(code=2) from e
@@ -2446,6 +2477,65 @@ def _scan_transitive(
             report_result.update(report(report_result))
         return report_result
 
+    collected = _collect_transitive_state(
+        initial_result=initial_result,
+        format=format,
+        no_llm=no_llm,
+        max_depth=max_depth,
+        transitive_allow_prefix=transitive_allow_prefix,
+        transitive_deny_prefix=transitive_deny_prefix,
+        baseline=baseline,
+        show_suppressed=show_suppressed,
+        visited=visited,
+        scan_cache=scan_cache,
+        budget=budget,
+        yara_dir=yara_dir,
+        traversal=traversal,
+        source_local_only=source_local_only,
+        scan_child=scan_child,
+    )
+    return _finalize_transitive_report(
+        initial_result=initial_result,
+        merged_result=collected.merged_result,
+        merged_inspection_ledger=collected.merged_inspection_ledger,
+        merged_analyzer_status_events=collected.merged_analyzer_status_events,
+        traversal=collected.traversal,
+        transitive_sources=collected.transitive_sources,
+        merged_meta_review_required=collected.merged_meta_review_required,
+    )
+
+
+@dataclass(slots=True)
+class _CollectedTransitiveState:
+    """Authoritative merged inputs, retained intact until final assessment."""
+
+    merged_result: dict[str, object]
+    merged_inspection_ledger: list[dict[str, object]]
+    merged_analyzer_status_events: list[dict[str, object]]
+    traversal: _TransitiveTraversalState
+    transitive_sources: set[str]
+    merged_meta_review_required: bool
+
+
+def _collect_transitive_state(
+    *,
+    initial_result: dict[str, object],
+    format: FormatChoice,
+    no_llm: bool,
+    max_depth: int,
+    transitive_allow_prefix: tuple[str, ...] | list[str] | None,
+    transitive_deny_prefix: tuple[str, ...] | list[str] | None,
+    baseline: Path | None,
+    show_suppressed: bool,
+    visited: set[str],
+    scan_cache: dict[tuple[str, bool], _CachedTransitiveResult] | None,
+    budget: _TransitiveBudget | None,
+    yara_dir: str | None,
+    traversal: _TransitiveTraversalState | None,
+    source_local_only: bool,
+    scan_child: Callable[..., dict[str, object]],
+) -> _CollectedTransitiveState:
+    """Collect and merge scan state without final assessment or presentation."""
     if traversal is None:
         traversal = _TransitiveTraversalState(
             cache=scan_cache if scan_cache is not None else {},
@@ -2915,6 +3005,27 @@ def _scan_transitive(
         "transitive_truncated": bool(traversal.truncation_reasons),
         "transitive_truncation_reasons": traversal.truncation_reasons,
     }
+    return _CollectedTransitiveState(
+        merged_result=merged_result,
+        merged_inspection_ledger=merged_inspection_ledger,
+        merged_analyzer_status_events=merged_analyzer_status_events,
+        traversal=traversal,
+        transitive_sources=transitive_sources,
+        merged_meta_review_required=merged_meta_review_required,
+    )
+
+
+def _finalize_transitive_report(
+    *,
+    initial_result: dict[str, object],
+    merged_result: dict[str, object],
+    merged_inspection_ledger: list[dict[str, object]],
+    merged_analyzer_status_events: list[dict[str, object]],
+    traversal: _TransitiveTraversalState,
+    transitive_sources: set[str],
+    merged_meta_review_required: bool,
+) -> dict[str, object]:
+    """Finalize and render the merged scan at its original orchestration point."""
     llm_requested, llm_enabled = semantic_runtime_intent(merged_result)
     runtime_event = semantic_runtime_ledger_event(
         requested=llm_requested,
@@ -3712,220 +3823,79 @@ def _scan_multi_skill(
             "after an aggregate safety limit or skipped as symlinks."
         )
 
-    report_state = (analysis_incomplete, aggregate_completeness, aggregate_risk_assessment)
+    report_context = MultiSkillReportContext(
+        detection=detection,
+        processed_skills=processed_skills,
+        results=results,
+        primary_format=format,
+        max_report_characters=_MULTI_SKILL_MAX_REPORT_CHARACTERS,
+        analysis_incomplete=analysis_incomplete,
+        aggregate_completeness=aggregate_completeness,
+        aggregate_risk_assessment=aggregate_risk_assessment,
+        max_score=max_score,
+        execution_failed=execution_failed,
+        has_critical=has_critical,
+        scanned_skill_count=scanned_skill_count,
+        skills_omitted_total=skills_omitted_total,
+        output_omitted_skill_count=output_omitted_skill_count,
+        unscanned_skill_count=unscanned_skill_count,
+        omitted_symlink_entry_count=omitted_symlink_entry_count,
+        retained_public_records=retained_public_records,
+        retained_report_characters=retained_report_characters,
+        transitive_finding_count=transitive_finding_count,
+        transitive_sources=transitive_sources,
+    )
+
+    def assess_risk(
+        max_score: int,
+        *,
+        execution_failed: bool,
+        analysis_incomplete: bool,
+        has_critical: bool = False,
+    ) -> dict[str, object]:
+        return _multi_skill_risk_assessment(
+            max_score,
+            execution_failed=execution_failed,
+            analysis_incomplete=analysis_incomplete,
+            has_critical=has_critical,
+        )
+
+    callbacks = MultiSkillReportCallbacks(
+        render_report=lambda result, choice: _render_report(result, choice),
+        result_body=lambda result: _result_body(result),
+        recursive_json_payload=lambda result: _recursive_json_payload(result),
+        multi_skill_sarif_report=lambda skills, results, completeness, risk: (
+            _multi_skill_sarif_report(skills, results, completeness, risk)
+        ),
+        mark_recursive_output_limited=lambda completeness: _mark_recursive_output_limited(
+            completeness
+        ),
+        multi_skill_risk_assessment=assess_risk,
+        multi_skill_text_summary=lambda completeness, risk: _multi_skill_text_summary(
+            completeness, risk
+        ),
+        ensure_recursive_output_bound=lambda rendered: _ensure_recursive_output_bound(rendered),
+        effective_findings=lambda result: effective_findings(result),
+    )
     primary_incomplete = analysis_incomplete
     try:
         for index, (report_format, report_output) in enumerate(
             [(format, output), *(reports or [])]
         ):
-            # Each output starts from the same scan summary, not another format's fallback.
-            analysis_incomplete, aggregate_completeness, aggregate_risk_assessment = report_state
-            report_results: list[dict[str, object]] = []
-            report_characters = 0
-            report_output_limited = False
-            for result in results:
-                report_result = (
-                    result
-                    if "error" in result or report_format == format
-                    else {**result, **_render_report(result, report_format)}
+            rendered, incomplete = _render_multi_skill_report(
+                report_context, report_format, callbacks
+            )
+            if report_output is not None:
+                write_text_no_follow(report_output, rendered)
+                progress_console.print(
+                    _literal_line("Combined report saved to", "green", report_output)
                 )
-                if report_format != format:
-                    report_characters += len(_result_body(report_result))
-                    if report_characters > _MULTI_SKILL_MAX_REPORT_CHARACTERS:
-                        # Stop before parsing/merging this format's child bodies.
-                        # A small primary does not bound alternative representations.
-                        report_output_limited = True
-                        report_results.clear()
-                        break
-                report_results.append(report_result)
-            report_skills = [] if report_output_limited else processed_skills
-            if report_format == FormatChoice.json:
-                combined: dict[str, object] = {
-                    "multi_skill": True,
-                    "skill_count": len(skills),
-                    "max_risk_score": max_score,
-                    "risk_severity": aggregate_risk_assessment["severity"],
-                    "execution_successful": not execution_failed,
-                    "risk_recommendation": aggregate_risk_assessment["recommendation"],
-                    "analysis_completeness": aggregate_completeness,
-                    "skills_scanned": scanned_skill_count,
-                    "skills_omitted": skills_omitted_total,
-                    "skills_output_omitted": output_omitted_skill_count,
-                    "public_finding_records": retained_public_records,
-                    "report_characters": retained_report_characters,
-                    "transitive_finding_count": transitive_finding_count,
-                    "transitive_sources": sorted(transitive_sources),
-                    "skills": [],
-                }
-                combined_skills = cast(list[dict[str, object]], combined["skills"])
-                for skill, result in zip(report_skills, report_results, strict=True):
-                    if "error" in result:
-                        combined_skills.append({"name": skill.name, "error": result["error"]})
-                    else:
-                        payload = _recursive_json_payload(result) or {}
-                        finding_count = len(effective_findings(result))
-                        entry = {
-                            "name": skill.name,
-                            "path": skill.relative_path,
-                            "risk_score": result.get("risk_score", 0),
-                            "risk_severity": result.get("risk_severity", "LOW"),
-                            "finding_count": finding_count,
-                            "execution_successful": result.get("execution_successful", True),
-                            "transitive_finding_count": result.get("transitive_finding_count", 0),
-                            "transitive_sources": result.get("transitive_sources", []),
-                        }
-                        entry.update(payload)
-                        entry["name"] = skill.name
-                        entry["path"] = skill.relative_path
-                        entry["risk_score"] = result.get("risk_score", 0)
-                        entry["risk_severity"] = result.get("risk_severity", "LOW")
-                        entry["finding_count"] = finding_count
-                        entry["execution_successful"] = result.get("execution_successful", True)
-                        combined_skills.append(entry)
-                        entry["transitive_finding_count"] = result.get(
-                            "transitive_finding_count", 0
-                        )
-                        entry["transitive_sources"] = result.get("transitive_sources", [])
-                if output_omitted_skill_count:
-                    combined_skills.append(
-                        {
-                            "omitted": True,
-                            "omitted_count": output_omitted_skill_count,
-                            "reason": "aggregate_output_limit",
-                        }
-                    )
-                if unscanned_skill_count:
-                    combined_skills.append(
-                        {
-                            "omitted": True,
-                            "omitted_count": unscanned_skill_count,
-                            "reason": "aggregate_scan_limit",
-                        }
-                    )
-                if omitted_symlink_entry_count:
-                    combined_skills.append(
-                        {
-                            "omitted": True,
-                            "omitted_count": omitted_symlink_entry_count,
-                            "reason": "symlink_not_followed",
-                        }
-                    )
-                rendered = "" if report_output_limited else json.dumps(combined, indent=2)
-                if report_output_limited or len(rendered) > _MULTI_SKILL_MAX_REPORT_CHARACTERS:
-                    analysis_incomplete = True
-                    aggregate_completeness, aggregate_limitations = _mark_recursive_output_limited(
-                        aggregate_completeness,
-                    )
-                    combined = {
-                        "multi_skill": True,
-                        "skill_count": len(skills),
-                        "max_risk_score": max_score,
-                        "risk_severity": aggregate_risk_assessment["severity"],
-                        "execution_successful": not execution_failed,
-                        "risk_recommendation": _multi_skill_risk_assessment(
-                            max_score,
-                            has_critical=has_critical,
-                            execution_failed=execution_failed,
-                            analysis_incomplete=True,
-                        )["recommendation"],
-                        "analysis_completeness": aggregate_completeness,
-                        "skills_scanned": scanned_skill_count,
-                        "skills_omitted": unscanned_skill_count,
-                        "skills_output_omitted": scanned_skill_count,
-                        "public_finding_records": 0,
-                        "transitive_finding_count": transitive_finding_count,
-                        "transitive_sources": [],
-                        "skills": [
-                            {
-                                "omitted": True,
-                                "omitted_count": scanned_skill_count,
-                                "reason": "aggregate_output_limit",
-                            }
-                        ],
-                    }
-                    rendered = json.dumps(combined, indent=2)
-                _ensure_recursive_output_bound(rendered)
-                if report_output is not None:
-                    write_text_no_follow(report_output, rendered)
-                    progress_console.print(
-                        _literal_line("Combined report saved to", "green", report_output)
-                    )
-                else:
-                    sys.stdout.write(rendered)
-            elif report_format == FormatChoice.sarif:
-                rendered = ""
-                if not report_output_limited:
-                    merged_sarif = _multi_skill_sarif_report(
-                        report_skills,
-                        report_results,
-                        aggregate_completeness,
-                        aggregate_risk_assessment,
-                    )
-                    rendered = json.dumps(merged_sarif, indent=2)
-                if report_output_limited or len(rendered) > _MULTI_SKILL_MAX_REPORT_CHARACTERS:
-                    analysis_incomplete = True
-                    aggregate_completeness, aggregate_limitations = _mark_recursive_output_limited(
-                        aggregate_completeness,
-                    )
-                    aggregate_risk_assessment = _multi_skill_risk_assessment(
-                        max_score,
-                        has_critical=has_critical,
-                        execution_failed=execution_failed,
-                        analysis_incomplete=True,
-                    )
-                    merged_sarif = _multi_skill_sarif_report(
-                        [], [], aggregate_completeness, aggregate_risk_assessment
-                    )
-                    rendered = json.dumps(merged_sarif, indent=2)
-                _ensure_recursive_output_bound(rendered)
-                if report_output is not None:
-                    write_text_no_follow(report_output, rendered)
-                    progress_console.print(
-                        _literal_line("Combined report saved to", "green", report_output)
-                    )
-                else:
-                    sys.stdout.write(rendered)
+            elif report_format is FormatChoice.terminal:
+                console.print(rendered, markup=False, emoji=False)
             else:
-                sections: list[str] = []
-                for skill, result in zip(report_skills, report_results, strict=True):
-                    if "error" not in result:
-                        sections.append(f"--- {skill.relative_path} ---\n\n{_result_body(result)}")
-                if analysis_incomplete or detection.excluded_root_paths:
-                    sections.append(
-                        _multi_skill_text_summary(
-                            aggregate_completeness,
-                            aggregate_risk_assessment,
-                        )
-                    )
-                rendered = "\n\n".join(sections)
-                if report_output_limited or len(rendered) > _MULTI_SKILL_MAX_REPORT_CHARACTERS:
-                    analysis_incomplete = True
-                    aggregate_completeness, aggregate_limitations = _mark_recursive_output_limited(
-                        aggregate_completeness,
-                    )
-                    aggregate_risk_assessment = _multi_skill_risk_assessment(
-                        max_score,
-                        has_critical=has_critical,
-                        execution_failed=execution_failed,
-                        analysis_incomplete=True,
-                    )
-                    rendered = _multi_skill_text_summary(
-                        aggregate_completeness,
-                        aggregate_risk_assessment,
-                    )
-                _ensure_recursive_output_bound(rendered)
-                if report_output is not None:
-                    write_text_no_follow(report_output, rendered)
-                    progress_console.print(
-                        _literal_line("Combined report saved to", "green", report_output)
-                    )
-                elif report_format is FormatChoice.terminal:
-                    console.print(rendered, markup=False, emoji=False)
-                else:
-                    sys.stdout.write(rendered)
-
+                sys.stdout.write(rendered)
             if index == 0:
-                primary_incomplete = analysis_incomplete
+                primary_incomplete = incomplete
     finally:
         for result in results:
             cleanup_result(result)
