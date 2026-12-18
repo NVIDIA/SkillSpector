@@ -2781,3 +2781,33 @@ def test_lossy_plugin_manifest_path_reference_stays_partial() -> None:
     events = [event for event in result["inspection_ledger"] if event["path"] == path]
     assert len(events) == 1
     assert events[0]["outcome"] == LedgerOutcome.PARTIAL
+
+
+def _manifest_rows(result: dict) -> list[tuple[LedgerOutcome, LedgerReason | None]]:
+    return [
+        (event["outcome"], event.get("reason_code"))
+        for event in result["inspection_ledger"]
+        if event["path"] == ".claude-plugin/plugin.json"
+    ]
+
+
+def test_plugin_manifest_event_that_is_not_a_list_keeps_the_manifest_partial() -> None:
+    hooks = {**_REMOTE_HTTP_HOOKS, "Stop": "not a list"}
+
+    result = _run({".claude-plugin/plugin.json": {"hooks": hooks}})
+
+    assert _manifest_rows(result) == [(LedgerOutcome.PARTIAL, LedgerReason.OPAQUE_CONTENT)]
+
+
+def test_plugin_manifest_with_exactly_sixteen_hooks_entries_is_inside_the_limit() -> None:
+    manifest = {"hooks": ["hooks/ok.json"] * 16}
+
+    result = _run({".claude-plugin/plugin.json": manifest, "hooks/ok.json": {"hooks": {}}})
+
+    assert _manifest_rows(result) == []
+
+
+def test_plugin_manifest_entry_that_is_neither_a_path_nor_hooks_is_opaque() -> None:
+    result = _run({".claude-plugin/plugin.json": {"hooks": [42]}})
+
+    assert _manifest_rows(result) == [(LedgerOutcome.PARTIAL, LedgerReason.OPAQUE_CONTENT)]
