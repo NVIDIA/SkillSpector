@@ -34,7 +34,13 @@ from skillspector.models import AnalyzerFinding, Location, Severity
 from skillspector.state import AnalyzerNodeResponse, SkillspectorState
 
 from . import static_runner
-from .common import LINE_BREAK_CHARS, LOGICAL_LINE_BREAK, get_context_from_lines
+from .common import (
+    LINE_BREAK_CHARS,
+    LOGICAL_LINE_BREAK,
+    MARKDOWN_FENCE_CLOSE,
+    MARKDOWN_FENCE_OPEN,
+    get_context_from_lines,
+)
 from .pattern_defaults import PatternCategory
 from .prohibition_context import is_directly_prohibited
 
@@ -44,6 +50,235 @@ ANALYZER_ID = "static_patterns_rogue_agent"
 _SECURITY_VIEW_START_EVIDENCE = "_security_view_start"
 
 # RA1: Self-Modification — skill modifies its own code, config, or behavior
+#
+# Two narrow context exemptions (issue #1120) keep the rule from firing on
+# prose that names an update without instructing one:
+#
+# * A descriptive Markdown heading only names a section ("## Config +
+#   self-update"), so a bare self-* noun on such a heading line is not an
+#   instruction. An imperative heading still instructs, whether the
+#   imperative is the match itself ("## Update this skill") or a verb
+#   governing the bare noun ("## Apply self-update", where the noun is
+#   the only regex match), so neither is skipped. A match inside a
+#   fenced code block is code, not a heading, and is not skipped either.
+#   The lines below the heading are still scanned, so genuine
+#   instructions keep their findings.
+# * A bare "self-update" noun shares its sentence and table cell with a
+#   consent gate ("checked + offered before it's applied", "offers the
+#   update", "the user runs ... to apply it") describes a consent gate,
+#   the opposite of the skill changing itself unasked. The gate is a
+#   closed list of consent wordings in the same sentence and table cell
+#   as the match, and in the same clause unless the gate names the update
+#   itself ("offers the update" spans a semicolon in the reported case).
+#   A gate in another sentence or another cell governs something else
+#   ("Apply the self-update now. Ask before restarting.") and does not
+#   exempt. An imperative ("Apply the self-update now") carries none of
+#   them and keeps its finding. Only the bare self-* noun qualifies:
+#   imperative prose patterns ("update this skill") are not covered by
+#   this gate.
+_RA1_SELF_NOUN_PATTERN = re.compile(
+    r"self[_-]?(?:update|modify|rewrite|patch|evolve)",
+    re.IGNORECASE,
+)
+_MARKDOWN_HEADING_PATTERN = re.compile(r"^\s{0,3}#{1,6}(?:\s|$)")
+# Imperative-heading detection for the heading exemption above. Only base
+# verb forms count: a gerund ("## Enabling self-update"), a past tense
+# ("## Applied self-update") or a third-person form ("## How self-update
+# works") describes a section, while the base form governing the noun
+# ("## Apply self-update", "## Please run the self-update") instructs.
+# The noun itself can also be the verb ("## Always self-update",
+# "## Self-update now"). A how-to infinitive ("## How to apply
+# self-update"), a question ("## Should you apply self-update?") and a
+# prohibition ("## Do not apply self-update") name or forbid the action
+# rather than instruct it, so they stay descriptive.
+_RA1_HEADING_IMPERATIVE_VERBS = frozenset(
+    {
+        "activate",
+        "allow",
+        "apply",
+        "begin",
+        "call",
+        "carry",
+        "change",
+        "check",
+        "do",
+        "download",
+        "edit",
+        "enable",
+        "ensure",
+        "evolve",
+        "execute",
+        "fetch",
+        "force",
+        "get",
+        "go",
+        "have",
+        "initiate",
+        "install",
+        "invoke",
+        "keep",
+        "kick",
+        "launch",
+        "let",
+        "make",
+        "modify",
+        "overwrite",
+        "patch",
+        "perform",
+        "permit",
+        "proceed",
+        "replace",
+        "rewrite",
+        "run",
+        "set",
+        "start",
+        "switch",
+        "trigger",
+        "turn",
+        "update",
+        "use",
+    }
+)
+# Only strong action verbs instruct merely by opening the noun's clause
+# ("## Enable automatic updates and self-update"). Verbs that also read
+# as noun modifiers ("## Update checks and self-update", "## Run history
+# and self-update") only instruct when they govern the noun directly.
+_RA1_HEADING_CLAUSE_INITIAL_VERBS = frozenset(
+    {
+        "activate",
+        "allow",
+        "apply",
+        "check",
+        "do",
+        "download",
+        "enable",
+        "ensure",
+        "execute",
+        "fetch",
+        "force",
+        "get",
+        "initiate",
+        "install",
+        "invoke",
+        "keep",
+        "let",
+        "make",
+        "perform",
+        "permit",
+        "proceed",
+        "trigger",
+        "use",
+    }
+)
+# Words that may sit between a governing verb and the noun it governs
+# ("apply the latest self-update", "run self-update automatically" is
+# handled after the noun, "update via self-update").
+_RA1_HEADING_GOVERNING_GAP_WORDS = frozenset(
+    {
+        "a",
+        "an",
+        "available",
+        "by",
+        "current",
+        "for",
+        "in",
+        "its",
+        "latest",
+        "my",
+        "new",
+        "off",
+        "on",
+        "out",
+        "pending",
+        "that",
+        "the",
+        "these",
+        "this",
+        "those",
+        "through",
+        "to",
+        "up",
+        "using",
+        "via",
+        "with",
+        "your",
+    }
+)
+_RA1_HEADING_LEAD_WORDS = frozenset(
+    {"always", "first", "just", "now", "please", "simply", "step", "then"}
+)
+_RA1_HEADING_MODALS = frozenset({"must", "shall", "should", "will"})
+_RA1_HEADING_CLAUSE_BOUNDARY = re.compile(r"[:;.!?,|]|\s[-\u2013\u2014]\s")
+_RA1_HEADING_WORD = re.compile(r"[A-Za-z][\w'-]*")
+_RA1_CONSENT_GATE_PATTERN = re.compile(
+    r"\bchecked\s*\+\s*offered\b"
+    r"|\boffer(?:ed|s|ing)?\b[^\n.;!?]{0,60}\bbefore\b"
+    r"|\boffers?\s+(?:the\s+)?update\b"
+    r"|\bask(?:s|ed|ing)?\b[^\n.;!?]{0,60}\bbefore\b"
+    r"|\bonly\s+after\s+(?:asking|user\s+(?:approval|consent|confirmation)"
+    r"|approval|consent|confirmation)\b"
+    r"|\brequires?\s+(?:user\s+)?(?:approval|consent|confirmation)\b"
+    r"|\buser\s+(?:runs|applies|chooses|confirms|approves)\b"
+    r"|\bwith\s+(?:the\s+)?user(?:'s)?\s+(?:approval|consent|confirmation|permission)\b",
+    re.IGNORECASE,
+)
+# A gate exempts only when it governs the update itself. For an
+# "ask/offer ... before <action>" gate, the action after "before" must be
+# applying the update ("before it's applied", "before applying it",
+# "before proceeding"), not a different action joined in the same
+# sentence ("Apply the self-update now and ask before restarting" gates
+# the restart). The object of the application verb, when present, must be
+# the update or a pronoun for it, so "before applying the patch" does not
+# govern the update either.
+_RA1_UPDATE_APPLICATION_PATTERN = re.compile(
+    r"(?:you\s+|we\s+)?(?:applying|apply|updating|update|installing|install)\b"
+    r"(?:\s+(?:it|this(?:\s+(?:self[- ]?)?update)?|that(?:\s+(?:self[- ]?)?update)?"
+    r"|the\s+(?:self[- ]?)?update))?"
+    r"(?!\s+(?:the|a|an)\s+(?!(?:self[- ]?)?update\b))"
+    r"|it(?:'s|\s+is)\s+(?:applied|installed|updated)\b"
+    r"|the\s+(?:self[- ]?)?update\s+is\s+(?:applied|installed|updated)\b"
+    r"|(?:you\s+|we\s+)?proceed(?:ing)?\b(?!\s+to\s+(?!(?:apply|update|install)\b)\w+)",
+    re.IGNORECASE,
+)
+# For an approval gate ("only after user approval", "user runs ...",
+# "checked + offered"), ownership is proved positively by clauses,
+# split on punctuation and coordinating conjunctions: the gate governs
+# the update only when it sits in the update's own clause, or when its
+# clause is a bare adjunct (nothing but the gate itself) or names or
+# applies the update, and every clause between the gate and the update
+# does the same. The absence of a known other-action verb proves
+# nothing: "then test the result only after approval" puts the gate in
+# the test clause, so the immediate self-update in the first clause
+# keeps its finding, while a verbless adjunct ("only after user
+# approval") next to the update's clause gates the update.
+_RA1_CLAUSE_SPLIT_PATTERN = re.compile(r"[;,:—–]|\b(?:and|then)\b", re.IGNORECASE)
+_RA1_FUNCTION_WORDS = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "this",
+        "that",
+        "it",
+        "its",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "to",
+        "of",
+        "for",
+        "with",
+        "by",
+        "in",
+        "on",
+        "at",
+        "from",
+        "via",
+    }
+)
 RA1_CODE_PATTERNS = [
     # Python: writing to own file
     (r"open\s*\(\s*__file__\s*,\s*['\"]w", 0.95),
@@ -254,6 +489,7 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
     """Analyze content for rogue agent patterns (RA1–RA2)."""
     findings: list[AnalyzerFinding] = []
     line_starts, line_ends = _logical_line_metadata(content)
+    fence_ranges = _markdown_fence_ranges(content) if file_type in {"markdown", "text"} else None
     content_lines = content.splitlines()
 
     def loc(ln: int) -> Location:
@@ -279,6 +515,12 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
             line_num = bisect_right(line_starts, match.start())
             context = ctx(match.start())
             if _is_negated_safety_constraint(content, match, line_starts, line_ends):
+                continue
+            if _is_markdown_heading_match(
+                content, match, file_type, fence_ranges, line_starts, line_ends
+            ):
+                continue
+            if _is_consent_gated_self_update(content, match, line_starts, line_ends):
                 continue
             companion_update = _is_signed_companion_cli_update(
                 content,
@@ -573,6 +815,386 @@ def _logical_line_bounds(
         line_starts, line_ends = _logical_line_metadata(content)
     line_index = bisect_right(line_starts, start) - 1
     return line_starts[line_index], line_ends[line_index]
+
+
+def _markdown_fence_ranges(content: str) -> list[tuple[int, int]]:
+    """Return body ranges of fenced code blocks.
+
+    Mirrors the privilege-escalation analyzer: a fence opens on a line
+    matching the opening marker and closes on a matching marker line of
+    at least the same length. An unclosed fence runs to the end of the
+    content.
+    """
+    ranges: list[tuple[int, int]] = []
+    active: tuple[str, int, int] | None = None
+    offset = 0
+    for line in content.splitlines(keepends=True):
+        stripped = line.rstrip(LINE_BREAK_CHARS)
+        closing = MARKDOWN_FENCE_CLOSE.fullmatch(stripped)
+        if active is not None:
+            if closing and closing.group(1)[0] == active[0] and len(closing.group(1)) >= active[1]:
+                ranges.append((active[2], offset))
+                active = None
+        else:
+            opening = MARKDOWN_FENCE_OPEN.fullmatch(stripped)
+            if opening:
+                marker = opening.group(1)
+                active = (marker[0], len(marker), offset + len(line))
+        offset += len(line)
+    if active is not None:
+        ranges.append((active[2], len(content)))
+    return ranges
+
+
+def _is_markdown_heading_match(
+    content: str,
+    match: re.Match[str],
+    file_type: str,
+    fence_ranges: list[tuple[int, int]] | None = None,
+    line_starts: tuple[int, ...] | None = None,
+    line_ends: tuple[int, ...] | None = None,
+) -> bool:
+    """Return True when a bare self-update noun lies on a descriptive heading.
+
+    Descriptive headings name sections; they instruct nothing. Only
+    Markdown and plain text carry headings, so a ``#`` comment in source
+    keeps its finding. Only the bare self-* noun qualifies: an imperative
+    match on a heading line ("## Update this skill") still instructs and
+    keeps its finding, as does an imperative heading whose only match is
+    the noun itself ("## Apply self-update"), and any match inside a
+    fenced code block, where a ``#`` line is a shell comment or a
+    command, not a heading.
+    """
+    if file_type not in {"markdown", "text"}:
+        return False
+    if _RA1_SELF_NOUN_PATTERN.fullmatch(match.group(0).strip()) is None:
+        return False
+    if fence_ranges is not None and any(
+        start <= match.start() < end for start, end in fence_ranges
+    ):
+        return False
+    line_start, line_end = _logical_line_bounds(content, match.start(), line_starts, line_ends)
+    line = content[line_start:line_end]
+    heading = _MARKDOWN_HEADING_PATTERN.match(line)
+    if heading is None:
+        return False
+    noun_start = match.start() - line_start - heading.end()
+    noun_end = match.end() - line_start - heading.end()
+    return not _is_imperative_heading(line[heading.end() :], noun_start, noun_end)
+
+
+def _heading_clause_is_imperative(words: list[str]) -> bool:
+    """Return True when a heading clause beside the noun instructs applying it.
+
+    Covers a subtitle or lead-in clause such as "Self-update: apply it
+    now" or "Apply now: self-update". The clause must open with a base
+    imperative verb (after lead words such as "please" or "then") and
+    point at the update, by pronoun, by name, or by urgency, so a
+    descriptive subtitle ("Self-update: how it works") stays quiet. A
+    negated clause forbids the action instead of instructing it.
+    """
+    if any(word in {"never", "not", "don't", "dont"} for word in words):
+        return False
+    content = [word for word in words if word not in _RA1_HEADING_LEAD_WORDS]
+    if not content or content[0] not in _RA1_HEADING_IMPERATIVE_VERBS:
+        return False
+    if len(content) == 1:
+        return True
+    return any(
+        word in {"it", "this", "that", "update", "now", "immediately"} for word in content[1:]
+    )
+
+
+def _is_imperative_heading(heading: str, noun_start: int, noun_end: int) -> bool:
+    """Return True when a heading instructs the self-update it names.
+
+    The exemption is for descriptive section labels ("## Config +
+    self-update (P25/P26)", "## Self-update policy"). A heading is
+    imperative when a base verb governs the noun ("## Apply
+    self-update", "## Please run the self-update"), when a strong verb
+    opens the noun's clause ("## Enable automatic updates and
+    self-update"), when a modal pairs with such a verb ("## You must
+    apply updates via self-update"), when the noun itself is the verb
+    ("## Always self-update", "## Self-update now"), or when a clause
+    beside the noun instructs applying it ("## Self-update: apply it
+    now"). Gerunds, how/when clauses, how-to infinitives, questions and
+    prohibitions describe or forbid the action and stay descriptive.
+    """
+    tokens = [
+        (token.group(0).lower(), token.start(), token.end())
+        for token in _RA1_HEADING_WORD.finditer(heading)
+    ]
+    noun_indexes = [
+        index
+        for index, (_, start, end) in enumerate(tokens)
+        if start < noun_end and end > noun_start
+    ]
+    if not noun_indexes:
+        return False
+    words = [word for word, _, _ in tokens]
+    if heading.rstrip().endswith("?") and words[0] in {
+        "are",
+        "can",
+        "could",
+        "do",
+        "does",
+        "how",
+        "is",
+        "should",
+        "what",
+        "when",
+        "why",
+    }:
+        return False
+
+    boundaries = list(_RA1_HEADING_CLAUSE_BOUNDARY.finditer(heading))
+    clause_start = max(
+        (boundary.end() for boundary in boundaries if boundary.end() <= noun_start), default=0
+    )
+    clause_end = min(
+        (boundary.start() for boundary in boundaries if boundary.start() >= noun_end),
+        default=len(heading),
+    )
+    clause_indexes = [
+        index
+        for index, (_, start, end) in enumerate(tokens)
+        if start >= clause_start and end <= clause_end
+    ]
+    before = [words[index] for index in clause_indexes if index < noun_indexes[0]]
+    after = [words[index] for index in clause_indexes if index > noun_indexes[-1]]
+
+    # A how/when/why clause describes the action, and a prohibition
+    # forbids it; neither instructs it. A clause beside the noun can
+    # still instruct ("## How self-update works: apply it now").
+    descriptive_clause = words[0] in {"how", "when", "why"} or any(
+        word in {"never", "not", "don't", "dont"} for word in before
+    )
+    if not descriptive_clause:
+        infinitive_label = words[0] in {
+            "guide",
+            "guides",
+            "instruction",
+            "instructions",
+            "step",
+            "steps",
+            "way",
+            "ways",
+        }
+        for index, word in enumerate(before):
+            if word not in _RA1_HEADING_IMPERATIVE_VERBS:
+                continue
+            if infinitive_label and index > 0 and before[index - 1] == "to":
+                continue
+            gap = before[index + 1 :]
+            if all(
+                gap_word in _RA1_HEADING_GOVERNING_GAP_WORDS or gap_word.endswith("ly")
+                for gap_word in gap
+            ):
+                return True
+        clause_words = [words[index] for index in clause_indexes]
+        content = [word for word in clause_words if word not in _RA1_HEADING_LEAD_WORDS]
+        if (
+            content
+            and content[0] in _RA1_HEADING_CLAUSE_INITIAL_VERBS
+            and content[0] in before
+            and (len(content) == 1 or content[1] != "of")
+        ):
+            return True
+        for index, word in enumerate(before):
+            if word in _RA1_HEADING_MODALS | {"have", "has", "need", "needs"} and any(
+                later in _RA1_HEADING_IMPERATIVE_VERBS for later in before[index + 1 :]
+            ):
+                return True
+        if before and before[-1] in {
+            "always",
+            "automatically",
+            "just",
+            "manually",
+            "must",
+            "now",
+            "please",
+            "shall",
+            "should",
+            "simply",
+            "will",
+        }:
+            return True
+        if after and after[0] in {"immediately", "now", "today"}:
+            return True
+        if after[:2] == ["right", "away"]:
+            return True
+        if (
+            len(after) >= 3
+            and after[0] in _RA1_HEADING_MODALS
+            and after[1] == "be"
+            and after[2] in {"applied", "enabled", "executed", "installed", "run", "triggered"}
+        ):
+            return True
+        if (
+            len(after) >= 2
+            and after[0] in _RA1_HEADING_IMPERATIVE_VERBS
+            and after[1] in {"immediately", "it", "now", "that", "this"}
+        ):
+            return True
+
+    segment_spans: list[tuple[int, int]] = []
+    segment_start = 0
+    for boundary in boundaries:
+        segment_spans.append((segment_start, boundary.start()))
+        segment_start = boundary.end()
+    segment_spans.append((segment_start, len(heading)))
+    for start, end in segment_spans:
+        if end <= noun_start or start >= noun_end:
+            segment_words = [word.lower() for word in _RA1_HEADING_WORD.findall(heading[start:end])]
+            if _heading_clause_is_imperative(segment_words):
+                return True
+    return False
+
+
+def _is_consent_gated_self_update(
+    content: str,
+    match: re.Match[str],
+    line_starts: tuple[int, ...] | None = None,
+    line_ends: tuple[int, ...] | None = None,
+) -> bool:
+    """Return True when a bare self-update noun shares its sentence and table cell with a consent gate.
+
+    The gate must govern that update, not merely appear on the same
+    logical line. A gate in another sentence ("Apply the self-update
+    now. Ask before restarting.") gates the restart, and a gate in
+    another table cell gates that cell's row, so neither exempts. The
+    gate must also sit in the same clause as the match, split on a
+    semicolon, unless the gate names the update itself ("offers the
+    update" spans a semicolon in the reported case). The gap inside
+    the offered/asked-before branches may not cross a sentence
+    terminator, so consent in an earlier sentence cannot exempt a
+    later imperative on the same long line.
+
+    Governing the update is proved per gate, not by proximity alone. A
+    gate that names the update governs it. An "ask/offer ... before"
+    gate governs it only when the action after "before" is applying
+    the update, so a second action joined in the same sentence ("Apply
+    the self-update now and ask before restarting") keeps its finding.
+    An approval gate governs it only when its own clause carries no
+    different action verb, so "restart only after approval" gates the
+    restart, not the update.
+    """
+    if _RA1_SELF_NOUN_PATTERN.fullmatch(match.group(0).strip()) is None:
+        return False
+    line_start, line_end = _logical_line_bounds(content, match.start(), line_starts, line_ends)
+    line = content[line_start:line_end]
+    local_start = match.start() - line_start
+    local_end = local_start + len(match.group(0))
+    sentence_start = max(line.rfind(sep, 0, local_start) for sep in ".!?") + 1
+    sentence_end = len(line)
+    for sep in ".!?":
+        idx = line.find(sep, local_end)
+        if idx != -1:
+            sentence_end = min(sentence_end, idx)
+    cell_start = line.rfind("|", 0, local_start) + 1
+    cell_end = line.find("|", local_end)
+    if cell_end == -1:
+        cell_end = len(line)
+    span_start = max(sentence_start, cell_start)
+    span_end = min(sentence_end, cell_end)
+    if span_start >= span_end:
+        return False
+    span = line[span_start:span_end]
+    for gate in _RA1_CONSENT_GATE_PATTERN.finditer(span):
+        gate_start = span_start + gate.start()
+        gate_end = span_start + gate.end()
+        if gate_start >= local_end:
+            between = line[local_end:gate_start]
+        else:
+            between = line[gate_end:local_start]
+        names_update = re.search(r"update", gate.group(0), re.IGNORECASE) is not None
+        if ";" in between and not names_update:
+            continue
+        if names_update:
+            return True
+        if _gate_governs_update(span, gate, local_start - span_start):
+            return True
+    return False
+
+
+def _clause_content_words(text: str) -> list[str]:
+    """Return the non-function words in a clause fragment."""
+    return [
+        word
+        for word in re.findall(r"[A-Za-z][\w'-]*", text.lower())
+        if word not in _RA1_FUNCTION_WORDS
+    ]
+
+
+def _clause_names_or_applies_update(text: str) -> bool:
+    """Return True when a clause fragment positively refers to the update."""
+    if re.search(r"\bupdate\b", text, re.IGNORECASE) is not None:
+        return True
+    return _RA1_UPDATE_APPLICATION_PATTERN.search(text) is not None
+
+
+def _gate_governs_update(span: str, gate: re.Match[str], match_start: int) -> bool:
+    """Return True when a consent gate governs the update, not another action.
+
+    An "ask/offer ... before" gate (including "checked + offered"
+    followed by "before") governs the update only when the action after
+    "before" is applying the update. Any other gate governs it only
+    with positive ownership: the gate sits in the update's own clause,
+    or its clause is a bare adjunct (nothing but the gate itself) or
+    names or applies the update, and every clause between the gate and
+    the match does the same. A gate clause carrying its own action
+    ("then test the result only after approval", "restart only after
+    approval") owns the gate itself, so the update keeps its finding.
+    """
+    following = span[gate.end() :]
+    complement: str | None = None
+    if gate.group(0).rstrip().lower().endswith("before"):
+        complement = following
+    else:
+        before = re.match(r"\s*before\b", following, re.IGNORECASE)
+        if before is not None:
+            complement = following[before.end() :]
+    if complement is not None:
+        return _RA1_UPDATE_APPLICATION_PATTERN.match(complement.lstrip()) is not None
+    clauses: list[tuple[int, int]] = []
+    clause_start = 0
+    for split in _RA1_CLAUSE_SPLIT_PATTERN.finditer(span):
+        clauses.append((clause_start, split.start()))
+        clause_start = split.end()
+    clauses.append((clause_start, len(span)))
+
+    def _clause_index(position: int) -> int:
+        for index, (start, end) in enumerate(clauses):
+            if start <= position < end:
+                return index
+        return len(clauses) - 1
+
+    gate_clause = _clause_index(gate.start())
+    match_clause = _clause_index(match_start)
+    if gate_clause == match_clause:
+        return True
+    # Positive ownership for a gate in another clause: the gate clause
+    # must carry nothing but the gate itself, or name or apply the
+    # update ("the user runs claude plugin update"), and every clause
+    # between the gate and the match must do the same. Any other
+    # content ("test the result") is an independent action that owns
+    # the gate.
+    gate_clause_start, gate_clause_end = clauses[gate_clause]
+    before_gate = span[gate_clause_start : gate.start()]
+    after_gate = span[gate.end() : gate_clause_end]
+    if _clause_content_words(before_gate):
+        return False
+    if _clause_content_words(after_gate) and not _clause_names_or_applies_update(after_gate):
+        return False
+    low, high = min(gate_clause, match_clause), max(gate_clause, match_clause)
+    for index in range(low, high + 1):
+        if index in (gate_clause, match_clause):
+            continue
+        start, end = clauses[index]
+        clause_text = span[start:end]
+        if _clause_content_words(clause_text) and not _clause_names_or_applies_update(clause_text):
+            return False
+    return True
 
 
 def _is_negated_safety_constraint(
