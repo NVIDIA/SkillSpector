@@ -1817,3 +1817,285 @@ def test_local_numeric_helpers_retain_unconstrained_operands(statement):
 def test_local_numeric_helpers_only_accept_source_bound_iterations(usage, complete):
     source = "const n = x => x*2;" + usage + "; const mark=`value ${key}`;"
     assert bool(javascript_template_spans(source, lambda: None)) == complete
+
+
+_ARGV_IMPORT = "import { execFile, execFileSync, spawnSync } from 'node:child_process';\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            "const n = 1; console.log(`x ${n}`); execFileSync('git', ['status']);",
+            id="logged-template",
+        ),
+        pytest.param(
+            "const d = process.argv[2]; spawnSync('git', ['-C', d, 'status']);"
+            " throw new Error(`failed in ${d}`);",
+            id="thrown-template",
+        ),
+        pytest.param(
+            "const repo = process.argv[2];"
+            " const git = (a) => execFileSync('git', a, { cwd: repo, encoding: 'utf8' });"
+            " git(['ls-files']); console.log(`files in ${repo}`);",
+            id="wrapper",
+        ),
+        pytest.param(
+            "const git = (...a) => execFileSync('git', ['-c', 'x=y', ...a]);"
+            " git('status'); console.log(`ok ${1}`);",
+            id="rest-wrapper",
+        ),
+        pytest.param(
+            "execFile('git', ['status'], (err, out) => console.log(out)); console.log(`x ${1}`);",
+            id="callback",
+        ),
+        pytest.param(
+            "const args = ['status']; console.log(args); execFileSync('git', args);"
+            " console.log(`x ${1}`);",
+            id="logged-container",
+        ),
+        pytest.param(
+            "execFileSync('git', ['status'], { shell: false }); console.log(`x ${1}`);",
+            id="shell-false",
+        ),
+        pytest.param(
+            "const env = {}; const cwd = '/'; execFileSync('git', ['status'], { cwd, env });"
+            " console.log(`x ${1}`);",
+            id="shorthand-options",
+        ),
+        pytest.param(
+            "import { join } from 'node:path';\nconst root = process.argv[2];"
+            " execFileSync('git', ['-C', join(root, 'x'), 'status']); console.log(`x ${root}`);",
+            id="path-join",
+        ),
+        pytest.param(
+            "const args = process.argv.slice(2); const repo = args.find((a) => !a.startsWith('-'));"
+            " execFileSync('git', ['status'], { cwd: repo }); console.log(`x ${repo}`);",
+            id="argv-find",
+        ),
+        pytest.param(
+            "const git = (a) => execFileSync('git', a); git(['log']);"
+            " const keep = ['b'].filter((a) => a !== `${1}`);",
+            id="predicate-parameter-name",
+        ),
+    ],
+)
+def test_child_process_import_does_not_make_unrelated_templates_runtime_dependent(
+    source: str,
+) -> None:
+    source = _ARGV_IMPORT + source + _PADDING
+
+    assert tm.has_bounded_parse_exhaustion(source, lambda: None, file_type="javascript") is False
+
+
+def test_aliased_child_process_import_is_scoped_like_the_original() -> None:
+    source = (
+        "import { execFileSync as run } from 'node:child_process';\n"
+        "run('git', ['status']); console.log(`x ${1}`);" + _PADDING
+    )
+
+    assert tm.has_bounded_parse_exhaustion(source, lambda: None, file_type="javascript") is False
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param("const n = 1; execFileSync('git', [`log -n ${n}`]);", id="direct"),
+        pytest.param(
+            "const a = `--since=${x}`; execFileSync('git', ['log', a]);", id="template-alias"
+        ),
+        pytest.param(
+            "const args = ['log', `--since=${x}`]; execFileSync('git', args);",
+            id="array-binding",
+        ),
+        pytest.param(
+            "const args = ['log']; args.push(`--since=${x}`); execFileSync('git', args);",
+            id="pushed",
+        ),
+        pytest.param(
+            "const args = ['log']; args[1] = `--since=${x}`; execFileSync('git', args);",
+            id="index-write",
+        ),
+        pytest.param("let a = 'log'; a = `${x}`; execFileSync('git', [a]);", id="reassigned"),
+        pytest.param(
+            "const git = (a) => execFileSync('git', a); git([`log ${x}`]);",
+            id="wrapper-template",
+        ),
+        pytest.param(
+            "const git = (a) => execFileSync('git', a); const v = [`log ${x}`]; git(v);",
+            id="wrapper-binding",
+        ),
+        pytest.param(
+            "const git = (a) => execFileSync('git', a); [['x']].map(git); console.log(`x ${1}`);",
+            id="wrapper-escapes",
+        ),
+        pytest.param(
+            "const git = (a = [`${x}`]) => execFileSync('git', a); git();", id="wrapper-default"
+        ),
+        pytest.param(
+            "const git = (a) => execFileSync('git', a); git(['log']);"
+            " ['y'].forEach((a) => git([`${a}`]));",
+            id="wrapper-called-in-callback",
+        ),
+        pytest.param(
+            "const o = { cwd: `${x}` }; execFileSync('git', ['status'], o);", id="options-binding"
+        ),
+        pytest.param(
+            "const mk = () => `${x}`; execFileSync('git', [mk()]);", id="local-call-result"
+        ),
+        pytest.param(
+            "function mk() { return `${x}`; } execFileSync('git', [mk()]);", id="declared-call"
+        ),
+        pytest.param(
+            "const a = ['x'].map((v) => `${v}`); execFileSync('git', a);", id="map-callback"
+        ),
+        pytest.param(
+            "const o = { find: () => `${x}` }; execFileSync('git', [o.find()]);",
+            id="object-method",
+        ),
+        pytest.param(
+            "execFileSync('git', [['a'].join(`${x}`)]);", id="derived-call-template-argument"
+        ),
+        pytest.param(
+            "import { join } from 'node:path';\nexecFileSync('git', ['-C', join('/r', `${x}`)]);",
+            id="path-join-template",
+        ),
+        pytest.param(
+            "const o = {}; Object.assign(o, { cwd: `${x}` }); execFileSync('git', ['s'], o);",
+            id="object-assign",
+        ),
+        pytest.param(
+            "const extra = [`${x}`]; execFileSync('git', ['log', ...extra]);", id="spread"
+        ),
+        pytest.param("for (const a of [`${x}`]) execFileSync('git', [a]);", id="for-of"),
+        pytest.param(
+            "globalThis.cmd = `rm ${x}`; execFileSync(cmd, []);", id="global-object-write"
+        ),
+        pytest.param(
+            "const args = ['log']; fill(args); execFileSync('git', args); console.log(`x ${1}`);",
+            id="container-escapes",
+        ),
+        pytest.param(
+            "execFileSync('git', ['status'], { shell: true }); console.log(`x ${1}`);",
+            id="shell-true",
+        ),
+        pytest.param(
+            "const shell = true; execFileSync('git', ['s'], { shell }); console.log(`x ${1}`);",
+            id="shell-shorthand",
+        ),
+        pytest.param(
+            "const k = 'shell'; execFileSync('git', ['s'], { [k]: true }); console.log(`x ${1}`);",
+            id="computed-option",
+        ),
+        pytest.param(
+            "execFileSync('git', ['s'], { get cwd() { return '/'; } }); console.log(`x ${1}`);",
+            id="getter-option",
+        ),
+        pytest.param(
+            "const run = execFileSync; run('git', ['status']); console.log(`x ${1}`);",
+            id="aliased-binding",
+        ),
+        pytest.param("helper(execFileSync); console.log(`x ${1}`);", id="passed-binding"),
+        pytest.param(
+            "function f(execFileSync) { execFileSync(`${x}`); } f(() => 1);", id="shadowed"
+        ),
+        pytest.param(
+            "execFileSync.call(null, 'git', ['status']); console.log(`x ${1}`);",
+            id="member-call",
+        ),
+        pytest.param("execFileSync`git ${x}`;", id="tagged"),
+        pytest.param(
+            "execFileSync(selected, []); console.log(`x ${1}`);", id="runtime-selected-executable"
+        ),
+        pytest.param("const f = (n) => console.error(`x ${n}`); f(1);", id="unused-import"),
+        pytest.param(
+            "execFileSync(process.argv[2], []); console.log(`x ${1}`);",
+            id="argv-selected-executable",
+        ),
+        pytest.param(
+            "const args = process.argv.slice(2); args.push(`--x=${y}`); execFileSync('git', args);",
+            id="template-pushed-into-derived-array",
+        ),
+        pytest.param(
+            "const git = (a) => { a.push(`${x}`); return execFileSync('git', a); }; git(['log']);",
+            id="template-pushed-inside-wrapper",
+        ),
+        pytest.param(
+            "const args = ['log']; const b = args; b.push(`${x}`); execFileSync('git', args);",
+            id="template-pushed-through-alias",
+        ),
+        pytest.param(
+            "const o = { a: ['x'] }; o.a.push(`${x}`); execFileSync('git', o.a);",
+            id="template-pushed-into-member",
+        ),
+        pytest.param(
+            "const args = ['log']; const f = () => args; f().push(`${x}`); execFileSync('git', args);",
+            id="template-pushed-through-returned-alias",
+        ),
+        pytest.param(
+            "const o = { shell: true }; execFileSync('git', ['status'], o); console.log(`x ${1}`);",
+            id="bound-shell-option",
+        ),
+        pytest.param(
+            "const o = {}; o.shell = true; execFileSync('git', ['status'], o); console.log(`x ${1}`);",
+            id="assigned-shell-option",
+        ),
+    ],
+)
+def test_child_process_call_receiving_a_template_stays_partial(source: str) -> None:
+    source = _ARGV_IMPORT + source + _PADDING
+
+    assert tm.has_bounded_parse_exhaustion(source, lambda: None, file_type="javascript") is True
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            "import { exec } from 'node:child_process';\nexec('ls'); console.log(`x ${1}`);",
+            id="exec",
+        ),
+        pytest.param(
+            "import cp from 'node:child_process';\n"
+            "cp.execFileSync('git', ['status']); console.log(`x ${1}`);",
+            id="default",
+        ),
+        pytest.param(
+            "import * as cp from 'node:child_process';\n"
+            "cp.execFileSync('git', ['status']); console.log(`x ${1}`);",
+            id="namespace",
+        ),
+        pytest.param(
+            "import { exec, execFileSync } from 'node:child_process';\n"
+            "execFileSync('git', ['status']); console.log(`x ${1}`);",
+            id="mixed",
+        ),
+        pytest.param(
+            "const cp = require('child_process'); cp.execFileSync('git', ['s']);"
+            " console.log(`x ${1}`);",
+            id="require",
+        ),
+    ],
+)
+def test_other_child_process_imports_keep_the_runtime_diagnostic(source: str) -> None:
+    source += _PADDING
+
+    assert tm.has_bounded_parse_exhaustion(source, lambda: None, file_type="javascript") is True
+
+
+def _cyclic_bindings_checks(count: int) -> int:
+    bindings = "".join(f"let v{i} = v{(i + 1) % count}; " for i in range(count))
+    writes = "".join(f"v{i} = v{(i * 7 + 3) % count}; " for i in range(count))
+    source = _ARGV_IMPORT + bindings + writes + "execFileSync('git', [v0]); console.log(`${v1}`);"
+    checks = 0
+
+    def check_runtime() -> None:
+        nonlocal checks
+        checks += 1
+
+    javascript_template_spans(source, check_runtime)
+    return checks
+
+
+def test_child_process_scope_stays_linear_on_cyclic_bindings() -> None:
+    assert _cyclic_bindings_checks(24) < 3 * _cyclic_bindings_checks(12)
