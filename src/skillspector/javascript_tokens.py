@@ -34,6 +34,7 @@ from skillspector.javascript_callables import (
     _written_script_field,
 )
 from skillspector.javascript_native_calls import _dynamic_process_call, _ordinary_native_calls
+from skillspector.javascript_process_scope import released_process_imports
 
 _MAX_SOURCE_CHARS = 1_000_000
 _MAX_TOKENS = 100_000
@@ -2893,6 +2894,9 @@ def _has_shell_execution_call(
                 if alias not in names:
                     names.add(alias)
                     pending_names.append(alias)
+    released_imports, released_identifiers = released_process_imports(program, check_runtime)
+    owned_identifiers.update(released_identifiers)
+    owned_imports = native_members | released_imports
     for node in program.nodes:
         check_runtime()
         if node.type in {"identifier", "shorthand_property_identifier"} or (
@@ -2935,7 +2939,7 @@ def _has_shell_execution_call(
         if node.type == "import_statement":
             source = node.child_by_field_name("source")
             if source is None or (
-                node.id not in native_members and _is_shell_execution_module(program.text(source))
+                node.id not in owned_imports and _is_shell_execution_module(program.text(source))
             ):
                 if source is not None and program.text(source)[1:-1] in {
                     "child_process",
