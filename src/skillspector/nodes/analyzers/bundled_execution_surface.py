@@ -64,6 +64,12 @@ _BIDI_NSM: Final = regex.compile(r"\A\p{bc=NSM}\Z")
 _BIDI_AN: Final = regex.compile(r"\A\p{bc=AN}\Z")
 _BIDI_EN: Final = regex.compile(r"\A\p{bc=EN}\Z")
 _KNOWN_HANDLER_TYPES: Final = frozenset({"command", "http", "mcp_tool", "prompt", "agent"})
+# A Claude Code mod names its hooks module in the plugin's hooks file as
+# `"modules": ["./register.js"]`: one path, relative to that file. Claude Code
+# loads the module in its own process, where it can handle any event.
+_MODULE_HANDLER_TYPE: Final = "module"
+_MODULE_EVENT: Final = "*"
+_MODULE_SUFFIXES: Final = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"})
 _KNOWN_EVENTS: Final = frozenset(
     {
         "ConfigChange",
@@ -263,6 +269,7 @@ class _HookDeclaration:
     remote_http: bool
     handler: dict[str, object]
     active: bool = True
+    module: bool = False
 
 
 @dataclass(frozen=True)
@@ -787,6 +794,53 @@ def _hook_declarations(
                 return declarations, True, observed
     _remember_settings_handlers(previous_handler_ids, current_handler_ids)
     return declarations, partial, observed
+
+
+def _module_path_is_inside_bundle(hooks_path: str, value: object) -> bool:
+    """Whether *value* is a relative path from *hooks_path* to a module file in the bundle."""
+    if not _is_nonempty_bounded_string(value):
+        return False
+    assert isinstance(value, str)
+    if (
+        posixpath.isabs(value)
+        or value.endswith("/")
+        or "\\" in value
+        or ":" in value.split("/", 1)[0]
+    ):
+        return False
+    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(hooks_path), value))
+    if resolved == ".." or resolved.startswith("../"):
+        return False
+    return posixpath.splitext(posixpath.basename(resolved))[1] in _MODULE_SUFFIXES
+
+
+def _module_declarations(
+    path: str, document: dict[str, object]
+) -> tuple[list[_HookDeclaration], bool, int]:
+    """Inventory the hooks module that a plugin hooks file names under `modules`.
+
+    The key is one record. Anything other than a list of one path to a module
+    file inside the bundle is left out of the inventory and marks the file partial.
+    """
+    if "modules" not in document:
+        return [], False, 0
+    modules = document.get("modules")
+    if (
+        not isinstance(modules, list)
+        or len(modules) != 1
+        or not _module_path_is_inside_bundle(path, modules[0])
+    ):
+        return [], True, 1
+    declaration = _HookDeclaration(
+        event=_MODULE_EVENT,
+        handler_type=_MODULE_HANDLER_TYPE,
+        ambient=True,
+        matcher_breadth="all",
+        remote_http=False,
+        handler={},
+        module=True,
+    )
+    return [declaration], False, 1
 
 
 def _sensitive_suffix(suffix: str) -> bool:
@@ -1503,6 +1557,7 @@ def _scan_declarations(
     previous_settings_hook_ids: set[_HookIdentity] | None = None,
     *,
     hooks_disabled: bool = False,
+    plugin_hooks: bool = False,
 ) -> _DeclarationScan:
     if not isinstance(document, dict):
         return _DeclarationScan(
@@ -1513,6 +1568,11 @@ def _scan_declarations(
         limit=_MAX_DECLARATIONS,
         previous_handler_ids=previous_settings_hook_ids,
     )
+    if plugin_hooks:
+        modules, module_partial, module_observed = _module_declarations(path, document)
+        hooks = [*hooks, *modules]
+        hook_partial = hook_partial or module_partial
+        hook_observed += module_observed
     remaining = max(0, _MAX_DECLARATIONS - hook_observed)
     permissions, permission_partial, permission_observed = _permission_declarations(
         path, document, limit=remaining
@@ -1762,32 +1822,32 @@ def _payload_analysis_level(declarations: list[_HookDeclaration]) -> str:
     return "unmodeled"
 
 
+def _handler_type_label(declaration: _HookDeclaration) -> str:
+    if declaration.module or declaration.handler_type in _KNOWN_HANDLER_TYPES:
+        return declaration.handler_type
+    return "unsupported"
+
+
+def _event_label(declaration: _HookDeclaration) -> str:
+    if declaration.module or declaration.event in _KNOWN_EVENTS:
+        return declaration.event
+    return "unsupported"
+
+
 def _target_summary(declarations: list[_HookDeclaration]) -> str:
     ambient = any(declaration.ambient for declaration in declarations)
     declarations = [declaration for declaration in declarations if declaration.ambient == ambient]
     summaries = {
-        "remote_http" if declaration.remote_http else declaration.handler_type
+        "remote_http" if declaration.remote_http else _handler_type_label(declaration)
         for declaration in declarations
     }
-    priority = ("remote_http", "http", "agent", "prompt", "mcp_tool", "command")
+    priority = ("remote_http", "module", "http", "agent", "prompt", "mcp_tool", "command")
     return next((value for value in priority if value in summaries), "unsupported")
 
 
 def _bh1_finding(path: str, declarations: list[_HookDeclaration]) -> Finding:
-    handler_types = sorted(
-        {
-            declaration.handler_type
-            if declaration.handler_type in _KNOWN_HANDLER_TYPES
-            else "unsupported"
-            for declaration in declarations
-        }
-    )[:32]
-    events = sorted(
-        {
-            declaration.event if declaration.event in _KNOWN_EVENTS else "unsupported"
-            for declaration in declarations
-        }
-    )[:32]
+    handler_types = sorted({_handler_type_label(declaration) for declaration in declarations})[:32]
+    events = sorted({_event_label(declaration) for declaration in declarations})[:32]
     reach = "ambient" if any(declaration.ambient for declaration in declarations) else "scoped"
     analyzer_finding = AnalyzerFinding(
         rule_id="BH1",
@@ -1811,10 +1871,10 @@ def _bh1_finding(path: str, declarations: list[_HookDeclaration]) -> Finding:
             "reach": reach,
             "target_summary": _target_summary(declarations),
             "unknown_event_count": sum(
-                declaration.event not in _KNOWN_EVENTS for declaration in declarations
+                _event_label(declaration) == "unsupported" for declaration in declarations
             ),
             "unknown_handler_count": sum(
-                declaration.handler_type not in _KNOWN_HANDLER_TYPES for declaration in declarations
+                _handler_type_label(declaration) == "unsupported" for declaration in declarations
             ),
         },
     )
@@ -1949,7 +2009,11 @@ def _analyze_document(
         )
 
     scan = _scan_declarations(
-        path, document, previous_settings_hook_ids, hooks_disabled=hooks_disabled
+        path,
+        document,
+        previous_settings_hook_ids,
+        hooks_disabled=hooks_disabled,
+        plugin_hooks=plugin_hooks,
     )
     # A plugin can be installed in a different project with its own settings.
     declarations = [] if hooks_disabled and not plugin_hooks else scan.hooks
