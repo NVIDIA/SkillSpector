@@ -96,7 +96,7 @@ All targets assume the virtual environment is **already created and activated**.
 | `baseline` | Loaded `suppression.Baseline` (set by CLI/API from `--baseline`); report node drops matching findings before scoring |
 | `show_suppressed` | When True, baseline-suppressed findings are listed in the report (still excluded from the risk score) |
 | `suppressed_findings` | List of `SuppressedFinding` (finding + reason) produced by the report node |
-| `findings` | All raw findings from analyzers (reducer: `operator.add`) |
+| `findings` | All raw findings from analyzers (reducer: `merge_findings_by_id`; a later finding with the same `finding_id` replaces the earlier one in place) |
 | `filtered_findings` | Report-stage compatibility projection selected from `effective_finding_ids` |
 | `model_config` | Optional model IDs per node (e.g. default, meta_analyzer) |
 | `risk_severity` | Severity band from risk score: LOW, MEDIUM, HIGH, CRITICAL |
@@ -139,7 +139,7 @@ inspection coverage and builds the report.
 | **resolve_input** | Consumes `input_path` or `skill_path`; resolves URLs/zips/files via InputHandler; sets `skill_path` and (when needed) `temp_dir_for_cleanup` | [resolve_input.py](../src/skillspector/nodes/resolve_input.py) |
 | **build_context** | Reads `skill_path`, populates `components`, `file_cache`, `ast_cache`, `manifest`, `component_metadata`, `has_executable_scripts` | [build_context.py](../src/skillspector/nodes/build_context.py) |
 | **inspect_dependencies** | Runs the requested dependency-content inspection before analyzer fan-out. | [graph.py](../src/skillspector/graph.py) |
-| **Analyzers** | Discovered nodes return `AnalyzerNodeResponse`. The state reducer appends to `findings`. | [Analyzer registry](../src/skillspector/nodes/analyzers/__init__.py) |
+| **Analyzers** | Discovered nodes return `AnalyzerNodeResponse`. The state reducer merges them into `findings` by `finding_id`. | [Analyzer registry](../src/skillspector/nodes/analyzers/__init__.py) |
 | **meta_analyzer** | Per-file LLM filter/enrich of canonical `findings`; emits ordered `effective_finding_ids` for report selection. One LLM call per file (or per chunk for oversized files); token budgets from `constants.py`; falls back when `use_llm` is False. | [meta_analyzer.py](../src/skillspector/nodes/meta_analyzer.py), [llm_analyzer_base.py](../src/skillspector/llm_analyzer_base.py) |
 | **finalize_inspection_ledger** | Consolidates inspection evidence for the coverage and execution fields in the report. | [finalize_inspection_ledger.py](../src/skillspector/nodes/finalize_inspection_ledger.py) |
 | **report** | Applies baseline suppression (`state["baseline"]`), then builds SARIF 2.1.0, computes `risk_score`, `risk_severity`, `risk_recommendation` from the non-suppressed findings; writes `report_body` from `output_format` (terminal/json/markdown/sarif) | [report.py](../src/skillspector/nodes/report.py) |
