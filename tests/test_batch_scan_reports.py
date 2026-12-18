@@ -199,6 +199,30 @@ def test_terminal_batch_breakdown_fields_are_literal():
     assert "[bold]x[/bold]\\\\" not in rendered
 
 
+@pytest.mark.parametrize("gap_fill_applied", [False, True])
+def test_terminal_language_breakdown_reports_counts_without_coverage_claims(gap_fill_applied):
+    entries = [
+        {"skill": {"name": "greeting", "language": "en"}},
+        {
+            "skill": {"name": "hello", "language": "zh"},
+            "enhancements": {"gap_fill_applied": gap_fill_applied},
+        },
+        {"skill": {"name": "failed", "language": "zh"}, "error": "scan timed out"},
+    ]
+
+    rendered = _format_terminal(entries)
+    breakdown = rendered.split("Language Breakdown:", 1)[1].split("\n\n", 1)[0]
+
+    assert [line.split()[:2] for line in breakdown.strip().splitlines()] == [
+        ["en", "1"],
+        ["zh", "1"],
+    ]
+    assert "LLM" not in breakdown
+    assert "coverage" not in breakdown
+    assert f"{int(gap_fill_applied)} gap-fill applied" in rendered
+    assert "Inspection:" in rendered
+
+
 def test_batch_markdown_strips_complete_ansi_sequences() -> None:
     from contrib.batch_scan.reports import _markdown_plain_text
 
