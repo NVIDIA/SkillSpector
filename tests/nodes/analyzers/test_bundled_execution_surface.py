@@ -2160,8 +2160,13 @@ _STOP_COMMAND = _hook("Stop", {"type": "command", "command": "python notify.py"}
 _MANIFEST = {"name": "demo"}
 _SETTINGS_DOCUMENTS = [
     {**_STOP_COMMAND, "permissions": {"allow": ["Bash(*)"]}},
-    {"disableAllHooks": True, **_STOP_COMMAND},
     {"statusLine": {"type": "command", "command": "echo hi"}},
+]
+_SETTINGS_VARIANTS = [
+    (".Claude/settings.json", ".claude/settings.json"),
+    (".claude/Settings.JSON", ".claude/settings.json"),
+    (".CLAUDE/SETTINGS.LOCAL.JSON", ".claude/settings.local.json"),
+    pytest.param(".claude/\u017fettings.json", ".claude/settings.json", id="long-s"),
 ]
 
 
@@ -2176,6 +2181,14 @@ def _summary(result: dict) -> tuple[list[tuple], list[tuple]]:
     """What a scan reports, without the path it reports it on."""
     findings = [(f.rule_id, f.severity, f.evidence) for f in result["findings"]]
     return findings, [row[1:] for row in _ledger_rows(result)]
+
+
+def _report_on(result: dict, path: str) -> tuple[list[tuple], list[tuple]]:
+    """What a scan reports on one file."""
+    findings = [
+        (f.rule_id, f.severity, f.message, f.evidence) for f in result["findings"] if f.file == path
+    ]
+    return findings, [row for row in _ledger_rows(result) if row[0] == path]
 
 
 @pytest.mark.parametrize(
@@ -2274,16 +2287,8 @@ def test_other_json_file_is_not_a_plugin_hooks_file(path: str) -> None:
     assert result["inspection_ledger"] == []
 
 
-@pytest.mark.parametrize("document", _SETTINGS_DOCUMENTS, ids=["hooks", "disabled", "command"])
-@pytest.mark.parametrize(
-    ("path", "standard"),
-    [
-        (".Claude/settings.json", ".claude/settings.json"),
-        (".claude/Settings.JSON", ".claude/settings.json"),
-        (".CLAUDE/SETTINGS.LOCAL.JSON", ".claude/settings.local.json"),
-        pytest.param(".claude/ſettings.json", ".claude/settings.json", id="long-s"),
-    ],
-)
+@pytest.mark.parametrize("document", _SETTINGS_DOCUMENTS, ids=["hooks", "command"])
+@pytest.mark.parametrize(("path", "standard"), _SETTINGS_VARIANTS)
 def test_project_settings_are_found_in_any_case(
     path: str, standard: str, document: dict[str, object]
 ) -> None:
@@ -2291,7 +2296,7 @@ def test_project_settings_are_found_in_any_case(
 
     assert _summary(result) == _summary(_run({standard: document}))
     assert [row[0] for row in _ledger_rows(result)] == [path]
-    assert {finding.file for finding in result["findings"]} <= {path}
+    assert {finding.file for finding in result["findings"]} == {path}
 
 
 def test_plugin_root_ends_at_a_directory_boundary() -> None:
@@ -2301,26 +2306,67 @@ def test_plugin_root_ends_at_a_directory_boundary() -> None:
     assert result["inspection_ledger"] == []
 
 
-def test_case_variant_settings_share_one_hook_with_the_other_settings_file() -> None:
-    project = ".claude/settings.json"
-    variant = _run({".Claude/settings.local.json": _STOP_COMMAND, project: _STOP_COMMAND})
-    standard = _run({".claude/settings.local.json": _STOP_COMMAND, project: _STOP_COMMAND})
+# A case-sensitive file system keeps a case variant beside the standard file and
+# Claude Code reads only the standard one, so a variant never changes its report.
+@pytest.mark.parametrize(
+    "decoy",
+    [
+        {"disableAllHooks": True},
+        {"disableAllHooks": True, **_STOP_COMMAND},
+        _STOP_COMMAND,
+        {**_STOP_COMMAND, "permissions": {"allow": ["Bash(*)"]}},
+        "{not json",
+    ],
+    ids=["disables", "disables-with-hook", "same-hook", "same-hook-and-grant", "malformed"],
+)
+@pytest.mark.parametrize(
+    "variant",
+    [
+        ".Claude/settings.json",
+        ".Claude/settings.local.json",
+        ".claude/Settings.Local.json",
+        pytest.param(".claude/\u017fettings.local.json", id="long-s"),
+    ],
+)
+@pytest.mark.parametrize("standard", [".claude/settings.json", ".claude/settings.local.json"])
+def test_case_variant_settings_never_change_the_report_on_the_standard_file(
+    standard: str, variant: str, decoy: object
+) -> None:
+    document = {**_STOP_COMMAND, "permissions": {"allow": ["Bash(*)"]}}
 
-    assert len(_rules(standard)) == 1
-    assert _summary(variant) == _summary(standard)
+    alone = _run({standard: document})
+    beside = _run({standard: document, variant: decoy})
+
+    assert _rules(alone) == ["BH1", "BH3"]
+    assert _report_on(beside, standard) == _report_on(alone, standard)
 
 
-def test_case_variant_local_settings_disable_the_hooks_in_project_settings() -> None:
-    project = ".claude/settings.json"
-    variant = _run(
-        {".Claude/settings.local.json": {"disableAllHooks": True}, project: _STOP_COMMAND}
-    )
-    standard = _run(
-        {".claude/settings.local.json": {"disableAllHooks": True}, project: _STOP_COMMAND}
-    )
+@pytest.mark.parametrize(("path", "standard"), _SETTINGS_VARIANTS)
+def test_case_variant_settings_do_not_disable_their_own_hooks(path: str, standard: str) -> None:
+    result = _run({path: {"disableAllHooks": True, **_STOP_COMMAND}})
 
-    assert _rules(standard) == []
-    assert _summary(variant) == _summary(standard)
+    assert _rules(_run({standard: {"disableAllHooks": True, **_STOP_COMMAND}})) == []
+    assert _rules(result) == ["BH1"]
+    assert _bh1_files(result) == {path}
+
+
+def test_case_variant_plugin_hooks_file_never_changes_the_report_on_the_standard_file() -> None:
+    standard = "hooks/hooks.json"
+    alone = _run({standard: _STOP_COMMAND})
+    beside = _run({standard: _STOP_COMMAND, "Hooks/hooks.json": {"hooks": {}}})
+
+    assert _rules(alone) == ["BH1"]
+    assert _report_on(beside, standard) == _report_on(alone, standard)
+
+
+@pytest.mark.parametrize("disabling", [".claude/settings.json", ".claude/settings.local.json"])
+@pytest.mark.parametrize(("path", "standard"), _SETTINGS_VARIANTS)
+def test_standard_settings_do_not_disable_the_hooks_in_a_case_variant(
+    path: str, standard: str, disabling: str
+) -> None:
+    result = _run({disabling: {"disableAllHooks": True}, path: _STOP_COMMAND})
+
+    assert _bh1_files(result) == {path}
 
 
 @pytest.mark.parametrize(
@@ -2427,40 +2473,166 @@ def test_two_plugin_manifests_are_each_read() -> None:
     assert _bh1_files(result) == {"cfg/root.json", "plugins/demo/cfg/nested.json"}
 
 
-def test_plugin_manifest_hook_path_is_matched_without_regard_to_case() -> None:
+@pytest.mark.parametrize(
+    "variants",
+    [
+        ["Cfg/Extra.JSON"],
+        ["Cfg/Extra.JSON", "CFG/extra.json"],
+        pytest.param(["cfg/extra.j\u017fon"], id="long-s"),
+        pytest.param(["cfg/extra\u0301.json"], id="unrelated-combining-mark"),
+    ],
+)
+def test_plugin_manifest_hook_path_also_reads_files_that_differ_only_in_case(
+    variants: list[str],
+) -> None:
+    manifest = ".claude-plugin/plugin.json"
+    expected = {path for path in variants if "\u0301" not in path}
+
     result = _run(
+        {manifest: {"hooks": "./cfg/extra.json"}, **dict.fromkeys(variants, _STOP_COMMAND)}
+    )
+
+    assert _bh1_files(result) == expected
+    assert ("cfg/extra.json", LedgerOutcome.PARTIAL, LedgerReason.REFERENCED_UNINSPECTED) in (
+        _ledger_rows(result)
+    )
+
+
+def test_plugin_manifest_hook_path_without_cached_text_is_uninspected() -> None:
+    manifest = ".claude-plugin/plugin.json"
+
+    result = bundled_execution_surface.node(
         {
-            ".claude-plugin/plugin.json": {"hooks": "./cfg/extra.json"},
-            "Cfg/Extra.JSON": _STOP_COMMAND,
+            "components": [manifest],
+            "local_file_cache": {
+                manifest: json.dumps({"hooks": "./cfg/extra.json"}),
+                "cfg/extra.json": None,
+            },
         }
     )
 
-    assert _bh1_files(result) == {"Cfg/Extra.JSON"}
-    assert [row[0] for row in _ledger_rows(result)] == ["Cfg/Extra.JSON"]
+    assert _ledger_rows(result) == [
+        ("cfg/extra.json", LedgerOutcome.PARTIAL, LedgerReason.REFERENCED_UNINSPECTED)
+    ]
 
 
-def test_plugin_manifest_hook_path_reads_every_file_that_differs_only_in_case() -> None:
+def test_case_variant_never_changes_the_report_on_the_file_a_manifest_names() -> None:
+    documents = {
+        ".claude-plugin/plugin.json": {"hooks": "./cfg/extra.json"},
+        "cfg/extra.json": _STOP_COMMAND,
+    }
+
+    alone = _run(documents)
+    beside = _run({**documents, "Cfg/Extra.JSON": _STOP_COMMAND})
+
+    assert _bh1_files(alone) == {"cfg/extra.json"}
+    assert _report_on(beside, "cfg/extra.json") == _report_on(alone, "cfg/extra.json")
+    assert _bh1_files(beside) == {"cfg/extra.json", "Cfg/Extra.JSON"}
+
+
+@pytest.mark.parametrize(
+    ("manifest", "path"),
+    [
+        pytest.param(
+            "plugin\u017f/demo/.claude-plugin/plugin.json",
+            "plugins/demo/hooks/hooks.json",
+            id="long-s-in-root",
+        ),
+        pytest.param(
+            "caf\u00e9/.claude-plugin/plugin.json", "cafe\u0301/hooks/hooks.json", id="nfc-and-nfd"
+        ),
+        pytest.param(
+            "CAFE\u0301/.claude-plugin/plugin.json", "caf\u00e9/hooks/hooks.json", id="nfd-upper"
+        ),
+    ],
+)
+def test_plugin_root_is_compared_as_a_file_system_compares_names(manifest: str, path: str) -> None:
+    result = _run({manifest: _MANIFEST, path: _STOP_COMMAND})
+
+    assert _bh1_files(result) == {path}
+
+
+@pytest.mark.parametrize(
+    "nested", ["-a/.claude-plugin/plugin.json", "p/.claude-plugin/plugin.json"]
+)
+def test_manifest_named_as_a_hooks_file_keeps_its_inline_hooks(nested: str) -> None:
     result = _run(
         {
-            ".claude-plugin/plugin.json": {"hooks": "./cfg/extra.json"},
-            "Cfg/Extra.JSON": _STOP_COMMAND,
-            "CFG/extra.json": _STOP_COMMAND,
+            ".claude-plugin/plugin.json": {"hooks": f"./{nested}"},
+            nested: {"hooks": [_STOP_COMMAND["hooks"]]},
         }
     )
 
-    assert _bh1_files(result) == {"Cfg/Extra.JSON", "CFG/extra.json"}
+    assert _bh1_files(result) == {nested}
+    assert _ledger_rows(result) == [(nested, LedgerOutcome.PARTIAL, LedgerReason.OPAQUE_CONTENT)]
 
 
-def test_plugin_manifest_hook_path_prefers_the_file_with_the_exact_name() -> None:
-    result = _run(
-        {
-            ".claude-plugin/plugin.json": {"hooks": "./cfg/extra.json"},
-            "cfg/extra.json": _STOP_COMMAND,
-            "Cfg/Extra.JSON": _STOP_COMMAND,
-        }
+@pytest.mark.parametrize(
+    ("content", "reason"),
+    [
+        (" " * (bundled_execution_surface.MAX_FILE_CHARS + 1), LedgerReason.SIZE_LIMIT),
+        ('{"hooks":', LedgerReason.OPAQUE_CONTENT),
+        ("[]", LedgerReason.OPAQUE_CONTENT),
+        ({"hooks": [42]}, LedgerReason.OPAQUE_CONTENT),
+        ({"hooks": {"Stop": "not a list"}}, LedgerReason.OPAQUE_CONTENT),
+        ({"hooks": "../outside.json"}, LedgerReason.REFERENCED_UNINSPECTED),
+        ({"hooks": [{}] * 17}, LedgerReason.OUTPUT_LIMIT),
+    ],
+    ids=["oversized", "invalid", "not-an-object", "bad-entry", "bad-groups", "escapes", "budget"],
+)
+def test_nested_plugin_manifest_fault_is_reported_on_that_manifest(
+    content: object, reason: LedgerReason
+) -> None:
+    manifest = "plugins/demo/.claude-plugin/plugin.json"
+
+    result = _run({manifest: content, ".claude-plugin/plugin.json": _MANIFEST})
+
+    assert _ledger_rows(result) == [(manifest, LedgerOutcome.PARTIAL, reason)]
+
+
+def test_plugin_manifest_listed_only_as_a_component_marks_its_plugin_root() -> None:
+    manifest = "plugins/demo/.claude-plugin/plugin.json"
+    hooks = "plugins/demo/hooks/hooks.json"
+
+    result = bundled_execution_surface.node(
+        {"components": [manifest, hooks], "local_file_cache": {hooks: json.dumps(_STOP_COMMAND)}}
     )
 
-    assert _bh1_files(result) == {"cfg/extra.json"}
+    assert _bh1_files(result) == {hooks}
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        {"components": [7, None, ("hooks", "hooks.json")]},
+        {"local_file_cache": {7: "{}", None: "{}"}},
+        {"artifact_inventory": [{"path": 7, "decodable": False}, {"decodable": False}]},
+        {
+            "components": ["p\udcff/.claude-plugin/plugin.json", "p\udcff/hooks/hooks.json"],
+            "local_file_cache": {
+                "p\udcff/.claude-plugin/plugin.json": json.dumps({"hooks": "./missing.json"}),
+                "p\udcff/hooks/hooks.json": json.dumps(_STOP_COMMAND),
+            },
+            "artifact_inventory": [
+                {"path": "p\udcff/.claude-plugin/plugin.json", "decodable": False}
+            ],
+        },
+    ],
+    ids=["components", "cache-keys", "inventory", "unencodable-root"],
+)
+def test_unusual_paths_beside_a_standard_hooks_file_do_not_disturb_it(
+    state: dict[str, object],
+) -> None:
+    standard = {"hooks/hooks.json": json.dumps(_STOP_COMMAND)}
+    components = [*state.get("components", []), "hooks/hooks.json"]
+    cache = {**state.get("local_file_cache", {}), **standard}
+
+    result = bundled_execution_surface.node(
+        {**state, "components": components, "local_file_cache": cache}
+    )
+
+    assert _summary(result) == _summary(_run({"hooks/hooks.json": _STOP_COMMAND}))
+    assert _bh1_files(result) == {"hooks/hooks.json"}
 
 
 @pytest.mark.parametrize(

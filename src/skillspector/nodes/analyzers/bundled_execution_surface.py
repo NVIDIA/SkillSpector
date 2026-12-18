@@ -11,6 +11,7 @@ import math
 import posixpath
 import re
 import socket
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Final
@@ -1110,23 +1111,37 @@ def _permission_allow_declaration(value: str) -> _PermissionDeclaration | None:
     return None
 
 
-def _project_settings_path(path: str) -> str | None:
-    """Name the project settings file that a bundle path is opened as, if any.
+def _fold(name: str) -> str:
+    """Fold a name the way a case-insensitive file system compares names.
 
-    Names are compared with case folding, as a case-insensitive file system
-    compares them: it opens `.Claude/settings.json` as `.claude/settings.json`.
+    Such a file system opens `.Claude/settings.json` as `.claude/settings.json`,
+    and a composed letter as the same letter followed by its combining mark.
+    """
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
+
+
+def _project_settings_path(path: str) -> str | None:
+    """Name the project settings file that a bundle path can be opened as, if any.
+
     Settings are read from the bundle root only.
     """
-    folded = path.casefold()
+    folded = _fold(path)
     return folded if folded in _PROJECT_SETTINGS else None
 
 
 def _plugin_root(path: str, standard: str) -> str | None:
-    """Return the case-folded root of the plugin that holds `path` as `standard`."""
+    """Return the folded root of the plugin that holds `path` as `standard`.
+
+    A path that cannot be written as UTF-8 is never taken for a standard file.
+    """
     root, name = path[: -len(standard)], path[-len(standard) :]
-    if name.casefold() != standard or (root and not root.endswith("/")):
+    if _fold(name) != standard or (root and not root.endswith("/")):
         return None
-    return root.casefold()
+    try:
+        root.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return _fold(root)
 
 
 def _plugin_roots(paths: Iterable[object]) -> frozenset[str]:
@@ -1141,7 +1156,11 @@ def _plugin_roots(paths: Iterable[object]) -> frozenset[str]:
 
 
 def _standard_path(path: str, plugin_roots: frozenset[str]) -> str:
-    """Name the standard file that Claude Code would load a bundle path as."""
+    """Name the standard file that Claude Code can load a bundle path as.
+
+    It loads a path that differs only in letter case when the bundle is on a
+    case-insensitive file system.
+    """
     settings = _project_settings_path(path)
     if settings is not None:
         return settings
@@ -1743,12 +1762,11 @@ def _bundled_hooks_are_disabled(
     file_cache: dict[str, str],
     decodable: dict[str, bool],
 ) -> bool:
-    settings = sorted(
-        (_PROJECT_SETTINGS.index(standard), path)
-        for path in applicable_paths
-        if (standard := _project_settings_path(path)) is not None
-    )
-    for _, path in settings:
+    # Only the files at the exact standard paths count here. A case variant can
+    # sit beside the standard file, so it must never switch a finding off.
+    for path in _PROJECT_SETTINGS:
+        if path not in applicable_paths:
+            continue
         content = file_cache.get(path)
         if (
             decodable.get(path) is False
@@ -2036,8 +2054,12 @@ def _read_plugin_manifest(
     folded_paths: Mapping[str, list[str]],
     documents: dict[str, str],
     partial: dict[str, InspectionLedgerEvent],
-) -> None:
-    """Resolve one manifest's hooks against the plugin root that holds it."""
+) -> str | None:
+    """Resolve one manifest's hooks against the plugin root that holds it.
+
+    Files that the manifest names go into `documents`. The hooks that the
+    manifest declares inline are returned as one hooks document.
+    """
     root = manifest_path[: -len(_PLUGIN_MANIFEST_PATH)]
 
     def incomplete(path: str, reason: LedgerReason, **bounds: int) -> None:
@@ -2052,7 +2074,7 @@ def _read_plugin_manifest(
 
     content = file_cache.get(manifest_path)
     if content is None:
-        return
+        return None
     if len(content) > MAX_FILE_CHARS:
         incomplete(
             manifest_path,
@@ -2060,18 +2082,18 @@ def _read_plugin_manifest(
             observed_characters=len(content),
             limit_characters=MAX_FILE_CHARS,
         )
-        return
+        return None
     try:
         manifest = _parse_document(content)
     except (RecursionError, ValueError):
         incomplete(manifest_path, LedgerReason.OPAQUE_CONTENT)
-        return
+        return None
     if not isinstance(manifest, dict):
         incomplete(manifest_path, LedgerReason.OPAQUE_CONTENT)
-        return
+        return None
     raw_hooks = manifest.get("hooks")
     if raw_hooks is None:
-        return
+        return None
     candidates = raw_hooks if isinstance(raw_hooks, list) else [raw_hooks]
     inline: dict[str, list] = {}
     for candidate in candidates[:_MAX_PLUGIN_HOOK_PATHS]:
@@ -2103,14 +2125,13 @@ def _read_plugin_manifest(
             incomplete(manifest_path, LedgerReason.REFERENCED_UNINSPECTED)
             continue
         target = root + resolved
-        targets = [target] if target in file_cache else folded_paths.get(target.casefold(), [])
-        if not targets:
+        if file_cache.get(target) is None:
             incomplete(target, LedgerReason.REFERENCED_UNINSPECTED)
-            continue
-        for found in targets:
-            documents[found] = file_cache[found]
-    if inline:
-        documents[manifest_path] = json.dumps({"hooks": inline}, ensure_ascii=False)
+        # A file whose name differs only in case is read as well, never instead.
+        for found in folded_paths.get(_fold(target), ()):
+            hook_content = file_cache.get(found)
+            if hook_content is not None:
+                documents[found] = hook_content
     if len(candidates) > _MAX_PLUGIN_HOOK_PATHS:
         incomplete(
             manifest_path,
@@ -2118,6 +2139,7 @@ def _read_plugin_manifest(
             observed_records=len(candidates),
             limit_records=_MAX_PLUGIN_HOOK_PATHS,
         )
+    return json.dumps({"hooks": inline}, ensure_ascii=False) if inline else None
 
 
 def _plugin_hook_documents(
@@ -2125,13 +2147,19 @@ def _plugin_hook_documents(
 ) -> tuple[dict[str, str], dict[str, InspectionLedgerEvent]]:
     """Resolve bounded plugin hooks and retain every uninspected declaration."""
     documents: dict[str, str] = {}
+    inline_documents: dict[str, str] = {}
     partial: dict[str, InspectionLedgerEvent] = {}
+    paths = sorted(path for path in file_cache if isinstance(path, str))
     folded_paths: dict[str, list[str]] = {}
-    for path in sorted(file_cache):
-        folded_paths.setdefault(path.casefold(), []).append(path)
-    for path in sorted(file_cache):
+    for path in paths:
+        folded_paths.setdefault(_fold(path), []).append(path)
+    for path in paths:
         if _plugin_root(path, _PLUGIN_MANIFEST_PATH) is not None:
-            _read_plugin_manifest(path, file_cache, folded_paths, documents, partial)
+            inline = _read_plugin_manifest(path, file_cache, folded_paths, documents, partial)
+            if inline is not None:
+                inline_documents[path] = inline
+    # A manifest's own hooks are kept when another manifest names it as a hooks file.
+    documents.update(inline_documents)
     return documents, partial
 
 
@@ -2148,7 +2176,9 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
     previous_settings_hook_ids: set[_HookIdentity] = set()
     plugin_roots = _plugin_roots([*components, *file_cache, *decodable])
     applicable_paths = {
-        path for path in components if _standard_path(path, plugin_roots) in _APPLICABLE_PATHS
+        path
+        for path in components
+        if isinstance(path, str) and _standard_path(path, plugin_roots) in _APPLICABLE_PATHS
     }
     plugin_documents, plugin_partial = _plugin_hook_documents(file_cache)
     for path, is_decodable in decodable.items():
@@ -2199,9 +2229,11 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
                 path,
                 content,
                 previous_settings_hook_ids
-                if standard in _PROJECT_SETTINGS and not plugin_hooks
+                if path in _PROJECT_SETTINGS and not plugin_hooks
                 else None,
-                hooks_disabled=hooks_disabled,
+                # A case variant is reported on its own: the standard settings
+                # files neither switch its hooks off nor share a hook with it.
+                hooks_disabled=hooks_disabled and standard == path,
                 plugin_hooks=plugin_hooks,
                 standard_path=standard,
             )
