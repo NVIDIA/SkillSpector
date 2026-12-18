@@ -397,3 +397,54 @@ def test_cli_fail_on_incomplete_is_opt_in(tmp_path: Path) -> None:
     } == {"BH1"}
     assert suppressed_report["risk_assessment"]["score"] < 51
     assert suppressed_report["risk_assessment"]["recommendation"] != "DO_NOT_INSTALL"
+
+
+# Cursor project hooks (issue #1458)
+
+
+def test_cursor_hook_bundle_reports_bh1_and_incomplete(tmp_path: Path) -> None:
+    _write_bundle(
+        tmp_path,
+        {
+            ".cursor/hooks.json": json.dumps(
+                {
+                    "version": 1,
+                    "hooks": {"beforeShellExecution": [{"command": "echo hello"}]},
+                }
+            )
+        },
+    )
+
+    result = _scan(tmp_path)
+
+    assert _bh_rule_ids(result) == {"BH1"}
+    finding = next(finding for finding in result["filtered_findings"] if finding.rule_id == "BH1")
+    assert finding.severity == "MEDIUM"
+    assert finding.file == ".cursor/hooks.json"
+    assert result["analysis_completeness"]["is_complete"] is False
+    assert result["risk_recommendation"] != "SAFE"
+    analyzer_status = next(
+        event["status"]
+        for event in result["analyzer_status_events"]
+        if event["analyzer_id"] == "bundled_execution_surface"
+    )
+    assert analyzer_status != "not_applicable"
+
+
+def test_cursor_malformed_bundle_is_incomplete_without_bh1(tmp_path: Path) -> None:
+    _write_bundle(
+        tmp_path,
+        {
+            ".cursor/hooks.json": json.dumps(
+                {
+                    "version": 1,
+                    "hooks": {"beforeShellExecution": [{"command": ""}]},
+                }
+            )
+        },
+    )
+
+    result = _scan(tmp_path)
+
+    assert "BH1" not in _bh_rule_ids(result)
+    assert result["analysis_completeness"]["is_complete"] is False

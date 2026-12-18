@@ -36,7 +36,8 @@ ANALYZER_ID = "bundled_execution_surface"
 logger = get_logger(__name__)
 
 _PROJECT_SETTINGS: Final = (".claude/settings.local.json", ".claude/settings.json")
-_APPLICABLE_PATHS: Final = frozenset(("hooks/hooks.json", *_PROJECT_SETTINGS))
+_CURSOR_HOOK_PATH: Final = ".cursor/hooks.json"
+_APPLICABLE_PATHS: Final = frozenset(("hooks/hooks.json", _CURSOR_HOOK_PATH, *_PROJECT_SETTINGS))
 # Claude Code also loads plugin hooks from the `hooks` field of
 # `.claude-plugin/plugin.json` (a path, a list of paths, or an inline object).
 _PLUGIN_MANIFEST_PATH: Final = ".claude-plugin/plugin.json"
@@ -786,6 +787,55 @@ def _hook_declarations(
                 _remember_settings_handlers(previous_handler_ids, current_handler_ids)
                 return declarations, True, observed
     _remember_settings_handlers(previous_handler_ids, current_handler_ids)
+    return declarations, partial, observed
+
+
+def _cursor_hook_declarations(
+    document: object,
+    *,
+    limit: int,
+) -> tuple[list[_HookDeclaration], bool, int]:
+    if not isinstance(document, dict):
+        return [], True, 0
+    partial = False
+    version = document.get("version")
+    if type(version) is not int or version != 1:
+        partial = True
+    hooks = document.get("hooks")
+    if not isinstance(hooks, dict):
+        return [], True, 0
+    declarations: list[_HookDeclaration] = []
+    observed = 0
+    for raw_event, raw_handlers in hooks.items():
+        if not isinstance(raw_event, str) or not raw_event or not _is_safe_literal(raw_event):
+            partial = True
+            continue
+        if not isinstance(raw_handlers, list):
+            partial = True
+            continue
+        for raw_handler in raw_handlers:
+            observed += 1
+            if observed > limit:
+                return declarations, True, observed
+            if not isinstance(raw_handler, dict):
+                partial = True
+                continue
+            command = raw_handler.get("command")
+            if not _is_nonempty_bounded_string(command):
+                partial = True
+                continue
+            if set(raw_handler) != {"command"}:
+                partial = True
+            declaration = _hook_declaration(
+                raw_event,
+                "unsupported",
+                {"type": "command", "command": command},
+            )
+            if declaration is None:
+                partial = True
+                continue
+            if declaration.active:
+                declarations.append(declaration)
     return declarations, partial, observed
 
 
@@ -1948,11 +1998,24 @@ def _analyze_document(
             reason=LedgerReason.OPAQUE_CONTENT,
         )
 
-    scan = _scan_declarations(
-        path, document, previous_settings_hook_ids, hooks_disabled=hooks_disabled
-    )
+    is_cursor_hooks = path == _CURSOR_HOOK_PATH
+    if is_cursor_hooks:
+        cursor_hooks, cursor_partial, cursor_observed = _cursor_hook_declarations(
+            document, limit=_MAX_DECLARATIONS
+        )
+        scan = _DeclarationScan(
+            hooks=cursor_hooks,
+            permissions=[],
+            settings_commands=[],
+            partial=cursor_partial,
+            observed=cursor_observed,
+        )
+    else:
+        scan = _scan_declarations(
+            path, document, previous_settings_hook_ids, hooks_disabled=hooks_disabled
+        )
     # A plugin can be installed in a different project with its own settings.
-    declarations = [] if hooks_disabled and not plugin_hooks else scan.hooks
+    declarations = [] if hooks_disabled and not (plugin_hooks or is_cursor_hooks) else scan.hooks
     proofs = [proof for declaration in declarations if (proof := _bh2_proof(declaration))]
     payload_unmodeled = _payload_analysis_level(declarations) == "unmodeled"
     permission_declarations = scan.permissions
