@@ -97,6 +97,7 @@ from skillspector.python_tokens import (
 )
 from skillspector.python_tokens import python_literal_spans as _python_literal_spans
 from skillspector.python_tokens import python_string_body as _python_string_body
+from skillspector.rust_tokens import project_rust_comment_possessive
 from skillspector.security_reconstruction import markdown_html_block, validated_json_string_spans
 from skillspector.semgrep_tokens import semgrep_rule_scalar_roles
 from skillspector.shell_helper_argv import is_managed_shell_variable, reconstruct_helper_commands
@@ -3226,6 +3227,17 @@ class _ShellOwnershipBudgetExceededError(Exception):
     """Stop optional quote proof without swallowing the caller's cancellation."""
 
 
+def _budgeted_check(check_runtime: Callable[[], None], remaining_checks: int) -> Callable[[], None]:
+    def check_proof_runtime() -> None:
+        nonlocal remaining_checks
+        check_runtime()
+        remaining_checks -= 1
+        if remaining_checks < 0:
+            raise _ShellOwnershipBudgetExceededError
+
+    return check_proof_runtime
+
+
 def _literal_shell_command_spans(
     content: str, begin: int, end: int, check_runtime: Callable[[], None]
 ) -> dict[int, int] | None:
@@ -3238,14 +3250,7 @@ def _literal_shell_command_spans(
     # Bound repeated delimiter scans proportionally to this scope, so a valid
     # literal command before deeply nested unrelated input cannot make this
     # optional ownership pass quadratic. Exhaustion publishes no proof.
-    remaining_checks = 4 + 4 * ((len(source) + 4095) // 4096)
-
-    def check_proof_runtime() -> None:
-        nonlocal remaining_checks
-        check_runtime()
-        remaining_checks -= 1
-        if remaining_checks < 0:
-            raise _ShellOwnershipBudgetExceededError
+    check_proof_runtime = _budgeted_check(check_runtime, 4 + 4 * ((len(source) + 4095) // 4096))
 
     clause_starts = _shell_clause_starts(source, check_runtime)
     next_clause_start = next(clause_starts, None)
@@ -15420,6 +15425,23 @@ def bounded_parse_diagnostic(
                     end=original_offset(exhausted.end, end=True),
                 )
             return exhausted
+    if (
+        file_type == "rust"
+        and complete_context
+        and (source_view is None or source_view.name == "raw" and source_view.text == content)
+        and exhausted is not None
+        and exhausted.cause is ParserCause.BOUNDARY_UNRESOLVED
+        and exhausted.check
+        in {ParserCheck.COMMAND_WORD_BOUNDARY, ParserCheck.COMMAND_ARGUMENT_BOUNDARY}
+    ):
+        projected = project_rust_comment_possessive(content, exhausted.start, check_runtime)
+        if projected is not None:
+            try:
+                exhausted = _has_bounded_parse_exhaustion(
+                    projected, _budgeted_check(check_runtime, 16_384), file_type="rust"
+                )
+            except _ShellOwnershipBudgetExceededError:
+                pass
     if (
         complete_context
         and file_type in {"batch", "other", "xml"}
