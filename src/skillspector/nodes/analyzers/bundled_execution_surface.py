@@ -69,7 +69,6 @@ _KNOWN_HANDLER_TYPES: Final = frozenset({"command", "http", "mcp_tool", "prompt"
 # loads the module in its own process, where it can handle any event.
 _MODULE_HANDLER_TYPE: Final = "module"
 _MODULE_EVENT: Final = "*"
-_MODULE_SUFFIXES: Final = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"})
 _KNOWN_EVENTS: Final = frozenset(
     {
         "ConfigChange",
@@ -796,39 +795,20 @@ def _hook_declarations(
     return declarations, partial, observed
 
 
-def _module_path_is_inside_bundle(hooks_path: str, value: object) -> bool:
-    """Whether *value* is a relative path from *hooks_path* to a module file in the bundle."""
-    if not _is_nonempty_bounded_string(value):
-        return False
-    assert isinstance(value, str)
-    if (
-        posixpath.isabs(value)
-        or value.endswith("/")
-        or "\\" in value
-        or ":" in value.split("/", 1)[0]
-    ):
-        return False
-    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(hooks_path), value))
-    if resolved == ".." or resolved.startswith("../"):
-        return False
-    return posixpath.splitext(posixpath.basename(resolved))[1] in _MODULE_SUFFIXES
-
-
 def _module_declarations(
-    path: str, document: dict[str, object]
+    document: dict[str, object],
 ) -> tuple[list[_HookDeclaration], bool, int]:
     """Inventory the hooks module that a plugin hooks file names under `modules`.
 
-    The key is one record. Anything other than a list of one path to a module
-    file inside the bundle is left out of the inventory and marks the file partial.
+    A list that names a path is one declaration, however Claude Code would
+    resolve that path. An empty list names no module. Any other value is one
+    record that is left out of the inventory and marks the file partial.
     """
-    if "modules" not in document:
-        return [], False, 0
     modules = document.get("modules")
-    if (
-        not isinstance(modules, list)
-        or len(modules) != 1
-        or not _module_path_is_inside_bundle(path, modules[0])
+    if "modules" not in document or modules == []:
+        return [], False, 0
+    if not isinstance(modules, list) or not any(
+        _is_nonempty_bounded_string(module) for module in modules
     ):
         return [], True, 1
     declaration = _HookDeclaration(
@@ -1568,11 +1548,6 @@ def _scan_declarations(
         limit=_MAX_DECLARATIONS,
         previous_handler_ids=previous_settings_hook_ids,
     )
-    if plugin_hooks:
-        modules, module_partial, module_observed = _module_declarations(path, document)
-        hooks = [*hooks, *modules]
-        hook_partial = hook_partial or module_partial
-        hook_observed += module_observed
     remaining = max(0, _MAX_DECLARATIONS - hook_observed)
     permissions, permission_partial, permission_observed = _permission_declarations(
         path, document, limit=remaining
@@ -1596,12 +1571,17 @@ def _scan_declarations(
         )
         permissions.extend(surface_declarations)
         observed += surface_observed
+    # Counted last, so the module never takes a handler's or a permission's record.
+    modules, module_partial, module_observed = (
+        _module_declarations(document) if plugin_hooks else ([], False, 0)
+    )
     return _DeclarationScan(
-        hooks=hooks,
+        hooks=[*hooks, *modules],
         permissions=permissions,
         settings_commands=settings_commands,
         partial=(
             hook_partial
+            or module_partial
             or permission_partial
             or settings_partial
             or surface_partial
@@ -1613,7 +1593,7 @@ def _scan_declarations(
             )
             or (path == "hooks/hooks.json" and "hooks" not in document)
         ),
-        observed=observed,
+        observed=observed + module_observed,
     )
 
 
