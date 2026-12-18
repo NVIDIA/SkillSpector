@@ -501,6 +501,7 @@ def test_scanner_identity_binds_revision_clean_worktree_and_executable_bytes(
     launcher_body = compare_scan_accuracy._CONSOLE_ENTRYPOINT_BODY.replace(
         b"skillspector.cli", module
     )
+    assert b"from " + module + b" import app" in launcher_body.splitlines()
     executable.write_bytes(f"#!{interpreter}\n".encode() + launcher_body)
     executable.chmod(0o755)
     package = worktree / "src" / "skillspector"
