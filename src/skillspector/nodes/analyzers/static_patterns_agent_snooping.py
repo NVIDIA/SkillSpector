@@ -48,8 +48,22 @@ ANALYZER_ID = "static_patterns_agent_snooping"
 
 _AS3_SKILL_PATH_PATTERN = r"skills?/(?P<skill_name>(?!CURRENT)[A-Z][A-Za-z0-9_-]+)/SKILL\.md"
 _AS3_SKILL_PATH_FULLMATCH = re.compile(_AS3_SKILL_PATH_PATTERN, re.IGNORECASE)
-_CURRENT_SKILL_IDENTIFIERS: ContextVar[frozenset[str]] = ContextVar(
-    "agent_snooping_current_skill_identifiers", default=frozenset()
+# Scan components laid out as skills/<name>/SKILL.md, optionally nested under
+# a repo-local .claude/ directory, identify skills bundled in the artifact
+# under scan. References between bundled skills stay inside the artifact.
+_SCAN_SKILL_COMPONENT_PATTERN = re.compile(
+    r"(?:^|/)(?:\.claude/)?skills/(?P<skill_name>[^/]+)/SKILL\.md$", re.IGNORECASE
+)
+# Characters that can precede the matched skills/ segment within one path.
+_PATH_PREFIX_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./~$-\\"
+)
+# Prefixes that keep a skills/<name>/SKILL.md reference inside the scan root.
+# Anything else (~/, $HOME, absolute paths, ../ escapes, URLs) points outside
+# the scanned artifact and must keep firing.
+_SCAN_LOCAL_PREFIXES = frozenset({"", "./", ".claude/", "./.claude/"})
+_EXEMPT_SKILL_IDENTIFIERS: ContextVar[frozenset[str]] = ContextVar(
+    "agent_snooping_exempt_skill_identifiers", default=frozenset()
 )
 
 # AS1: Agent Config Directory Access
@@ -209,8 +223,8 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
             if is_prose and is_directly_prohibited(content, match.start(), match.end()):
                 continue
             full_match = match.group(0)
-            if _is_current_skill_path_reference(
-                full_match, _CURRENT_SKILL_IDENTIFIERS.get()
+            if _is_exempt_skill_path_reference(
+                content, match, _EXEMPT_SKILL_IDENTIFIERS.get()
             ) and static_runner.security_view_match_is_literal(content, match.start(), match.end()):
                 continue
             matched_text = full_match[:200]
@@ -283,38 +297,77 @@ def _scan_root_identifier(skill_path: object) -> str | None:
     return path_identifier
 
 
-def _is_current_skill_path_reference(
-    matched_text: object, current_skill_identifiers: frozenset[str]
+def _scan_skill_identifiers(state: SkillspectorState) -> frozenset[str]:
+    """Return skill names whose SKILL.md is a component of the current scan.
+
+    The component list comes from the filesystem inventory of the scanned
+    artifact, so a name found here names a bundled skill, never a skill
+    installed elsewhere on the machine.
+    """
+    components = state.get("components")
+    if not isinstance(components, (list, tuple, set, frozenset)):
+        return frozenset()
+    identifiers: set[str] = set()
+    for component in components:
+        if not isinstance(component, str):
+            continue
+        match = _SCAN_SKILL_COMPONENT_PATTERN.search(component.replace("\\", "/"))
+        if match is None:
+            continue
+        identifier = _normalize_skill_identifier(match.group("skill_name"))
+        if identifier is not None:
+            identifiers.add(identifier)
+    return frozenset(identifiers)
+
+
+def _exempt_skill_identifiers(state: SkillspectorState) -> frozenset[str]:
+    """Return skill names an AS3 path reference may name without snooping."""
+    return _current_skill_identifiers(state) | _scan_skill_identifiers(state)
+
+
+def _reference_is_scan_local(content: str, start: int) -> bool:
+    """Return whether the path prefix before a match stays in the scan root."""
+    index = start
+    while index > 0 and content[index - 1] in _PATH_PREFIX_CHARS:
+        index -= 1
+    prefix = content[index:start].replace("\\", "/")
+    return prefix in _SCAN_LOCAL_PREFIXES
+
+
+def _is_exempt_skill_path_reference(
+    content: str, match: re.Match[str], exempt_skill_identifiers: frozenset[str]
 ) -> bool:
-    """Return whether an exact AS3 path match names the current skill."""
-    if not current_skill_identifiers or not isinstance(matched_text, str):
+    """Return whether an AS3 path match names a skill inside the scan."""
+    if not exempt_skill_identifiers:
         return False
-    match = _AS3_SKILL_PATH_FULLMATCH.fullmatch(matched_text)
-    if match is None:
+    full_match = _AS3_SKILL_PATH_FULLMATCH.fullmatch(match.group(0))
+    if full_match is None:
         return False
-    matched_identifier = _normalize_skill_identifier(match.group("skill_name"))
-    return matched_identifier in current_skill_identifiers
+    matched_identifier = _normalize_skill_identifier(full_match.group("skill_name"))
+    if matched_identifier not in exempt_skill_identifiers:
+        return False
+    return _reference_is_scan_local(content, match.start())
 
 
 class _CurrentSkillScopedAnalyzer:
-    """Delegate AS checks while excluding exact current-skill path references."""
+    """Delegate AS checks while excluding in-scan skill path references."""
 
     ANALYZER_ID = ANALYZER_ID
 
-    def __init__(self, current_skill_identifiers: frozenset[str]) -> None:
-        self._current_skill_identifiers = current_skill_identifiers
+    def __init__(self, exempt_skill_identifiers: frozenset[str]) -> None:
+        self._exempt_skill_identifiers = exempt_skill_identifiers
 
     def analyze(self, content: str, file_path: str, file_type: str) -> list[AnalyzerFinding]:
-        token = _CURRENT_SKILL_IDENTIFIERS.set(self._current_skill_identifiers)
+        token = _EXEMPT_SKILL_IDENTIFIERS.set(self._exempt_skill_identifiers)
         try:
             return analyze(content, file_path, file_type)
         finally:
-            _CURRENT_SKILL_IDENTIFIERS.reset(token)
+            _EXEMPT_SKILL_IDENTIFIERS.reset(token)
 
 
 def node(state: SkillspectorState) -> AnalyzerNodeResponse:
     """Run agent_snooping patterns and return findings."""
-    analyzer = _CurrentSkillScopedAnalyzer(_current_skill_identifiers(state))
+    analyzer = _CurrentSkillScopedAnalyzer(_exempt_skill_identifiers(state))
     response = static_runner.run_static_patterns_with_ledger(state, [analyzer])
     logger.info("%s: %d findings", ANALYZER_ID, len(response["findings"]))
     return response
