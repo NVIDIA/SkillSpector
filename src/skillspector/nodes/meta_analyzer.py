@@ -61,6 +61,7 @@ from skillspector.nodes.analyzers.pattern_defaults import (
     get_explanation,
     get_remediation,
 )
+from skillspector.providers import NoLLMCredentialsError
 from skillspector.state import (
     MetaAnalyzerResponse,
     SkillspectorState,
@@ -1102,7 +1103,13 @@ def meta_analyzer(state: SkillspectorState) -> MetaAnalyzerResponse:
         post_response_value_error = (
             isinstance(e, ValueError) and analyzer is not None and analyzer.response_received
         )
-        if isinstance(e, ValueError) and not post_response_value_error:
+        # meta_analyzer is not wrapped by guard_analyzer_node, so a raise here ends the
+        # scan without a report. Missing credentials are an unavailable LLM stage.
+        if (
+            isinstance(e, ValueError)
+            and not isinstance(e, NoLLMCredentialsError)
+            and not post_response_value_error
+        ):
             raise
         logger.warning("LLM call failed, passing all findings through (fail-closed): %s", e)
         filtered = _passthrough_with_defaults(findings)
