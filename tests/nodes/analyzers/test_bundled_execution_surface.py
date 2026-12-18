@@ -2474,6 +2474,12 @@ def test_mod_hooks_module_is_one_unmodeled_ambient_declaration(document: dict) -
         pytest.param(["https://example.com/register.js"], id="url"),
         pytest.param(["./a.js", "./b.js"], id="two-paths"),
         pytest.param([7, "./register.js"], id="path-after-a-number"),
+        pytest.param(["./register.js", 7], id="path-before-a-number"),
+        pytest.param([" "], id="whitespace"),
+        pytest.param(["./reg\x00ister.js"], id="nul"),
+        pytest.param(["./reg\ud800ister.js"], id="lone-surrogate"),
+        pytest.param(["./" * 250_000 + "register.js"], id="padded"),
+        pytest.param(["./" + "a" * 16_384 + ".js"], id="oversized"),
     ],
 )
 @pytest.mark.parametrize("with_hooks_key", [False, True])
@@ -2505,8 +2511,7 @@ def test_modules_list_that_names_a_path_is_inventoried(
         pytest.param([None], id="null-entry"),
         pytest.param([["./register.js"]], id="nested-list"),
         pytest.param([""], id="empty-path"),
-        pytest.param(["./reg\x00ister.js"], id="nul"),
-        pytest.param(["./" + "a" * 16_384 + ".js"], id="oversized"),
+        pytest.param(["", 7, None], id="no-path-among-several"),
     ],
 )
 @pytest.mark.parametrize("with_hooks_key", [False, True])
@@ -2702,4 +2707,22 @@ def test_modules_key_does_not_take_a_record_from_the_permissions(modules: object
     )
 
     assert "BH3" in _rules(result)
+    assert _ledger(result, path)["observed_records"] == 2_049
+
+
+@pytest.mark.parametrize("modules", [["./register.js"], None], ids=["path", "no-path"])
+def test_modules_key_does_not_take_a_record_from_the_settings_commands(modules: object) -> None:
+    path = ".claude/settings.json"
+    commands = [{"type": "command", "command": f"python job_{index}.py"} for index in range(2_047)]
+    settings = {
+        **_hook("Stop", *commands),
+        "statusLine": {"type": "command", "command": "echo hi"},
+        "modules": modules,
+    }
+
+    result = _run(
+        {".claude-plugin/plugin.json": {"name": "demo", "hooks": f"./{path}"}, path: settings}
+    )
+
+    assert "BH4" in _rules(result)
     assert _ledger(result, path)["observed_records"] == 2_049

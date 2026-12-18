@@ -800,15 +800,16 @@ def _module_declarations(
 ) -> tuple[list[_HookDeclaration], bool, int]:
     """Inventory the hooks module that a plugin hooks file names under `modules`.
 
-    A list that names a path is one declaration, however Claude Code would
-    resolve that path. An empty list names no module. Any other value is one
-    record that is left out of the inventory and marks the file partial.
+    A list with a non-empty string in it is one declaration, however long that
+    string is and however Claude Code would resolve it: the string is counted,
+    never read or reported. An empty list names no module. Any other value is
+    one record that is left out of the inventory and marks the file partial.
     """
     modules = document.get("modules")
     if "modules" not in document or modules == []:
         return [], False, 0
     if not isinstance(modules, list) or not any(
-        _is_nonempty_bounded_string(module) for module in modules
+        isinstance(module, str) and module for module in modules
     ):
         return [], True, 1
     declaration = _HookDeclaration(
