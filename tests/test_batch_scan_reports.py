@@ -375,7 +375,9 @@ def test_batch_cli_reuses_rendered_additional_report_format(
 ) -> None:
     root, _ = batch_cli
     render_json = Mock(wraps=batch_scan.format_json)
+    render_markdown = Mock(wraps=batch_scan.format_markdown)
     monkeypatch.setattr(batch_scan, "format_json", render_json)
+    monkeypatch.setattr(batch_scan, "format_markdown", render_markdown)
     first = tmp_path / "first.json"
     second = tmp_path / "second.json"
     primary_copy = tmp_path / "extra.md"
@@ -393,6 +395,7 @@ def test_batch_cli_reuses_rendered_additional_report_format(
     )
 
     render_json.assert_called_once()
+    render_markdown.assert_called_once()
     assert first.read_bytes() == second.read_bytes()
     assert json.loads(first.read_bytes())["batch"]["total_skills"] == 1
     assert primary_copy.read_text(encoding="utf-8").startswith("# SkillSpector Batch Scan Report")
