@@ -358,7 +358,8 @@ test("Windows standalone CLI supplies its own interpreter for local headless sca
   const ctx = await setup(t, ({ command, args, options, output }) => {
     if (output) rmSync(output, { force: true }); // Drop the test harness's placeholder report.
     const result = childProcess.spawnSync(command, args, { cwd: options.cwd, encoding: "utf8", timeout: options.timeout });
-    if (result.status === 0) report = JSON.parse(result.stdout);
+    // The CLI prints a status line instead of JSON when --output is given.
+    if (!output && result.status === 0) report = JSON.parse(result.stdout);
     return { code: result.status, stdout: result.stdout, stderr: result.stderr };
   });
   const bin = process.env.SKILLSPECTOR_TEST_STANDALONE_BIN;
@@ -370,9 +371,11 @@ test("Windows standalone CLI supplies its own interpreter for local headless sca
   assert.equal(report.execution_successful, true);
   assert.ok(report.components.some(component => component.path === "SKILL.md"));
   assert.equal(ctx.prompts.length, 0);
-  await assert.rejects(ctx.scan({ output: "out.json" }, { hasUI: false }), /Safe file output is unsupported/);
-  assert.equal(ctx.publications.length, 0);
-  assert.equal(existsSync(join(ctx.workspace, "out.json")), false);
+  await ctx.scan({ format: "json", output: "out.json" }, { hasUI: false });
+  assert.equal(ctx.publications.length, 1);
+  assert.equal(ctx.publications[0].destination, join(ctx.workspace, "out.json"));
+  const published = JSON.parse(readFileSync(join(ctx.workspace, "out.json"), "utf8"));
+  assert.equal(published.execution_successful, true);
 
   const alias = join(ctx.workspace, "alias");
   symlinkSync(ctx.root, alias, "junction");
