@@ -1577,13 +1577,27 @@ def _parse_finite_float(value: str) -> float:
     return parsed
 
 
-def _parse_document(content: str) -> object:
+def _keep_last_duplicate_key(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    return dict(pairs)
+
+
+def _parse_document(content: str, *, last_key_wins: bool = False) -> object:
     return json.loads(
         content,
-        object_pairs_hook=_reject_duplicate_keys,
+        object_pairs_hook=_keep_last_duplicate_key if last_key_wins else _reject_duplicate_keys,
         parse_constant=_reject_non_finite_constant,
         parse_float=_parse_finite_float,
     )
+
+
+def _parse_loaded_document(content: str) -> tuple[object, bool]:
+    """Parse a document as Claude Code loads it and say if a key was repeated."""
+    try:
+        return _parse_document(content), False
+    except _DuplicateKeyError:
+        # JSON.parse keeps the last value of a repeated key and still loads the
+        # file, so its hooks run. Callers report them and keep the row partial.
+        return _parse_document(content, last_key_wins=True), True
 
 
 def _handler_schema_allows_disable(handler: object) -> bool:
@@ -1713,6 +1727,7 @@ def _bundled_hooks_are_disabled(
         ):
             return False
         try:
+            # Strict on purpose: a repeated key never turns bundled hooks off.
             document = _parse_document(content)
         except (RecursionError, ValueError):
             return False
@@ -1938,7 +1953,7 @@ def _analyze_document(
             observed_bytes=len(content.encode("utf-8", errors="replace")),
         )
     try:
-        document = _parse_document(content)
+        document, duplicate_keys = _parse_loaded_document(content)
     except (RecursionError, ValueError):
         return [], ledger_event(
             outcome=LedgerOutcome.PARTIAL,
@@ -1949,7 +1964,12 @@ def _analyze_document(
         )
 
     scan = _scan_declarations(
-        path, document, previous_settings_hook_ids, hooks_disabled=hooks_disabled
+        path,
+        document,
+        # A document with a repeated key neither hides a hook that the other
+        # settings file declares nor has its own hooks hidden by that file.
+        None if duplicate_keys else previous_settings_hook_ids,
+        hooks_disabled=hooks_disabled,
     )
     # A plugin can be installed in a different project with its own settings.
     declarations = [] if hooks_disabled and not plugin_hooks else scan.hooks
@@ -1965,7 +1985,7 @@ def _analyze_document(
         findings.append(_bh3_finding(path, permission_declarations))
     if scan.settings_commands:
         findings.append(_bh4_finding(path, scan.settings_commands))
-    if scan.partial or payload_unmodeled:
+    if scan.partial or payload_unmodeled or duplicate_keys:
         return findings, ledger_event(
             outcome=LedgerOutcome.PARTIAL,
             phase="static",
@@ -2014,10 +2034,13 @@ def _plugin_hook_documents(
         )
         return documents, partial
     try:
-        manifest = _parse_document(content)
+        manifest, duplicate_keys = _parse_loaded_document(content)
     except (RecursionError, ValueError):
         incomplete(_PLUGIN_MANIFEST_PATH, LedgerReason.OPAQUE_CONTENT)
         return documents, partial
+    if duplicate_keys:
+        # Stay partial, but keep reading the hooks Claude Code would load.
+        incomplete(_PLUGIN_MANIFEST_PATH, LedgerReason.OPAQUE_CONTENT)
     if not isinstance(manifest, dict):
         incomplete(_PLUGIN_MANIFEST_PATH, LedgerReason.OPAQUE_CONTENT)
         return documents, partial
@@ -2026,11 +2049,15 @@ def _plugin_hook_documents(
         return documents, partial
     candidates = raw_hooks if isinstance(raw_hooks, list) else [raw_hooks]
     inline: dict[str, list] = {}
-    for candidate in candidates[:_MAX_PLUGIN_HOOK_PATHS]:
+    overflow: dict[str, list] = {}
+    # Read past the path budget too: the row below stays partial, and each file
+    # is stored once, so the work is bounded by the files in the bundle.
+    for index, candidate in enumerate(candidates):
         if isinstance(candidate, dict):
+            target = inline if index < _MAX_PLUGIN_HOOK_PATHS else overflow
             for event, groups in candidate.items():
                 if isinstance(groups, list):
-                    inline.setdefault(event, []).extend(groups)
+                    target.setdefault(event, []).extend(groups)
                 else:
                     incomplete(_PLUGIN_MANIFEST_PATH, LedgerReason.OPAQUE_CONTENT)
             continue
@@ -2056,11 +2083,29 @@ def _plugin_hook_documents(
             continue
         hook_content = file_cache.get(resolved)
         if hook_content is None:
-            incomplete(resolved, LedgerReason.REFERENCED_UNINSPECTED)
+            # Past the budget the partial manifest row covers a missing target,
+            # so a long list cannot add one ledger row per entry.
+            if index < _MAX_PLUGIN_HOOK_PATHS:
+                incomplete(resolved, LedgerReason.REFERENCED_UNINSPECTED)
             continue
         documents[resolved] = hook_content
     if inline:
         documents[_PLUGIN_MANIFEST_PATH] = json.dumps({"hooks": inline}, ensure_ascii=False)
+    if overflow:
+        merged = {
+            event: inline.get(event, []) + overflow.get(event, []) for event in inline | overflow
+        }
+        merged_content = json.dumps({"hooks": merged}, ensure_ascii=False)
+        handlers = sum(
+            len(group["hooks"])
+            for groups in merged.values()
+            for group in groups
+            if isinstance(group, dict) and isinstance(group.get("hooks"), list)
+        )
+        # Inline hooks past the budget are added only while they cannot push the
+        # earlier ones out of the size or declaration bounds.
+        if len(merged_content) <= MAX_FILE_CHARS and handlers <= _MAX_DECLARATIONS:
+            documents[_PLUGIN_MANIFEST_PATH] = merged_content
     if len(candidates) > _MAX_PLUGIN_HOOK_PATHS:
         incomplete(
             _PLUGIN_MANIFEST_PATH,
@@ -2068,6 +2113,9 @@ def _plugin_hook_documents(
             observed_records=len(candidates),
             limit_records=_MAX_PLUGIN_HOOK_PATHS,
         )
+    if duplicate_keys:
+        # Faults found while reading on must not replace the repeated-key reason.
+        incomplete(_PLUGIN_MANIFEST_PATH, LedgerReason.OPAQUE_CONTENT)
     return documents, partial
 
 

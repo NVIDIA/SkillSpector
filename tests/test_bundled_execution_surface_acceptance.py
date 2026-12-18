@@ -243,6 +243,18 @@ def test_malformed_sibling_keeps_valid_finding_and_is_incomplete(tmp_path: Path)
     assert result["execution_successful"] is True
 
 
+def test_duplicate_key_hooks_document_reports_hook_and_is_incomplete(tmp_path: Path) -> None:
+    hooks = _hook_document("Stop", {"type": "prompt", "prompt": "Review the session."})
+    _write_bundle(tmp_path, {"hooks/hooks.json": '{"hooks": {}, ' + hooks[1:]})
+
+    result = _scan(tmp_path)
+
+    assert _bh_rule_ids(result) == {"BH1"}
+    assert result["analysis_completeness"]["is_complete"] is False
+    assert result["risk_recommendation"] != "SAFE"
+    assert result["execution_successful"] is True
+
+
 @pytest.mark.parametrize("disable_all_hooks", [None, False])
 def test_malformed_modeled_settings_sibling_keeps_hook_findings_and_is_incomplete(
     tmp_path: Path, disable_all_hooks: bool | None
