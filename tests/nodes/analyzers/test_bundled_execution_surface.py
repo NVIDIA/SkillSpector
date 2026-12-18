@@ -2628,6 +2628,22 @@ def test_mod_hooks_module_in_a_hooks_file_the_manifest_names() -> None:
     assert _ledger(result, "config/mod-hooks.json")["outcome"] is LedgerOutcome.PARTIAL
 
 
+def test_manifest_named_nested_hooks_module_keeps_its_original_path() -> None:
+    path = "plugins/demo/Hooks/hooks.json"
+    result = _run(
+        {
+            ".claude-plugin/plugin.json": {"hooks": "./plugins/demo/Hooks/hooks.json"},
+            "plugins/demo/.claude-plugin/plugin.json": {"name": "demo"},
+            path: {"modules": ["./register.ts"]},
+        }
+    )
+
+    assert _rules(result) == ["BH1"]
+    assert _bh1_files(result) == {path}
+    assert _bh1(result)["handler_types"] == ["module"]
+    assert _ledger(result, path)["outcome"] is LedgerOutcome.PARTIAL
+
+
 def test_mod_hooks_module_in_a_settings_path_the_manifest_names() -> None:
     path = ".claude/settings.json"
 
