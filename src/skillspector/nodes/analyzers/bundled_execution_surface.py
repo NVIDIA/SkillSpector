@@ -2073,7 +2073,10 @@ def _read_plugin_manifest(
         )
 
     content = file_cache.get(manifest_path)
-    if not isinstance(content, str):
+    if content is None:
+        return None
+    if not isinstance(content, (str, bytes)):
+        incomplete(manifest_path, LedgerReason.OPAQUE_CONTENT)
         return None
     if len(content) > MAX_FILE_CHARS:
         incomplete(
@@ -2160,12 +2163,15 @@ def _plugin_hook_documents(
         named: dict[str, str] = {}
         inline = _read_plugin_manifest(path, file_cache, folded_paths, named, partial)
         documents.update(named)
-        named_by_another.update(named.keys() - {path})
+        # A manifest that names itself, under any spelling of its path, is not
+        # named by another manifest.
+        folded = _fold(path)
+        named_by_another.update(name for name in named if _fold(name) != folded)
         if inline is not None:
             inline_documents[path] = inline
     for path, inline in inline_documents.items():
         # A manifest keeps its own hooks when another manifest names it as a
-        # hooks file. It is not read as one, so its row stays partial.
+        # hooks file. It is not read as one, so its row is marked partial.
         if path in named_by_another:
             partial.setdefault(
                 path,

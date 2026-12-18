@@ -2700,13 +2700,48 @@ def test_manifest_that_another_manifest_names_keeps_its_own_partial_reason() -> 
     assert _ledger_rows(result) == [(nested, LedgerOutcome.PARTIAL, LedgerReason.OUTPUT_LIMIT)]
 
 
-def test_plugin_manifest_that_names_itself_is_read_as_before() -> None:
+def test_manifest_with_one_hooks_object_that_another_manifest_names_is_partial_too() -> None:
+    nested = "p/.claude-plugin/plugin.json"
+
+    result = _run(
+        {".claude-plugin/plugin.json": {"hooks": f"./{nested}"}, nested: {"hooks": _PROMPT_INLINE}}
+    )
+
+    assert _bh1_files(result) == {nested}
+    assert _ledger_rows(result) == [(nested, LedgerOutcome.PARTIAL, LedgerReason.OPAQUE_CONTENT)]
+
+
+def test_manifest_without_inline_hooks_that_another_manifest_names_is_read_as_a_hooks_file() -> (
+    None
+):
+    nested = "p/.claude-plugin/plugin.json"
+
+    result = _run({".claude-plugin/plugin.json": {"hooks": f"./{nested}"}, nested: _MANIFEST})
+
+    assert result["findings"] == []
+    assert _ledger_rows(result) == [(nested, LedgerOutcome.COMPLETED, None)]
+
+
+@pytest.mark.parametrize(
+    "beside",
+    [
+        {},
+        {"p/.claude-plugin/plugin.json": _MANIFEST},
+        {".Claude-Plugin/plugin.json": {"hooks": "./.claude-plugin/plugin.json"}},
+        {".Claude-Plugin/plugin.json": {"hooks": ["./.claude-plugin/plugin.json", {"Stop": []}]}},
+    ],
+    ids=["alone", "second-manifest", "named-by-a-case-variant", "case-variant-names-both"],
+)
+def test_plugin_manifest_that_names_itself_is_read_as_before(beside: dict[str, object]) -> None:
     manifest = ".claude-plugin/plugin.json"
+    documents = {manifest: {"hooks": [f"./{manifest}", _PROMPT_INLINE]}}
 
-    result = _run({manifest: {"hooks": [f"./{manifest}", _PROMPT_INLINE]}})
+    alone = _run(documents)
+    result = _run({**documents, **beside})
 
-    assert _bh1_files(result) == {manifest}
-    assert _ledger_rows(result) == [(manifest, LedgerOutcome.COMPLETED, None)]
+    assert _bh1_files(alone) == {manifest}
+    assert _ledger_rows(alone) == [(manifest, LedgerOutcome.COMPLETED, None)]
+    assert _report_on(result, manifest) == _report_on(alone, manifest)
 
 
 def test_plugin_manifest_partial_row_is_merged_into_its_inline_hooks_row() -> None:
@@ -2720,15 +2755,20 @@ def test_plugin_manifest_partial_row_is_merged_into_its_inline_hooks_row() -> No
     assert event["emitted_finding_ids"] == [finding.finding_id for finding in result["findings"]]
 
 
-def test_plugin_manifest_hook_path_matches_a_composed_and_a_decomposed_name() -> None:
-    result = _run(
-        {
-            ".claude-plugin/plugin.json": {"hooks": "./caf\u00e9/extra.json"},
-            "cafe\u0301/extra.json": _STOP_COMMAND,
-        }
-    )
+@pytest.mark.parametrize(
+    ("named", "path"),
+    [
+        ("caf\u00e9/extra.json", "cafe\u0301/extra.json"),
+        ("cafe\u0301/extra.json", "caf\u00e9/extra.json"),
+    ],
+    ids=["composed-names-decomposed", "decomposed-names-composed"],
+)
+def test_plugin_manifest_hook_path_matches_a_composed_and_a_decomposed_name(
+    named: str, path: str
+) -> None:
+    result = _run({".claude-plugin/plugin.json": {"hooks": f"./{named}"}, path: _STOP_COMMAND})
 
-    assert _bh1_files(result) == {"cafe\u0301/extra.json"}
+    assert _bh1_files(result) == {path}
 
 
 def test_plugin_manifest_under_a_mixed_case_root_resolves_its_hook_paths() -> None:
@@ -2743,12 +2783,35 @@ def test_plugin_manifest_under_a_mixed_case_root_resolves_its_hook_paths() -> No
     assert [row[0] for row in _ledger_rows(result)] == ["Plugins/Demo/cfg/extra.json"]
 
 
-@pytest.mark.parametrize(
-    "manifest", [".claude-plugin/plugin.json", "plugins/demo/.claude-plugin/plugin.json"]
-)
-def test_plugin_manifest_whose_cache_entry_is_not_text_is_skipped(manifest: str) -> None:
+_MANIFEST_PATHS = [".claude-plugin/plugin.json", "plugins/demo/.claude-plugin/plugin.json"]
+
+
+@pytest.mark.parametrize("manifest", _MANIFEST_PATHS)
+def test_plugin_manifest_whose_cache_entry_cannot_be_parsed_is_partial(manifest: str) -> None:
     result = bundled_execution_surface.node(
         {"components": [manifest], "local_file_cache": {manifest: 7}}
+    )
+
+    assert result["findings"] == []
+    assert _ledger_rows(result) == [(manifest, LedgerOutcome.PARTIAL, LedgerReason.OPAQUE_CONTENT)]
+
+
+@pytest.mark.parametrize("manifest", _MANIFEST_PATHS)
+def test_plugin_manifest_cached_as_bytes_is_read(manifest: str) -> None:
+    content = json.dumps({"hooks": _PROMPT_INLINE})
+
+    result = bundled_execution_surface.node(
+        {"components": [manifest], "local_file_cache": {manifest: content.encode()}}
+    )
+
+    assert _summary(result) == _summary(_run({manifest: content}))
+    assert _bh1_files(result) == {manifest}
+
+
+@pytest.mark.parametrize("manifest", _MANIFEST_PATHS)
+def test_plugin_manifest_without_a_cache_entry_adds_no_row(manifest: str) -> None:
+    result = bundled_execution_surface.node(
+        {"components": [manifest], "local_file_cache": {manifest: None}}
     )
 
     assert result["findings"] == []
