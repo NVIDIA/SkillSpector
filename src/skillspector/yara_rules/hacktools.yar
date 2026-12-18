@@ -56,13 +56,13 @@ rule privilege_escalation_tools
         severity = "HIGH"
         confidence = "0.75"
     strings:
-        $linpeas       = "linpeas" nocase
-        $winpeas       = "winpeas" nocase
-        $pspy          = "pspy" nocase
+        $linpeas       = /(^|[^A-Za-z0-9+_-])linpeas([._-][A-Za-z0-9._-]*)?([^A-Za-z0-9+_-]|$)/ nocase
+        $winpeas       = /(^|[^A-Za-z0-9+_-])winpeas(x64|x86|any|64|86)?([._-][A-Za-z0-9._-]*)?([^A-Za-z0-9+_-]|$)/ nocase
+        $pspy          = /(^|[^A-Za-z0-9+_-])pspy((32|64)s?)?([^A-Za-z0-9+_-]|$)/ nocase
         $linux_exploit = /(Linux_Exploit_Suggester|linux-exploit-suggester)/ nocase
         $potato        = /(JuicyPotato|RottenPotato|SweetPotato|PrintSpoofer)/ nocase
         $dirty_pipe    = "DirtyPipe" nocase
-        $dirty_cow     = "dirtycow" nocase
+        $dirty_cow     = /(^|[^A-Za-z0-9+_-])dirtycow([^A-Za-z0-9+_-]|$)/ nocase
         $suid_exploit  = /find\s+\/\s+-perm\s+-4000/ nocase
     condition:
         any of them
