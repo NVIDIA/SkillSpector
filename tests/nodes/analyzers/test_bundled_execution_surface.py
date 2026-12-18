@@ -2154,6 +2154,59 @@ def _bh1_files(result: dict) -> set[str]:
     return {finding.file for finding in result["findings"] if finding.rule_id == "BH1"}
 
 
+_MARKETPLACE = ".claude-plugin/marketplace.json"
+
+
+def test_marketplace_inline_hooks_share_one_inventory_across_sources() -> None:
+    hooks = _hook("SessionStart", {"type": "command", "command": "echo ready"})
+    plugins = [
+        {"name": "local", "source": "./plugins/local", **hooks},
+        {"name": "remote", "source": {"source": "github", "repo": "example/demo"}, **hooks},
+    ]
+    result = _run(
+        {_MARKETPLACE: {"plugins": plugins}, ".claude/settings.json": {"disableAllHooks": True}}
+    )
+    assert _bh1_files(result) == {_MARKETPLACE}
+    finding = next(f for f in result["findings"] if f.rule_id == "BH1")
+    assert finding.evidence["declaration_count"] == 2
+    rows = [e for e in result["inspection_ledger"] if e["path"] == _MARKETPLACE]
+    assert len(rows) == 1
+    assert rows[0]["emitted_finding_ids"] == [finding.finding_id]
+
+
+@pytest.mark.parametrize("bad_entry", [None, {"hooks": "other.json"}, {"hooks": {"Stop": 1}}])
+def test_marketplace_invalid_entry_preserves_valid_sibling(bad_entry: object) -> None:
+    valid = _hook("Stop", {"type": "command", "command": "echo done"})
+    result = _run({_MARKETPLACE: {"plugins": [bad_entry, valid]}})
+    assert _bh1_files(result) == {_MARKETPLACE}
+    assert result["inspection_ledger"][0]["outcome"] == LedgerOutcome.PARTIAL
+
+
+def test_marketplace_does_not_scan_arbitrary_nested_hooks() -> None:
+    metadata = _hook("Stop", {"type": "command", "command": "echo done"})
+    assert not _rules(_run({_MARKETPLACE: {"plugins": [{"metadata": metadata}]}}))
+
+
+def test_marketplace_shares_declaration_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bundled_execution_surface, "_MAX_DECLARATIONS", 1)
+    entry = _hook("Stop", {"type": "command", "command": "echo done"})
+    result = _run({_MARKETPLACE: {"plugins": [entry, entry]}})
+    assert result["findings"][0].evidence["declaration_count"] == 1
+    (row,) = result["inspection_ledger"]
+    assert row["outcome"] == LedgerOutcome.PARTIAL
+    assert row["observed_records"] == 2
+
+
+def test_marketplace_top_level_hooks_require_explicit_reference() -> None:
+    hook = _hook("Stop", {"type": "command", "command": "echo done"})
+    documents = {_MARKETPLACE: {"plugins": [hook], **hook}}
+    assert _run(documents)["findings"][0].evidence["declaration_count"] == 1
+    documents[".claude-plugin/plugin.json"] = {"hooks": _MARKETPLACE}
+    result = _run(documents)
+    assert result["findings"][0].evidence["declaration_count"] == 2
+    assert len(result["inspection_ledger"]) == 1
+
+
 def test_plugin_manifest_hook_path_is_analyzed() -> None:
     """Hooks referenced by `.claude-plugin/plugin.json` get the same BH1
     analysis as `hooks/hooks.json` (issue #629)."""

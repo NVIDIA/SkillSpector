@@ -36,7 +36,8 @@ ANALYZER_ID = "bundled_execution_surface"
 logger = get_logger(__name__)
 
 _PROJECT_SETTINGS: Final = (".claude/settings.local.json", ".claude/settings.json")
-_APPLICABLE_PATHS: Final = frozenset(("hooks/hooks.json", *_PROJECT_SETTINGS))
+_MARKETPLACE_PATH: Final = ".claude-plugin/marketplace.json"
+_APPLICABLE_PATHS: Final = frozenset(("hooks/hooks.json", _MARKETPLACE_PATH, *_PROJECT_SETTINGS))
 # Claude Code also loads plugin hooks from the `hooks` field of
 # `.claude-plugin/plugin.json` (a path, a list of paths, or an inline object).
 _PLUGIN_MANIFEST_PATH: Final = ".claude-plugin/plugin.json"
@@ -1497,6 +1498,32 @@ def _sandbox_weakening(sandbox: object) -> tuple[bool, bool]:
     return weakened, malformed
 
 
+def _marketplace_declarations(document: object, *, referenced_as_hooks: bool) -> _DeclarationScan:
+    """Inventory inline hooks across all sources under one document budget."""
+    plugins = document.get("plugins") if isinstance(document, dict) else None
+    partial = not isinstance(plugins, list)
+    entries = plugins if isinstance(plugins, list) else []
+    # A plugin manifest can independently reference this file as its hooks document.
+    if referenced_as_hooks:
+        entries = [document, *entries]
+
+    hooks: list[_HookDeclaration] = []
+    observed = 0
+    for entry in entries:
+        if not isinstance(entry, dict):
+            partial = True
+            continue
+        declarations, invalid, count = _hook_declarations(entry, limit=_MAX_DECLARATIONS - observed)
+        hooks.extend(declarations)
+        partial |= invalid
+        observed += count
+        if observed > _MAX_DECLARATIONS:
+            break
+    return _DeclarationScan(
+        hooks=hooks, permissions=[], settings_commands=[], partial=partial, observed=observed
+    )
+
+
 def _scan_declarations(
     path: str,
     document: object,
@@ -1948,9 +1975,13 @@ def _analyze_document(
             reason=LedgerReason.OPAQUE_CONTENT,
         )
 
-    scan = _scan_declarations(
-        path, document, previous_settings_hook_ids, hooks_disabled=hooks_disabled
-    )
+    if path == _MARKETPLACE_PATH:
+        scan = _marketplace_declarations(document, referenced_as_hooks=plugin_hooks)
+        plugin_hooks = True
+    else:
+        scan = _scan_declarations(
+            path, document, previous_settings_hook_ids, hooks_disabled=hooks_disabled
+        )
     # A plugin can be installed in a different project with its own settings.
     declarations = [] if hooks_disabled and not plugin_hooks else scan.hooks
     proofs = [proof for declaration in declarations if (proof := _bh2_proof(declaration))]
