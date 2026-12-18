@@ -187,6 +187,63 @@ def test_terminal_batch_fields_are_literal_and_control_free(formatter, payload, 
     assert not any(character in rendered for character in ("\x1b", "\x00", "\r", "\u202e"))
 
 
+@pytest.mark.parametrize("formatter", [_format_terminal, _format_terminal_plain])
+def test_batch_terminal_shows_each_recommendation_even_when_scores_match(formatter):
+    entries = [
+        {
+            "skill": {"name": "greeting"},
+            "risk_assessment": {"score": 0, "severity": "LOW", "recommendation": "SAFE"},
+            "analysis_completeness": {"is_complete": True},
+        },
+        {
+            "skill": {"name": "notes"},
+            "risk_assessment": {"score": 0, "severity": "LOW", "recommendation": "CAUTION"},
+            "analysis_completeness": {"is_complete": False, "partially_inspected_files": 1},
+        },
+    ]
+
+    rendered = formatter(entries)
+
+    assert "likely safe" not in rendered
+    for name, recommendation in [("greeting", "SAFE"), ("notes", "CAUTION")]:
+        row = next(line for line in rendered.splitlines() if name in line)
+        assert "0/100" in row and "LOW" in row and recommendation in row
+
+
+@pytest.mark.parametrize("formatter", [_format_terminal, _format_terminal_plain])
+def test_batch_terminal_preserves_long_names_and_does_not_invent_recommendations(formatter):
+    entries = [
+        {
+            "skill": {"name": "project-helper-with-a-long-name", "language": "en"},
+            "risk_assessment": {
+                "score": 100,
+                "severity": "CRITICAL",
+                "recommendation": "DO NOT INSTALL",
+            },
+        },
+        {"skill": {"name": "unknown"}, "risk_assessment": {"severity": "LOW"}},
+        {
+            "skill": {"name": "timeout", "language": "unknown"},
+            "risk_assessment": {"severity": "ERROR", "recommendation": "SAFE"},
+            "error": "scan timed out",
+        },
+    ]
+
+    rendered = formatter(entries)
+
+    assert "DO NOT INSTALL" in rendered
+    if formatter is _format_terminal:
+        # Rich can wrap a skill name over several rows in an 80-column terminal.
+        names = [
+            line.split("│")[1].strip() for line in rendered.splitlines() if line.startswith("│")
+        ]
+        assert "project-helper-with-a-long-name" in "".join(names)
+    else:
+        assert "project-helper-with-a-long-name" in rendered
+    assert "ERROR" in rendered
+    assert "SAFE" not in rendered
+
+
 def test_terminal_batch_breakdown_fields_are_literal():
     entries = [
         {"skill": {"name": "one", "source_group": "[/bad]\\", "language": "[bold]x[/bold]\\"}},

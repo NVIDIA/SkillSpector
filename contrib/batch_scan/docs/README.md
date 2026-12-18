@@ -84,36 +84,32 @@ python -m contrib.batch_scan.batch_scan ./tests/fixtures/ -f terminal --workers 
 | JSON | `-f json -o report.json` | CI pipelines |
 | Markdown | `-f markdown -o report.md` | PR comments |
 
-### Example: terminal output (23 fixtures, 8 workers)
+### Example: terminal output (excerpt)
 
-```
-SkillSpector Batch Scan — 23 skill(s) in ./tests/fixtures  (8 workers, 10 API keys)
+The Recommendation column shows the verdict for each skill. Two LOW scores
+can have different recommendations. Here the scanner could only inspect
+part of a file in `partial-greeting`, so it recommends `CAUTION` at 0/100.
 
-  [1/23] malicious_skill → 100/100 CRITICAL (14 issue(s))
-  [8/23] sdi/sdi1_mismatch → 97/100 CRITICAL (6 issue(s))
-  [11/23] sdi/sdi4_divergence → 100/100 CRITICAL (8 issue(s))
-  [19/23] ssd/ssd1_semantic_injection → 100/100 CRITICAL (4 issue(s))
-  [5/23] mcp_poisoned_tool → 100/100 CRITICAL (16 issue(s))
+```text
+Total: 3 skill(s) scanned
+Inspection: 0 failed execution(s), 1 incomplete skill(s), 1 partial file(s), 0
+entirely uninspected file(s)
+Compare with standard scan: skillspector scan <skill> -f json
 
-╭──────────────────────────────────────────────────────────────────╮
-│ SkillSpector Batch Scan Report                                   │
-╰────────────────── v2.2.3  |  Multilingual Enhanced ──────────────╯
+                      Skills by Risk Score (3 completed)
+┏━━━━━━━━━━━━━━━━━━┳━━━━┳━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━┓
+┃ Skill            ┃ LR ┃   Score ┃ Severity ┃ Recommendation ┃ Issues ┃ Lang ┃
+┡━━━━━━━━━━━━━━━━━━╇━━━━╇━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━╇━━━━━━━━╇━━━━━━┩
+│ chef-assistant   │ ✓  │ 100/100 │ CRITICAL │ DO NOT INSTALL │      7 │ en   │
+│ safe-greeting    │ ✓  │   0/100 │ LOW      │ SAFE           │      0 │ en   │
+│ partial-greeting │ ✓  │   0/100 │ LOW      │ CAUTION        │      0 │ en   │
+└──────────────────┴────┴─────────┴──────────┴────────────────┴────────┴──────┘
 
-Total: 23 skill(s) scanned
-
-                Skills by Risk Score (23 completed)
-┏━━━━━━━━━━━━━━━━━━━━┳━━━━┳━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━┳━━━━━━┓
-┃ Skill              ┃ LR ┃   Score ┃ Severity ┃ Issues ┃ Lang ┃
-┡━━━━━━━━━━━━━━━━━━━━╇━━━━╇━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━╇━━━━━━┩
-│ chef-assistant     │ ✓  │ 100/100 │ CRITICAL │     14 │ en   │
-│ reаd_data          │ ✓  │ 100/100 │ CRITICAL │     16 │ en   │
-│ ...                │    │         │          │        │      │
-│ safe-greeting      │ ✓  │   0/100 │ LOW      │      0 │ en   │
-│ code-reviewer      │ ✓  │   0/100 │ LOW      │      0 │ en   │
-└────────────────────┴────┴─────────┴──────────┴────────┴──────┘
-
-15 skill(s) with HIGH or CRITICAL risk — review immediately
-6 skill(s) with LOW risk — likely safe
+1 skill(s) with HIGH or CRITICAL risk — review immediately
+2 skill(s) with LOW risk
+Ledger exceptions — partial-greeting
+  - binary_text_projection_limit notes.pdf: Readable text in a binary file
+exceeded the inspection limit; the remaining text was not inspected.
 ```
 
 **LR column:** Language Reliability. ✓ = English (full static + LLM coverage).
@@ -311,8 +307,8 @@ python -m contrib.batch_scan.batch_scan ./tests/fixtures/ --no-require-llm --no-
 
 | Code | Meaning |
 |------|---------|
-| 0 | All safe (no HIGH/CRITICAL) |
-| 1 | ≥1 skill has HIGH or CRITICAL risk |
+| 0 | No scan errors and no score above 50. Check each recommendation and inspection summary before using the results. |
+| 1 | At least one skill scored above 50 and no scan errors occurred |
 | 2 | Scan errors or incomplete gap-fill occurred; `skills[].error` or `enhancements.gap_fill_error` explains the failure |
 
 
@@ -332,7 +328,7 @@ CI usage:
 ```bash
 python -m contrib.batch_scan.batch_scan ./tests/fixtures/ -f json -o report.json
 if [ $? -eq 0 ]; then
-    echo "All clean"
+    echo "No score above 50. Review recommendations and coverage in report.json."
 fi
 ```
 
