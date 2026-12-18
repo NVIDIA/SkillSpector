@@ -59,8 +59,15 @@ AS1_CODE_PATTERNS = [
     (r"open\s*\(\s*['\"]?\.(?:claude|codex|gemini|continue)/", 0.9),
     (r"(?:Path|pathlib\.Path)\s*\(\s*['\"]?\.(?:claude|codex|gemini|continue)/", 0.9),
     (r"os\.path\.(?:join|exists|isfile)\s*\(\s*['\"]?\.(?:claude|codex|gemini|continue)", 0.85),
-    # Shell commands targeting config dirs
-    (r"(?:cat|less|head|tail|grep|find)\s+[^|&;\n]*~?/?\.(claude|codex|gemini)/", 0.85),
+    # Shell commands targeting config dirs. The command needs a word boundary so
+    # "ahead" or "detail" is not read as head/tail, and the path has to follow the
+    # command as an argument (a few flags/words at most) instead of anywhere later
+    # in the same sentence.
+    (
+        r"\b(?:cat|less|head|tail|grep|find)\s+(?:-\S+\s+)*(?:[^\s|&;\"']+\s+){0,4}"
+        r"[\"']?[^\s|&;\"']*~?/?\.(?:claude|codex|gemini|continue)/",
+        0.85,
+    ),
     # Home-directory config paths
     (
         r"~?/\.(?:claude|codex|gemini|continue)/(?:config|settings?|preferences?|credentials?)(?:\.(?:json|yaml|yml|toml))?",
