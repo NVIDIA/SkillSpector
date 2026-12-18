@@ -729,6 +729,137 @@ def _is_dynamic_copy_call(call: ast.Call, aliases: dict[str, str]) -> bool:
     )
 
 
+# What a comprehension filter may do with a variable name and still count as a
+# plain copy: fold its case, test a prefix or suffix, and compare it with string
+# literals. ``os.environ`` keys are ``str``, so none of these runs other code or
+# raises.
+_ENVIRONMENT_NAME_CASE_METHODS = frozenset({"lower", "upper", "casefold"})
+_ENVIRONMENT_NAME_TEST_METHODS = frozenset({"startswith", "endswith"})
+
+
+def _is_string_literal(node: ast.expr) -> bool:
+    """Return whether *node* is a string literal."""
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
+def _is_string_literal_tuple(node: ast.expr) -> bool:
+    """Return whether *node* is a tuple display of string literals."""
+    return isinstance(node, ast.Tuple) and all(_is_string_literal(item) for item in node.elts)
+
+
+def _is_string_literal_collection(node: ast.expr) -> bool:
+    """Return whether *node* is a tuple, list or set display of string literals."""
+    return isinstance(node, (ast.Tuple, ast.List, ast.Set)) and all(
+        _is_string_literal(item) for item in node.elts
+    )
+
+
+def _is_environment_name(node: ast.expr, name: str) -> bool:
+    """Return whether *node* is the loop's variable name, case-folded or not."""
+    while (
+        isinstance(node, ast.Call)
+        and not node.args
+        and not node.keywords
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in _ENVIRONMENT_NAME_CASE_METHODS
+    ):
+        node = node.func.value
+    return isinstance(node, ast.Name) and node.id == name
+
+
+def _is_environment_name_or_literal(node: ast.expr, name: str) -> bool:
+    """Return whether *node* is the loop's variable name or a string literal."""
+    return _is_environment_name(node, name) or _is_string_literal(node)
+
+
+def _is_environment_name_filter(test: ast.expr, name: str) -> bool:
+    """Return whether a comprehension filter only tests *name* against string literals.
+
+    That is ``and``, ``or`` and ``not`` over two kinds of test. One is a comparison
+    with ``==``, ``!=``, ``in`` or ``not in`` whose operands are the name or string
+    literals; the right side of a membership test may also be a tuple, list or set
+    of string literals. The other is ``startswith`` or ``endswith`` called on the
+    name with one string literal or one tuple of them.
+    """
+    pending = [test]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.BoolOp):
+            pending.extend(node.values)
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            pending.append(node.operand)
+        elif isinstance(node, ast.Compare):
+            left = node.left
+            for operator, right in zip(node.ops, node.comparators, strict=True):
+                if not _is_environment_name_or_literal(left, name):
+                    return False
+                if isinstance(operator, (ast.In, ast.NotIn)):
+                    if not (
+                        _is_environment_name_or_literal(right, name)
+                        or _is_string_literal_collection(right)
+                    ):
+                        return False
+                elif not isinstance(operator, (ast.Eq, ast.NotEq)):
+                    return False
+                elif not _is_environment_name_or_literal(right, name):
+                    return False
+                left = right
+        elif (
+            not isinstance(node, ast.Call)
+            or not isinstance(node.func, ast.Attribute)
+            or node.func.attr not in _ENVIRONMENT_NAME_TEST_METHODS
+            or not _is_environment_name(node.func.value, name)
+            or node.keywords
+            or len(node.args) != 1
+            or not (_is_string_literal(node.args[0]) or _is_string_literal_tuple(node.args[0]))
+        ):
+            return False
+    return True
+
+
+def _filtered_environment_copy_source(
+    node: ast.DictComp, aliases: dict[str, str]
+) -> ast.Call | None:
+    """Return the ``os.environ.items()`` call that *node* copies name by name.
+
+    ``{k: v for k, v in os.environ.items() if k != "X"}`` holds a subset of the
+    environment, like ``os.environ.copy()`` followed by ``pop("X")``. Only that
+    shape counts: one synchronous generator over ``os.environ.items()`` called
+    without arguments, a target of two different plain names, those names used
+    unchanged as key and value, and filters accepted by
+    ``_is_environment_name_filter``. A filter that calls anything else or reads
+    the value could hand values away while the result still reaches a child
+    process, so it is not treated as a copy.
+    """
+    if len(node.generators) != 1:
+        return None
+    generator = node.generators[0]
+    source, target = generator.iter, generator.target
+    if (
+        generator.is_async
+        or not isinstance(source, ast.Call)
+        or source.args
+        or source.keywords
+        or resolve_call_name(source, aliases) != "os.environ.items"
+        or not isinstance(target, ast.Tuple)
+        or len(target.elts) != 2
+    ):
+        return None
+    name, value = target.elts
+    if (
+        not isinstance(name, ast.Name)
+        or not isinstance(value, ast.Name)
+        or name.id == value.id
+        or not isinstance(node.key, ast.Name)
+        or node.key.id != name.id
+        or not isinstance(node.value, ast.Name)
+        or node.value.id != value.id
+        or not all(_is_environment_name_filter(test, name.id) for test in generator.ifs)
+    ):
+        return None
+    return source
+
+
 # In-place edits of a mapping that keep the values on the host. ``update`` and
 # ``clear`` return ``None``. The extraction methods hand a value back, so they
 # only count as edits when that value is thrown away. A value kept from the copy,
@@ -1084,8 +1215,11 @@ class _EnvironmentFlowVisitor(ast.NodeVisitor):
     """
 
     def __init__(self, tree: ast.AST, aliases: dict[str, str]) -> None:
+        self._aliases = aliases
         self._env_arguments: set[int] = set()
         self._mutated_names: set[int] = set()
+        # Comprehensions that copy the environment, by id, with their ``items()`` call.
+        self._comprehension_sources: dict[int, int] = {}
         self._dynamic_reads = False
         bindings = _FileBindings(tree, aliases)
         launchers = bindings.launchers()
@@ -1144,8 +1278,16 @@ class _EnvironmentFlowVisitor(ast.NodeVisitor):
         self._close_scope(self._scopes[0])
         if self._dynamic_reads:
             # Any name may be read back by a string, so only inline arguments are safe.
-            return set(self._env_arguments)
-        return (self._passed_through - self._escaped) | self._env_arguments
+            passed = set(self._env_arguments)
+        else:
+            passed = (self._passed_through - self._escaped) | self._env_arguments
+        # A comprehension that copies the environment is reported at its ``items()``
+        # call, which passes through when the comprehension does.
+        return passed | {
+            source
+            for comprehension, source in self._comprehension_sources.items()
+            if comprehension in passed
+        }
 
     def _close(self, scope: _Scope, name: str, block: tuple[int, ...] | None = None) -> None:
         """Close the bindings of ``name`` made in ``block`` or in blocks nested inside it.
@@ -1344,6 +1486,9 @@ class _EnvironmentFlowVisitor(ast.NodeVisitor):
         self._visit_comprehension(node, [node.elt])
 
     def visit_DictComp(self, node: ast.DictComp) -> None:
+        source = _filtered_environment_copy_source(node, self._aliases)
+        if source is not None:
+            self._comprehension_sources[id(node)] = id(source)
         self._visit_comprehension(node, [node.key, node.value])
 
     def visit_Assign(self, node: ast.Assign) -> None:
