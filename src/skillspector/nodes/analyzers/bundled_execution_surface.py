@@ -2005,6 +2005,10 @@ def _analyze_document(
     )
 
 
+def _no_row(*_args: object, **_bounds: object) -> None:
+    """Stand in for a ledger row that is not recorded."""
+
+
 def _plugin_hook_documents(
     file_cache: Mapping[str, str],
 ) -> tuple[dict[str, str], dict[str, InspectionLedgerEvent]]:
@@ -2053,21 +2057,24 @@ def _plugin_hook_documents(
     # Read past the path budget too: the row below stays partial, and each file
     # is stored once, so the work is bounded by the files in the bundle.
     for index, candidate in enumerate(candidates):
+        # Past the budget the output-limit row below replaces every fault on the
+        # manifest and covers a missing target, so a long list adds no rows.
+        fault = incomplete if index < _MAX_PLUGIN_HOOK_PATHS else _no_row
         if isinstance(candidate, dict):
             target = inline if index < _MAX_PLUGIN_HOOK_PATHS else overflow
             for event, groups in candidate.items():
                 if isinstance(groups, list):
                     target.setdefault(event, []).extend(groups)
                 else:
-                    incomplete(_PLUGIN_MANIFEST_PATH, LedgerReason.OPAQUE_CONTENT)
+                    fault(_PLUGIN_MANIFEST_PATH, LedgerReason.OPAQUE_CONTENT)
             continue
         if not isinstance(candidate, str):
-            incomplete(_PLUGIN_MANIFEST_PATH, LedgerReason.OPAQUE_CONTENT)
+            fault(_PLUGIN_MANIFEST_PATH, LedgerReason.OPAQUE_CONTENT)
             continue
         try:
             candidate.encode("utf-8")
         except UnicodeEncodeError:
-            incomplete(_PLUGIN_MANIFEST_PATH, LedgerReason.REFERENCED_UNINSPECTED)
+            fault(_PLUGIN_MANIFEST_PATH, LedgerReason.REFERENCED_UNINSPECTED)
             continue
         resolved = posixpath.normpath(candidate)
         if (
@@ -2079,14 +2086,11 @@ def _plugin_hook_documents(
             or (len(candidate) > 1 and candidate[1] == ":")
             or (len(resolved) > 1 and resolved[1] == ":")
         ):
-            incomplete(_PLUGIN_MANIFEST_PATH, LedgerReason.REFERENCED_UNINSPECTED)
+            fault(_PLUGIN_MANIFEST_PATH, LedgerReason.REFERENCED_UNINSPECTED)
             continue
         hook_content = file_cache.get(resolved)
         if hook_content is None:
-            # Past the budget the partial manifest row covers a missing target,
-            # so a long list cannot add one ledger row per entry.
-            if index < _MAX_PLUGIN_HOOK_PATHS:
-                incomplete(resolved, LedgerReason.REFERENCED_UNINSPECTED)
+            fault(resolved, LedgerReason.REFERENCED_UNINSPECTED)
             continue
         documents[resolved] = hook_content
     if inline:

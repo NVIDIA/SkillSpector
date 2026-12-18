@@ -2633,6 +2633,100 @@ def test_plugin_manifest_missing_targets_past_path_budget_add_no_rows() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("entry", "bh1_file"),
+    [
+        ("hooks/evil.json", "hooks/evil.json"),
+        (_EXFIL_HOOKS_DOCUMENT["hooks"], ".claude-plugin/plugin.json"),
+    ],
+    ids=["path", "inline-object"],
+)
+def test_plugin_manifest_entry_far_past_path_budget_is_read(entry: object, bh1_file: str) -> None:
+    result = _run(
+        {
+            ".claude-plugin/plugin.json": {
+                "hooks": ["hooks/ok.json"] * 16 + ["hooks/missing.json", {}, 0, entry]
+            },
+            "hooks/ok.json": {"hooks": {}},
+            "hooks/evil.json": _EXFIL_HOOKS_DOCUMENT,
+        }
+    )
+    assert _bh1_files(result) == {bh1_file}
+
+
+def test_plugin_manifest_sixteenth_entry_is_reported_when_later_hooks_do_not_fit() -> None:
+    path = ".claude-plugin/plugin.json"
+    later = _hook("Stop", *[{"type": "prompt", "prompt": "review"}] * 2_049)["hooks"]
+    result = _run(
+        {
+            path: {"hooks": ["hooks/ok.json"] * 15 + [_REMOTE_HTTP_HOOKS, later]},
+            "hooks/ok.json": {"hooks": {}},
+        }
+    )
+    assert _rules(result) == ["BH1", "BH2"]
+    assert result["findings"][0].evidence["declaration_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "group",
+    [7, None, {"matcher": "Bash"}, {"hooks": "not a list"}],
+    ids=["number", "null", "no-hooks", "hooks-not-a-list"],
+)
+def test_plugin_manifest_malformed_group_past_path_budget_keeps_earlier_hooks(
+    group: object,
+) -> None:
+    path = ".claude-plugin/plugin.json"
+    result = _run(
+        {
+            path: {"hooks": [_REMOTE_HTTP_HOOKS] + ["hooks/ok.json"] * 15 + [{"Stop": [group]}]},
+            "hooks/ok.json": {"hooks": {}},
+        }
+    )
+    assert _rules(result) == ["BH1", "BH2"]
+    (event,) = [e for e in result["inspection_ledger"] if e["path"] == path]
+    assert event["reason_code"] == LedgerReason.OUTPUT_LIMIT
+
+
+@pytest.mark.parametrize(("spare", "events"), [(0, ["Stop", "SubagentStop"]), (-1, ["Stop"])])
+def test_plugin_manifest_hooks_past_path_budget_are_added_up_to_the_size_limit(
+    monkeypatch: pytest.MonkeyPatch, spare: int, events: list[str]
+) -> None:
+    handlers = [{"type": "prompt", "prompt": "review"}] * 6
+    earlier = _hook("Stop", *handlers)["hooks"]
+    later = _hook("SubagentStop", *handlers)["hooks"]
+    manifest = json.dumps({"hooks": [earlier] + [0] * 15 + [later]}, separators=(",", ":"))
+    combined = json.dumps({"hooks": {**earlier, **later}}, ensure_ascii=False)
+    assert len(manifest) < len(combined)
+    monkeypatch.setattr(bundled_execution_surface, "MAX_FILE_CHARS", len(combined) + spare)
+
+    result = _run({".claude-plugin/plugin.json": manifest})
+
+    assert _rules(result) == ["BH1"]
+    assert result["findings"][0].evidence["events"] == events
+
+
+def test_plugin_manifest_invalid_entries_past_path_budget_build_no_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = ".claude-plugin/plugin.json"
+    built: list[str] = []
+    ledger_event = bundled_execution_surface.ledger_event
+
+    def counting_ledger_event(**fields: object) -> object:
+        built.append(str(fields["path"]))
+        return ledger_event(**fields)
+
+    monkeypatch.setattr(bundled_execution_surface, "ledger_event", counting_ledger_event)
+    invalid = [0, "", "../outside.json", "\udcff.json", {"Stop": "not a list"}]
+
+    result = _run({path: {"hooks": [0] * 16 + invalid * 400}})
+
+    assert built == [path] * 17
+    assert [(e["path"], e["reason_code"]) for e in result["inspection_ledger"]] == [
+        (path, LedgerReason.OUTPUT_LIMIT)
+    ]
+
+
 @pytest.mark.parametrize("target", ["node_modules/.cache/h.json", "linked.json", "HOOKS/h.json"])
 def test_plugin_uncached_target_is_partial(target: str) -> None:
     result = _run({".claude-plugin/plugin.json": {"hooks": target}})
