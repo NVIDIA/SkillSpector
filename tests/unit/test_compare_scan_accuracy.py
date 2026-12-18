@@ -486,9 +486,11 @@ def test_false_negative_regression_is_explicit_and_fails_policy(
     )
 
 
+@pytest.mark.parametrize("module", [b"skillspector.cli", b"skillspector.cli_entry"])
 def test_scanner_identity_binds_revision_clean_worktree_and_executable_bytes(
     tmp_path: Path,
     monkeypatch,
+    module: bytes,
 ) -> None:
     worktree = tmp_path / "scanner"
     executable = worktree / ".venv" / "bin" / "skillspector"
@@ -496,9 +498,11 @@ def test_scanner_identity_binds_revision_clean_worktree_and_executable_bytes(
     interpreter = executable.parent / "python3"
     interpreter.write_text("python runtime\n", encoding="utf-8")
     interpreter.chmod(0o755)
-    executable.write_bytes(
-        f"#!{interpreter}\n".encode() + compare_scan_accuracy._CONSOLE_ENTRYPOINT_BODY
+    launcher_body = compare_scan_accuracy._CONSOLE_ENTRYPOINT_BODY.replace(
+        b"skillspector.cli", module
     )
+    assert b"from " + module + b" import app" in launcher_body.splitlines()
+    executable.write_bytes(f"#!{interpreter}\n".encode() + launcher_body)
     executable.chmod(0o755)
     package = worktree / "src" / "skillspector"
     package.mkdir(parents=True)
