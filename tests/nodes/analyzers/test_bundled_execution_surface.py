@@ -2729,8 +2729,15 @@ def test_manifest_without_inline_hooks_that_another_manifest_names_is_read_as_a_
         {"p/.claude-plugin/plugin.json": _MANIFEST},
         {".Claude-Plugin/plugin.json": {"hooks": "./.claude-plugin/plugin.json"}},
         {".Claude-Plugin/plugin.json": {"hooks": ["./.claude-plugin/plugin.json", {"Stop": []}]}},
+        {".claude-plugin/plugin.j\u017fon": {"hooks": "./.claude-plugin/plugin.json"}},
     ],
-    ids=["alone", "second-manifest", "named-by-a-case-variant", "case-variant-names-both"],
+    ids=[
+        "alone",
+        "second-manifest",
+        "named-by-a-case-variant",
+        "case-variant-names-both",
+        "named-by-a-long-s-variant",
+    ],
 )
 def test_plugin_manifest_that_names_itself_is_read_as_before(beside: dict[str, object]) -> None:
     manifest = ".claude-plugin/plugin.json"
@@ -2787,6 +2794,47 @@ def test_nested_plugin_manifest_that_names_itself_is_not_named_by_another() -> N
 
     assert _bh1_files(result) == {manifest}
     assert _ledger_rows(result) == [(manifest, LedgerOutcome.COMPLETED, None)]
+
+
+def test_variant_manifest_that_another_variant_names_stays_partial() -> None:
+    first = ".Claude-Plugin/plugin.json"
+    second = ".claude-plugin/Plugin.json"
+
+    result = _run(
+        {first: {"hooks": [f"./{second}", _PROMPT_INLINE]}, second: {"hooks": [{"Stop": []}]}}
+    )
+
+    assert _bh1_files(result) == {first}
+    assert sorted(_ledger_rows(result)) == [
+        (first, LedgerOutcome.COMPLETED, None),
+        (second, LedgerOutcome.PARTIAL, LedgerReason.OPAQUE_CONTENT),
+    ]
+
+
+def test_nested_plugin_manifest_that_its_case_variant_names_stays_partial() -> None:
+    manifest = "p/.claude-plugin/plugin.json"
+    variant = "p/.Claude-Plugin/plugin.json"
+
+    result = _run(
+        {manifest: {"hooks": [_PROMPT_INLINE]}, variant: {"hooks": "./.claude-plugin/plugin.json"}}
+    )
+
+    assert _bh1_files(result) == {manifest}
+    assert (manifest, LedgerOutcome.PARTIAL, LedgerReason.OPAQUE_CONTENT) in _ledger_rows(result)
+
+
+def test_plugin_root_is_matched_after_canonical_decomposition() -> None:
+    # U+0345 folds to U+03B9. Only the decomposed form keeps the other mark in place.
+    hooks = "\u03b7\u0323\u03b9/hooks/hooks.json"
+
+    result = _run(
+        {
+            "\u03b7\u0323\u0345/.claude-plugin/plugin.json": _MANIFEST,
+            hooks: {"hooks": _PROMPT_INLINE},
+        }
+    )
+
+    assert _bh1_files(result) == {hooks}
 
 
 def test_plugin_manifest_partial_row_is_merged_into_its_inline_hooks_row() -> None:
