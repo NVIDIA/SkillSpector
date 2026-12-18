@@ -74,7 +74,7 @@ from skillspector.state import (
     transitive_remaining_seconds,
 )
 
-from . import static_runner
+from . import osv_client, static_runner
 from .common import (
     LOGICAL_LINE_BREAK,
     get_context_from_lines,
@@ -3478,22 +3478,26 @@ def _analyze_dependencies(
     return findings
 
 
-def _analyze_dependencies_detailed(
+@dataclass(frozen=True)
+class _ParsedDependencies:
+    """One manifest's bounded packages and the limits that its parse met."""
+
+    packages: list[tuple[str, str | None, int]]
+    ecosystem: str
+    limitations: list[OsvQueryLimitation]
+    parsed_count: int
+
+
+def _parse_dependencies_detailed(
     content: str,
     file_path: str,
     locked_versions: dict[str, str] | None = None,
     npm_locked_versions: Mapping[str, str | None] | None = None,
     *,
     max_packages: int | None = None,
-    max_findings: int | None = None,
-    timeout_seconds: float | None = None,
-    osv_budget: OsvQueryBudget | None = None,
-) -> tuple[list[AnalyzerFinding], list[OsvQueryLimitation], int]:
-    """Run bounded dependency checks and return sanitized omission metadata."""
-    findings: list[AnalyzerFinding] = []
+) -> _ParsedDependencies | None:
+    """Parse one manifest within the package caps; None for a non-dependency file."""
     limitations: list[OsvQueryLimitation] = []
-    tag = [PatternCategory.SUPPLY_CHAIN.value]
-
     filename = _dependency_filename(file_path)
     is_lockfile = _is_python_lockfile(file_path)
     is_npm_lock = _is_npm_lockfile(file_path)
@@ -3505,7 +3509,7 @@ def _analyze_dependencies_detailed(
     is_npm_dep = filename == "package.json" or is_npm_lock
 
     if not is_python_dep and not is_npm_dep:
-        return findings, limitations, 0
+        return None
 
     requested_package_limit = (
         MAX_DEPENDENCY_PACKAGES_PER_FILE if max_packages is None else max_packages
@@ -3560,9 +3564,6 @@ def _analyze_dependencies_detailed(
         if not is_lockfile:
             packages = _apply_locked_versions(packages, locked_versions)
         ecosystem = ECOSYSTEM_PYPI
-        fallback_db = _FALLBACK_VULNERABLE_PYPI
-        popular = _POPULAR_PYPI
-        known_legit = _KNOWN_LEGIT_PYPI
     else:
         if is_npm_lock:
             packages = _extract_packages_from_npm_lock(
@@ -3581,9 +3582,6 @@ def _analyze_dependencies_detailed(
                 _normalize_npm_package_name,
             )
         ecosystem = ECOSYSTEM_NPM
-        fallback_db = _FALLBACK_VULNERABLE_NPM
-        popular = _POPULAR_NPM
-        known_legit = _KNOWN_LEGIT_NPM
 
     if len(packages) > package_limit:
         limitations.append(
@@ -3617,7 +3615,50 @@ def _analyze_dependencies_detailed(
             )
             continue
         bounded_packages.append((name, version, line_num))
-    packages = bounded_packages
+    return _ParsedDependencies(bounded_packages, ecosystem, limitations, parsed_package_count)
+
+
+def _analyze_dependencies_detailed(
+    content: str,
+    file_path: str,
+    locked_versions: dict[str, str] | None = None,
+    npm_locked_versions: Mapping[str, str | None] | None = None,
+    *,
+    max_packages: int | None = None,
+    max_findings: int | None = None,
+    timeout_seconds: float | None = None,
+    osv_budget: OsvQueryBudget | None = None,
+    parsed: _ParsedDependencies | None = None,
+) -> tuple[list[AnalyzerFinding], list[OsvQueryLimitation], int]:
+    """Run bounded dependency checks and return sanitized omission metadata.
+
+    *parsed* reuses an earlier parse of the same file (the OSV prefetch), so
+    the file is parsed once; without it, the file is parsed here.
+    """
+    findings: list[AnalyzerFinding] = []
+    tag = [PatternCategory.SUPPLY_CHAIN.value]
+    if parsed is None:
+        parsed = _parse_dependencies_detailed(
+            content,
+            file_path,
+            locked_versions,
+            npm_locked_versions,
+            max_packages=max_packages,
+        )
+    if parsed is None:
+        return findings, [], 0
+    limitations = list(parsed.limitations)
+    packages = parsed.packages
+    ecosystem = parsed.ecosystem
+    parsed_package_count = parsed.parsed_count
+    if ecosystem == ECOSYSTEM_PYPI:
+        fallback_db = _FALLBACK_VULNERABLE_PYPI
+        popular = _POPULAR_PYPI
+        known_legit = _KNOWN_LEGIT_PYPI
+    else:
+        fallback_db = _FALLBACK_VULNERABLE_NPM
+        popular = _POPULAR_NPM
+        known_legit = _KNOWN_LEGIT_NPM
 
     requested_finding_limit = (
         MAX_DEPENDENCY_FINDINGS_PER_FILE if max_findings is None else max_findings
@@ -4391,6 +4432,66 @@ def _analyze_concealed_executables(
     return findings
 
 
+def _prefetch_dependency_osv(
+    components: list[str],
+    file_cache: dict[str, str],
+    locked_versions: dict[tuple[str, bool], dict[str, str]],
+    npm_locked_versions: dict[str, Mapping[str, str | None]],
+    budget: OsvQueryBudget,
+    remaining_seconds: Callable[[], float],
+) -> tuple[dict[str, _ParsedDependencies], set[str]]:
+    """Look up every manifest's packages in shared OSV batches before the per-file pass.
+
+    Without it, each file's lookup opens its own batches, so a large lockfile can
+    spend the whole batch budget and leave a later manifest with no lookup at all.
+    The file and package caps and the shared deadline mirror the per-file pass,
+    and no file is parsed after the deadline. Returns each parsed file's result,
+    which the per-file pass reuses instead of a second parse, and the files whose
+    every package the prefetch looked up.
+    """
+    packages: list[tuple[str, str | None, str]] = []
+    parsed_files: dict[str, _ParsedDependencies] = {}
+    files_seen = 0
+    packages_seen = 0
+    for path in components:
+        if not _is_dependency_manifest(path):
+            continue
+        files_seen += 1
+        remaining_packages = MAX_DEPENDENCY_PACKAGES_PER_SCAN - packages_seen
+        if (
+            files_seen > max(0, MAX_DEPENDENCY_FILES_PER_SCAN)
+            or remaining_packages <= 0
+            or remaining_seconds() <= 0
+        ):
+            break
+        content = file_cache.get(path)
+        if content is None:
+            continue
+        parsed = _parse_dependencies_detailed(
+            content,
+            path,
+            locked_versions.get(_python_lock_scope(path)),
+            npm_locked_versions.get(str(Path(path).parent)),
+            max_packages=min(MAX_DEPENDENCY_PACKAGES_PER_FILE, remaining_packages),
+        )
+        if parsed is None:
+            continue
+        parsed_files[path] = parsed
+        packages_seen += parsed.parsed_count
+        packages.extend((name, version, parsed.ecosystem) for name, version, _ in parsed.packages)
+    if packages:
+        osv_client.prefetch(packages, budget=budget)
+    ready = {
+        path
+        for path, parsed in parsed_files.items()
+        if all(
+            osv_client._cache_key(name, version, parsed.ecosystem) in budget.prefetched
+            for name, version, _ in parsed.packages
+        )
+    }
+    return parsed_files, ready
+
+
 # ---------------------------------------------------------------------------
 # Graph node
 # ---------------------------------------------------------------------------
@@ -4519,6 +4620,24 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
     # Stop inspection at the shared cutoff and record each remaining manifest.
     dependency_cutoff: OsvQueryLimitation | None = None
     try:
+        # A replaced query_batch (a test or offline adapter) does not read the
+        # prefetched results, so only the real client prefetches.
+        osv_parsed: dict[str, _ParsedDependencies] = {}
+        osv_ready: set[str] = set()
+        if query_batch is osv_client.query_batch:
+            osv_parsed, osv_ready = _prefetch_dependency_osv(
+                components,
+                file_cache,
+                locked_versions,
+                npm_locked_versions,
+                osv_budget,
+                dependency_remaining_seconds,
+            )
+        # When the prefetch used up the deadline, the files that it fully looked
+        # up still report: their lookup ended inside the budget. A deadline that
+        # passes during reporting stops the pass for every later file.
+        prefetch_exhausted = dependency_remaining_seconds() <= 0
+        runtime_cutoff: OsvQueryLimitation | None = None
         for path in components:
             if not _is_dependency_manifest(path):
                 continue
@@ -4562,13 +4681,16 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
                 record_limitation(path, dependency_cutoff, f"{ANALYZER_ID}_dependencies")
                 continue
             shared_remaining = dependency_remaining_seconds()
-            if shared_remaining <= 0:
-                dependency_cutoff = OsvQueryLimitation(
-                    reason=LedgerReason.RUNTIME_LIMIT,
-                    observed_seconds=max(0.0, time.monotonic() - dependency_started_at),
-                    limit_seconds=dependency_runtime_limit,
-                )
-                record_limitation(path, dependency_cutoff, f"{ANALYZER_ID}_dependencies")
+            if shared_remaining <= 0 and not (prefetch_exhausted and path in osv_ready):
+                if runtime_cutoff is None:
+                    runtime_cutoff = OsvQueryLimitation(
+                        reason=LedgerReason.RUNTIME_LIMIT,
+                        observed_seconds=max(0.0, time.monotonic() - dependency_started_at),
+                        limit_seconds=dependency_runtime_limit,
+                    )
+                if not prefetch_exhausted:
+                    dependency_cutoff = runtime_cutoff
+                record_limitation(path, runtime_cutoff, f"{ANALYZER_ID}_dependencies")
                 continue
             content = file_cache.get(path)
             if content is None:
@@ -4582,6 +4704,7 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
                 max_findings=min(MAX_DEPENDENCY_FINDINGS_PER_FILE, remaining_dependency_findings),
                 timeout_seconds=shared_remaining,
                 osv_budget=osv_budget,
+                parsed=osv_parsed.get(path),
             )
             dependency_packages_seen += packages_seen
             dependency_findings = [analyzer_finding_to_finding(af) for af in dep_findings]
