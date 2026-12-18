@@ -2073,7 +2073,7 @@ def _read_plugin_manifest(
         )
 
     content = file_cache.get(manifest_path)
-    if content is None:
+    if not isinstance(content, str):
         return None
     if len(content) > MAX_FILE_CHARS:
         incomplete(
@@ -2153,13 +2153,31 @@ def _plugin_hook_documents(
     folded_paths: dict[str, list[str]] = {}
     for path in paths:
         folded_paths.setdefault(_fold(path), []).append(path)
+    named_by_another: set[str] = set()
     for path in paths:
-        if _plugin_root(path, _PLUGIN_MANIFEST_PATH) is not None:
-            inline = _read_plugin_manifest(path, file_cache, folded_paths, documents, partial)
-            if inline is not None:
-                inline_documents[path] = inline
-    # A manifest's own hooks are kept when another manifest names it as a hooks file.
-    documents.update(inline_documents)
+        if _plugin_root(path, _PLUGIN_MANIFEST_PATH) is None:
+            continue
+        named: dict[str, str] = {}
+        inline = _read_plugin_manifest(path, file_cache, folded_paths, named, partial)
+        documents.update(named)
+        named_by_another.update(named.keys() - {path})
+        if inline is not None:
+            inline_documents[path] = inline
+    for path, inline in inline_documents.items():
+        # A manifest keeps its own hooks when another manifest names it as a
+        # hooks file. It is not read as one, so its row stays partial.
+        if path in named_by_another:
+            partial.setdefault(
+                path,
+                ledger_event(
+                    outcome=LedgerOutcome.PARTIAL,
+                    phase="static",
+                    analyzer_id=ANALYZER_ID,
+                    path=path,
+                    reason=LedgerReason.OPAQUE_CONTENT,
+                ),
+            )
+        documents[path] = inline
     return documents, partial
 
 
@@ -2181,12 +2199,8 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
         if isinstance(path, str) and _standard_path(path, plugin_roots) in _APPLICABLE_PATHS
     }
     plugin_documents, plugin_partial = _plugin_hook_documents(file_cache)
-    for path, is_decodable in decodable.items():
-        if (
-            is_decodable is False
-            and isinstance(path, str)
-            and _plugin_root(path, _PLUGIN_MANIFEST_PATH) is not None
-        ):
+    for path in sorted(path for path in decodable if isinstance(path, str)):
+        if decodable[path] is False and _plugin_root(path, _PLUGIN_MANIFEST_PATH) is not None:
             plugin_partial[path] = ledger_event(
                 outcome=LedgerOutcome.PARTIAL,
                 phase="static",
