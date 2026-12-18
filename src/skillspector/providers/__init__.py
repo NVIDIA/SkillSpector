@@ -34,10 +34,11 @@ Selection happens via the ``SKILLSPECTOR_PROVIDER`` env var:
     gemini            → GeminiProvider               (Google Cloud ADC / Workload Identity)
     claude_cli        → ClaudeCLIProvider            (local ``claude`` binary, no API key)
     codex_cli         → CodexCLIProvider             (registered but disabled: host-file reads)
-    gemini_cli        → GeminiCLIProvider            (local ``gemini`` binary, no API key)
+    gemini_cli        → GeminiCLIProvider            (registered but disabled: no verified
+                                                      no-tools policy)
     opencode_cli      → OpencodeCLIProvider          (local ``opencode`` binary, no API key)
     antigravity_cli   → AntigravityCLIProvider       (local ``agy`` binary; registered
-                                                      but disabled; use gemini_cli)
+                                                      but disabled; use gemini)
 
 When unset, the selector defaults to ``nv_build``.
 

@@ -1269,6 +1269,34 @@ class TestAgentCLISessionCostWarning:
         assert len(warnings) == 1
 
 
+class TestDisabledAgentCLIProviderWarning:
+    """A disabled CLI provider says why, instead of warning about session cost."""
+
+    @pytest.mark.parametrize(
+        ("provider_type", "name"),
+        [(CodexCLIProvider, "codex"), (GeminiCLIProvider, "gemini")],
+    )
+    def test_logs_disabled_reason_once_and_no_cost_warning(
+        self,
+        provider_type: type[CodexCLIProvider | GeminiCLIProvider],
+        name: str,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        monkeypatch.setattr(agent_cli_base_module, "_cost_warned", set())
+        monkeypatch.setattr(agent_cli_base_module, "_disabled_warned", set())
+        provider = provider_type()
+        with caplog.at_level("WARNING", logger=agent_cli_base_module.logger.name):
+            provider.warn_session_cost()
+            provider.warn_session_cost()
+            available, reason = provider.is_available()
+        assert available is False
+        assert f"{name}_cli is disabled" in (reason or "")
+        messages = [r.getMessage() for r in caplog.records]
+        assert len([m for m in messages if f"{name}_cli is disabled" in m]) == 1
+        assert not [m for m in messages if "separate" in m and "session" in m]
+
+
 class TestAgentCLIProviderMetadata:
     """Shared model-registry behavior for supported agent CLI providers."""
 
