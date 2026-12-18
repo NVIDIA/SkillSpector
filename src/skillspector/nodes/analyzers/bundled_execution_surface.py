@@ -2070,6 +2070,10 @@ def _analyze_document(
     )
 
 
+def _no_row(*_args: object, **_bounds: object) -> None:
+    """Stand in for a ledger row that is not recorded."""
+
+
 def _read_plugin_manifest(
     manifest_path: str,
     file_cache: Mapping[str, str],
@@ -2128,21 +2132,24 @@ def _read_plugin_manifest(
     # Read past the path budget too: the row below stays partial, and each file
     # is stored once, so the work is bounded by the files in the bundle.
     for index, candidate in enumerate(candidates):
+        # Past the budget the output-limit row below replaces every fault on the
+        # manifest and covers a missing target, so a long list adds no rows.
+        fault = incomplete if index < _MAX_PLUGIN_HOOK_PATHS else _no_row
         if isinstance(candidate, dict):
             target = inline if index < _MAX_PLUGIN_HOOK_PATHS else overflow
             for event, groups in candidate.items():
                 if isinstance(groups, list):
                     target.setdefault(event, []).extend(groups)
                 else:
-                    incomplete(manifest_path, LedgerReason.OPAQUE_CONTENT)
+                    fault(manifest_path, LedgerReason.OPAQUE_CONTENT)
             continue
         if not isinstance(candidate, str):
-            incomplete(manifest_path, LedgerReason.OPAQUE_CONTENT)
+            fault(manifest_path, LedgerReason.OPAQUE_CONTENT)
             continue
         try:
             candidate.encode("utf-8")
         except UnicodeEncodeError:
-            incomplete(manifest_path, LedgerReason.REFERENCED_UNINSPECTED)
+            fault(manifest_path, LedgerReason.REFERENCED_UNINSPECTED)
             continue
         resolved = posixpath.normpath(candidate)
         if (
@@ -2154,11 +2161,11 @@ def _read_plugin_manifest(
             or (len(candidate) > 1 and candidate[1] == ":")
             or (len(resolved) > 1 and resolved[1] == ":")
         ):
-            incomplete(manifest_path, LedgerReason.REFERENCED_UNINSPECTED)
+            fault(manifest_path, LedgerReason.REFERENCED_UNINSPECTED)
             continue
         target = root + resolved
-        if index < _MAX_PLUGIN_HOOK_PATHS and file_cache.get(target) is None:
-            incomplete(target, LedgerReason.REFERENCED_UNINSPECTED)
+        if file_cache.get(target) is None:
+            fault(target, LedgerReason.REFERENCED_UNINSPECTED)
         # A file whose name differs only in case is read as well, never instead.
         for found in folded_paths.get(_fold(target), ()):
             hook_content = file_cache.get(found)
