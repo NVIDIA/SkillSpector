@@ -2460,6 +2460,26 @@ def test_nested_plugin_manifest_cannot_name_a_file_outside_its_root() -> None:
     ]
 
 
+def test_sibling_plugins_resolve_the_same_hook_path_with_independent_casing() -> None:
+    exact = "plugins/one/cfg/extra.json"
+    variant = "plugins/two/Cfg/Extra.json"
+    result = _run(
+        {
+            "plugins/one/.claude-plugin/plugin.json": {"hooks": "./cfg/extra.json"},
+            "plugins/two/.claude-plugin/plugin.json": {"hooks": "./cfg/extra.json"},
+            exact: _STOP_COMMAND,
+            variant: _STOP_COMMAND,
+        }
+    )
+
+    assert _rules(result) == ["BH1", "BH1"]
+    assert _bh1_files(result) == {exact, variant}
+    missing = [row for row in _ledger_rows(result) if row[2] == LedgerReason.REFERENCED_UNINSPECTED]
+    assert missing == [
+        ("plugins/two/cfg/extra.json", LedgerOutcome.PARTIAL, LedgerReason.REFERENCED_UNINSPECTED)
+    ]
+
+
 def test_two_plugin_manifests_are_each_read() -> None:
     result = _run(
         {
