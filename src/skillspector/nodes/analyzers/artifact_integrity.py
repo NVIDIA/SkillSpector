@@ -51,10 +51,26 @@ from .static_patterns_prompt_injection import (
 from .static_runner import MAX_FINDINGS_PER_ANALYZER, MAX_FINDINGS_PER_ARTIFACT
 
 ANALYZER_ID = "artifact_integrity"
-_INSTRUCTION_SUFFIXES = (
+# AE5 covers every artifact type whose whole-file semantic analysis is
+# capped at MAX_PYTHON_AST_SOURCE_CHARS: instruction files, executable
+# scripts, and config artifacts that can carry instructions or commands.
+_AE5_SUFFIXES = (
     ".md",
     ".markdown",
     ".txt",
+    ".py",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".ts",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".ps1",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".toml",
 )
 _RUNTIME_CHECK_INTERVAL_CHARS = 4096
 _ALLOWED_FORMAT_CHARACTERS = frozenset({"\n", "\r", "\t"})
@@ -1082,8 +1098,7 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
             if content is not None:
                 normalized_path = path.lower()
                 if len(content) > MAX_PYTHON_AST_SOURCE_CHARS and (
-                    normalized_path.endswith(_INSTRUCTION_SUFFIXES)
-                    or normalized_path.endswith("skill.md")
+                    normalized_path.endswith(_AE5_SUFFIXES) or normalized_path.endswith("skill.md")
                 ):
                     budget.emit(
                         _finding(
