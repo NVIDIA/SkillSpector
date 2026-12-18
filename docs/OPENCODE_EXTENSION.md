@@ -39,7 +39,11 @@ Make sure `skillspector` is on PATH, or point `SKILLSPECTOR_BIN` at the binary:
 export SKILLSPECTOR_BIN=/path/to/SkillSpector/.venv/bin/skillspector
 ```
 
-Then reload OpenCode or start a new session; `/skillspector` is auto-discovered.
+Restart OpenCode or start a new session to discover `/skillspector`.
+To verify a global install on OpenCode 1.x, run `opencode debug config`
+from a directory with no `.opencode/` in it or any parent directory.
+Check that `skillspector` appears under `command`. A project-local copy
+can otherwise hide a misplaced global installation.
 
 ## Basic scan
 
