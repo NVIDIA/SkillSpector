@@ -2074,6 +2074,27 @@ def _no_row(*_args: object, **_bounds: object) -> None:
     """Stand in for a ledger row that is not recorded."""
 
 
+def _append_overflow_hooks(inline: dict[str, list], overflow: dict[str, list]) -> None:
+    # Reserve every earlier handler first, including malformed handlers. A later
+    # group for the same event can otherwise displace a different earlier event.
+    remaining = _MAX_DECLARATIONS - sum(
+        len(group["hooks"])
+        for groups in inline.values()
+        for group in groups
+        if isinstance(group, dict) and isinstance(group.get("hooks"), list)
+    )
+    for event, groups in overflow.items():
+        for group in groups:
+            if remaining <= 0:
+                return
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                continue
+            handlers = group["hooks"][:remaining]
+            if handlers:
+                inline.setdefault(event, []).append({**group, "hooks": handlers})
+                remaining -= len(handlers)
+
+
 def _read_plugin_manifest(
     manifest_path: str,
     file_cache: Mapping[str, str],
@@ -2136,10 +2157,10 @@ def _read_plugin_manifest(
         # manifest and covers a missing target, so a long list adds no rows.
         fault = incomplete if index < _MAX_PLUGIN_HOOK_PATHS else _no_row
         if isinstance(candidate, dict):
-            target = inline if index < _MAX_PLUGIN_HOOK_PATHS else overflow
+            bucket = inline if index < _MAX_PLUGIN_HOOK_PATHS else overflow
             for event, groups in candidate.items():
                 if isinstance(groups, list):
-                    target.setdefault(event, []).extend(groups)
+                    bucket.setdefault(event, []).extend(groups)
                 else:
                     fault(manifest_path, LedgerReason.OPAQUE_CONTENT)
             continue
@@ -2173,21 +2194,15 @@ def _read_plugin_manifest(
                 documents[found] = hook_content
     inline_content = None
     if inline:
-        inline_content = json.dumps({"hooks": inline}, ensure_ascii=False)
-    if overflow:
-        merged = {
-            event: inline.get(event, []) + overflow.get(event, []) for event in inline | overflow
-        }
-        merged_content = json.dumps({"hooks": merged}, ensure_ascii=False)
-        handlers = sum(
-            len(group["hooks"])
-            for groups in merged.values()
-            for group in groups
-            if isinstance(group, dict) and isinstance(group.get("hooks"), list)
+        inline_content = json.dumps(
+            {"hooks": inline}, ensure_ascii=False, separators=(",", ":")
         )
-        # Inline hooks past the budget are added only while they cannot push the
-        # earlier ones out of the size or declaration bounds.
-        if len(merged_content) <= MAX_FILE_CHARS and handlers <= _MAX_DECLARATIONS:
+    if overflow:
+        _append_overflow_hooks(inline, overflow)
+        # Avoid charging compact JSON for whitespace added by the serializer.
+        # Keep the earlier document if normalization still exceeds the size cap.
+        merged_content = json.dumps({"hooks": inline}, ensure_ascii=False, separators=(",", ":"))
+        if inline and len(merged_content) <= MAX_FILE_CHARS:
             inline_content = merged_content
     if len(candidates) > _MAX_PLUGIN_HOOK_PATHS:
         incomplete(
