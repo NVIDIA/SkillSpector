@@ -201,6 +201,27 @@ RA2_CODE_PATTERNS = [
     (r"(?:nohup|disown|setsid)\s+", 0.65),
     # Registry / plist for Windows/macOS persistence
     (r"(?:HKEY_|RegOpenKey|RegSetValue|reg\s+add)\s+", 0.8),
+    # Windows scheduled tasks, services and logon "Run" registry values.
+    # ``/create`` has to be an argument of the ``schtasks`` command itself: the
+    # arguments end at ``; | &`` or a line break, a quoted value is one argument,
+    # and another operation (``/query``, ``/delete`` ...) rules the create out.
+    (
+        r"\bschtasks(?:\.exe)?"
+        r"(?:[ \t]+(?!(?:/|-)(?:query|delete|change|run|end|showsid)(?![\w-]))"
+        r"(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s;|&\"'<>()]+))*?"
+        r"[ \t]+[/-]create(?![\w-])",
+        0.8,
+    ),
+    (r"\b(?:Register-ScheduledTask|New-Service)\b", 0.75),
+    # Logon ``Run`` values: the property command and a registry path (a ``HKCU:``
+    # style drive, ``HKEY_...`` or ``Registry::``) in the same command, so a file
+    # system path that ends in ``CurrentVersion\Run`` does not count.
+    (
+        r"\b(?:New-ItemProperty|Set-ItemProperty)\b[^;|&\n]{0,300}?"
+        r"(?<![\w\\/.:~-])(?:HK(?:CU|LM|CR|U|CC):|HKEY_[A-Z_]+\\|Registry::)"
+        r"[^\s;|&'\"`]{0,300}?\\CurrentVersion\\Run(?:Once)?(?![\w\\])",
+        0.85,
+    ),
     # ``plist`` must not follow a letter, so identifiers such as
     # ``relationshipList`` or ``CT_GradientStopList`` do not match.
     (r"(?:defaults\s+write|(?<![a-z])plist|launchctl\s+load)", 0.75),
