@@ -429,6 +429,33 @@ class TestOutputHandling:
     def test_oh1_detected(self, content: str, filename: str, filetype: str) -> None:
         assert any(f.rule_id == "OH1" for f in oh_mod.analyze(content, filename, filetype))
 
+    @pytest.mark.parametrize(
+        "content",
+        [
+            pytest.param("data = ast.literal_eval(response)", id="ast_literal_eval"),
+            pytest.param("items = literal_eval(output)", id="imported_literal_eval"),
+            pytest.param("docs = retrieval(result)", id="word_ending_in_eval"),
+        ],
+    )
+    def test_oh1_ignores_names_ending_in_eval(self, content: str) -> None:
+        findings = oh_mod.analyze(content, "parser.py", "python")
+
+        assert not any(f.rule_id == "OH1" for f in findings)
+
+    @pytest.mark.parametrize(
+        ("content", "filename", "filetype"),
+        [
+            pytest.param("value = eval(response)", "runner.py", "python", id="assigned_eval"),
+            pytest.param("builtins.eval(output)", "runner.py", "python", id="builtins_eval"),
+            pytest.param("window.eval(result);", "app.js", "javascript", id="window_eval"),
+            pytest.param("(eval(answer))", "runner.py", "python", id="parenthesized_eval"),
+        ],
+    )
+    def test_oh1_still_detects_eval_of_output(
+        self, content: str, filename: str, filetype: str
+    ) -> None:
+        assert any(f.rule_id == "OH1" for f in oh_mod.analyze(content, filename, filetype))
+
     def test_reported_regexp_literal_exec_is_not_output_injection(self) -> None:
         content = r"const match = /Process exited with code\s+(-?\d+)/u.exec(output);"
 
