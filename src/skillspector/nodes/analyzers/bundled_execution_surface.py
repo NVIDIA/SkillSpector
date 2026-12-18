@@ -2075,7 +2075,7 @@ def _read_plugin_manifest(
     content = file_cache.get(manifest_path)
     if content is None:
         return None
-    if not isinstance(content, (str, bytes)):
+    if not isinstance(content, (str, bytes, bytearray)):
         incomplete(manifest_path, LedgerReason.OPAQUE_CONTENT)
         return None
     if len(content) > MAX_FILE_CHARS:
@@ -2163,10 +2163,15 @@ def _plugin_hook_documents(
         named: dict[str, str] = {}
         inline = _read_plugin_manifest(path, file_cache, folded_paths, named, partial)
         documents.update(named)
-        # A manifest that names itself, under any spelling of its path, is not
-        # named by another manifest.
-        folded = _fold(path)
-        named_by_another.update(name for name in named if _fold(name) != folded)
+        # A manifest that names itself is not named by another manifest. Nor is
+        # the bundle's own manifest when a case variant of it names it: a variant
+        # never changes what is reported for the real file.
+        variant_of_standard = _fold(path) == _PLUGIN_MANIFEST_PATH
+        named_by_another.update(
+            name
+            for name in named
+            if name != path and not (variant_of_standard and name == _PLUGIN_MANIFEST_PATH)
+        )
         if inline is not None:
             inline_documents[path] = inline
     for path, inline in inline_documents.items():

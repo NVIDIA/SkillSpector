@@ -2744,6 +2744,51 @@ def test_plugin_manifest_that_names_itself_is_read_as_before(beside: dict[str, o
     assert _report_on(result, manifest) == _report_on(alone, manifest)
 
 
+@pytest.mark.parametrize(
+    ("inline", "rules"),
+    [({"Stop": []}, []), (_PROMPT_INLINE, ["BH1"])],
+    ids=["no-handlers", "prompt-hook"],
+)
+def test_case_variant_manifest_that_the_bundle_manifest_names_stays_partial(
+    inline: dict[str, object], rules: list[str]
+) -> None:
+    manifest = ".claude-plugin/plugin.json"
+    variant = ".Claude-Plugin/plugin.json"
+
+    result = _run(
+        {manifest: {"hooks": [f"./{variant}", {"Stop": []}]}, variant: {"hooks": [inline]}}
+    )
+
+    assert _rules(result) == rules
+    assert sorted(_ledger_rows(result)) == [
+        (variant, LedgerOutcome.PARTIAL, LedgerReason.OPAQUE_CONTENT),
+        (manifest, LedgerOutcome.COMPLETED, None),
+    ]
+
+
+def test_bundle_manifest_that_a_nested_manifest_names_as_a_hooks_file_stays_partial() -> None:
+    manifest = ".claude-plugin/plugin.json"
+
+    result = _run(
+        {
+            manifest: {"hooks": [_PROMPT_INLINE]},
+            f".claude-plugin/{manifest}": {"hooks": "./plugin.json"},
+        }
+    )
+
+    assert _bh1_files(result) == {manifest}
+    assert _ledger_rows(result) == [(manifest, LedgerOutcome.PARTIAL, LedgerReason.OPAQUE_CONTENT)]
+
+
+def test_nested_plugin_manifest_that_names_itself_is_not_named_by_another() -> None:
+    manifest = "p/.claude-plugin/plugin.json"
+
+    result = _run({manifest: {"hooks": ["./.claude-plugin/plugin.json", _PROMPT_INLINE]}})
+
+    assert _bh1_files(result) == {manifest}
+    assert _ledger_rows(result) == [(manifest, LedgerOutcome.COMPLETED, None)]
+
+
 def test_plugin_manifest_partial_row_is_merged_into_its_inline_hooks_row() -> None:
     manifest = ".claude-plugin/plugin.json"
 
@@ -2797,11 +2842,20 @@ def test_plugin_manifest_whose_cache_entry_cannot_be_parsed_is_partial(manifest:
 
 
 @pytest.mark.parametrize("manifest", _MANIFEST_PATHS)
-def test_plugin_manifest_cached_as_bytes_is_read(manifest: str) -> None:
+def test_empty_plugin_manifest_is_partial(manifest: str) -> None:
+    result = _run({manifest: ""})
+
+    assert result["findings"] == []
+    assert _ledger_rows(result) == [(manifest, LedgerOutcome.PARTIAL, LedgerReason.OPAQUE_CONTENT)]
+
+
+@pytest.mark.parametrize("as_bytes", [bytes, bytearray])
+@pytest.mark.parametrize("manifest", _MANIFEST_PATHS)
+def test_plugin_manifest_cached_as_bytes_is_read(manifest: str, as_bytes: type) -> None:
     content = json.dumps({"hooks": _PROMPT_INLINE})
 
     result = bundled_execution_surface.node(
-        {"components": [manifest], "local_file_cache": {manifest: content.encode()}}
+        {"components": [manifest], "local_file_cache": {manifest: as_bytes(content.encode())}}
     )
 
     assert _summary(result) == _summary(_run({manifest: content}))
