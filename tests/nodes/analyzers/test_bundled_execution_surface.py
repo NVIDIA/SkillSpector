@@ -2588,7 +2588,7 @@ def test_plugin_manifest_entries_past_path_budget_are_read_once(
 
 @pytest.mark.parametrize(
     ("padding", "declarations"),
-    [(2_046, 2_048), (2_047, 2)],
+    [(2_046, 2_048), (2_047, 2_048)],
     ids=["within-declaration-budget", "past-declaration-budget"],
 )
 def test_plugin_manifest_hooks_past_path_budget_cannot_displace_earlier_hooks(
@@ -2664,7 +2664,7 @@ def test_plugin_manifest_sixteenth_entry_is_reported_when_later_hooks_do_not_fit
         }
     )
     assert _rules(result) == ["BH1", "BH2"]
-    assert result["findings"][0].evidence["declaration_count"] == 1
+    assert result["findings"][0].evidence["declaration_count"] == 2_048
 
 
 @pytest.mark.parametrize(
@@ -2687,22 +2687,43 @@ def test_plugin_manifest_malformed_group_past_path_budget_keeps_earlier_hooks(
     assert event["reason_code"] == LedgerReason.OUTPUT_LIMIT
 
 
-@pytest.mark.parametrize(("spare", "events"), [(0, ["Stop", "SubagentStop"]), (-1, ["Stop"])])
-def test_plugin_manifest_hooks_past_path_budget_are_added_up_to_the_size_limit(
-    monkeypatch: pytest.MonkeyPatch, spare: int, events: list[str]
+@pytest.mark.parametrize("padding", [2_047, 2_048])
+def test_plugin_manifest_keeps_bounded_prefix_of_oversized_seventeenth_entry(padding: int) -> None:
+    path = ".claude-plugin/plugin.json"
+    extra = _hook("Stop", *[{"type": "prompt", "prompt": "review"}] * padding)["hooks"]
+    entry = {**_REMOTE_HTTP_HOOKS, **extra}
+    result = _run(
+        {path: {"hooks": ["hooks/ok.json"] * 16 + [entry]}, "hooks/ok.json": {"hooks": {}}}
+    )
+
+    assert _rules(result) == ["BH1", "BH2"]
+    assert result["findings"][0].evidence["declaration_count"] == 2_048
+    (row,) = [row for row in result["inspection_ledger"] if row["path"] == path]
+    assert row["reason_code"] == LedgerReason.OUTPUT_LIMIT
+    assert row["observed_records"] == 17
+
+
+@pytest.mark.parametrize("spare", [0, -1])
+def test_plugin_manifest_uses_the_source_size_limit_for_compact_hooks(
+    monkeypatch: pytest.MonkeyPatch, spare: int
 ) -> None:
     handlers = [{"type": "prompt", "prompt": "review"}] * 6
     earlier = _hook("Stop", *handlers)["hooks"]
     later = _hook("SubagentStop", *handlers)["hooks"]
+    path = ".claude-plugin/plugin.json"
     manifest = json.dumps({"hooks": [earlier] + [0] * 15 + [later]}, separators=(",", ":"))
-    combined = json.dumps({"hooks": {**earlier, **later}}, ensure_ascii=False)
-    assert len(manifest) < len(combined)
-    monkeypatch.setattr(bundled_execution_surface, "MAX_FILE_CHARS", len(combined) + spare)
+    assert len(manifest) < len(json.dumps({"hooks": {**earlier, **later}}))
+    monkeypatch.setattr(bundled_execution_surface, "MAX_FILE_CHARS", len(manifest) + spare)
 
-    result = _run({".claude-plugin/plugin.json": manifest})
-
-    assert _rules(result) == ["BH1"]
-    assert result["findings"][0].evidence["events"] == events
+    result = _run({path: manifest})
+    (row,) = result["inspection_ledger"]
+    if spare < 0:
+        assert result["findings"] == []
+        assert row["reason_code"] == LedgerReason.SIZE_LIMIT
+    else:
+        assert _rules(result) == ["BH1"]
+        assert result["findings"][0].evidence["events"] == ["Stop", "SubagentStop"]
+        assert row["reason_code"] == LedgerReason.OUTPUT_LIMIT
 
 
 def test_plugin_manifest_invalid_entries_past_path_budget_build_no_rows(
