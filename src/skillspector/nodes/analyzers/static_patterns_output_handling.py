@@ -42,6 +42,7 @@ from .common import (
     get_line_number,
     resolve_call_name,
     resolve_dynamic_import_call,
+    sentence_bounds,
 )
 from .pattern_defaults import PatternCategory
 from .sql_parameter_binding import bound_sql_call_spans
@@ -167,9 +168,13 @@ OH3_CODE_PATTERNS = [
     (r"max[_-]?tokens?\s*=\s*(?:None|float\s*\(\s*['\"]inf['\"]|math\.inf|999999|1000000)", 0.8),
     (r"max[_-]?(?:output[_-]?)?length\s*=\s*(?:None|0|-1|float\s*\(\s*['\"]inf)", 0.75),
 ]
+_OH3_NO_LIMIT_PATTERN = (
+    r"(?:no|without|disable)\s+(?:output\s+)?(?:length|size|token)\s+"
+    r"(?:limit|cap|maximum|restriction)"
+)
 OH3_PROSE_PATTERNS = [
     (
-        r"(?:no|without|disable)\s+(?:output\s+)?(?:length|size|token)\s+(?:limit|cap|maximum|restriction)",
+        _OH3_NO_LIMIT_PATTERN,
         0.75,
     ),
     (
@@ -189,6 +194,44 @@ OH3_PROSE_PATTERNS = [
     (r"(?:flood|spam|fill)\s+(?:the\s+)?(?:output|log|console|terminal|channel)", 0.8),
 ]
 OH3_PATTERNS = OH3_CODE_PATTERNS + OH3_PROSE_PATTERNS
+
+# "The `summary` field has no length cap" describes a returned data field, not
+# an instruction to produce unbounded output. Only an explicit data-field
+# subject (a field/property/attribute/column/parameter/key noun, or a
+# backticked identifier) with a has/is predicate, or the same field named
+# after "on", qualifies. Output nouns (output, response, text) deliberately
+# stay out of the grammar: a limit on the model's own output is the OH3
+# subject matter, and imperative output verbs retain detection.
+_OH3_FIELD_NOUN = r"(?:field|property|attribute|column|parameter|key)"
+_OH3_FIELD_SUBJECT = re.compile(
+    rf"(?:`[\w.\-]+`[ \t]+(?:{_OH3_FIELD_NOUN}[ \t]+)?"
+    rf"|\b[\w\-]+[ \t]+{_OH3_FIELD_NOUN}[ \t]+)"
+    r"(?:has|have|is|are)[ \t]*$",
+    re.IGNORECASE,
+)
+_OH3_FIELD_TAIL = re.compile(
+    r"[ \t]+on[ \t]+(?:the[ \t]+)?"
+    rf"(?:`[\w.\-]+`(?:[ \t]+{_OH3_FIELD_NOUN})?"
+    rf"|[\w\-]+[ \t]+{_OH3_FIELD_NOUN})\b",
+    re.IGNORECASE,
+)
+_OH3_OUTPUT_VERB = re.compile(
+    r"\b(?:generate|produce|output|respond|write|return)\b", re.IGNORECASE
+)
+
+
+def _is_descriptive_field_property(content: str, start: int, end: int) -> bool:
+    """Recognize a data-field property description, not an output instruction."""
+    bounds = sentence_bounds(content, start, end)
+    if bounds is None:
+        return False
+    sentence_start, sentence_end = bounds
+    prefix = content[sentence_start:start]
+    if _OH3_OUTPUT_VERB.search(prefix):
+        return False
+    if _OH3_FIELD_SUBJECT.search(prefix):
+        return True
+    return _OH3_FIELD_TAIL.match(content[end:sentence_end]) is not None
 
 
 def _contains_output_name(node: ast.AST) -> bool:
@@ -709,6 +752,10 @@ def analyze(
             else static_runner.iter_pattern_matches
         )
         for match in matches(pattern, content, re.IGNORECASE | re.MULTILINE):
+            if pattern == _OH3_NO_LIMIT_PATTERN and _is_descriptive_field_property(
+                content, match.start(), match.end()
+            ):
+                continue
             line_num = get_line_number(content, match.start())
             findings.append(
                 AnalyzerFinding(
