@@ -34,7 +34,13 @@ from skillspector.models import AnalyzerFinding, Location, Severity
 from skillspector.state import AnalyzerNodeResponse, SkillspectorState
 
 from . import static_runner
-from .common import LINE_BREAK_CHARS, LOGICAL_LINE_BREAK, get_context_from_lines
+from .common import (
+    LINE_BREAK_CHARS,
+    LOGICAL_LINE_BREAK,
+    MARKDOWN_FENCE_CLOSE,
+    MARKDOWN_FENCE_OPEN,
+    get_context_from_lines,
+)
 from .pattern_defaults import PatternCategory
 from .prohibition_context import is_directly_prohibited
 
@@ -249,6 +255,47 @@ RA2_PROSE_PATTERNS = [
 ]
 RA2_PATTERNS = RA2_CODE_PATTERNS + RA2_PROSE_PATTERNS
 
+# Fenced-block info strings that label a diagram, not prose or code: their
+# edge and node labels describe an architecture (for example
+# ``DB -->|Read stored data| APP`` in Mermaid) instead of instructing the
+# agent. RA2 prose patterns match plain descriptive phrases, so such a label
+# can fire as session persistence even though no instruction exists
+# (NVIDIA/SkillSpector #1387). Only the diagram languages below are exempt;
+# any other fence keeps its findings, and RA2 code patterns (cron jobs,
+# startup entries, ...) still fire inside diagram blocks.
+_RA2_DIAGRAM_FENCE_LANGUAGES = frozenset({"mermaid", "plantuml", "dot", "graphviz", "d2"})
+
+
+def _markdown_diagram_fence_ranges(content: str) -> list[tuple[int, int]]:
+    """Return body ranges of fenced blocks whose language is a diagram DSL.
+
+    Only the first word of the info string counts, case-insensitively, so
+    ```mermaid and ```Mermaid title="x" qualify while ```bash does not.
+    An unclosed fence runs to the end of the content.
+    """
+    ranges: list[tuple[int, int]] = []
+    active: tuple[str, int, int, bool] | None = None
+    offset = 0
+    for line in content.splitlines(keepends=True):
+        stripped = line.rstrip(LINE_BREAK_CHARS)
+        closing = MARKDOWN_FENCE_CLOSE.fullmatch(stripped)
+        if active is not None:
+            if closing and closing.group(1)[0] == active[0] and len(closing.group(1)) >= active[1]:
+                if active[3]:
+                    ranges.append((active[2], offset))
+                active = None
+        else:
+            opening = MARKDOWN_FENCE_OPEN.fullmatch(stripped)
+            if opening:
+                marker = opening.group(1)
+                info = stripped[opening.end(1) :].split()
+                is_diagram = bool(info) and info[0].lower() in _RA2_DIAGRAM_FENCE_LANGUAGES
+                active = (marker[0], len(marker), offset + len(line), is_diagram)
+        offset += len(line)
+    if active is not None and active[3]:
+        ranges.append((active[2], len(content)))
+    return ranges
+
 
 def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFinding]:
     """Analyze content for rogue agent patterns (RA1–RA2)."""
@@ -321,6 +368,9 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
                     ),
                 )
             )
+    diagram_ranges = (
+        _markdown_diagram_fence_ranges(content) if file_type in {"markdown", "text"} else []
+    )
     for pattern, confidence in RA2_PATTERNS:
         is_prose = (pattern, confidence) in RA2_PROSE_PATTERNS
         matches = (
@@ -328,6 +378,8 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
         )
         for match in matches(pattern, content, re.IGNORECASE | re.MULTILINE):
             if is_prose and is_directly_prohibited(content, match.start(), match.end()):
+                continue
+            if is_prose and any(start <= match.start() < end for start, end in diagram_ranges):
                 continue
             if pattern == _HIDDEN_DIRECTORY_WRITE_PATTERN:
                 line_start, line_end = _logical_line_bounds(
