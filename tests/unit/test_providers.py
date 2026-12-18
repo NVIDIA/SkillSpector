@@ -1273,13 +1273,17 @@ class TestDisabledAgentCLIProviderWarning:
     """A disabled CLI provider says why, instead of warning about session cost."""
 
     @pytest.mark.parametrize(
-        ("provider_type", "name"),
-        [(CodexCLIProvider, "codex"), (GeminiCLIProvider, "gemini")],
+        ("provider_type", "marker"),
+        [
+            (CodexCLIProvider, "codex_cli is disabled"),
+            (GeminiCLIProvider, "gemini_cli is disabled"),
+            (AntigravityCLIProvider, "antigravity_cli (agy) is registered but disabled"),
+        ],
     )
     def test_logs_disabled_reason_once_and_no_cost_warning(
         self,
-        provider_type: type[CodexCLIProvider | GeminiCLIProvider],
-        name: str,
+        provider_type: type[CodexCLIProvider | GeminiCLIProvider | AntigravityCLIProvider],
+        marker: str,
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
@@ -1291,10 +1295,27 @@ class TestDisabledAgentCLIProviderWarning:
             provider.warn_session_cost()
             available, reason = provider.is_available()
         assert available is False
-        assert f"{name}_cli is disabled" in (reason or "")
+        assert marker in (reason or "")
         messages = [r.getMessage() for r in caplog.records]
-        assert len([m for m in messages if f"{name}_cli is disabled" in m]) == 1
+        assert len([m for m in messages if marker in m]) == 1
         assert not [m for m in messages if "separate" in m and "session" in m]
+
+
+class TestCustomAgentCLIProviderWarning:
+    """A provider subclass with its own binary name still gets the cost warning."""
+
+    def test_unregistered_binary_name_does_not_raise(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        class CustomCLIProvider(agent_cli_base_module.AgentCLIProviderBase):
+            BINARY_NAME = "custom-agent"
+
+        monkeypatch.setattr(agent_cli_base_module, "_cost_warned", set())
+        monkeypatch.setattr(agent_cli_base_module, "_disabled_warned", set())
+        with caplog.at_level("WARNING", logger=agent_cli_base_module.logger.name):
+            CustomCLIProvider().warn_session_cost()
+        messages = [r.getMessage() for r in caplog.records]
+        assert len([m for m in messages if "separate custom-agent session" in m]) == 1
 
 
 class TestAgentCLIProviderMetadata:
