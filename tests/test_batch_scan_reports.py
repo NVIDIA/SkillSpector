@@ -199,6 +199,54 @@ def test_terminal_batch_breakdown_fields_are_literal():
     assert "[bold]x[/bold]\\\\" not in rendered
 
 
+def _risk_entry(name: str, severity: str, recommendation: str | None, score: int = 0) -> dict:
+    risk = {"score": score, "severity": severity}
+    if recommendation is not None:
+        risk["recommendation"] = recommendation
+    return {"skill": {"name": name, "language": "en"}, "risk_assessment": risk}
+
+
+def test_terminal_summary_does_not_call_caution_skills_likely_safe() -> None:
+    entries = [
+        _risk_entry("complete", "LOW", "SAFE"),
+        _risk_entry("partial", "LOW", "CAUTION"),
+    ]
+
+    rendered = _format_terminal(entries)
+
+    assert "likely safe" not in rendered
+    assert "1 not rated safe" in rendered
+    assert "CAUTION" in rendered
+
+
+def test_terminal_summary_keeps_likely_safe_when_every_low_risk_skill_is_safe() -> None:
+    rendered = _format_terminal([_risk_entry("one", "LOW", "SAFE")])
+
+    assert "likely safe" in rendered
+    assert "not rated safe" not in rendered
+
+
+@pytest.mark.parametrize("formatter", [_format_terminal, _format_terminal_plain])
+def test_terminal_shows_each_skill_recommendation(formatter) -> None:
+    entries = [
+        _risk_entry("safe", "LOW", "SAFE"),
+        _risk_entry("unsafe", "HIGH", "DO NOT INSTALL", score=85),
+    ]
+
+    rendered = formatter(entries)
+
+    assert "SAFE" in rendered
+    assert "DO NOT INSTALL" in rendered
+
+
+@pytest.mark.parametrize("formatter", [_format_terminal, _format_terminal_plain])
+def test_terminal_handles_missing_recommendation(formatter) -> None:
+    rendered = formatter([_risk_entry("legacy", "MEDIUM", None, score=10)])
+
+    assert "MEDIUM" in rendered
+    assert "10/100" in rendered
+
+
 def test_batch_markdown_strips_complete_ansi_sequences() -> None:
     from contrib.batch_scan.reports import _markdown_plain_text
 
