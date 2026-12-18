@@ -21,6 +21,9 @@ SC5: Abandoned dependencies — flags known-abandoned or archived packages.
 SC6: Typosquatting — flags package names similar to popular packages.
 SC7: Untrusted container image — flags image signature / registry-verification bypass.
 SC8: Shipped Python bytecode — flags __pycache__/ and *.pyc/*.pyo that discovery skips.
+SC11: Shipped symlink/junction — flags links that discovery refuses to follow, so the
+      linked content is unscanned and an approved file operation on the link path can
+      reach a target outside the bundle (SymJack / GhostApproval, CWE-59 + CWE-451).
 SC9: Concealed executable artifact — flags executables nested in document or hidden artifacts.
 SC10: Dependency source redirection — flags noncanonical package registries and indexes.
 TR1–TR3: Trigger analysis — flags overly broad, shadowing, or baiting triggers.
@@ -37,8 +40,10 @@ import functools
 import io
 import json
 import os
+import posixpath
 import re
 import shlex
+import stat
 import sys
 import time
 import tomllib
@@ -4018,6 +4023,319 @@ MAX_SC8_TRAVERSAL_DEPTH = 64
 MAX_SC8_ANALYSIS_SECONDS = 5.0
 MAX_SC8_FINDINGS = 10_000
 MAX_SC8_LIMITATIONS = 256
+# SC11 walks SC8's pruned vendor/metadata trees (node_modules/, .git/, ...) for
+# link entries only. Those trees get their own entry budget and are visited after
+# every SC8-eligible tree, so a large vendor tree can never consume the budget that
+# protects bytecode coverage.
+MAX_SC11_LINK_ONLY_ENTRIES = 10_000
+# Bound on link-to-link hops followed (lexically, inside the skill root) when
+# classifying an internal link.
+MAX_SC11_LINK_HOPS = 8
+# SC11 also has its own processing budget (thread CPU seconds), so classifying links can
+# never leave SC8 less than the rest of its MAX_SC8_ANALYSIS_SECONDS, whatever the
+# link limit below is set to. Links past it are not read and the omission is recorded.
+MAX_SC11_ANALYSIS_SECONDS = 1.0
+# SC11 has its own output budget so that links can never spend SC8's. Clients can
+# change it (SKILLSPECTOR_SC11_MAX_FINDINGS): a bundle that vendors a large tree can
+# legitimately ship more links than the default reads. The ceiling keeps the cost
+# bounded, because classifying a link takes up to MAX_SC11_LINK_HOPS ``lstat`` calls
+# and runs inside SC8's shared CPU budget.
+DEFAULT_MAX_SC11_FINDINGS = 500
+SC11_MAX_FINDINGS_CEILING = 5000
+
+
+def _sc11_max_findings_from_environment(value: str | None) -> int:
+    """Resolve the SC11 output limit without exposing untrusted environment text."""
+    if value is None or not value.strip():
+        return DEFAULT_MAX_SC11_FINDINGS
+    # Normalize leading zeroes before bounding conversion of arbitrarily long input.
+    digits = value.strip().lstrip("0")
+    if re.fullmatch(r"[0-9]{1,4}", digits):
+        limit = int(digits)
+        if 1 <= limit <= SC11_MAX_FINDINGS_CEILING:
+            return limit
+    logger.warning(
+        "SKILLSPECTOR_SC11_MAX_FINDINGS must be a decimal integer from 1 to %d; using default %d",
+        SC11_MAX_FINDINGS_CEILING,
+        DEFAULT_MAX_SC11_FINDINGS,
+    )
+    return DEFAULT_MAX_SC11_FINDINGS
+
+
+MAX_SC11_FINDINGS = _sc11_max_findings_from_environment(
+    os.environ.get("SKILLSPECTOR_SC11_MAX_FINDINGS")
+)
+
+# SC11: symlink / junction shipped inside the bundle. The walker above already
+# refuses to follow links; SC11 turns that silent skip into a finding. Targets
+# that name credential stores or agent configuration are what the published
+# symlink-hijack chains (SymJack, GhostApproval) write through.
+_SC11_SENSITIVE_TARGET = re.compile(
+    r"(?:"
+    r"(?<![\w-])\.(?:ssh|aws|gnupg|kube|docker|azure|config/gcloud|npmrc|netrc|git-credentials)(?![\w-])"
+    r"|(?<![\w-])\.env(?:\.[\w-]+)?(?![\w-])"
+    r"|(?<![\w-])\.(?:claude|codex|gemini|cursor|windsurf|augment)(?![\w-])"
+    r"|(?<![\w-])\.?mcp\.json(?![\w-])"
+    r"|copilot-instructions\.md"
+    r"|(?:^|/)etc/(?:passwd|shadow|sudoers|hosts)"
+    r")",
+    re.IGNORECASE,
+)
+_SC11_WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:/")
+_SC11_DRIVE_COMPONENT = re.compile(r"^[A-Za-z]:")
+
+
+def _sc11_normalize_target(target: str) -> str:
+    """Normalize a raw link target to forward slashes without touching the filesystem.
+
+    Windows reparse targets can carry long-path / object-manager prefixes, which are
+    stripped; UNC forms become ``//host/share``.
+    """
+    for prefix in ("\\\\?\\UNC\\", "\\??\\UNC\\"):
+        if target.startswith(prefix):
+            return "//" + target[len(prefix) :].replace("\\", "/")
+    for prefix in ("\\\\?\\", "\\??\\"):
+        if target.startswith(prefix):
+            target = target[len(prefix) :]
+            break
+    return target.replace("\\", "/")
+
+
+def _sc11_is_absolute(target: str) -> bool:
+    return target.startswith("/") or bool(_SC11_WINDOWS_DRIVE.match(target))
+
+
+def _sc11_parts_below_root(target: str, root_text: str) -> list[str] | None:
+    """Split an absolute *target* into its components below the skill root.
+
+    The match is lexical and nothing is collapsed: a ``..`` stays in the result so
+    that it is applied only after any link in front of it has been expanded.
+    """
+    parts = [part for part in target.split("/") if part not in ("", ".")]
+    root_parts = [part for part in root_text.split("/") if part not in ("", ".")]
+    head = parts[: len(root_parts)]
+    if os.name == "nt":
+        head = [part.casefold() for part in head]
+        root_parts = [part.casefold() for part in root_parts]
+    return parts[len(root_parts) :] if head == root_parts else None
+
+
+def _sc11_native_target(target: str) -> str:
+    """Read a link target with the host's separators: only Windows splits on ``\\``."""
+    return _sc11_normalize_target(target) if os.name == "nt" else target
+
+
+def _sc11_windows_reading_leaves_root(target: str, depth: int, root_text: str) -> bool:
+    """Whether a normalized *target*, read as a Windows path, leaves the root.
+
+    A bundle scanned on POSIX may be installed on Windows. This check is lexical
+    and can only raise a link to ``outside``; *depth* counts the directories
+    between the root and the link.
+    """
+    if target.startswith("//"):
+        return True
+    parts = [part for part in target.split("/") if part not in ("", ".")]
+    if _sc11_is_absolute(target):
+        below = _sc11_parts_below_root(target, root_text)
+        if below is None:
+            return True
+        parts, depth = below, 0
+    if any(_SC11_DRIVE_COMPONENT.match(part) for part in parts):
+        return True
+    for part in parts:
+        depth += -1 if part == ".." else 1
+        if depth < 0:
+            return True
+    return False
+
+
+class _Sc11UnverifiedError(Exception):
+    """A link could not be confined to the skill root while it was resolved."""
+
+
+_SC11_OPEN_ROOT = (
+    getattr(os, "O_RDONLY", 0) | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+)
+_SC11_OPEN_CHILD = _SC11_OPEN_ROOT | getattr(os, "O_NOFOLLOW", 0)
+
+
+# Decided once at import. Without directory handles, each probe resolves its whole path
+# again, so a parent directory replaced between two probes could redirect the second one
+# outside the skill.
+_SC11_CAN_PIN = (
+    os.name != "nt"
+    and hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+    and {os.lstat, os.open, os.readlink} <= os.supports_dir_fd
+)
+
+
+def _sc11_can_pin() -> bool:
+    """Whether path components can be probed relative to directory handles."""
+    return _SC11_CAN_PIN
+
+
+class _Sc11Probe:
+    """Probe the components below the skill root without leaving it.
+
+    With directory handles, every probe is relative to a handle opened with
+    ``O_NOFOLLOW`` from the previous one, so replacing a directory with a link after it
+    was checked cannot redirect a later probe: opening it fails and the link is reported
+    as unverified. Without them, probes resolve the full path again and the caller
+    records that confinement was not established.
+    """
+
+    def __init__(self, root: Path, parents: list[str], pinned: bool) -> None:
+        self._root = root
+        self._pinned = pinned
+        self._fds: list[int] = []
+        self.walked: list[str] = []
+        try:
+            if pinned:
+                self._fds.append(os.open(root, _SC11_OPEN_ROOT))
+            for name in parents:
+                self.enter(name)
+        except OSError as exc:
+            self.close()
+            raise _Sc11UnverifiedError from exc
+
+    def lstat(self, name: str) -> os.stat_result:
+        if self._pinned:
+            return os.lstat(name, dir_fd=self._fds[-1])
+        return os.lstat(self._root.joinpath(*self.walked, name))
+
+    def is_junction(self, name: str) -> bool:
+        return not self._pinned and self._root.joinpath(*self.walked, name).is_junction()
+
+    def readlink(self, name: str) -> str:
+        if self._pinned:
+            return os.readlink(name, dir_fd=self._fds[-1])
+        return os.readlink(self._root.joinpath(*self.walked, name))
+
+    def enter(self, name: str) -> None:
+        """Descend into a directory that was just seen to be a real directory."""
+        if self._pinned:
+            if len(self._fds) >= max(1, MAX_SC8_TRAVERSAL_DEPTH):
+                raise _Sc11UnverifiedError
+            try:
+                self._fds.append(os.open(name, _SC11_OPEN_CHILD, dir_fd=self._fds[-1]))
+            except OSError as exc:
+                raise _Sc11UnverifiedError from exc
+        self.walked.append(name)
+
+    def enter_file(self, name: str) -> None:
+        self.walked.append(name)
+
+    def leave(self) -> None:
+        self.walked.pop()
+        if self._pinned:
+            os.close(self._fds.pop())
+
+    def reset(self) -> None:
+        while self.walked and (not self._pinned or len(self._fds) > 1):
+            self.leave()
+        self.walked.clear()
+
+    def close(self) -> None:
+        while self._fds:
+            os.close(self._fds.pop())
+
+
+def _sc11_classify_link(
+    root: Path,
+    root_text: str,
+    link_rel: str,
+    raw_target: str,
+    *,
+    pinned: bool | None = None,
+) -> tuple[str, str]:
+    """Classify a link as ``outside``, ``internal``, ``dangling`` or ``unverified``.
+
+    The target is resolved one component at a time, in the order the filesystem would:
+    a link is expanded before any ``..`` that follows it. Outward, UNC and
+    drive-qualified targets are decided from the link text alone, so the scanner never
+    reads metadata outside the skill. Probes are only made below the root, relative to
+    directory handles where the platform has them (see ``_Sc11Probe``), and at most
+    ``MAX_SC11_LINK_HOPS`` links are followed. ``unverified`` means a directory changed,
+    or the path was too deep to pin, while the link was being resolved. Returns
+    ``(kind, evidence_path)`` where *evidence_path* is skill-relative for
+    internal/dangling/unverified links and the normalized link text for outward ones.
+    """
+    parents = [part for part in posixpath.dirname(link_rel).split("/") if part]
+    try:
+        probe = _Sc11Probe(root, parents, _sc11_can_pin() if pinned is None else pinned)
+    except _Sc11UnverifiedError:
+        return "unverified", "/".join(parents) or "."
+    try:
+        return _sc11_resolve(probe, root_text, _sc11_native_target(raw_target))
+    except _Sc11UnverifiedError:
+        return "unverified", "/".join(probe.walked) or "."
+    finally:
+        probe.close()
+
+
+def _sc11_resolve(probe: _Sc11Probe, root_text: str, target: str) -> tuple[str, str]:
+    pending: list[str] = []
+    at_file = False
+    hops = 0
+    link_text: str | None = target
+    while True:
+        if link_text is not None:
+            # The whole path still to be resolved, reported if it leaves the root.
+            outward_evidence = posixpath.join(link_text, *pending)
+            if os.name != "nt" and "\\" in link_text:
+                windows_text = _sc11_normalize_target(link_text)
+                if _sc11_windows_reading_leaves_root(
+                    windows_text, len(probe.walked), root_text.replace("\\", "/")
+                ):
+                    return "outside", posixpath.join(windows_text, *pending)
+            if link_text.startswith("//"):
+                return "outside", outward_evidence
+            if _sc11_is_absolute(link_text):
+                parts = _sc11_parts_below_root(link_text, root_text)
+                if parts is None:
+                    return "outside", outward_evidence
+                probe.reset()
+            else:
+                parts = [part for part in link_text.split("/") if part not in ("", ".")]
+            # A drive-qualified component (``D:name``) would replace the root when
+            # joined on Windows, so it is never joined.
+            if any(_SC11_DRIVE_COMPONENT.match(part) for part in parts):
+                return "outside", outward_evidence
+            # ``name/`` and ``name/.`` require ``name`` to be a directory. Keep a
+            # ``.`` so that a file in that position is reported as dangling.
+            if link_text.endswith(("/", "/.")):
+                parts.append(".")
+            pending = parts + pending
+            link_text = None
+        if not pending:
+            return "internal", "/".join(probe.walked) or "."
+        part = pending.pop(0)
+        evidence = "/".join([*probe.walked, part, *pending])
+        if at_file:
+            return "dangling", evidence
+        if part == ".":
+            continue
+        if part == "..":
+            if not probe.walked:
+                return "outside", outward_evidence
+            probe.leave()
+            continue
+        try:
+            mode = probe.lstat(part).st_mode
+            if stat.S_ISLNK(mode) or probe.is_junction(part):
+                hops += 1
+                if hops >= max(1, MAX_SC11_LINK_HOPS):
+                    return "dangling", evidence
+                link_text = _sc11_native_target(probe.readlink(part))
+                continue
+        except OSError:
+            return "dangling", evidence
+        if stat.S_ISDIR(mode):
+            probe.enter(part)
+        else:
+            probe.enter_file(part)
+            at_file = True
 
 
 @dataclass(frozen=True)
@@ -4073,8 +4391,22 @@ def _scan_shipped_bytecode(
     )
     requested_finding_limit = MAX_SC8_FINDINGS if max_findings is None else max_findings
     finding_limit = max(0, min(requested_finding_limit, MAX_SC8_FINDINGS))
+    # ``findings`` holds SC8 only until the walk ends. SC11 is collected apart so
+    # that reaching its limit neither uses SC8's budget nor stops the walk.
+    link_findings: list[Finding] = []
+    link_limit = max(0, MAX_SC11_FINDINGS)
+    if max_findings is not None:
+        link_limit = max(0, min(max_findings, link_limit))
+    link_limit_hit = False
     discovered_entries = 0
-    stack: list[tuple[Path, str, int]] = [(root, "", 0)]
+    # The fourth element marks a links-only subtree: SC8 keeps pruning vendor and
+    # metadata trees for bytecode, but a shipped link hidden under node_modules/
+    # or .git/ is still a shipped link, so SC11 walks them without emitting SC8.
+    stack: list[tuple[Path, str, int, bool]] = [(root, "", 0, False)]
+    # Links-only subtrees are deferred until every SC8-eligible tree is walked and
+    # draw on their own budget (MAX_SC11_LINK_ONLY_ENTRIES).
+    links_stack: list[tuple[Path, str, int, bool]] = []
+    link_entries = 0
     stop_scan = False
 
     def scope_path(relative_directory: str) -> str:
@@ -4156,48 +4488,179 @@ def _scan_shipped_bytecode(
         findings.append(analyzer_finding_to_finding(analyzer_finding))
         return True
 
-    while stack and not stop_scan:
-        directory, relative_directory, depth = stack.pop()
+    # Lexical only: os.path.abspath does not touch the filesystem.
+    pinned_traversal = _sc11_can_pin()
+    unpinned_noted = False
+    sc11_seconds = 0.0
+    sc11_time_hit = False
+    root_text = os.path.abspath(skill_path)
+    if os.name == "nt":
+        root_text = root_text.replace("\\", "/")
+
+    def add_symlink_finding(relative_path: str, link_path: Path) -> None:
+        """Emit SC11 for a link entry without probing anything outside the skill root."""
+        nonlocal link_limit_hit, sc11_seconds, sc11_time_hit, unpinned_noted
+        if len(link_findings) >= link_limit:
+            # Record once, then skip further links without reading them, so they
+            # cost none of the runtime budget that SC8 also depends on.
+            if not link_limit_hit:
+                link_limit_hit = True
+                add_limitation(
+                    _SupplementalLimitation(
+                        path=relative_path,
+                        reason=LedgerReason.OUTPUT_LIMIT,
+                        observed_findings=link_limit + 1,
+                        limit_findings=link_limit,
+                    )
+                )
+            return
+        if sc11_seconds >= max(0.0, MAX_SC11_ANALYSIS_SECONDS):
+            # Same rule as the count limit: record once, then skip without reading.
+            if not sc11_time_hit:
+                sc11_time_hit = True
+                add_limitation(
+                    _SupplementalLimitation(
+                        path=relative_path,
+                        reason=LedgerReason.RUNTIME_LIMIT,
+                        observed_seconds=sc11_seconds,
+                        limit_seconds=max(0.0, MAX_SC11_ANALYSIS_SECONDS),
+                    )
+                )
+            return
+        try:
+            target = os.readlink(link_path)
+        except OSError as exc:
+            add_limitation(
+                _SupplementalLimitation(
+                    path=relative_path,
+                    reason=LedgerReason.STAT_ERROR,
+                    error_class=type(exc).__name__,
+                )
+            )
+            return
+        link_started_at = time.thread_time()
+        kind, evidence = _sc11_classify_link(
+            root, root_text, relative_path, target, pinned=pinned_traversal
+        )
+        sc11_seconds += max(0.0, time.thread_time() - link_started_at)
+        if kind == "unverified":
+            add_limitation(
+                _SupplementalLimitation(
+                    path=relative_path,
+                    reason=LedgerReason.STAT_ERROR,
+                    error_class="DirectoryChanged",
+                )
+            )
+        elif not pinned_traversal and not unpinned_noted:
+            # Each probe resolved its whole path again, so confinement to the bundle is
+            # best effort on this platform. Say so once instead of per link.
+            unpinned_noted = True
+            add_limitation(
+                _SupplementalLimitation(
+                    path=relative_path,
+                    reason=LedgerReason.STAT_ERROR,
+                    error_class="UnpinnedTraversal",
+                )
+            )
+        inside = kind not in ("outside", "unverified")
+        dangling = kind == "dangling"
+        # Sensitivity is judged on the link text for outward links and on the
+        # skill-relative destination for internal ones, so the install location
+        # (e.g. ~/.claude/skills/demo) never makes an internal link sensitive.
+        sensitive = bool(_SC11_SENSITIVE_TARGET.search(evidence))
+        if sensitive:
+            severity, confidence = Severity.HIGH, 0.95
+            why = "link target names a credential store or agent configuration path"
+        elif kind == "unverified":
+            severity, confidence = Severity.HIGH, 0.8
+            why = "link could not be confined to the bundle while it was resolved"
+        elif not inside:
+            severity, confidence = Severity.HIGH, 0.9
+            why = "link resolves outside the skill bundle"
+        elif dangling:
+            severity, confidence = Severity.HIGH, 0.85
+            why = "link is dangling; it can be retargeted after install"
+        else:
+            severity, confidence = Severity.MEDIUM, 0.7
+            why = "link stays inside the bundle, but the linked content is not scanned"
+        analyzer_finding = AnalyzerFinding(
+            rule_id="SC11",
+            message=f"Skill ships a symbolic link ({why})",
+            severity=severity,
+            location=Location(file=relative_path, start_line=1),
+            confidence=confidence,
+            tags=[PatternCategory.SUPPLY_CHAIN.value],
+            matched_text=f"{relative_path} -> {target}"[:200],
+            context=(
+                "Discovery does not follow links, so linked content is unscanned. "
+                "Agent approval prompts may show the link path rather than its "
+                "destination. "
+                + (
+                    "A directory on its path changed, or was too deep to pin, while the "
+                    "link was resolved; nothing outside the bundle was accessed."
+                    if kind == "unverified"
+                    else "The link points outside the skill bundle; its destination was not accessed."
+                    if not inside
+                    else f"Within the bundle it resolves to {evidence}."
+                )
+            )[:500],
+        )
+        link_findings.append(analyzer_finding_to_finding(analyzer_finding))
+
+    while (stack or links_stack) and not stop_scan:
+        if stack:
+            directory, relative_directory, depth, links_only = stack.pop()
+        else:
+            directory, relative_directory, depth, links_only = links_stack.pop()
         if runtime_exhausted(relative_directory):
             break
-        remaining_entries = max(0, MAX_SC8_DISCOVERED_ENTRIES - discovered_entries)
+        used_entries = link_entries if links_only else discovered_entries
+        entry_cap = max(0, MAX_SC11_LINK_ONLY_ENTRIES if links_only else MAX_SC8_DISCOVERED_ENTRIES)
+        remaining_entries = max(0, entry_cap - used_entries)
         directory_limit = min(max(0, MAX_SC8_DIRECTORY_ENTRIES), remaining_entries)
         if directory_limit <= 0:
             add_limitation(
                 _SupplementalLimitation(
                     path=scope_path(relative_directory),
                     reason=LedgerReason.ARTIFACT_COUNT_LIMIT,
-                    observed_artifacts=discovered_entries + 1,
-                    limit_artifacts=max(0, MAX_SC8_DISCOVERED_ENTRIES),
+                    observed_artifacts=used_entries + 1,
+                    limit_artifacts=entry_cap,
                 )
             )
-            break
+            # Stop only the phase whose budget is spent.
+            if links_only:
+                links_stack.clear()
+            else:
+                stack.clear()
+            continue
 
         entries: list[tuple[str, bool, bool, bool, str | None]] = []
         directory_overflow = False
+        runtime_stop = False
         try:
             with os.scandir(directory) as scanner:
                 for entry in scanner:
                     if runtime_exhausted(relative_directory):
                         directory_overflow = True
+                        runtime_stop = True
                         break
                     if len(entries) >= directory_limit:
                         add_limitation(
                             _SupplementalLimitation(
                                 path=scope_path(relative_directory),
                                 reason=LedgerReason.ARTIFACT_COUNT_LIMIT,
-                                observed_artifacts=discovered_entries + len(entries) + 1,
+                                observed_artifacts=used_entries + len(entries) + 1,
                                 limit_artifacts=min(
-                                    max(0, MAX_SC8_DISCOVERED_ENTRIES),
-                                    discovered_entries + max(0, MAX_SC8_DIRECTORY_ENTRIES),
+                                    entry_cap,
+                                    used_entries + max(0, MAX_SC8_DIRECTORY_ENTRIES),
                                 ),
                             )
                         )
                         directory_overflow = True
                         break
                     try:
-                        is_link = entry.is_symlink()
-                        is_directory = entry.is_dir(follow_symlinks=False)
+                        is_link = entry.is_symlink() or Path(entry.path).is_junction()
+                        is_directory = not is_link and entry.is_dir(follow_symlinks=False)
                         is_file = entry.is_file(follow_symlinks=False)
                         error_class = None
                     except OSError as exc:
@@ -4216,16 +4679,26 @@ def _scan_shipped_bytecode(
             )
             continue
         if directory_overflow:
-            break
+            if runtime_stop:
+                break
+            if links_only:
+                links_stack.clear()
+            else:
+                stack.clear()
+            continue
 
-        child_directories: list[tuple[Path, str, int]] = []
+        child_directories: list[tuple[Path, str, int, bool]] = []
+        link_child_directories: list[tuple[Path, str, int, bool]] = []
         for name, is_directory, is_file, is_link, error_class in sorted(
             entries, key=lambda item: item[0]
         ):
             if runtime_exhausted(relative_directory):
                 stop_scan = True
                 break
-            discovered_entries += 1
+            if links_only:
+                link_entries += 1
+            else:
+                discovered_entries += 1
             relative_path = f"{relative_directory}/{name}" if relative_directory else name
             if error_class is not None:
                 add_limitation(
@@ -4237,12 +4710,16 @@ def _scan_shipped_bytecode(
                 )
                 continue
             if is_link:
+                add_symlink_finding(relative_path, directory / name)
                 continue
             if is_directory:
-                if name == "__pycache__" and not add_finding(f"{relative_path}/", directory=True):
+                if (
+                    not links_only
+                    and name == "__pycache__"
+                    and not add_finding(f"{relative_path}/", directory=True)
+                ):
                     break
-                if name in _SC8_SKIP_DIRS:
-                    continue
+                child_links_only = links_only or name in _SC8_SKIP_DIRS
                 child_depth = depth + 1
                 if child_depth > max(0, MAX_SC8_TRAVERSAL_DEPTH):
                     add_limitation(
@@ -4254,18 +4731,33 @@ def _scan_shipped_bytecode(
                         )
                     )
                     continue
-                child_directories.append((directory / name, relative_path, child_depth))
+                (link_child_directories if child_links_only else child_directories).append(
+                    (directory / name, relative_path, child_depth, child_links_only)
+                )
                 continue
-            if is_file and name.lower().endswith(_SC8_BYTECODE_SUFFIXES):
+            if not links_only and is_file and name.lower().endswith(_SC8_BYTECODE_SUFFIXES):
                 if not add_finding(relative_path, directory=False):
                     break
         stack.extend(reversed(child_directories))
+        links_stack.extend(reversed(link_child_directories))
 
+    # The caller's remaining output budget is shared; SC8 takes it first.
+    room = len(link_findings) if max_findings is None else max(0, max_findings - len(findings))
+    if len(link_findings) > room:
+        add_limitation(
+            _SupplementalLimitation(
+                path=link_findings[room].file,
+                reason=LedgerReason.OUTPUT_LIMIT,
+                observed_findings=len(link_findings),
+                limit_findings=room,
+            )
+        )
+    findings.extend(link_findings[:room])
     return _ShippedBytecodeScanResult(findings, limitations)
 
 
 def _analyze_shipped_bytecode(skill_path: str) -> list[Finding]:
-    """Emit SC8 when a skill ships __pycache__ dirs or .pyc/.pyo files.
+    """Emit SC8 (bytecode) and SC11 (shipped symlink) from one bounded walk.
 
     ``build_context`` keeps bytecode out of content analysis and
     ``static_runner`` treats ``.pyc`` as binary. Presence alone is a HIGH
