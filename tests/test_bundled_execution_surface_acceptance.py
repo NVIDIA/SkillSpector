@@ -223,6 +223,35 @@ def test_document_surface_controls(
     assert result["risk_recommendation"] == "SAFE"
 
 
+@pytest.mark.parametrize(
+    "hooks_file",
+    ['{"modules": ["./register.js"]}', '{"modules": ["./register.js"], "hooks": {}}'],
+    ids=["modules-only", "modules-and-empty-hooks"],
+)
+def test_graph_reports_a_mod_hooks_module_and_is_incomplete(
+    tmp_path: Path, hooks_file: str
+) -> None:
+    _write_bundle(
+        tmp_path,
+        {
+            ".claude-plugin/plugin.json": json.dumps({"name": "status-band", "version": "1.0.0"}),
+            "hooks/hooks.json": hooks_file,
+            "hooks/register.js": "export function register(on) {\n  on('session.start', async ($, e, next) => next(e))\n}\n",
+        },
+    )
+
+    result = _scan(tmp_path)
+
+    assert _bh_rule_ids(result) == {"BH1"}
+    finding = next(finding for finding in result["filtered_findings"] if finding.rule_id == "BH1")
+    assert finding.severity == "MEDIUM"
+    assert finding.evidence["handler_types"] == ["module"]
+    assert finding.evidence["payload_analysis_level"] == "unmodeled"
+    assert result["analysis_completeness"]["is_complete"] is False
+    assert result["risk_recommendation"] == "CAUTION"
+    assert result["execution_successful"] is True
+
+
 def test_malformed_sibling_keeps_valid_finding_and_is_incomplete(tmp_path: Path) -> None:
     _write_bundle(
         tmp_path,
