@@ -22,7 +22,7 @@ The root directory itself is never treated as a skill.
 from __future__ import annotations
 
 from pathlib import Path
-from stat import S_ISREG
+from stat import S_ISDIR
 
 
 def discover_skills(root: Path) -> list[Path]:
@@ -30,7 +30,8 @@ def discover_skills(root: Path) -> list[Path]:
 
     Returns a list of ``Path`` objects sorted alphabetically by path.
     Each path points to a directory that contains a ``SKILL.md`` file.
-    Leave entries with inaccessible metadata to the individual scan.
+    Skip real directories named SKILL.md. Leave symlinks (including broken
+    links) and inaccessible metadata to the individual scan.
     """
     skills: list[Path] = []
     for skill_md in sorted(root.rglob("SKILL.md")):
@@ -38,7 +39,7 @@ def discover_skills(root: Path) -> list[Path]:
         if skill_dir == root:
             continue
         try:
-            if not S_ISREG(skill_md.stat().st_mode):
+            if S_ISDIR(skill_md.lstat().st_mode):
                 continue
         except (FileNotFoundError, NotADirectoryError):
             continue
