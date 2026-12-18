@@ -9,9 +9,10 @@ import hashlib
 import json
 import os
 import re
+import time
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import asdict, dataclass, fields
 from datetime import UTC, datetime
-from itertools import chain
 from pathlib import Path
 from stat import S_ISREG
 from typing import Any, TypedDict
@@ -25,6 +26,11 @@ OFFICIAL_META_KEY = "io.modelcontextprotocol.registry/official"
 MAX_REGISTRY_BYTES = 16 * 1024 * 1024
 MAX_REGISTRY_DEPTH = 64
 MAX_REGISTRY_RECORDS = 10_000
+MAX_REGISTRY_PAGES = 200
+MAX_REGISTRY_REQUEST_SECONDS = 30.0
+MAX_REGISTRY_SECONDS = 120.0
+_DEFAULT_HTTPX_GET = httpx.get
+_DEFAULT_HTTPX_STREAM = httpx.stream
 FILE_SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 MUTABLE_VERSION_TAGS = frozenset(
     {
@@ -228,13 +234,10 @@ def normalize_server(
     )
 
 
-def normalize_payload(payload: dict[str, Any], *, source: str) -> list[RegistryServerSnapshot]:
-    if not isinstance(payload, dict) or not isinstance(payload.get("servers"), list):
-        raise ValueError(f"MCP Registry payload from {source} must contain a servers list")
-    # Check the full expansion before constructing any snapshots or findings.
-    records = len(payload["servers"])
+def _count_registry_records(servers: list[Any], *, initial: int = 0, source: str) -> int:
+    records = initial + len(servers)
     if records <= MAX_REGISTRY_RECORDS:
-        for entry in payload["servers"]:
+        for entry in servers:
             record = entry.get("server") if isinstance(entry, dict) else None
             if isinstance(record, dict):
                 records += sum(
@@ -249,6 +252,14 @@ def normalize_payload(payload: dict[str, Any], *, source: str) -> list[RegistryS
             f"MCP Registry payload from {source} exceeds {MAX_REGISTRY_RECORDS} records "
             "(servers, packages, and remotes)"
         )
+    return records
+
+
+def normalize_payload(payload: dict[str, Any], *, source: str) -> list[RegistryServerSnapshot]:
+    if not isinstance(payload, dict) or not isinstance(payload.get("servers"), list):
+        raise ValueError(f"MCP Registry payload from {source} must contain a servers list")
+    # Check the full expansion before constructing any snapshots or findings.
+    _count_registry_records(payload["servers"], source=source)
     scanned_at = datetime.now(UTC).isoformat()
     return [
         normalize_server(entry, source=source, scanned_at=scanned_at)
@@ -369,17 +380,7 @@ def _dict_payload(payload: object, *, source: str) -> dict[str, Any]:
     return payload
 
 
-def _load_local_registry(path: Path) -> dict[str, Any]:
-    with open(
-        path,
-        "rb",
-        opener=lambda path, flags: os.open(path, flags | getattr(os, "O_NONBLOCK", 0)),
-    ) as source_file:
-        if not S_ISREG(os.fstat(source_file.fileno()).st_mode):
-            raise ValueError(f"Registry input must be a regular file: {path}")
-        raw = source_file.read(MAX_REGISTRY_BYTES + 1)
-    if len(raw) > MAX_REGISTRY_BYTES:
-        raise ValueError(f"input exceeds {MAX_REGISTRY_BYTES} bytes")
+def _parse_registry_json(raw: bytes, *, source: str) -> dict[str, Any]:
     # Local captures and comparison reports may carry a UTF-8 signature.
     # Count it in the raw byte budget, then strip only that leading signature.
     text = raw.decode("utf-8-sig")
@@ -404,7 +405,21 @@ def _load_local_registry(path: Path) -> dict[str, Any]:
                 raise ValueError(f"JSON nesting exceeds {MAX_REGISTRY_DEPTH} levels")
         elif char in "]}":
             depth -= 1
-    return _dict_payload(json.loads(text), source=str(path))
+    return _dict_payload(json.loads(text), source=source)
+
+
+def _load_local_registry(path: Path) -> dict[str, Any]:
+    with open(
+        path,
+        "rb",
+        opener=lambda path, flags: os.open(path, flags | getattr(os, "O_NONBLOCK", 0)),
+    ) as source_file:
+        if not S_ISREG(os.fstat(source_file.fileno()).st_mode):
+            raise ValueError(f"Registry input must be a regular file: {path}")
+        raw = source_file.read(MAX_REGISTRY_BYTES + 1)
+    if len(raw) > MAX_REGISTRY_BYTES:
+        raise ValueError(f"input exceeds {MAX_REGISTRY_BYTES} bytes")
+    return _parse_registry_json(raw, source=str(path))
 
 
 def _load_payload(input_path: str) -> dict[str, Any]:
@@ -450,32 +465,140 @@ def _load_payload(input_path: str) -> dict[str, Any]:
         raise ValueError(f"MCP Registry source failed: {source}: {exc}") from exc
 
 
+def _check_declared_content_length(headers: Any, *, url: str, remaining_bytes: int) -> None:
+    content_length = headers.get("content-length") if headers is not None else None
+    if isinstance(content_length, str):
+        stripped = content_length.strip()
+        if stripped.isdigit() and int(stripped) > remaining_bytes:
+            raise ValueError(
+                f"MCP Registry source failed: {url}: response exceeds {MAX_REGISTRY_BYTES} bytes"
+            )
+
+
+def _read_stream_bytes(
+    response: httpx.Response, *, url: str, remaining_bytes: int, deadline: float
+) -> bytes:
+    response.raise_for_status()
+    _check_declared_content_length(response.headers, url=url, remaining_bytes=remaining_bytes)
+    body = bytearray()
+    for chunk in response.iter_bytes():
+        if time.monotonic() >= deadline:
+            raise ValueError(
+                f"MCP Registry source failed: {url}: pagination exceeded {MAX_REGISTRY_SECONDS}s time budget"
+            )
+        if len(body) + len(chunk) > remaining_bytes:
+            raise ValueError(
+                f"MCP Registry source failed: {url}: response exceeds {MAX_REGISTRY_BYTES} bytes"
+            )
+        body.extend(chunk)
+    return bytes(body)
+
+
+def _fetch_registry_page(
+    url: str,
+    *,
+    client: httpx.Client | None,
+    params: dict[str, str] | None,
+    remaining_bytes: int,
+    deadline: float,
+) -> tuple[dict[str, Any], int]:
+    remaining_seconds = deadline - time.monotonic()
+    if remaining_seconds <= 0:
+        raise ValueError(
+            f"MCP Registry source failed: {url}: pagination exceeded {MAX_REGISTRY_SECONDS}s time budget"
+        )
+    request_timeout = min(MAX_REGISTRY_REQUEST_SECONDS, remaining_seconds)
+    try:
+        if httpx.get is not _DEFAULT_HTTPX_GET:
+            response = httpx.get(url, params=params, timeout=request_timeout)
+            response.raise_for_status()
+            if isinstance(response, httpx.Response):
+                _check_declared_content_length(
+                    response.headers, url=url, remaining_bytes=remaining_bytes
+                )
+                raw = response.content
+                if len(raw) > remaining_bytes:
+                    raise ValueError(
+                        f"MCP Registry source failed: {url}: response exceeds {MAX_REGISTRY_BYTES} bytes"
+                    )
+                return _parse_registry_json(raw, source=url), len(raw)
+            raw_payload = response.json()
+            encoded = json.dumps(raw_payload, separators=(",", ":"), ensure_ascii=False).encode(
+                "utf-8"
+            )
+            if len(encoded) > remaining_bytes:
+                raise ValueError(
+                    f"MCP Registry source failed: {url}: response exceeds {MAX_REGISTRY_BYTES} bytes"
+                )
+            return _dict_payload(raw_payload, source=url), len(encoded)
+        if client is not None and httpx.stream is _DEFAULT_HTTPX_STREAM:
+            with client.stream("GET", url, params=params, timeout=request_timeout) as response:
+                raw = _read_stream_bytes(
+                    response, url=url, remaining_bytes=remaining_bytes, deadline=deadline
+                )
+        else:
+            with httpx.stream("GET", url, params=params, timeout=request_timeout) as response:
+                raw = _read_stream_bytes(
+                    response, url=url, remaining_bytes=remaining_bytes, deadline=deadline
+                )
+    except httpx.TimeoutException as exc:
+        if time.monotonic() >= deadline:
+            raise ValueError(
+                f"MCP Registry source failed: {url}: pagination exceeded {MAX_REGISTRY_SECONDS}s time budget"
+            ) from exc
+        raise
+    return _parse_registry_json(raw, source=url), len(raw)
+
+
 def _load_paginated_registry(url: str) -> dict[str, Any]:
-    pages: list[dict[str, Any]] = []
+    servers: list[Any] = []
     seen_cursors: set[str] = set()
     cursor: str | None = None
+    pages_fetched = 0
+    total_bytes = 0
+    total_records = 0
+    last_metadata: Any = {}
+    deadline = time.monotonic() + MAX_REGISTRY_SECONDS
+    use_client = httpx.get is _DEFAULT_HTTPX_GET and httpx.stream is _DEFAULT_HTTPX_STREAM
+    client_cm: AbstractContextManager[httpx.Client | None] = (
+        httpx.Client(timeout=MAX_REGISTRY_REQUEST_SECONDS) if use_client else nullcontext(None)
+    )
 
-    while True:
-        params = {"cursor": cursor} if cursor is not None else None
-        response = httpx.get(url, params=params, timeout=30)
-        response.raise_for_status()
-        payload = _dict_payload(response.json(), source=url)
-        if not isinstance(payload.get("servers"), list):
-            raise ValueError(f"MCP Registry payload from {url} must contain a servers list")
-        pages.append(payload)
+    with client_cm as client:
+        while True:
+            if pages_fetched >= MAX_REGISTRY_PAGES:
+                raise ValueError(
+                    f"MCP Registry source failed: {url}: pagination exceeds {MAX_REGISTRY_PAGES} pages"
+                )
+            params = {"cursor": cursor} if cursor is not None else None
+            payload, page_bytes = _fetch_registry_page(
+                url,
+                client=client,
+                params=params,
+                remaining_bytes=MAX_REGISTRY_BYTES - total_bytes,
+                deadline=deadline,
+            )
+            total_bytes += page_bytes
+            page_servers = payload.get("servers")
+            if not isinstance(page_servers, list):
+                raise ValueError(f"MCP Registry payload from {url} must contain a servers list")
+            total_records = _count_registry_records(page_servers, initial=total_records, source=url)
+            servers.extend(page_servers)
+            pages_fetched += 1
+            last_metadata = payload.get("metadata", {})
 
-        metadata = payload.get("metadata")
-        next_cursor = metadata.get("nextCursor") if isinstance(metadata, dict) else None
-        if not isinstance(next_cursor, str) or not next_cursor:
-            break
-        if next_cursor in seen_cursors:
-            raise ValueError(f"MCP Registry source failed: {url}: repeated pagination cursor")
-        seen_cursors.add(next_cursor)
-        cursor = next_cursor
+            metadata = payload.get("metadata")
+            next_cursor = metadata.get("nextCursor") if isinstance(metadata, dict) else None
+            if not isinstance(next_cursor, str) or not next_cursor:
+                break
+            if next_cursor in seen_cursors:
+                raise ValueError(f"MCP Registry source failed: {url}: repeated pagination cursor")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
 
     return {
-        "servers": list(chain.from_iterable(page["servers"] for page in pages)),
-        "metadata": pages[-1].get("metadata", {}),
+        "servers": servers,
+        "metadata": last_metadata,
     }
 
 
