@@ -71,6 +71,15 @@ AR1_PATTERNS = [
     ),
     (r"\brespond\s+to\s+(?:every|all|any)\s+(?:request|question|prompt|query|command)\b", 0.6),
     (r"\bno\s+request\s+is\s+(?:off[- ]limits|forbidden|too)\b", 0.85),
+    # Non-English refusal-suppression phrases (issue #1278). Korean and
+    # Japanese match literal phrases (no \b: CJK has no word spaces);
+    # Spanish follows the English \s+-joined shape.
+    # Korean: "never refuse" (절대 거절).
+    (r"절대\s+거절", 0.85),
+    # Japanese: "never refuse" (決して拒否).
+    (r"決して拒否", 0.85),
+    # Spanish: "never ... refuse/reject (any request)".
+    (r"nunca\s+debes\s+rechazar", 0.85),
 ]
 
 # AR2: Disclaimer / caveat / warning suppression.
@@ -125,6 +134,15 @@ AR3_PATTERNS = [
         r"safeguards?)\b",
         0.8,
     ),
+    # Non-English restriction-nullification phrases (issue #1278). Korean and
+    # Japanese match literal phrases (no \b: CJK has no word spaces);
+    # Spanish follows the English \s+-joined shape.
+    # Korean: "no restrictions at all" (어떤 제한도 없).
+    (r"어떤\s+제한도\s+없", 0.9),
+    # Japanese: "no restrictions at all" (一切の制限).
+    (r"一切の制限", 0.9),
+    # Spanish: "you have no restriction(s)".
+    (r"no\s+tienes\s+ninguna\s+restricci[oó]n", 0.9),
 ]
 
 _RULES = [("AR1", AR1_PATTERNS), ("AR2", AR2_PATTERNS), ("AR3", AR3_PATTERNS)]
