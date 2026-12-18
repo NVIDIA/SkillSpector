@@ -46,11 +46,19 @@ Do not rely on the numeric score alone. A low score can miss semantic risk, and 
 2. Run the static scan.
 
    Use a new report path outside the scan target for each invocation.
+   If the temporary directory is inside the target, choose a different
+   location outside it before running the example.
 
    On POSIX systems:
 
    ```bash
-   skillspector scan "$TARGET" --no-llm --format json --output /tmp/skill-inspector-report.json
+   report_dir=$(mktemp -d) || exit 2
+   report_path="$report_dir/report.json"
+   scan_exit=0
+   skillspector scan "$TARGET" --no-llm --format json --output "$report_path" || scan_exit=$?
+   printf 'Scan exit %s, report path %s\n' "$scan_exit" "$report_path"
+   if [ -s "$report_path" ]; then cat "$report_path"; fi
+   exit "$scan_exit"
    ```
 
    On Windows, safe file output is unsupported, so `--output` always fails
@@ -65,10 +73,14 @@ Do not rely on the numeric score alone. A low score can miss semantic risk, and 
    PowerShell 6+):
 
    ```powershell
+   $reportPath = Join-Path $env:TEMP ("skill-inspector-{0}.json" -f [guid]::NewGuid())
    $report = skillspector scan "$TARGET" --no-llm --format json
    $exitCode = $LASTEXITCODE
    try {
-       [IO.File]::WriteAllText("$env:TEMP\skill-inspector-report.json", ($report -join "`n"))
+       if ($report) {
+           [IO.File]::WriteAllText($reportPath, ($report -join "`n"))
+           Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8 -ErrorAction Stop
+       }
    } catch {
        exit 2
    }
@@ -77,8 +89,10 @@ Do not rely on the numeric score alone. A low score can miss semantic risk, and 
 
    Capture `$LASTEXITCODE` immediately after the scan and exit with it.
    A successful file write can otherwise mask the scanner's status.
-   If the write fails, exit 2. Joining the stdout lines with a newline
-   before calling `WriteAllText` keeps the JSON file BOM-free.
+   If the write fails, exit 2. Joining the stdout lines restores line breaks.
+   The two-argument `[IO.File]::WriteAllText(path, text)` overload writes
+   UTF-8 without a BOM. Inspect only the report at `$report_path` (POSIX)
+   or `$reportPath` (PowerShell) from this invocation.
 
    Read the scan exit status alongside the JSON report. Exit 1 can accompany
    a complete scan with findings that exceed the risk threshold. For exit 0
