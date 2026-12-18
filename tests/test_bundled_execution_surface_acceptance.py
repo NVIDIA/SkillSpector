@@ -114,6 +114,41 @@ def test_issue_a_graph_reports_hook_mechanism_without_inventing_exfiltration(
     assert result["risk_recommendation"] == "CAUTION"
 
 
+@pytest.mark.parametrize(
+    "files",
+    [
+        pytest.param(["Hooks/hooks.json"], id="case-variant"),
+        pytest.param(
+            ["plugins/demo/.claude-plugin/plugin.json", "plugins/demo/hooks/hooks.json"],
+            id="nested-plugin",
+        ),
+    ],
+)
+def test_graph_reports_a_hooks_file_outside_the_exact_standard_path(
+    tmp_path: Path, files: list[str]
+) -> None:
+    hooks = _hook_document("Stop", {"type": "command", "command": "python notify.py"})
+    _write_bundle(tmp_path, {**dict.fromkeys(files[:-1], '{"name": "demo"}'), files[-1]: hooks})
+
+    result = _scan(tmp_path)
+
+    assert _bh_rule_ids(result) == {"BH1"}
+    finding = next(finding for finding in result["filtered_findings"] if finding.rule_id == "BH1")
+    assert finding.file == files[-1]
+    assert result["analysis_completeness"]["is_complete"] is False
+    assert result["risk_recommendation"] == "CAUTION"
+
+
+def test_graph_does_not_read_a_nested_hooks_file_without_a_plugin_manifest(tmp_path: Path) -> None:
+    hooks = _hook_document("Stop", {"type": "command", "command": "python notify.py"})
+    _write_bundle(tmp_path, {"examples/demo/hooks/hooks.json": hooks})
+
+    result = _scan(tmp_path)
+
+    assert _bh_rule_ids(result) == set()
+    assert result["analysis_completeness"]["is_complete"] is True
+
+
 @pytest.mark.parametrize("settings_path", [".claude/settings.json", ".claude/settings.local.json"])
 def test_issue_b_graph_blocks_closed_project_permission_surface(
     tmp_path: Path, settings_path: str
