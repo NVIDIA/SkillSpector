@@ -13,14 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Gemini CLI provider — Stage-2 LLM analysis via the local ``gemini`` binary.
+"""Gemini CLI provider — registered but disabled for untrusted skill analysis.
 
-Activated by ``SKILLSPECTOR_PROVIDER=gemini_cli``. The gemini-specific flags
-(``gemini -p "" -o json --approval-mode plan --skip-trust``; see
-``_build_gemini_argv``) are verified end-to-end against gemini 0.46.0. No model
-is pinned: gemini runs with the user's own default model; set
-``SKILLSPECTOR_MODEL`` to override. All behaviour is inherited from
-:class:`skillspector.providers._agent_cli_base.AgentCLIProviderBase`.
+Plan mode is an approval setting, not a removal of the model's tools. Inference
+remains disabled until SkillSpector can verify a complete no-tools policy for
+the Gemini CLI; the shared registry reports this provider unavailable and
+rejects direct completion calls before spawning. Use the ``gemini`` API
+provider for Gemini models.
 """
 
 from __future__ import annotations
@@ -31,6 +30,6 @@ BINARY_NAME = "gemini"
 
 
 class GeminiCLIProvider(AgentCLIProviderBase):
-    """Gemini CLI provider (no API key; uses the local ``gemini`` login)."""
+    """Registered provider that fails closed until tool denial is verified."""
 
     BINARY_NAME = "gemini"
