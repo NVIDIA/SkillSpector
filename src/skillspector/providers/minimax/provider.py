@@ -79,7 +79,11 @@ class MiniMaxProvider:
         """Create a chat model for the selected MiniMax endpoint."""
         effort = resolve_reasoning_effort()
         allowed_efforts = ("low", "medium", "high", "xhigh", "max")
-        if model == "MiniMax-M3.1-Flash" and effort and effort not in allowed_efforts:
+        if (
+            model in {"MiniMax-M4", "MiniMax-M3.1-Flash"}
+            and effort
+            and effort not in allowed_efforts
+        ):
             raise UnsupportedControlError(
                 f"SKILLSPECTOR_REASONING_EFFORT={effort!r} is not supported by {model}; "
                 f"use one of {', '.join(allowed_efforts)} or unset it"
