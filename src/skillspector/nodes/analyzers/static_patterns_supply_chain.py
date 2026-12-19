@@ -1275,13 +1275,11 @@ def _extract_description_trigger_clauses(description: str) -> tuple[list[str], i
 def _pinned_version(operator: str | None, version: str | None) -> str | None:
     """Return *version* only when the specifier pins one concrete release.
 
-    A vulnerability lookup answers "is THIS release affected?". That question is only
-    meaningful when the manifest admits exactly one release. Under PEP 440 that is ``==``
-    with a fully concrete version: floors (``>=``, ``>``), caps (``<=``, ``<``), exclusions
-    (``!=``), compatible releases (``~=``) and wildcard equality (``==1.*``) all admit more
-    than one, so the installed version is unknown and must not be passed off as a pin.
+    Both ``==`` and ``===`` can pin a release. Arbitrary equality also permits
+    legacy strings, but version-based advisory checks require a PEP 440 version.
+    Preserve the spelling from the manifest when passing the pin to OSV.
     """
-    if operator != "==" or not version or "*" in version:
+    if operator not in ("==", "===") or not version or "*" in version:
         return None
     try:
         Version(version)
