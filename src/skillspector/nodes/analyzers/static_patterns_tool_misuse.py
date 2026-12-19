@@ -11251,6 +11251,52 @@ _MARKDOWN_QUOTED_STATUS = re.compile(
     r'\*\*(?P<open>")[A-Z][A-Za-z ]{0,48}\([A-Za-z]+(?: [A-Za-z]+){0,3}\)(?P<close>")\*\*'
     r"(?= +(?:and|or) +)"
 )
+# A balanced quotation immediately wrapped in identical emphasis markers,
+# as in ``*"Is this right?"*``. The markers must be prose-delimited on the
+# outside; joined text keeps the literal shell reading.
+_MARKDOWN_EMPHASIS_QUOTATION = re.compile(
+    r"(?:^|(?<=[\s(\[]))(?P<marker>\*{1,3}|_{1,3})"
+    r"(?:(?P<open>\")[A-Za-z0-9][^\"'$`\\\r\n]{0,254}?[A-Za-z0-9.!?,;:](?P<close>\")"
+    r"|(?P<open_single>')[A-Za-z0-9][^\"'$`\\\r\n]{0,254}?[A-Za-z0-9.!?,;:](?P<close_single>'))"
+    r"(?P=marker)(?=$|[\s.,;:!?)\]])"
+)
+
+
+def _markdown_emphasis_quotation_quotes(line: str) -> tuple[tuple[int, int], ...]:
+    """Return quote pairs owned by emphasis-wrapped prose quotations.
+
+    Every quote on the line must be accounted for by a proven quotation,
+    apart from ordinary word apostrophes outside the spans. Shell
+    expansion syntax anywhere on the line keeps the conservative reading.
+    The caller adds these offsets to the prose-punctuation candidates and
+    records each pair; the final shell walk in ``_markdown_shell_text``
+    masks a pair atomically and still refuses punctuation owned by an
+    earlier shell word.
+    """
+    if len(line) > 512 or _MARKDOWN_PROSE_EXPANSION_RE.search(line) is not None:
+        return ()
+    matches = list(_MARKDOWN_EMPHASIS_QUOTATION.finditer(line))
+    if not matches:
+        return ()
+    accounted = {'"': 0, "'": 0}
+    pairs: list[tuple[int, int]] = []
+    for match in matches:
+        if match["open"] is not None:
+            accounted['"'] += 2
+            pairs.append((match.start("open"), match.start("close")))
+        else:
+            accounted["'"] += 2
+            pairs.append((match.start("open_single"), match.start("close_single")))
+    for quote in ('"', "'"):
+        extra = line.count(quote) - accounted[quote]
+        if extra == 0:
+            continue
+        if quote == "'" and extra == len(list(_MARKDOWN_WORD_APOSTROPHE_RE.finditer(line))):
+            continue
+        return ()
+    return tuple(pairs)
+
+
 _MARKDOWN_HEADER_QUALIFIER = re.compile(
     r"[ \t]*[A-Z][a-zA-Z]+[ \t]+(?P<open>\()[A-Za-z]+(?: [A-Za-z]+){0,3}(?P<close>\))[ \t]*"
 )
@@ -11462,6 +11508,7 @@ def _markdown_shell_text(
     """
     output = list(content)
     prose_apostrophes: set[int] = set()
+    emphasis_quotation_closers: dict[int, int] = {}
     inline_possessives: set[int] = set()
     runs: list[tuple[int, int]] = []
     closed_fences: list[tuple[int, int]] = []
@@ -11695,6 +11742,7 @@ def _markdown_shell_text(
     tree_fence_start: int | None = None
     shell_fence_start: int | None = None
     quoted_block = False
+    quoted_fence = False
     in_html = False
     html_end: re.Pattern[str] | None = None
     paragraph_open = False
@@ -12046,6 +12094,29 @@ def _markdown_shell_text(
                         fence_literal_apostrophes.append(absolute_apostrophe)
         elif quote_start or quoted_block:
             mask_inline_delimiters()
+            remainder = leading[1:] if leading.startswith(">") else leading
+            if remainder.startswith(" "):
+                remainder = remainder[1:]
+            quoted_code = remainder.startswith(("    ", "\t"))
+            if MARKDOWN_FENCE_OPEN.fullmatch(remainder.lstrip(" \t")) is not None:
+                quoted_fence = not quoted_fence
+                quoted_code = True
+            elif quoted_fence:
+                quoted_code = True
+            if (
+                complete_context
+                and not runs
+                and not quoted_code
+                and indentation < 4
+                and (line_index == 0 or not lines[line_index - 1].rstrip("\r\n").endswith("\\"))
+            ):
+                for open_position, close_position in _markdown_emphasis_quotation_quotes(
+                    _blank_line_local_paired_backticks(leading)
+                ):
+                    absolute_open = offset + prefix + open_position
+                    absolute_close = offset + prefix + close_position
+                    prose_apostrophes.update((absolute_open, absolute_close))
+                    emphasis_quotation_closers[absolute_close] = absolute_open
             quoted_block = bool(leading)
         elif html_open:
             mask_inline_delimiters()
@@ -12150,6 +12221,19 @@ def _markdown_shell_text(
                 ):
                     shell_fence_start = offset + len(line)
             else:
+                quoted_fence = False
+                if (
+                    complete_context
+                    and not runs
+                    and (line_index == 0 or not lines[line_index - 1].rstrip("\r\n").endswith("\\"))
+                ):
+                    for open_position, close_position in _markdown_emphasis_quotation_quotes(
+                        _blank_line_local_paired_backticks(leading)
+                    ):
+                        absolute_open = offset + prefix + open_position
+                        absolute_close = offset + prefix + close_position
+                        prose_apostrophes.update((absolute_open, absolute_close))
+                        emphasis_quotation_closers[absolute_close] = absolute_open
                 minimum_indent = (
                     column if has_list_marker else paragraph_list_indent if paragraph_in_list else 0
                 )
@@ -12508,6 +12592,8 @@ def _markdown_shell_text(
         backtick_ends: dict[int, int | None] = {}
         fence_index = 0
         punctuation = sorted(prose_apostrophes)
+        emphasis_openers = set(emphasis_quotation_closers.values())
+        masked_emphasis_openers: set[int] = set()
         while cursor <= last_candidate:
             while fence_index < len(closed_fences) and closed_fences[fence_index][1] <= cursor:
                 fence_index += 1
@@ -12534,8 +12620,13 @@ def _markdown_shell_text(
                 output[close:end] = " " * (end - close)
                 cursor = end
                 continue
-            if cursor in prose_apostrophes:
+            opener = emphasis_quotation_closers.get(cursor)
+            if cursor in prose_apostrophes and (
+                opener is None or opener in masked_emphasis_openers
+            ):
                 output[cursor] = " "
+                if cursor in emphasis_openers:
+                    masked_emphasis_openers.add(cursor)
                 if inline_possessive_apostrophes is not None and cursor in inline_possessives:
                     inline_possessive_apostrophes.add(cursor)
             elif projected[cursor] in "'\"`$\\":
