@@ -29,7 +29,7 @@ from skillspector.nodes.analyzers.osv_client import (
     OsvQueryBudget,
     VulnResult,
     _cache,
-    _estimate_cvss_severity,
+    _severity_from_cvss_vector,
     _severity_from_vuln,
     clear_cache,
     query_batch,
@@ -45,49 +45,68 @@ def _clear_osv_cache():
     clear_cache()
 
 
-class TestEstimateCvssSeverity:
+class TestSeverityFromCvssVector:
     """Tests for CVSS v3 and v4 vector string parsing."""
 
     def test_v3_all_high_metrics_is_critical(self) -> None:
         vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H"
-        assert _estimate_cvss_severity(vector) == "CRITICAL"
+        assert _severity_from_cvss_vector(vector) == "CRITICAL"
 
     def test_v3_mostly_high_is_critical(self) -> None:
         vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
-        assert _estimate_cvss_severity(vector) == "CRITICAL"
+        assert _severity_from_cvss_vector(vector) == "CRITICAL"
 
     def test_v3_mixed_high_is_high(self) -> None:
         vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N"
-        assert _estimate_cvss_severity(vector) == "HIGH"
+        assert _severity_from_cvss_vector(vector) == "HIGH"
 
     def test_v3_few_high_is_medium(self) -> None:
         vector = "CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:L/A:N"
-        assert _estimate_cvss_severity(vector) == "MEDIUM"
+        assert _severity_from_cvss_vector(vector) == "MEDIUM"
 
     def test_v3_no_high_metrics_is_low(self) -> None:
         vector = "CVSS:3.1/AV:P/AC:H/PR:H/UI:R/S:U/C:L/I:N/A:N"
-        assert _estimate_cvss_severity(vector) == "LOW"
+        assert _severity_from_cvss_vector(vector) == "LOW"
 
     def test_v4_all_high_is_critical(self) -> None:
         vector = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H"
-        assert _estimate_cvss_severity(vector) == "CRITICAL"
+        assert _severity_from_cvss_vector(vector) == "CRITICAL"
 
     def test_v4_low_severity(self) -> None:
         vector = "CVSS:4.0/AV:L/AC:H/AT:P/PR:H/UI:A/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N"
-        assert _estimate_cvss_severity(vector) == "LOW"
+        assert _severity_from_cvss_vector(vector) == "LOW"
 
     def test_v4_mixed_is_high(self) -> None:
         vector = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N"
-        assert _estimate_cvss_severity(vector) == "HIGH"
+        assert _severity_from_cvss_vector(vector) == "HIGH"
+
+    def test_v3_zero_impact_is_none(self) -> None:
+        # Regression (#1485): exploitability metrics at their worst value
+        # must not outweigh zero impact; this vector scores 0.0.
+        vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N"
+        assert _severity_from_cvss_vector(vector) == "NONE"
+
+    def test_v3_availability_high_is_high(self) -> None:
+        vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"
+        assert _severity_from_cvss_vector(vector) == "HIGH"
+
+    def test_v4_score_9_3_is_critical(self) -> None:
+        # Regression (#1485): this vector scores 9.3, not merely HIGH.
+        vector = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+        assert _severity_from_cvss_vector(vector) == "CRITICAL"
+
+    def test_v4_zero_impact_is_none(self) -> None:
+        vector = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:N/SC:N/SI:N/SA:N"
+        assert _severity_from_cvss_vector(vector) == "NONE"
 
     def test_invalid_vector_returns_none(self) -> None:
-        assert _estimate_cvss_severity("not-a-vector") is None
+        assert _severity_from_cvss_vector("not-a-vector") is None
 
     def test_empty_string_returns_none(self) -> None:
-        assert _estimate_cvss_severity("") is None
+        assert _severity_from_cvss_vector("") is None
 
     def test_bare_numeric_score_returns_none(self) -> None:
-        assert _estimate_cvss_severity("7.5") is None
+        assert _severity_from_cvss_vector("7.5") is None
 
 
 class TestSeverityFromVuln:
@@ -180,7 +199,8 @@ class TestQueryBatch:
         assert len(results) == 2
         assert len(results[0]) == 1
         assert results[0][0].vuln_id == "GHSA-462w"
-        assert results[0][0].severity == "HIGH"
+        # CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N scores 6.1.
+        assert results[0][0].severity == "MEDIUM"
         assert "CVE-2024-22195" in results[0][0].aliases
         assert len(results[1]) == 0
 

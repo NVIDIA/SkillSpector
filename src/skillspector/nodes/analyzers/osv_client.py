@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -249,54 +248,20 @@ def _build_query(name: str, version: str | None, ecosystem: str) -> dict:
     return q
 
 
-_CVSS_VECTOR_RE = re.compile(r"CVSS:[34][.\d]*/(.+)")
+def _severity_from_cvss_vector(vector: str) -> str | None:
+    """Return the CVSS qualitative rating for a v3/v4 vector string.
 
-# Worst-case metric values used to estimate severity from a CVSS vector.
-# Not a full CVSS calculator — intentionally coarse for triage purposes.
-_CVSS_HIGH_METRICS = {
-    # v3 base metrics
-    "AV:N",
-    "AC:L",
-    "PR:N",
-    "UI:N",
-    "S:C",
-    "C:H",
-    "I:H",
-    "A:H",
-    # v4 additions (vulnerable & subsequent system impact)
-    "AT:N",
-    "VC:H",
-    "VI:H",
-    "VA:H",
-    "SC:H",
-    "SI:H",
-    "SA:H",
-}
-
-
-def _estimate_cvss_severity(vector: str) -> str | None:
-    """Estimate severity from a CVSS v3 or v4 vector string.
-
-    Counts how many base metrics are at their most-severe value.
-    This avoids adding a CVSS library dependency while giving a reasonable
-    approximation for triage purposes.
+    Computes the actual base score (see ``cvss_scoring``) and bands it:
+    NONE (0.0), LOW (0.1-3.9), MEDIUM (4.0-6.9), HIGH (7.0-8.9), or
+    CRITICAL (9.0-10.0). Returns ``None`` for a malformed vector.
     """
-    m = _CVSS_VECTOR_RE.match(vector)
-    if not m:
+    # Local import: cvss_scoring is only needed on this fallback path.
+    from .cvss_scoring import cvss_base_score, cvss_severity_band
+
+    score = cvss_base_score(vector)
+    if score is None:
         return None
-    metrics = m.group(1).split("/")
-    high_count = sum(1 for metric in metrics if metric in _CVSS_HIGH_METRICS)
-    total = len(metrics)
-    if total == 0:
-        return None
-    ratio = high_count / total
-    if ratio >= 0.75:
-        return "CRITICAL"
-    if ratio >= 0.5:
-        return "HIGH"
-    if ratio >= 0.25:
-        return "MEDIUM"
-    return "LOW"
+    return cvss_severity_band(score)
 
 
 # GHSA's four severity levels are LOW/MODERATE/HIGH/CRITICAL (GitHub's own
@@ -338,7 +303,7 @@ def _severity_from_vuln(vuln: dict) -> str:
             continue
         score_str = severity_entry.get("score", "")
         if isinstance(score_str, str) and score_str:
-            estimated = _estimate_cvss_severity(score_str[:1_024])
+            estimated = _severity_from_cvss_vector(score_str[:1_024])
             if estimated:
                 return estimated
     return "HIGH"
