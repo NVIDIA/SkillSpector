@@ -171,6 +171,9 @@ _FILE_TYPES: dict[str, str] = {
     ".go": "go",
     ".rs": "rust",
 }
+# Text types an agent reads as instructions; these remain in scope inside skipped
+# directories, unlike executable or binary dependency content.
+_INSTRUCTION_FILE_TYPES = frozenset({"markdown", "text"})
 _OMS_SIGNATURE_PATH = "skill.oms.sig"
 _SIGSTORE_BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
 _IN_TOTO_PAYLOAD_TYPE = "application/vnd.in-toto+json"
@@ -791,8 +794,12 @@ def _walk_skill_files(
                 continue
 
             # Other non-regular entries remain inventoried so the cache phase
-            # records their exact failure disposition.
-            if entry_exclusion is None:
+            # records their exact failure disposition. Agent-readable text in a
+            # skipped directory is still read by the agent, so it stays in scope.
+            if entry_exclusion is None or (
+                entry_exclusion is LedgerReason.EXCLUDED_DIRECTORY
+                and _FILE_TYPES.get(Path(name).suffix.lower()) in _INSTRUCTION_FILE_TYPES
+            ):
                 paths.append(relative_path)
             else:
                 excluded_artifacts[relative_path] = entry_exclusion
