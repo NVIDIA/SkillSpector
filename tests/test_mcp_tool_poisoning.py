@@ -40,7 +40,7 @@ from skillspector.inspection_ledger import (
     finalize_ledger,
 )
 from skillspector.llm_analyzer_base import BatchExecutionResult, BatchFailure, LLMAnalyzerBase
-from skillspector.llm_utils import AgentCLIChatModel
+from skillspector.llm_utils import AgentCLIChatModel, flatten_prompt_input
 from skillspector.nodes.analyzers import mcp_tool_poisoning
 from skillspector.nodes.deduplicate import deduplicate
 
@@ -215,9 +215,9 @@ class _FakeStructuredLLM:
         self.prompts: list[str] = []
         self.response_schema: type[BaseModel] | None = None
 
-    def invoke_with_usage(self, prompt: str, collector: object) -> object:
+    def invoke_with_usage(self, prompt: object, collector: object) -> object:
         self.calls += 1
-        self.prompts.append(prompt)
+        self.prompts.append(flatten_prompt_input(prompt))  # type: ignore[arg-type]
         response = self.responses.pop(0)
         if isinstance(response, BaseException):
             raise response
@@ -227,7 +227,7 @@ class _FakeStructuredLLM:
             return self.response_schema.model_validate(response)
         return response
 
-    async def ainvoke_with_usage(self, prompt: str, collector: object) -> object:
+    async def ainvoke_with_usage(self, prompt: object, collector: object) -> object:
         return self.invoke_with_usage(prompt, collector)
 
 
@@ -1252,7 +1252,9 @@ class TestTP4FragmentWorkflowContext:
         monkeypatch.setattr(llm_analyzer_base, "get_max_input_tokens", lambda _: input_tokens)
         monkeypatch.setattr(llm_analyzer_base, "_cli_max_input_bytes", lambda: None)
         monkeypatch.delenv("SKILLSPECTOR_OUTPUT_LANGUAGE", raising=False)
-        code = "LABELS = '" + "x" * 3390 + "'\n"
+        # Sized to fit alongside the system guard that now accompanies
+        # every TP4 request.
+        code = "LABELS = '" + "x" * 3000 + "'\n"
         state = self._state(code=code)
         state["file_cache"]["SKILL.md"] = workflow
         structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])

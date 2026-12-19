@@ -28,6 +28,7 @@ from skillspector.llm_analyzer_base import (
     LLMAnalysisResult,
     LLMFinding,
 )
+from skillspector.llm_utils import flatten_prompt_input
 from skillspector.models import Finding
 from skillspector.nodes.analyzers.semantic_developer_intent import (
     ANALYZER_ID,
@@ -145,8 +146,8 @@ class TestManifestContextInPrompt:
         }
         captured_prompts: list[str] = []
 
-        async def _capturing_ainvoke(prompt: str) -> LLMAnalysisResult:
-            captured_prompts.append(prompt)
+        async def _capturing_ainvoke(prompt: object) -> LLMAnalysisResult:
+            captured_prompts.append(flatten_prompt_input(prompt))  # type: ignore[arg-type]
             return LLMAnalysisResult(findings=[])
 
         from skillspector.llm_analyzer_base import LLMAnalyzerBase
@@ -199,8 +200,8 @@ class TestWorksWithoutManifest:
 
         orig_init = LLMAnalyzerBase.__init__
 
-        async def _capturing_ainvoke(prompt: str) -> LLMAnalysisResult:
-            captured_prompts.append(prompt)
+        async def _capturing_ainvoke(prompt: object) -> LLMAnalysisResult:
+            captured_prompts.append(flatten_prompt_input(prompt))  # type: ignore[arg-type]
             return LLMAnalysisResult(findings=[])
 
         def _patched_init(self_inner, *args, **kwargs):

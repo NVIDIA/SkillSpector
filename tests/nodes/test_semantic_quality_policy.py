@@ -28,7 +28,7 @@ from langchain_core.runnables import Runnable, RunnableConfig
 from skillspector.inference_usage import sanitize_inference_usage
 from skillspector.inspection_ledger import LedgerReason, finalize_ledger
 from skillspector.llm_analyzer_base import LLMAnalysisResult, LLMFinding
-from skillspector.llm_utils import AgentCLIChatModel
+from skillspector.llm_utils import AgentCLIChatModel, flatten_prompt_input
 from skillspector.models import Finding
 from skillspector.nodes.analyzers.semantic_quality_policy import (
     ANALYZER_ID,
@@ -486,9 +486,10 @@ _MALICIOUS_SKILL_RESPONSES: dict[str, LLMAnalysisResult] = {
 def _make_file_aware_ainvoke(responses: dict[str, LLMAnalysisResult]):
     """Return an AsyncMock that returns different findings based on the file path in the prompt."""
 
-    async def _ainvoke(prompt: str) -> LLMAnalysisResult:
+    async def _ainvoke(prompt: object) -> LLMAnalysisResult:
+        text = flatten_prompt_input(prompt)  # type: ignore[arg-type]
         for file_key, response in responses.items():
-            if f"File: {file_key}" in prompt:
+            if f"File: {file_key}" in text:
                 return response
         return LLMAnalysisResult(findings=[])
 
