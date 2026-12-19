@@ -1322,6 +1322,71 @@ def test_build_context_parses_manifest_with_stacked_utf8_bom(tmp_path: Path) -> 
     assert result["manifest"]["description"] == "doubled BOM"
 
 
+@pytest.mark.parametrize(
+    ("tail", "newline"),
+    [
+        (b"", b"\n"),
+        (b"  \t", b"\n"),
+        (b"", b"\r\n"),
+        (b" \t", b"\r\n"),
+    ],
+    ids=["lf-eof", "lf-trailing-spaces-eof", "crlf-eof", "crlf-trailing-spaces-eof"],
+)
+def test_build_context_parses_manifest_when_closing_delimiter_ends_at_eof(
+    tmp_path: Path, tail: bytes, newline: bytes
+) -> None:
+    """A closing ``---`` that is the last line of the file needs no trailing newline (#1486)."""
+    (tmp_path / "SKILL.md").write_bytes(
+        newline.join([b"---", b"name: eof-skill", b"permissions: [shell]", b"---"]) + tail
+    )
+    state: SkillspectorState = {"skill_path": str(tmp_path)}
+    result = build_context(state)
+
+    assert result["manifest"]["name"] == "eof-skill"
+    assert result["manifest"]["permissions"] == ["shell"]
+    assert not any(
+        event.get("phase") == "manifest" and event.get("reason_code") == "manifest_parse_error"
+        for event in result["inspection_ledger"]
+    )
+
+
+def test_build_context_does_not_close_manifest_at_truncated_eof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the bounded read cuts the file, a trailing ``---`` may continue past the cap.
+
+    The end-of-file allowance only applies to a file that was read in full, so a
+    truncated prefix ending in ``---`` still reports the byte limit.
+    """
+    from skillspector.nodes import build_context as build_context_module
+
+    prefix = b"---\nname: cut-skill\n"
+    limit = len(prefix) + len(b"\n---")
+    monkeypatch.setattr(build_context_module, "MAX_MANIFEST_FRONTMATTER_BYTES", limit)
+    (tmp_path / "SKILL.md").write_bytes(prefix + b"\n---plus-more-dashes\n# Skill\n")
+    state: SkillspectorState = {"skill_path": str(tmp_path)}
+    result = build_context(state)
+
+    assert result["manifest"] == {}
+    assert any(
+        event.get("phase") == "manifest" and event.get("reason_code") == "manifest_parse_limit"
+        for event in result["inspection_ledger"]
+    )
+
+
+def test_build_context_unclosed_manifest_still_reports_parse_error(tmp_path: Path) -> None:
+    """Regression guard: frontmatter with no closing delimiter is still a parse error."""
+    (tmp_path / "SKILL.md").write_bytes(b"---\nname: open-skill\npermissions: [shell]\n")
+    state: SkillspectorState = {"skill_path": str(tmp_path)}
+    result = build_context(state)
+
+    assert result["manifest"] == {}
+    assert any(
+        event.get("phase") == "manifest" and event.get("reason_code") == "manifest_parse_error"
+        for event in result["inspection_ledger"]
+    )
+
+
 def test_build_context_parses_manifest_from_cached_snapshot_after_file_disappears(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

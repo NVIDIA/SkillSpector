@@ -2605,7 +2605,12 @@ def _parse_manifest(
             content = content[1:]
         if not content.startswith("---"):
             return {}, None, None
-        end_match = re.search(r"\n---\s*\n", content[3:])
+        # The closing delimiter normally ends with a line break, but it may also be
+        # the final line of the file. Accept end of input only when the file was read
+        # in full: if the bounded read was truncated, the delimiter line could continue
+        # past the byte cap.
+        closing_pattern = r"\n---\s*\n" if truncated else r"\n---\s*(?:\n|\Z)"
+        end_match = re.search(closing_pattern, content[3:])
         try:
             _check_runtime()
         except _ManifestLimitError as exc:
