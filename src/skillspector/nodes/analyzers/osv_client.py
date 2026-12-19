@@ -912,61 +912,111 @@ def query_batch(
                     break
                 query_chunk = uncached_queries[start : start + active_budget.max_queries_per_batch]
                 index_chunk = uncached_indices[start : start + active_budget.max_queries_per_batch]
-                active_budget.batches_sent += 1
-                payload = _request_json_bounded(
-                    client,
-                    "POST",
-                    _OSV_BATCH_URL,
-                    budget=active_budget,
-                    payload={"queries": query_chunk},
-                )
-                if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
-                    raise ValueError("OSV batch response shape is invalid")
-                successful_batches += 1
-                batch_results = payload["results"]
-                if len(batch_results) > len(index_chunk):
-                    active_budget.note(
-                        OsvQueryLimitation(
-                            reason=LedgerReason.OUTPUT_LIMIT,
-                            observed_records=len(batch_results),
-                            limit_records=len(index_chunk),
+                # OSV paginates querybatch per query: a result may carry a
+                # next_page_token (including a token-only page with no vulns),
+                # and the follow-up request repeats only those queries with
+                # page_token set. Accumulate every page before caching or
+                # reporting a package, so a truncated page is never read as
+                # a clean result.
+                collected: dict[int, list] = {idx: [] for idx in index_chunk}
+                incomplete: set[int] = set()
+                seen_tokens: dict[int, set[str]] = {idx: set() for idx in index_chunk}
+                pending = list(zip(index_chunk, query_chunk, strict=True))
+                while pending:
+                    if active_budget.remaining_seconds() <= 0:
+                        active_budget.note_runtime_limit()
+                        incomplete.update(idx for idx, _query in pending)
+                        break
+                    if active_budget.batches_sent >= active_budget.max_batches:
+                        active_budget.note(
+                            OsvQueryLimitation(
+                                reason=LedgerReason.OUTPUT_LIMIT,
+                                observed_records=active_budget.batches_sent + 1,
+                                limit_records=active_budget.max_batches,
+                            )
                         )
+                        incomplete.update(idx for idx, _query in pending)
+                        break
+                    active_budget.batches_sent += 1
+                    payload = _request_json_bounded(
+                        client,
+                        "POST",
+                        _OSV_BATCH_URL,
+                        budget=active_budget,
+                        payload={"queries": [query for _idx, query in pending]},
                     )
-                if len(batch_results) < len(index_chunk):
-                    active_budget.note(
-                        OsvQueryLimitation(
-                            reason=LedgerReason.ANALYZER_RUNTIME_ERROR,
-                            error_class="IncompleteBatchResponse",
+                    if not isinstance(payload, dict) or not isinstance(
+                        payload.get("results"), list
+                    ):
+                        raise ValueError("OSV batch response shape is invalid")
+                    successful_batches += 1
+                    batch_results = payload["results"]
+                    if len(batch_results) > len(pending):
+                        active_budget.note(
+                            OsvQueryLimitation(
+                                reason=LedgerReason.OUTPUT_LIMIT,
+                                observed_records=len(batch_results),
+                                limit_records=len(pending),
+                            )
                         )
-                    )
-                for batch_item, idx in zip(
-                    batch_results[: len(index_chunk)], index_chunk, strict=False
-                ):
-                    if not isinstance(batch_item, dict):
+                    if len(batch_results) < len(pending):
                         active_budget.note(
                             OsvQueryLimitation(
                                 reason=LedgerReason.ANALYZER_RUNTIME_ERROR,
-                                error_class="InvalidBatchResult",
+                                error_class="IncompleteBatchResponse",
                             )
                         )
-                        continue
-                    vulns_raw = batch_item.get("vulns", [])
-                    if not isinstance(vulns_raw, list):
-                        active_budget.note(
-                            OsvQueryLimitation(
-                                reason=LedgerReason.ANALYZER_RUNTIME_ERROR,
-                                error_class="InvalidVulnerabilityList",
+                        incomplete.update(idx for idx, _query in pending[len(batch_results) :])
+                    next_pending: list[tuple[int, dict]] = []
+                    for (idx, query), batch_item in zip(
+                        pending, batch_results[: len(pending)], strict=False
+                    ):
+                        if not isinstance(batch_item, dict):
+                            active_budget.note(
+                                OsvQueryLimitation(
+                                    reason=LedgerReason.ANALYZER_RUNTIME_ERROR,
+                                    error_class="InvalidBatchResult",
+                                )
                             )
-                        )
-                        continue
+                            incomplete.add(idx)
+                            continue
+                        page_vulns = batch_item.get("vulns", [])
+                        if not isinstance(page_vulns, list):
+                            active_budget.note(
+                                OsvQueryLimitation(
+                                    reason=LedgerReason.ANALYZER_RUNTIME_ERROR,
+                                    error_class="InvalidVulnerabilityList",
+                                )
+                            )
+                            incomplete.add(idx)
+                            continue
+                        collected[idx].extend(page_vulns)
+                        token = batch_item.get("next_page_token")
+                        if token is None:
+                            continue
+                        if not isinstance(token, str) or not token or token in seen_tokens[idx]:
+                            active_budget.note(
+                                OsvQueryLimitation(
+                                    reason=LedgerReason.ANALYZER_RUNTIME_ERROR,
+                                    error_class="InvalidPageToken",
+                                )
+                            )
+                            incomplete.add(idx)
+                            continue
+                        seen_tokens[idx].add(token)
+                        next_pending.append((idx, {**query, "page_token": token}))
+                    pending = next_pending
+                for idx in index_chunk:
+                    vulns_raw = collected[idx]
                     name, version = retained_packages[idx]
                     if not vulns_raw:
-                        _put_cache(_cache_key(name, version, ecosystem), [])
-                        logger.info(
-                            "OSV.dev: no vulnerabilities found for %s==%s (passed)",
-                            name,
-                            version or "unspecified",
-                        )
+                        if idx not in incomplete:
+                            _put_cache(_cache_key(name, version, ecosystem), [])
+                            logger.info(
+                                "OSV.dev: no vulnerabilities found for %s==%s (passed)",
+                                name,
+                                version or "unspecified",
+                            )
                         continue
                     package_generation = active_budget.limitation_generation
                     if len(vulns_raw) > MAX_OSV_VULNS_PER_PACKAGE:
@@ -1013,7 +1063,10 @@ def query_batch(
                         budget=active_budget,
                     )
                     all_results[idx] = vuln_details
-                    if active_budget.limitation_generation == package_generation:
+                    if (
+                        idx not in incomplete
+                        and active_budget.limitation_generation == package_generation
+                    ):
                         _put_cache(_cache_key(name, version, ecosystem), vuln_details)
 
         query_ok = successful_batches > 0
