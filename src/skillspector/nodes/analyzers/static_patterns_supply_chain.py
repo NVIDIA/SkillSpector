@@ -4006,9 +4006,6 @@ def _analyze_triggers(
 # SC8: Shipped Python bytecode (closes silent __pycache__ / .pyc skip)
 # ---------------------------------------------------------------------------
 
-# Still skip non-runtime metadata and vendor trees for SC8, but descend into
-# Python environments: their bytecode is importable by the bundled runtime.
-_SC8_SKIP_DIRS = frozenset({".git", "node_modules", ".pytest_cache"})
 _SC8_BYTECODE_SUFFIXES = (".pyc", ".pyo")
 MAX_SC8_DISCOVERED_ENTRIES = 10_000
 MAX_SC8_DIRECTORY_ENTRIES = 10_000
@@ -4241,8 +4238,6 @@ def _scan_shipped_bytecode(
             if is_directory:
                 if name == "__pycache__" and not add_finding(f"{relative_path}/", directory=True):
                     break
-                if name in _SC8_SKIP_DIRS:
-                    continue
                 child_depth = depth + 1
                 if child_depth > max(0, MAX_SC8_TRAVERSAL_DEPTH):
                     add_limitation(

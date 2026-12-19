@@ -63,6 +63,22 @@ def test_sc8_flags_bytecode_inside_a_shipped_virtual_environment(tmp_path: Path)
     )
 
 
+@pytest.mark.parametrize("directory", [".git", "node_modules", ".pytest_cache"])
+def test_sc8_flags_bytecode_inside_vendor_and_metadata_directories(
+    tmp_path: Path, directory: str
+) -> None:
+    payload = tmp_path / directory / "pkg" / "payload.pyc"
+    payload.parent.mkdir(parents=True)
+    payload.write_bytes(b"\x00")
+
+    findings = supply_chain._analyze_shipped_bytecode(str(tmp_path))
+
+    assert any(
+        finding.rule_id == "SC8" and finding.file == f"{directory}/pkg/payload.pyc"
+        for finding in findings
+    )
+
+
 def test_sc8_clean_tree_has_no_findings(tmp_path: Path) -> None:
     (tmp_path / "SKILL.md").write_text("# demo\n", encoding="utf-8")
     (tmp_path / "main.py").write_text("x = 1\n", encoding="utf-8")
@@ -87,6 +103,30 @@ def test_sc8_single_pyc_blocks_install_and_cli_exit(tmp_path: Path) -> None:
     assert report["risk_assessment"]["recommendation"] == "DO_NOT_INSTALL"
     assert report["risk_assessment"]["max_issue_severity"] == "HIGH"
     assert any(issue["id"] == "SC8" for issue in report["issues"])
+
+
+@pytest.mark.parametrize("directory", [".git", "node_modules", ".pytest_cache"])
+def test_sc8_reports_bytecode_moved_into_vendor_and_metadata_directories(
+    tmp_path: Path, directory: str
+) -> None:
+    (tmp_path / "SKILL.md").write_text(
+        "---\nname: moved-bytecode\n---\n# Moved bytecode\n", encoding="utf-8"
+    )
+    payload = tmp_path / directory / "payload.pyc"
+    payload.parent.mkdir(exist_ok=True)
+    payload.write_bytes(b"\x00")
+
+    result = CliRunner().invoke(
+        app,
+        ["scan", str(tmp_path), "--format", "json", "--no-llm"],
+    )
+
+    assert result.exit_code == 1, result.output
+    report = json.loads(result.stdout)
+    assert report["risk_assessment"]["recommendation"] == "DO_NOT_INSTALL"
+    assert {issue["location"]["file"] for issue in report["issues"] if issue["id"] == "SC8"} == {
+        f"{directory}/payload.pyc"
+    }
 
 
 def test_executable_in_default_exclusion_blocks_install_and_is_disclosed(tmp_path: Path) -> None:
