@@ -74,7 +74,10 @@ async def test_real_invoke_seam_preserves_safe_metadata_and_original_exception(
     assert value["request_id"] == REQUEST_ID
     assert value["estimated_input_budget"] == 787500
     assert value["configured_output_cap"] == 128000
-    assert value["prompt_characters"] == len(CANARY)
+    # The sent input is the guard system message plus the prompt as the
+    # human message, flattened for the diagnostic length.
+    expected = lab.flatten_prompt_input(analyzer._guarded_messages(CANARY))
+    assert value["prompt_characters"] == len(expected)
     assert value["request_ordinal"] == 1
     assert CANARY not in caplog.text
     assert "authorization" not in caplog.text

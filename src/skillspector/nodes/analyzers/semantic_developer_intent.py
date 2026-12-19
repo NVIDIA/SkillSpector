@@ -279,13 +279,19 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
         (lambda: transitive_remaining_seconds(state)) if shared_remaining is not None else None
     )
     try:
-        prompt = ANALYZER_PROMPT.format(manifest_section=_format_manifest(manifest))
+        # The manifest is skill-authored, so it must not sit inside the
+        # trusted system instructions. It travels as untrusted context in
+        # the human message alongside the file under analysis.
+        prompt = ANALYZER_PROMPT.format(
+            manifest_section="(provided as untrusted skill context in the user message)"
+        )
         analyzer = LLMAnalyzerBase(
             base_prompt=prompt,
             model=model,
             node=ANALYZER_ID,
             timeout=timeout,
             recovery_rule_ids=("SDI-1", "SDI-2", "SDI-3", "SDI-4"),
+            untrusted_context=f"Skill manifest context:\n{_format_manifest(manifest)}",
         )
         batches = analyzer.get_batches(files, file_cache)
         results = run_async(analyzer.arun_batches(batches))

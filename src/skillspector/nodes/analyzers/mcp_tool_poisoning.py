@@ -42,6 +42,7 @@ from skillspector.inspection_ledger import (
     outcome_for_llm_batch_failure,
 )
 from skillspector.llm_analyzer_base import (
+    UNTRUSTED_CONTENT_SYSTEM_GUARD,
     Batch,
     LLMAnalyzerBase,
     LLMRuntimeLimitError,
@@ -1379,7 +1380,11 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
             )
 
         prefix = workflow_prefix("", "unavailable")
-        overhead_tokens = estimate_tokens(prefix + _TP4_PROMPT_SUFFIX) + 16
+        # The system guard accompanies every TP4 request; reserve its tokens
+        # in the planning overhead so a planned batch still fits when sent.
+        overhead_tokens = (
+            estimate_tokens(prefix + _TP4_PROMPT_SUFFIX + UNTRUSTED_CONTENT_SYSTEM_GUARD) + 16
+        )
         code_token_budget = batch_input_tokens - overhead_tokens
         component_metadata: list[dict] = state.get("component_metadata") or []
         executable_type_by_path = {
@@ -1450,7 +1455,11 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                 )
                 return
             prompt_prefix = prefix + f"### {candidate.path} ({candidate.language})\n"
-            minimum_prompt_bytes = len((prompt_prefix + _TP4_PROMPT_SUFFIX).encode("utf-8"))
+            minimum_prompt_bytes = len(
+                (UNTRUSTED_CONTENT_SYSTEM_GUARD + prompt_prefix + _TP4_PROMPT_SUFFIX).encode(
+                    "utf-8"
+                )
+            )
             minimum_total_bytes = total_prompt_bytes + minimum_prompt_bytes
             if minimum_total_bytes > TP4_MAX_TOTAL_INPUT_BYTES:
                 stop_planning(

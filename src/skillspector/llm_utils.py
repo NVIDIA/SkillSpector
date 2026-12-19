@@ -41,12 +41,13 @@ import json
 import os
 import threading
 import weakref
-from collections.abc import Coroutine, Mapping
+from collections.abc import Coroutine, Mapping, Sequence
 from typing import Any, NoReturn
 
 from google.auth.exceptions import RefreshError
 from langchain_core.exceptions import OutputParserException
 from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import BaseMessage, HumanMessage
 from langchain_core.runnables import Runnable, RunnableConfig, RunnableLambda
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import BaseModel
@@ -329,6 +330,49 @@ def structured_output_instructions(schema: type) -> str:
     )
 
 
+# Analyzers send structured messages so trusted instructions and untrusted
+# skill content keep separate roles on chat-completions providers. Plain
+# strings remain accepted for callers that have no role split to express.
+PromptInput = str | Sequence[BaseMessage]
+
+
+def flatten_prompt_input(prompt: PromptInput) -> str:
+    """Flatten structured messages for transports that take one string.
+
+    CLI providers run a single agent session with no message roles, so the
+    system text is placed first under an explicit heading and the remaining
+    messages follow in order. Nothing is dropped or reordered.
+    """
+    if isinstance(prompt, str):
+        return prompt
+    parts: list[str] = []
+    for message in prompt:
+        content = message.content if isinstance(message.content, str) else str(message.text)
+        if message.type == "system":
+            parts.append(f"## System instructions\n\n{content}")
+        else:
+            parts.append(content)
+    return "\n\n".join(parts)
+
+
+def append_prompt_instruction(prompt: PromptInput, instruction: str) -> PromptInput:
+    """Append a trusted instruction without flattening message roles.
+
+    The instruction joins the last human message, so it stays below the
+    system message and never merges untrusted content into it.
+    """
+    if isinstance(prompt, str):
+        return f"{prompt}\n\n{instruction}"
+    messages = list(prompt)
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if isinstance(message, HumanMessage) and isinstance(message.content, str):
+            messages[index] = HumanMessage(content=f"{message.content}\n\n{instruction}")
+            return messages
+    messages.append(HumanMessage(content=instruction))
+    return messages
+
+
 class _StructuredAgentCLIModel:
     """Mimics ``ChatOpenAI.with_structured_output(schema)`` for a CLI provider.
 
@@ -342,10 +386,10 @@ class _StructuredAgentCLIModel:
         self._owner = owner
         self._schema = schema
 
-    def _augment(self, prompt: str) -> str:
-        return f"{prompt}{structured_output_instructions(self._schema)}"
+    def _augment(self, prompt: PromptInput) -> str:
+        return f"{flatten_prompt_input(prompt)}{structured_output_instructions(self._schema)}"
 
-    def _complete(self, prompt: str) -> str:
+    def _complete(self, prompt: PromptInput) -> str:
         """Return provider output before structured parsing begins."""
         return _complete_agent_cli(
             self._owner._provider,
@@ -355,7 +399,7 @@ class _StructuredAgentCLIModel:
             timeout=self._owner._timeout,
         )
 
-    def invoke(self, prompt: str) -> object:
+    def invoke(self, prompt: PromptInput) -> object:
         raw = self._complete(prompt)
         return self._parse(raw)
 
@@ -381,12 +425,12 @@ class _StructuredAgentCLIModel:
             exc.recovery_text = raw.strip()
             raise
 
-    async def ainvoke(self, prompt: str) -> object:
+    async def ainvoke(self, prompt: PromptInput) -> object:
         return await asyncio.to_thread(self.invoke, prompt)
 
     def invoke_with_usage(
         self,
-        prompt: str,
+        prompt: PromptInput,
         collector: InferenceUsageCollector,
     ) -> object:
         """Mark this invocation after transport success and before parsing."""
@@ -396,7 +440,7 @@ class _StructuredAgentCLIModel:
 
     async def ainvoke_with_usage(
         self,
-        prompt: str,
+        prompt: PromptInput,
         collector: InferenceUsageCollector,
     ) -> object:
         """Async counterpart to :meth:`invoke_with_usage`."""
@@ -434,17 +478,17 @@ class AgentCLIChatModel:
             "stream() is not available for CLI providers."
         )
 
-    def invoke(self, prompt: str) -> _AgentCLIMessage:
+    def invoke(self, prompt: PromptInput) -> _AgentCLIMessage:
         text = _complete_agent_cli(
             self._provider,
-            prompt,
+            flatten_prompt_input(prompt),
             model=self._model,
             max_output_tokens=self._max_output_tokens,
             timeout=self._timeout,
         )
         return _AgentCLIMessage(text)
 
-    async def ainvoke(self, prompt: str) -> _AgentCLIMessage:
+    async def ainvoke(self, prompt: PromptInput) -> _AgentCLIMessage:
         return await asyncio.to_thread(self.invoke, prompt)
 
     def with_structured_output(
@@ -699,7 +743,9 @@ def bind_structured_output(
         if unforced:
             return (
                 RunnableLambda(
-                    lambda prompt: f"{prompt}\n\n{_TOOL_CALL_INSTRUCTION.format(tool=tool)}"
+                    lambda prompt: append_prompt_instruction(
+                        prompt, _TOOL_CALL_INSTRUCTION.format(tool=tool)
+                    )
                 )
                 | checked
             )
@@ -789,8 +835,8 @@ def _require_tool_call(
         else "response"
     )
 
-    def _ask(prompt: str) -> str:
-        return f"{prompt}\n\n{_TOOL_CALL_INSTRUCTION.format(tool=tool)}"
+    def _ask(prompt: PromptInput) -> PromptInput:
+        return append_prompt_instruction(prompt, _TOOL_CALL_INSTRUCTION.format(tool=tool))
 
     return RunnableLambda(_ask) | _validate_tool_call_result(
         structured, schema, include_raw=include_raw
@@ -902,7 +948,9 @@ def get_chat_model(
     return chat_model
 
 
-def _invoke_with_usage(runnable: object, prompt: str, collector: InferenceUsageCollector) -> object:
+def _invoke_with_usage(
+    runnable: object, prompt: PromptInput, collector: InferenceUsageCollector
+) -> object:
     """Invoke a LangChain runnable with telemetry without changing CLI adapters."""
     if isinstance(runnable, Runnable):
         return runnable.invoke(prompt, config={"callbacks": [collector]})
@@ -919,7 +967,7 @@ def _invoke_with_usage(runnable: object, prompt: str, collector: InferenceUsageC
 
 
 async def _ainvoke_with_usage(
-    runnable: object, prompt: str, collector: InferenceUsageCollector
+    runnable: object, prompt: PromptInput, collector: InferenceUsageCollector
 ) -> object:
     """Async counterpart to :func:`_invoke_with_usage`."""
     if isinstance(runnable, Runnable):
