@@ -23,6 +23,7 @@ SkillSpector is part of the [NVIDIA Verified Skills pipeline](https://docs.nvidi
 - **[Security policy](SECURITY.md)** — Report suspected vulnerabilities privately to NVIDIA PSIRT.
 - **[Code of Conduct](CODE_OF_CONDUCT.md)** — Community standards and private conduct reporting.
 - **[Analysis resource bounds](docs/ANALYSIS_RESOURCE_BOUNDS.md)** — Fail-closed bundle, parser, nested-artifact, ledger, and finding ceilings.
+- **[Strict offline scans](docs/OFFLINE_SCANNING.md)** — Local bundle limits, Roblox model coverage, and synthetic examples for checking incomplete reports.
 - **[Pi extension](docs/PI_EXTENSION.md)** — Install SkillSpector as a Pi tool for scanning skills from inside agent sessions.
 - **[OpenCode extension](docs/OPENCODE_EXTENSION.md)** — Install SkillSpector as an OpenCode tool and `/skillspector` command for scanning skills from inside agent sessions.
 - **[LLM analyzer base guide](docs/LLM_ANALYZER_BASE_GUIDE.md)** — How to build LLM-powered analyzer nodes on top of `LLMAnalyzerBase`.
@@ -1440,6 +1441,10 @@ versions may show advisory history and remain unchecked. Set
 `SKILLSPECTOR_OSV_TIMEOUT` to adjust the lookup timeout, subject to the scan's
 shared deadline. The snapshot setting only controls SC4, independently of the
 LLM provider and other features that may use the network.
+
+For a local directory with scripts and binary assets, see
+[Strict offline scans](docs/OFFLINE_SCANNING.md) for examples of how to check
+which files were inspected.
 
 ## Locked npm dependency contents (opt-in)
 
