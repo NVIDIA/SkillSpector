@@ -607,21 +607,26 @@ def test_sc11_limit_environment_is_bound_in_a_fresh_process(
 
 def _swap_parent_after_first_check(monkeypatch: pytest.MonkeyPatch, skill: Path, outside: Path):
     """Replace ``skill/nested`` with a link to *outside* right after it is first checked."""
-    real_lstat = os.lstat
+    real_lstat, real_stat = os.lstat, os.stat
     state = {"swapped": False}
     touched: list[str] = []
 
-    def lstat(path, *args, **kwargs):
-        result = real_lstat(path, *args, **kwargs)
-        name = os.fspath(path)
-        touched.append(name)
-        if not state["swapped"] and name.rstrip("/").endswith("nested"):
-            state["swapped"] = True
-            (skill / "nested").rename(skill / "nested-moved")
-            os.symlink(str(outside), str(skill / "nested"))
-        return result
+    def hook(real):
+        def probe(path, *args, **kwargs):
+            result = real(path, *args, **kwargs)
+            name = os.fspath(path)
+            touched.append(name)
+            if not state["swapped"] and name.rstrip("/").endswith("nested"):
+                state["swapped"] = True
+                (skill / "nested").rename(skill / "nested-moved")
+                os.symlink(str(outside), str(skill / "nested"))
+            return result
 
-    monkeypatch.setattr(supply_chain.os, "lstat", lstat)
+        return probe
+
+    # Probes use os.stat(..., follow_symlinks=False); os.lstat covers the path-based form.
+    monkeypatch.setattr(supply_chain.os, "lstat", hook(real_lstat))
+    monkeypatch.setattr(supply_chain.os, "stat", hook(real_stat))
     return state, touched
 
 
@@ -697,10 +702,14 @@ def test_sc11_does_not_leak_directory_handles(tmp_path: Path) -> None:
     for index in range(20):
         _link("a/b/c/payload", skill / f"l{index}")
         _link("a/missing/../b/c", skill / f"d{index}")
+    deep = skill.joinpath(*["d"] * 80)
+    deep.mkdir(parents=True)
+    for index in range(20):
+        _link("/".join(["d"] * 80), skill / f"deep{index}")
     before = len(os.listdir("/dev/fd"))
 
     for _ in range(5):
-        assert len(_sc11(skill)) == 40
+        assert len(_sc11(skill)) == 60
 
     assert len(os.listdir("/dev/fd")) == before
 
@@ -742,3 +751,79 @@ def test_sc11_has_its_own_time_budget_and_records_what_it_skipped(
     ]
     assert limit.limit_seconds == 1e-12
     assert limit.observed_seconds is not None and limit.observed_seconds >= 1e-12
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs directory handles")
+def test_sc11_pins_directories_on_posix() -> None:
+    # os.lstat is not listed in os.supports_dir_fd before Python 3.13; probes must still pin.
+    assert supply_chain._sc11_can_pin()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs directory handles")
+def test_sc11_shipped_link_is_read_through_its_pinned_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A parent swapped after enumeration must not redirect reading the link itself."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    os.symlink("/etc/passwd", outside / "link")
+    skill = _skill(tmp_path)
+    (skill / "nested").mkdir()
+    _link("payload", skill / "nested" / "link")
+    real_classify = supply_chain._sc11_classify_link
+    real_readlink = os.readlink
+    reads: list[tuple[str, int | None]] = []
+
+    def swapping(*args, **kwargs):
+        if args[2] == "nested/link":
+            (skill / "nested").rename(skill / "nested-moved")
+            os.symlink(str(outside), str(skill / "nested"))
+        return real_classify(*args, **kwargs)
+
+    def readlink(path, *args, dir_fd=None, **kwargs):
+        reads.append((os.fspath(path), dir_fd))
+        return real_readlink(path, *args, dir_fd=dir_fd, **kwargs)
+
+    monkeypatch.setattr(supply_chain, "_sc11_classify_link", swapping)
+    monkeypatch.setattr(supply_chain.os, "readlink", readlink)
+
+    findings = [f for f in _sc11(skill) if f.file == "nested/link"]
+
+    (finding,) = findings
+    assert finding.severity == "HIGH"
+    assert "could not be confined" in finding.message
+    # The swapped path was never read: no full-path read, and nothing named like it.
+    assert all(dir_fd is not None for _, dir_fd in reads)
+    assert "/etc/passwd" not in finding.matched_text
+
+
+def test_sc11_without_directory_handles_probes_nothing_below_the_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skill = _skill(tmp_path)
+    calls: list[str] = []
+    real_lstat, real_stat = os.lstat, os.stat
+
+    # Recorded, not raised: raising inside os.stat would also break pytest's own failure
+    # reporting while the patches are active.
+    def recording(real):
+        def probe(path, *args, **kwargs):
+            calls.append(os.fspath(path))
+            return real(path, *args, **kwargs)
+
+        return probe
+
+    monkeypatch.setattr(supply_chain.os, "lstat", recording(real_lstat))
+    monkeypatch.setattr(supply_chain.os, "stat", recording(real_stat))
+
+    internal = supply_chain._sc11_classify_link(
+        skill, os.path.abspath(skill), "docs/entry", "a/b/../c", pinned=False
+    )
+    escaping = supply_chain._sc11_classify_link(
+        skill, os.path.abspath(skill), "docs/entry", "../../x", pinned=False
+    )
+    monkeypatch.undo()
+
+    assert calls == []
+    assert internal == ("internal", "docs/a/c", "a/b/../c")
+    assert escaping[0] == "outside"

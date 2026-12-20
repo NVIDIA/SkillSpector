@@ -4161,12 +4161,15 @@ _SC11_OPEN_CHILD = _SC11_OPEN_ROOT | getattr(os, "O_NOFOLLOW", 0)
 
 # Decided once at import. Without directory handles, each probe resolves its whole path
 # again, so a parent directory replaced between two probes could redirect the second one
-# outside the skill.
+# outside the skill. ``os.lstat`` is not listed in ``os.supports_dir_fd`` before Python
+# 3.13, so probes use ``os.stat(..., follow_symlinks=False)``, which is. The names are
+# read from the sets, not by identity, so a later patch of ``os`` cannot change the result.
 _SC11_CAN_PIN = (
     os.name != "nt"
     and hasattr(os, "O_NOFOLLOW")
     and hasattr(os, "O_DIRECTORY")
-    and {os.lstat, os.open, os.readlink} <= os.supports_dir_fd
+    and {"stat", "open", "readlink"} <= {f.__name__ for f in os.supports_dir_fd}
+    and "stat" in {f.__name__ for f in os.supports_follow_symlinks}
 )
 
 
@@ -4178,16 +4181,16 @@ def _sc11_can_pin() -> bool:
 class _Sc11Probe:
     """Probe the components below the skill root without leaving it.
 
-    With directory handles, every probe is relative to a handle opened with
-    ``O_NOFOLLOW`` from the previous one, so replacing a directory with a link after it
-    was checked cannot redirect a later probe: opening it fails and the link is reported
-    as unverified. Without them, probes resolve the full path again and the caller
-    records that confinement was not established.
+    Every probe is relative to a directory handle opened with ``O_NOFOLLOW`` from the
+    previous one, so replacing a directory with a link after it was checked cannot
+    redirect a later probe: opening it fails and the link is reported as unverified.
+    Where handles are unavailable nothing below the root is probed at all; the path is
+    followed in the link text only (see ``_sc11_resolve``).
     """
 
     def __init__(self, root: Path, parents: list[str], pinned: bool) -> None:
         self._root = root
-        self._pinned = pinned
+        self.pinned = pinned
         self._fds: list[int] = []
         self.walked: list[str] = []
         try:
@@ -4195,26 +4198,25 @@ class _Sc11Probe:
                 self._fds.append(os.open(root, _SC11_OPEN_ROOT))
             for name in parents:
                 self.enter(name)
-        except OSError as exc:
+        except (OSError, _Sc11UnverifiedError) as exc:
             self.close()
             raise _Sc11UnverifiedError from exc
 
     def lstat(self, name: str) -> os.stat_result:
-        if self._pinned:
-            return os.lstat(name, dir_fd=self._fds[-1])
-        return os.lstat(self._root.joinpath(*self.walked, name))
-
-    def is_junction(self, name: str) -> bool:
-        return not self._pinned and self._root.joinpath(*self.walked, name).is_junction()
+        return os.stat(name, dir_fd=self._fds[-1], follow_symlinks=False)
 
     def readlink(self, name: str) -> str:
-        if self._pinned:
-            return os.readlink(name, dir_fd=self._fds[-1])
+        return os.readlink(name, dir_fd=self._fds[-1])
+
+    def read_entry(self, name: str) -> str:
+        """Read the shipped link itself, relative to its pinned parent when possible."""
+        if self.pinned:
+            return self.readlink(name)
         return os.readlink(self._root.joinpath(*self.walked, name))
 
     def enter(self, name: str) -> None:
         """Descend into a directory that was just seen to be a real directory."""
-        if self._pinned:
+        if self.pinned:
             if len(self._fds) >= max(1, MAX_SC8_TRAVERSAL_DEPTH):
                 raise _Sc11UnverifiedError
             try:
@@ -4228,11 +4230,11 @@ class _Sc11Probe:
 
     def leave(self) -> None:
         self.walked.pop()
-        if self._pinned:
+        if self.pinned:
             os.close(self._fds.pop())
 
     def reset(self) -> None:
-        while self.walked and (not self._pinned or len(self._fds) > 1):
+        while self.walked and (not self.pinned or len(self._fds) > 1):
             self.leave()
         self.walked.clear()
 
@@ -4245,31 +4247,38 @@ def _sc11_classify_link(
     root: Path,
     root_text: str,
     link_rel: str,
-    raw_target: str,
+    raw_target: str | None = None,
     *,
     pinned: bool | None = None,
-) -> tuple[str, str]:
+) -> tuple[str, str, str | None]:
     """Classify a link as ``outside``, ``internal``, ``dangling`` or ``unverified``.
 
     The target is resolved one component at a time, in the order the filesystem would:
     a link is expanded before any ``..`` that follows it. Outward, UNC and
     drive-qualified targets are decided from the link text alone, so the scanner never
     reads metadata outside the skill. Probes are only made below the root, relative to
-    directory handles where the platform has them (see ``_Sc11Probe``), and at most
-    ``MAX_SC11_LINK_HOPS`` links are followed. ``unverified`` means a directory changed,
-    or the path was too deep to pin, while the link was being resolved. Returns
-    ``(kind, evidence_path)`` where *evidence_path* is skill-relative for
-    internal/dangling/unverified links and the normalized link text for outward ones.
+    directory handles (see ``_Sc11Probe``), and at most ``MAX_SC11_LINK_HOPS`` links are
+    followed. The shipped link is read the same way when *raw_target* is not given.
+    ``unverified`` means a directory changed, or the path was too deep to pin, while the
+    link was being resolved. Without handles nothing is probed: ``internal`` then means
+    only that the link text stays inside, and the caller records that. Returns
+    ``(kind, evidence_path, link_text)``; *evidence_path* is skill-relative for
+    internal/dangling/unverified links and the normalized link text for outward ones,
+    and *link_text* is ``None`` when the link could not be read safely.
     """
     parents = [part for part in posixpath.dirname(link_rel).split("/") if part]
     try:
         probe = _Sc11Probe(root, parents, _sc11_can_pin() if pinned is None else pinned)
     except _Sc11UnverifiedError:
-        return "unverified", "/".join(parents) or "."
+        return "unverified", "/".join(parents) or ".", raw_target
+    target = raw_target
     try:
-        return _sc11_resolve(probe, root_text, _sc11_native_target(raw_target))
+        if target is None:
+            target = probe.read_entry(posixpath.basename(link_rel))
+        kind, evidence = _sc11_resolve(probe, root_text, _sc11_native_target(target))
+        return kind, evidence, target
     except _Sc11UnverifiedError:
-        return "unverified", "/".join(probe.walked) or "."
+        return "unverified", "/".join(probe.walked) or ".", target
     finally:
         probe.close()
 
@@ -4321,9 +4330,14 @@ def _sc11_resolve(probe: _Sc11Probe, root_text: str, target: str) -> tuple[str, 
                 return "outside", outward_evidence
             probe.leave()
             continue
+        if not probe.pinned:
+            # Nothing below the root is probed here, so the path is followed in the
+            # link text only: links in the middle of it are not expanded.
+            probe.enter_file(part)
+            continue
         try:
             mode = probe.lstat(part).st_mode
-            if stat.S_ISLNK(mode) or probe.is_junction(part):
+            if stat.S_ISLNK(mode):
                 hops += 1
                 if hops >= max(1, MAX_SC11_LINK_HOPS):
                     return "dangling", evidence
@@ -4527,9 +4541,13 @@ def _scan_shipped_bytecode(
                     )
                 )
             return
+        link_started_at = time.thread_time()
         try:
-            target = os.readlink(link_path)
+            kind, evidence, target = _sc11_classify_link(
+                root, root_text, relative_path, pinned=pinned_traversal
+            )
         except OSError as exc:
+            sc11_seconds += max(0.0, time.thread_time() - link_started_at)
             add_limitation(
                 _SupplementalLimitation(
                     path=relative_path,
@@ -4538,10 +4556,6 @@ def _scan_shipped_bytecode(
                 )
             )
             return
-        link_started_at = time.thread_time()
-        kind, evidence = _sc11_classify_link(
-            root, root_text, relative_path, target, pinned=pinned_traversal
-        )
         sc11_seconds += max(0.0, time.thread_time() - link_started_at)
         if kind == "unverified":
             add_limitation(
@@ -4590,7 +4604,9 @@ def _scan_shipped_bytecode(
             location=Location(file=relative_path, start_line=1),
             confidence=confidence,
             tags=[PatternCategory.SUPPLY_CHAIN.value],
-            matched_text=f"{relative_path} -> {target}"[:200],
+            matched_text=(relative_path if target is None else f"{relative_path} -> {target}")[
+                :200
+            ],
             context=(
                 "Discovery does not follow links, so linked content is unscanned. "
                 "Agent approval prompts may show the link path rather than its "
