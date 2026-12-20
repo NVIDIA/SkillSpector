@@ -488,7 +488,7 @@ def _make_file_aware_ainvoke(responses: dict[str, LLMAnalysisResult]):
 
     async def _ainvoke(prompt: str) -> LLMAnalysisResult:
         for file_key, response in responses.items():
-            if f"File: {file_key}" in prompt:
+            if f'JSON-encoded): "{file_key}"' in prompt:
                 return response
         return LLMAnalysisResult(findings=[])
 
