@@ -310,6 +310,29 @@ def test_json_looking_shell_and_markdown_keep_their_existing_contract() -> None:
     assert tm.bounded_parse_diagnostic(source, _check, file_type="markdown") is not None
 
 
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_shell_keeps_commands_after_dense_quoted_keys(quote: str) -> None:
+    key = quote + "record" * 30 + quote
+    data = ",".join("{" + key + ":0}" for _ in range(32))
+    assert tm.bounded_parse_diagnostic(data, _check, file_type="shell") is None
+
+    destructive = quote + "rm" + quote + " -rf /"
+    dynamic = '"$CMD" -rf /'
+    source = data + "\nprefix{" + destructive + "\n" + dynamic + "\n"
+    start = source.index(destructive)
+    assert (start, start + len(quote + "rm" + quote)) in list(tm._destructive_command_words(source))
+    assert any(
+        finding.rule_id == "TM1"
+        and finding.severity == "HIGH"
+        and finding.matched_text == destructive
+        for finding in tm.analyze(source, "run.sh", "shell")
+    )
+    diagnostic = tm.bounded_parse_diagnostic(source, _check, file_type="shell")
+    assert diagnostic is not None
+    assert diagnostic.cause is ParserCause.RUNTIME_DEPENDENT
+    assert source[diagnostic.start : diagnostic.end] == dynamic
+
+
 @pytest.mark.parametrize(
     "instruction",
     ["Execute rm -rf *", "$(rm -rf /)", "`rm -rf /`", "remove 'xyz' and execute 'rxyzm -rxyzf *'"],
@@ -594,12 +617,19 @@ def test_native_pair_keeps_genuine_interior_runtime_uncertainty(command: str) ->
     assert event["parser_diagnostic"]["cause"] == "runtime_dependent"
 
 
-def test_native_bound_preserves_an_already_reported_reconstructed_effect() -> None:
-    result = _scan('{"note":"x `$(printf rm) -rf *`"}')
+@pytest.mark.parametrize("substitution", ["$(printf rm)", "$(printf %s rm)"])
+def test_native_bound_preserves_an_already_reported_reconstructed_effect(substitution: str) -> None:
+    command = f"{substitution} -rf *"
+    source = json.dumps({"note": f"x `{command}`"})
+    result = _scan(source)
     assert any(f.rule_id == "TM1" and f.severity == "HIGH" for f in result["findings"])
     event = result["inspection_ledger"][0]
     assert event["outcome"] is LedgerOutcome.PARTIAL
-    assert event["parser_diagnostic"]["check"] == "printf_invocation"
+    diagnostic = event["parser_diagnostic"]
+    assert diagnostic["cause"] == ParserCause.RUNTIME_DEPENDENT
+    assert diagnostic["check"] == ParserCheck.COMMAND_IDENTITY
+    assert diagnostic["unchecked_scope"] == "command_word"
+    assert source[diagnostic["source_start_offset"] : diagnostic["source_end_offset"]] == command
 
 
 def test_native_bound_cannot_hide_an_unreported_reconstructed_destructive_effect() -> None:

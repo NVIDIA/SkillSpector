@@ -149,17 +149,7 @@ class ShellArtifactEffects:
         ):
             self.store.invalidate(None)
             return False
-        source, destination = arguments
-        artifact = self.store.read(source)
-        if artifact is None:
-            self.store.invalidate(destination)
-            return False
-        previous = self.store.read(destination)
-        if previous is not None:
-            artifact = replace(artifact, executable=previous.executable)
-        elif self.store.exists(destination) is not False:
-            artifact = replace(artifact, executable=None)
-        return self.store.write(destination, artifact)
+        return self.store.copy(*arguments)
 
     def redirect_stdout(
         self, destination: str, variants: tuple[ShellArtifact, ...], *, append: bool = False
@@ -353,6 +343,8 @@ class ShellProducer:
     effects; it must not invoke a process or read a host file.
     """
 
+    MAX_CAPTURE_DEPTH = 12
+
     def __init__(
         self,
         store: ShellArtifactStore,
@@ -451,6 +443,8 @@ class ShellProducer:
         if not substitution:
             state.values[name] = self.word(raw, state)
             return [state]
+        if self.capture_depth >= self.MAX_CAPTURE_DEPTH:
+            raise _UnresolvedError
         self.capture_depth += 1
         try:
             captured = self.run(self.parse(substitution[1]), [state.copy()], capture=True)

@@ -30,11 +30,25 @@ skillspector scan ./my-skill/ --baseline .skillspector-baseline.yaml
 skillspector scan ./my-skill/ --baseline .skillspector-baseline.yaml --show-suppressed
 ```
 
+If scans use additional YARA rules, supply the same directory when generating
+and applying the baseline:
+
+```bash
+skillspector baseline ./my-skill/ --no-llm --yara-rules-dir ./team-rules/ -o baseline.yaml
+skillspector scan ./my-skill/ --no-llm --yara-rules-dir ./team-rules/ --baseline baseline.yaml
+```
+
+Custom rules are loaded alongside built-in rules, with includes disabled. A missing
+or invalid rule directory retains the scan's existing incomplete-analysis behavior;
+failed scans cannot generate a baseline. Changing source evidence or rule findings
+can invalidate exact fingerprints, so review new findings before regenerating.
+
+
 ## CLI
 
 | Command / option | Description |
 |------------------|-------------|
-| `skillspector baseline <path> [-o FILE] [--no-llm] [--reason TEXT]` | Scan and write a baseline that fingerprint-suppresses every current finding. Default output: `.skillspector-baseline.yaml`. |
+| `skillspector baseline <path> [-o FILE] [--no-llm] [--yara-rules-dir PATH] [--reason TEXT]` | Scan and write a baseline that fingerprint-suppresses every current finding. Default output: `.skillspector-baseline.yaml`. |
 | `skillspector scan <path> --baseline FILE` (`-b`) | Suppress findings matching the baseline before scoring/reporting. |
 | `skillspector scan <path> --baseline FILE --show-suppressed` | Also list the suppressed findings (they still don't affect the score). |
 | `skillspector scan <directory-or-local-zip> --use-shipped-baseline` | Apply the canonical `.skillspector-baseline.yaml` at the skill root after reviewing the author's suppressions. An explicit `--baseline` takes precedence. |
@@ -117,7 +131,14 @@ Field reference:
 | `id` (or `rule_id`) | `Finding.rule_id` | glob |
 | `path` (or `file`) | `Finding.file` | glob; `*` crosses `/`, `**` is an alias for `*` |
 | `message` | `Finding.message`, plus the matched text shown as `finding` in reports | glob, case-insensitive; wrap a keyword in `*` for substring |
+| `detector_message` (version 3) | `Finding.message` only | case-insensitive glob over the analyzer message |
 | `reason` | — | required; recorded in reports and audits |
+
+For a detector-only rule, set `version: 3` and use `detector_message` alongside
+the desired rule ID and path. Version 3 keeps the existing `message` behavior.
+When both fields are set, both must match. Older scanners reject version 3,
+so they cannot silently ignore the narrower selector. Existing version 1 and
+2 rules keep their behavior. Use fingerprints below to accept exact evidence.
 
 Glob matching uses Python's [`fnmatch`](https://docs.python.org/3/library/fnmatch.html),
 so `*` matches across path separators (`*SKILL.md` matches `a/b/SKILL.md`).

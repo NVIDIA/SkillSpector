@@ -42,9 +42,7 @@ from random import uniform
 from typing import Any, Literal, cast, get_args
 
 import tiktoken
-from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import BaseMessage
-from langchain_openai.chat_models.base import BaseChatOpenAI
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from tiktoken import registry as tiktoken_registry
 
@@ -71,8 +69,10 @@ from skillspector.llm_utils import (
     _ainvoke_with_usage,
     _invoke_with_usage,
     bind_structured_output,
+    bind_structured_output_fallback,
     chat_model_provider_name,
     get_chat_model,
+    is_structured_output_rejection,
     new_inference_usage_collector,
     structured_output_instructions,
 )
@@ -81,17 +81,19 @@ from skillspector.model_info import get_max_input_tokens
 from skillspector.models import Finding
 from skillspector.providers import UnknownProviderError, get_active_provider, has_cli_capability
 from skillspector.providers._agent_cli import MAX_INPUT_BYTES
-from skillspector.providers.gemini import GeminiProvider
 from skillspector.response_recovery import (
     parse_recovery_value,
     recover_payload,
     recovery_field_choices,
 )
+from skillspector.semantic_runtime import STRUCTURED_OUTPUT_UNAVAILABLE_ERROR
+from skillspector.state import LLMCallRecord, llm_call_record
 from skillspector.structured_response import (
     ResponseIssue,
     completed_response_text,
     validate_payload,
 )
+from skillspector.terminal_text import visible_terminal_text
 
 logger = get_logger(__name__)
 
@@ -186,6 +188,8 @@ REQUEST_FRAMING_TOKENS = 256
 
 def _input_token_counter_key(chat_model: object) -> tuple[object, ...]:
     """Retain the selected counter for equivalent client configurations."""
+    from langchain_openai.chat_models.base import BaseChatOpenAI
+
     if not isinstance(chat_model, BaseChatOpenAI):
         return ("conservative_utf8_bytes",)
     custom = getattr(chat_model, "custom_get_token_ids", None)
@@ -205,6 +209,7 @@ def _input_token_counter(chat_model: object) -> tuple[Callable[[str], int], str]
     A model label must not silently inherit another model's tokenizer. Byte
     length is a conservative bound for text when no verified codec is known.
     """
+    from langchain_openai.chat_models.base import BaseChatOpenAI
 
     def byte_bound(text: str) -> int:
         return len(text.encode("utf-8", errors="replace"))
@@ -253,6 +258,18 @@ class LLMInputBudgetError(RuntimeError):
 
 class LLMRuntimeLimitError(RuntimeError):
     """Signal that no shared scan time remains for an LLM operation."""
+
+
+class LLMStructuredOutputUnavailableError(Exception):
+    """The gateway rejected structured output in both available shapes.
+
+    Raised when a provider answers the ``json_schema`` response format with
+    HTTP 400 and the unforced tool-calling retry is rejected the same way:
+    the gateway cannot serve structured output at all, so the batch has no
+    recovery left. It is a plain :class:`Exception`, not a ``ValueError``,
+    so batch execution records it as a failure instead of treating it as a
+    misconfiguration that aborts the scan.
+    """
 
 
 _RETRYABLE_PROVIDER_ERROR_NAMES = frozenset(
@@ -605,6 +622,9 @@ def _uses_native_connection_retries(
     max_retries: int = API_CONNECTION_MAX_RETRIES,
 ) -> bool:
     """Set the native retry budget and report whether native retries remain enabled."""
+    from langchain_anthropic import ChatAnthropic
+    from langchain_openai.chat_models.base import BaseChatOpenAI
+
     if isinstance(chat_model, BaseChatOpenAI):
         for client in (chat_model.root_client, chat_model.root_async_client):
             if client is not None:
@@ -622,6 +642,9 @@ def _retarget_request_timeout(chat_model: object, timeout: float | None) -> bool
     Returns ``False`` for transports that keep no mutable deadline, so the caller can
     fall back to constructing a replacement model for that call.
     """
+    from langchain_anthropic import ChatAnthropic
+    from langchain_openai.chat_models.base import BaseChatOpenAI
+
     if isinstance(chat_model, BaseChatOpenAI):
         clients = (chat_model.root_client, chat_model.root_async_client)
         if any(client is None for client in clients):
@@ -949,6 +972,11 @@ class Batch:
             )
         return label
 
+    @property
+    def log_label(self) -> str:
+        """Escape path controls for a single terminal log record."""
+        return visible_terminal_text(self.file_label)
+
 
 @dataclass(frozen=True)
 class BatchFailure:
@@ -976,6 +1004,30 @@ class _RecoveredBatch:
     values: list
     complete: bool
     failure: Exception | None = None
+
+
+def llm_call_record_for_outcome(node_id: str, outcome: BatchExecutionResult) -> LLMCallRecord:
+    """Build the call-log record for one analyzer run from its batch outcome.
+
+    A run whose every batch failed because the gateway rejects structured
+    output carries that as its error, so the report can tell a provider that
+    cannot serve structured output from a provider that was never reached.
+    Partial failures keep the existing error-free record: the provider did
+    serve some assessments, so the failure is a coverage gap, not an
+    unavailable LLM. A successful or recovered batch proves the provider
+    served an assessment, so the unavailable error is reserved for total
+    rejection.
+    """
+    if not outcome.failures:
+        return llm_call_record(node_id, ok=True)
+    if outcome.successful or outcome.recovered:
+        return llm_call_record(node_id, ok=False)
+    if all(
+        failure.reason is LedgerReason.LLM_STRUCTURED_OUTPUT_REJECTED
+        for failure in outcome.failures
+    ):
+        return llm_call_record(node_id, ok=False, error=STRUCTURED_OUTPUT_UNAVAILABLE_ERROR)
+    return llm_call_record(node_id, ok=False)
 
 
 @dataclass(frozen=True)
@@ -1549,6 +1601,10 @@ class LLMAnalyzerBase:
         self.recovery_rule_ids = recovery_rule_ids
         self._timeout = timeout
         self._dynamic_timeout = callable(timeout)
+        # Set once a gateway rejects the json_schema response format: later
+        # batches (and formatting retries) bind the schema as an unforced
+        # tool call instead of paying one rejected request per batch.
+        self._use_structured_output_fallback = False
         self._input_budget = get_max_input_tokens(model)
         self._request_ordinal = 0
         self._request_ordinal_lock = threading.Lock()
@@ -1582,8 +1638,32 @@ class LLMAnalyzerBase:
             chat_model=self._llm,
         )
 
-    def _bind_structured_output(self, llm: object, schema: type) -> object:
-        return bind_structured_output(llm, schema, self.model)
+    def _bind_structured_output(
+        self, llm: object, schema: type, *, preserve_text: str | None = None
+    ) -> object:
+        if self._use_structured_output_fallback:
+            fallback = bind_structured_output_fallback(
+                llm, schema, self.model, preserve_text=preserve_text
+            )
+            if fallback is not None:
+                return fallback
+        return bind_structured_output(llm, schema, self.model, preserve_text=preserve_text)
+
+    def _fallback_structured_output(self, llm: object) -> object | None:
+        """Rebind the response schema as an unforced tool call, once per analyzer.
+
+        Returns ``None`` when the model cannot take the fallback shape, so the
+        caller re-raises the original rejection instead of retrying a binding
+        that cannot help. Sets the instance flag on success: the gateway has
+        shown it rejects ``json_schema``, so later batches bind the fallback
+        directly.
+        """
+        if self.response_schema is None:
+            return None
+        fallback = bind_structured_output_fallback(llm, self.response_schema, self.model)
+        if fallback is not None:
+            self._use_structured_output_fallback = True
+        return fallback
 
     def _remaining_timeout(self) -> float | None:
         if callable(self._timeout):
@@ -1612,6 +1692,10 @@ class LLMAnalyzerBase:
         await asyncio.sleep(delay if remaining is None else min(delay, remaining))
 
     def _model_for_call(self) -> tuple[object, object | None]:
+        from langchain_openai.chat_models.base import BaseChatOpenAI
+
+        from skillspector.providers.gemini import GeminiProvider
+
         remaining = self._require_time_remaining()
         if not self._dynamic_timeout:
             return self._llm, self._structured_llm
@@ -1800,7 +1884,7 @@ class LLMAnalyzerBase:
                         logger.warning(
                             "LLM prompt for %s exceeds the provider input limit "
                             "(%d > %d bytes); the batch will fail closed",
-                            batch.file_label,
+                            batch.log_label,
                             size,
                             max_input_bytes,
                         )
@@ -1992,21 +2076,73 @@ class LLMAnalyzerBase:
         """Invoke and parse one batch synchronously."""
         logger.debug(
             "LLM call for %s (tokens~%d, findings=%d)",
-            batch.file_label,
+            batch.log_label,
             estimate_tokens(prompt),
             len(batch.findings),
         )
         llm, structured_llm = self._model_for_call()
         self._check_prompt_budget(prompt, chat_model=llm)
+        # Snapshot whether this request started on the fallback binding. The
+        # shared flag only guides future bindings: a concurrent batch may flip
+        # it while this request is in flight, and that must not classify this
+        # request as already having tried the fallback.
+        started_on_fallback = self._use_structured_output_fallback
         if structured_llm:
+            if started_on_fallback:
+                # A gateway that rejected json_schema once rejects it for every
+                # batch: bind the fallback directly instead of paying for
+                # another rejected request.
+                structured_llm = self._bind_structured_output(llm, self.response_schema)  # type: ignore[arg-type]
             try:
                 response = self._invoke_with_failure_diagnostic(structured_llm, prompt)
                 _require_structured_response(response)
             except (StructuredOutputParseError, ValidationError) as exc:
                 raise _StructuredResponseValidationError(getattr(exc, "issue", None)) from exc
+            except Exception as exc:
+                if is_structured_output_rejection(exc) and started_on_fallback:
+                    # This batch already ran on the fallback binding: both
+                    # shapes were rejected, so there is no recovery left.
+                    raise LLMStructuredOutputUnavailableError(
+                        "provider rejected structured output (response_format "
+                        "unsupported; tool-calling fallback also rejected)"
+                    ) from exc
+                if not is_structured_output_rejection(exc):
+                    raise
+                # Refresh the remaining workflow deadline and request timeout
+                # before the fallback call: _model_for_call() ran before the
+                # initial request, so the retry must not reuse that earlier
+                # timeout once the deadline has expired.
+                self._require_time_remaining()
+                llm, _ = self._model_for_call()
+                fallback = self._fallback_structured_output(llm)
+                if fallback is None:
+                    raise
+                logger.warning(
+                    "LLM structured output rejected for %s; retrying with tool calling",
+                    batch.log_label,
+                )
+                try:
+                    response = self._invoke_with_failure_diagnostic(fallback, prompt)
+                    _require_structured_response(response)
+                except (StructuredOutputParseError, ValidationError) as retry_exc:
+                    raise _StructuredResponseValidationError(
+                        getattr(retry_exc, "issue", None)
+                    ) from retry_exc
+                except Exception as retry_exc:
+                    # The fallback runs inside the handler for the initial
+                    # rejection, so Python links that rejection as this
+                    # error's implicit context. Stop the walk there: only
+                    # the fallback request's own failure may report the
+                    # run as structured-output unavailable.
+                    if is_structured_output_rejection(retry_exc, stop_before=exc):
+                        raise LLMStructuredOutputUnavailableError(
+                            "provider rejected structured output (response_format "
+                            "unsupported; tool-calling fallback also rejected)"
+                        ) from retry_exc
+                    raise
         else:
             response = _raw_response_text(self._invoke_with_failure_diagnostic(llm, prompt))
-        logger.debug("LLM response for %s", batch.file_label)
+        logger.debug("LLM response for %s", batch.log_label)
         return batch, self.parse_response(response, batch)
 
     def _formatting_call(self, source: str) -> tuple[object, str]:
@@ -2029,10 +2165,9 @@ class LLMAnalyzerBase:
             )
         llm, _ = self._model_for_call()
         self._check_prompt_budget(prompt, chat_model=llm)
-        return bind_structured_output(
+        return self._bind_structured_output(
             llm,
             schema,
-            self.model,
             preserve_text=source,
         ), prompt
 
@@ -2481,7 +2616,7 @@ class LLMAnalyzerBase:
                 structured_retries += 1
                 logger.warning(
                     "LLM structured response validation failed for %s; retrying in %.2fs (%d/%d)",
-                    batch.file_label,
+                    batch.log_label,
                     delay,
                     structured_retries,
                     STRUCTURED_RESPONSE_MAX_RETRIES,
@@ -2490,6 +2625,8 @@ class LLMAnalyzerBase:
             except LLMRuntimeLimitError:
                 raise
             except Exception as exc:
+                if isinstance(exc, LLMStructuredOutputUnavailableError):
+                    retry_outcome.reason = LedgerReason.LLM_STRUCTURED_OUTPUT_REJECTED
                 retryable = _is_retryable_provider_error(exc)
                 if not retryable:
                     self._require_time_remaining()
@@ -2517,7 +2654,7 @@ class LLMAnalyzerBase:
                 connection_retries += 1
                 logger.warning(
                     "Transient LLM provider failure for %s; retrying in %.2fs (%d/%d)",
-                    batch.file_label,
+                    batch.log_label,
                     delay,
                     connection_retries,
                     API_CONNECTION_MAX_RETRIES,
@@ -2530,21 +2667,73 @@ class LLMAnalyzerBase:
         """Invoke and parse one batch asynchronously."""
         logger.debug(
             "LLM call for %s (tokens~%d, findings=%d)",
-            batch.file_label,
+            batch.log_label,
             estimate_tokens(prompt),
             len(batch.findings),
         )
         llm, structured_llm = self._model_for_call()
         self._check_prompt_budget(prompt, chat_model=llm)
+        # Snapshot whether this request started on the fallback binding. The
+        # shared flag only guides future bindings: a concurrent batch may flip
+        # it while this request is in flight, and that must not classify this
+        # request as already having tried the fallback.
+        started_on_fallback = self._use_structured_output_fallback
         if structured_llm:
+            if started_on_fallback:
+                # A gateway that rejected json_schema once rejects it for every
+                # batch: bind the fallback directly instead of paying for
+                # another rejected request.
+                structured_llm = self._bind_structured_output(llm, self.response_schema)  # type: ignore[arg-type]
             try:
                 response = await self._ainvoke_with_failure_diagnostic(structured_llm, prompt)
                 _require_structured_response(response)
             except (StructuredOutputParseError, ValidationError) as exc:
                 raise _StructuredResponseValidationError(getattr(exc, "issue", None)) from exc
+            except Exception as exc:
+                if is_structured_output_rejection(exc) and started_on_fallback:
+                    # This batch already ran on the fallback binding: both
+                    # shapes were rejected, so there is no recovery left.
+                    raise LLMStructuredOutputUnavailableError(
+                        "provider rejected structured output (response_format "
+                        "unsupported; tool-calling fallback also rejected)"
+                    ) from exc
+                if not is_structured_output_rejection(exc):
+                    raise
+                # Refresh the remaining workflow deadline and request timeout
+                # before the fallback call: _model_for_call() ran before the
+                # initial request, so the retry must not reuse that earlier
+                # timeout once the deadline has expired.
+                self._require_time_remaining()
+                llm, _ = self._model_for_call()
+                fallback = self._fallback_structured_output(llm)
+                if fallback is None:
+                    raise
+                logger.warning(
+                    "LLM structured output rejected for %s; retrying with tool calling",
+                    batch.log_label,
+                )
+                try:
+                    response = await self._ainvoke_with_failure_diagnostic(fallback, prompt)
+                    _require_structured_response(response)
+                except (StructuredOutputParseError, ValidationError) as retry_exc:
+                    raise _StructuredResponseValidationError(
+                        getattr(retry_exc, "issue", None)
+                    ) from retry_exc
+                except Exception as retry_exc:
+                    # The fallback runs inside the handler for the initial
+                    # rejection, so Python links that rejection as this
+                    # error's implicit context. Stop the walk there: only
+                    # the fallback request's own failure may report the
+                    # run as structured-output unavailable.
+                    if is_structured_output_rejection(retry_exc, stop_before=exc):
+                        raise LLMStructuredOutputUnavailableError(
+                            "provider rejected structured output (response_format "
+                            "unsupported; tool-calling fallback also rejected)"
+                        ) from retry_exc
+                    raise
         else:
             response = _raw_response_text(await self._ainvoke_with_failure_diagnostic(llm, prompt))
-        logger.debug("LLM response for %s", batch.file_label)
+        logger.debug("LLM response for %s", batch.log_label)
         return batch, self.parse_response(response, batch)
 
     async def _ainvoke_batch_with_retries(
@@ -2608,7 +2797,7 @@ class LLMAnalyzerBase:
                 structured_retries += 1
                 logger.warning(
                     "LLM structured response validation failed for %s; retrying in %.2fs (%d/%d)",
-                    batch.file_label,
+                    batch.log_label,
                     delay,
                     structured_retries,
                     STRUCTURED_RESPONSE_MAX_RETRIES,
@@ -2617,6 +2806,8 @@ class LLMAnalyzerBase:
             except LLMRuntimeLimitError:
                 raise
             except Exception as exc:
+                if isinstance(exc, LLMStructuredOutputUnavailableError):
+                    retry_outcome.reason = LedgerReason.LLM_STRUCTURED_OUTPUT_REJECTED
                 retryable = _is_retryable_provider_error(exc)
                 if not retryable:
                     self._require_time_remaining()
@@ -2644,7 +2835,7 @@ class LLMAnalyzerBase:
                 connection_retries += 1
                 logger.warning(
                     "Transient LLM provider failure for %s; retrying in %.2fs (%d/%d)",
-                    batch.file_label,
+                    batch.log_label,
                     delay,
                     connection_retries,
                     API_CONNECTION_MAX_RETRIES,
@@ -2687,7 +2878,7 @@ class LLMAnalyzerBase:
             except _StructuredResponseValidationError as exc:
                 logger.warning(
                     "LLM response validation failed for %s (%s)",
-                    batch.file_label,
+                    batch.log_label,
                     exc.reason,
                 )
                 outcome.failures.append(
@@ -2708,7 +2899,7 @@ class LLMAnalyzerBase:
             except (ValueError, NotImplementedError):
                 raise
             except Exception as exc:
-                logger.warning("LLM batch failed for %s (%s)", batch.file_label, type(exc).__name__)
+                logger.warning("LLM batch failed for %s (%s)", batch.log_label, type(exc).__name__)
                 outcome.failures.append(
                     BatchFailure(
                         batch=batch,
@@ -2837,7 +3028,7 @@ class LLMAnalyzerBase:
             if isinstance(result, _StructuredResponseValidationError):
                 logger.warning(
                     "LLM response validation failed for %s (%s)",
-                    batch.file_label,
+                    batch.log_label,
                     result.reason,
                 )
                 outcome.failures.append(
@@ -2861,7 +3052,7 @@ class LLMAnalyzerBase:
                 raise result
             if isinstance(result, BaseException):
                 logger.warning(
-                    "LLM batch failed for %s (%s)", batch.file_label, type(result).__name__
+                    "LLM batch failed for %s (%s)", batch.log_label, type(result).__name__
                 )
                 outcome.failures.append(
                     BatchFailure(

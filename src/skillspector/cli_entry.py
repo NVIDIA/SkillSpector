@@ -9,7 +9,7 @@ they are not a separate scanner or a provider-free execution path.
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Any
 
 import click
 import typer
@@ -20,7 +20,17 @@ from typer.main import get_group
 from skillspector import __version__
 
 
-class _LazyCommandGroup(TyperGroup):
+class _VerbatimArgsGroup(TyperGroup):
+    """Receive arguments exactly as the shell passed them, as on POSIX."""
+
+    def main(self, *args: Any, **kwargs: Any) -> Any:
+        # On Windows, Click expands globs, ~ and environment variables in sys.argv by
+        # default, turning a quoted --exclude 'tests/*' into the matching file names.
+        kwargs.setdefault("windows_expand_args", False)
+        return super().main(*args, **kwargs)
+
+
+class _LazyCommandGroup(_VerbatimArgsGroup):
     """Let eager root options finish before importing the command implementation."""
 
     def _load_commands(self) -> None:
@@ -47,6 +57,20 @@ def version_callback(value: bool) -> None:
         raise typer.Exit()
 
 
+def _pi_path_interpreter(value: bool) -> None:
+    """Identify this CLI's local Python without loading the scanner or inspecting a scan input."""
+    if value:
+        import json
+        import sys
+
+        from skillspector.windows_path import classify
+
+        if sys.platform != "win32" or classify(sys.executable) != "file":
+            raise typer.Exit(1)
+        typer.echo(json.dumps(["skillspector.pi.python.v1", sys.executable], ensure_ascii=True))
+        raise typer.Exit()
+
+
 def main(
     version: Annotated[
         bool | None,
@@ -58,6 +82,12 @@ def main(
             is_eager=True,
         ),
     ] = None,
+    pi_path_interpreter: Annotated[
+        bool | None,
+        typer.Option(
+            "--pi-path-interpreter", hidden=True, callback=_pi_path_interpreter, is_eager=True
+        ),
+    ] = None,
 ) -> None:
     """
     SkillSpector - Security scanner for AI agent skills (LangGraph).
@@ -67,8 +97,8 @@ def main(
     """
 
 
-def create_app(*, cls: type[TyperGroup] | None = None) -> typer.Typer:
-    """Share root options and help between the console and implementation apps."""
+def create_app(*, cls: type[_VerbatimArgsGroup] = _VerbatimArgsGroup) -> typer.Typer:
+    """Share root options, help and argv handling between the console and implementation apps."""
     application = typer.Typer(
         name="skillspector",
         help="Security scanner for AI agent skills (LangGraph). Detect vulnerabilities before installation.",

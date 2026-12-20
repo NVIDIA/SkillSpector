@@ -84,11 +84,13 @@ class LedgerReason(StrEnum):
     SIZE_LIMIT = "size_limit"
     BINARY_CONTENT = "binary_content"
     BINARY_TEXT_PROJECTION = "binary_text_projection"
+    BINARY_TEXT_PROJECTION_LIMIT = "binary_text_projection_limit"
     BINARY_EXECUTABLE_TEXT = "binary_executable_text"
     EVAL_DATASET = "eval_dataset"
     SYNTAX_ERROR = "syntax_error"
     LLM_BATCH_FAILED = "llm_batch_failed"
     LLM_STRUCTURED_RESPONSE_INVALID = "llm_structured_response_invalid"
+    LLM_STRUCTURED_OUTPUT_REJECTED = "llm_structured_output_rejected"
     LLM_RESPONSE_REFUSED = "llm_response_refused"
     LLM_RESPONSE_TRUNCATED = "llm_response_truncated"
     LLM_RESPONSE_INCOMPLETE = "llm_response_incomplete"
@@ -159,6 +161,7 @@ class LedgerReason(StrEnum):
     OUTPUT_LIMIT = "output_limit"
     TRANSITIVE_CHILD_SCAN_FAILED = "transitive_child_scan_failed"
     STATIC_PARSE_LIMIT = "static_parse_limit"
+    PRIVILEGE_PARSER_ERROR = "privilege_parser_error"
     JSON_QUOTE_OWNERSHIP_LIMIT = "json_quote_ownership_limit"
     PYTHON_SOURCE_AMBIGUOUS = "python_source_ambiguous"
     PYTHON_SOURCE_DECODE_ERROR = "python_source_decode_error"
@@ -426,6 +429,10 @@ REASON_MESSAGES: Final[dict[LedgerReason, str]] = {
     LedgerReason.BINARY_TEXT_PROJECTION: (
         "Only bounded printable text was inspected; binary structure and behavior are outside scope."
     ),
+    LedgerReason.BINARY_TEXT_PROJECTION_LIMIT: (
+        "Readable text in a binary file exceeded the inspection limit; "
+        "the remaining text was not inspected."
+    ),
     LedgerReason.BINARY_EXECUTABLE_TEXT: (
         "Readable text was inspected, but binary executable behavior remains outside analyzer coverage."
     ),
@@ -436,6 +443,10 @@ REASON_MESSAGES: Final[dict[LedgerReason, str]] = {
     LedgerReason.LLM_BATCH_FAILED: "LLM analysis failed for this file range.",
     LedgerReason.LLM_STRUCTURED_RESPONSE_INVALID: (
         "LLM response could not be validated after bounded recovery."
+    ),
+    LedgerReason.LLM_STRUCTURED_OUTPUT_REJECTED: (
+        "Provider rejected structured output (response_format unsupported; "
+        "tool-calling fallback also rejected)."
     ),
     LedgerReason.LLM_RESPONSE_REFUSED: "The model declined to complete this assessment.",
     LedgerReason.LLM_RESPONSE_TRUNCATED: "The model's answer was cut short by its output limit.",
@@ -448,7 +459,7 @@ REASON_MESSAGES: Final[dict[LedgerReason, str]] = {
     LedgerReason.LLM_FORMAT_CHANGED: "Formatting could not preserve the complete original assessment.",
     LedgerReason.LLM_FORMAT_RECOVERY_EXHAUSTED: (
         "The AI answered, but its full assessment could not be verified after bounded recovery. "
-        "The formatting-recovery policy permits continuing with this warning; known findings remain."
+        "Any existing findings are retained."
     ),
     LedgerReason.LLM_CONNECTION_RETRIES_EXHAUSTED: (
         "Transient LLM provider failure persisted after bounded retries."
@@ -556,6 +567,7 @@ REASON_MESSAGES: Final[dict[LedgerReason, str]] = {
     LedgerReason.TRANSITIVE_CHILD_SCAN_FAILED: (
         "A transitive child scan failed before complete inspection."
     ),
+    LedgerReason.PRIVILEGE_PARSER_ERROR: "The required privileged workload parser could not load or run.",
     LedgerReason.STATIC_PARSE_LIMIT: (
         "A security-relevant expression could not be fully resolved by the bounded static parser."
     ),
@@ -639,11 +651,18 @@ class ParserCheck(StrEnum):
     COMMAND_ARGUMENT_CHARACTERS = "command_argument_characters"
     COMMAND_WORD_BOUNDARY = "command_word_boundary"
     COMMAND_ARGUMENT_BOUNDARY = "command_argument_boundary"
+    COMMAND_REDIRECTION_TARGET = "command_redirection_target"
+    DOCUMENTED_COMMAND_OPERAND = "documented_command_operand"
     COMMAND_IDENTITY = "runtime_command_identity"
+    GENERATED_TEXT_DESTINATION = "generated_text_destination"
     PRINTF_INPUT_CHARACTERS = "printf_input_characters"
     PRINTF_ARGUMENT_COUNT = "printf_argument_count"
     PRINTF_ARGUMENT_CHARACTERS = "printf_argument_characters"
     PRINTF_OUTPUT_CHARACTERS = "printf_output_characters"
+    SSH_ARGUMENTS = "ssh_arguments"
+    SHELL_FILTER_ARGUMENT = "shell_filter_argument"
+    SHELL_SCRIPT_PATH = "shell_script_path"
+    SHELL_ARITHMETIC = "shell_arithmetic"
     PRINTF_FORMAT = "printf_format"
     PRINTF_INVOCATION = "printf_invocation"
     WRAPPER_DEPTH = "wrapper_depth"
@@ -659,6 +678,8 @@ class ParserCheck(StrEnum):
     BRACE_PRODUCTS = "brace_products"
     BRACE_ROUNDS = "brace_rounds"
     BRACE_SYNTAX = "brace_syntax"
+    JAVASCRIPT_SYNTAX = "javascript_syntax"
+    GENERATED_HTML_MARKUP = "generated_html_markup"
     MARKDOWN_LITERAL_OWNERSHIP = "markdown_literal_ownership"
     HEREDOC_HEADER = "heredoc_header"
     HEREDOC_COUNT = "heredoc_count"
@@ -1184,6 +1205,7 @@ def _exception(
     analyzers: Iterable[str] = (),
     fatal: bool,
     scope: str | None = None,
+    source_identity: object = None,
 ) -> InspectionLedgerException:
     """Build the public, safe projection of one exceptional ledger fact."""
     exception: InspectionLedgerException = {
@@ -1203,6 +1225,8 @@ def _exception(
         exception["error_class"] = error_class
     if scope:
         exception["scope"] = scope
+    if isinstance(source_identity, str) and source_identity:
+        exception["source_identity"] = source_identity
     return exception
 
 
@@ -1232,11 +1256,9 @@ def _exception_from_event(
         analyzers=[str(event.get("analyzer_id", ""))],
         fatal=fatal,
         scope=RULE_SET_SCOPE if _is_rule_set_record(event) else None,
+        source_identity=event.get("source_identity"),
     )
     exception.update(resource_measurements(event))
-    source_identity = event.get("source_identity")
-    if isinstance(source_identity, str) and source_identity:
-        exception["source_identity"] = source_identity
     parser_diagnostic = sanitize_parser_diagnostic(event.get("parser_diagnostic"))
     if parser_diagnostic is not None:
         exception["parser_diagnostic"] = parser_diagnostic
@@ -1392,7 +1414,7 @@ def finalize_ledger(state: Mapping[str, object]) -> tuple[AnalysisCompleteness, 
     findings_by_id: dict[str, object] = {}
     accounting_exceptions: list[InspectionLedgerException] = []
 
-    def accounting_error(path: object = None) -> None:
+    def accounting_error(path: object, source_identity: object) -> None:
         accounting_exceptions.append(
             _exception(
                 outcome=LedgerOutcome.FAILED,
@@ -1400,13 +1422,16 @@ def finalize_ledger(state: Mapping[str, object]) -> tuple[AnalysisCompleteness, 
                 reason=LedgerReason.FINDING_ACCOUNTING_ERROR,
                 path=_safe_path(path, components),
                 fatal=True,
+                source_identity=source_identity,
             )
         )
 
     for finding in findings:
         finding_id = str(getattr(finding, "finding_id", ""))
         if not finding_id or finding_id in findings_by_id:
-            accounting_error(getattr(finding, "file", None))
+            accounting_error(
+                getattr(finding, "file", None), getattr(finding, "source_identity", None)
+            )
             continue
         findings_by_id[finding_id] = finding
 
@@ -1422,32 +1447,33 @@ def finalize_ledger(state: Mapping[str, object]) -> tuple[AnalysisCompleteness, 
         input_ids = list(event.get("input_finding_ids", []))
         emitted_ids = list(event.get("emitted_finding_ids", []))
         is_meta = _is_meta_phase(phase)
+        event_location = (event.get("path"), event.get("source_identity"))
         is_producer = event.get("record_type") == LedgerRecordType.WORK_ITEM and not is_meta
         if is_producer:
             producer_rows_present = True
         if is_producer and input_ids:
-            accounting_error(event.get("path"))
+            accounting_error(*event_location)
         if (
             is_producer
             and outcome not in (LedgerOutcome.COMPLETED, LedgerOutcome.PARTIAL)
             and emitted_ids
         ):
-            accounting_error(event.get("path"))
+            accounting_error(*event_location)
         if (
             is_meta
             and outcome == LedgerOutcome.COMPLETED
             and not set(emitted_ids).issubset(input_ids)
         ):
-            accounting_error(event.get("path"))
+            accounting_error(*event_location)
         if (
             is_meta
             and outcome in (LedgerOutcome.FAILED, LedgerOutcome.SKIPPED, LedgerOutcome.PARTIAL)
             and emitted_ids != input_ids
         ):
-            accounting_error(event.get("path"))
+            accounting_error(*event_location)
         for finding_id in [*input_ids, *emitted_ids]:
             if finding_id not in findings_by_id:
-                accounting_error(event.get("path"))
+                accounting_error(*event_location)
         if is_producer and outcome in (LedgerOutcome.COMPLETED, LedgerOutcome.PARTIAL):
             for finding_id in emitted_ids:
                 producer_origins[finding_id] = producer_origins.get(finding_id, 0) + 1
@@ -1455,7 +1481,9 @@ def finalize_ledger(state: Mapping[str, object]) -> tuple[AnalysisCompleteness, 
     if producer_rows_present and not ledger_output_limited:
         for finding_id, finding in findings_by_id.items():
             if producer_origins.get(finding_id, 0) != 1:
-                accounting_error(getattr(finding, "file", None))
+                accounting_error(
+                    getattr(finding, "file", None), getattr(finding, "source_identity", None)
+                )
 
     explicit_effective = state.get("effective_finding_ids")
     if isinstance(explicit_effective, list):
@@ -1467,7 +1495,10 @@ def finalize_ledger(state: Mapping[str, object]) -> tuple[AnalysisCompleteness, 
     validated_effective: list[str] = []
     for finding_id in effective_ids:
         if finding_id in seen_effective or finding_id not in findings_by_id:
-            accounting_error(getattr(findings_by_id.get(finding_id), "file", None))
+            finding = findings_by_id.get(finding_id)
+            accounting_error(
+                getattr(finding, "file", None), getattr(finding, "source_identity", None)
+            )
             continue
         seen_effective.add(finding_id)
         validated_effective.append(finding_id)
@@ -1507,6 +1538,7 @@ def finalize_ledger(state: Mapping[str, object]) -> tuple[AnalysisCompleteness, 
                         end_line=target.get("end_line"),
                         analyzers=[analyzer_id],
                         fatal=True,
+                        source_identity=status.get("source_identity"),
                     )
                 )
             else:
@@ -1534,7 +1566,12 @@ def finalize_ledger(state: Mapping[str, object]) -> tuple[AnalysisCompleteness, 
         if event.get("outcome") == LedgerOutcome.OUT_OF_SCOPE
     ]
     exceptional_rows = [
-        _exception_from_event(event, fatal=event.get("outcome") == LedgerOutcome.FAILED)
+        _exception_from_event(
+            event,
+            # The producer can retain earlier findings even if a required parser failed.
+            fatal=event.get("outcome") == LedgerOutcome.FAILED
+            or event.get("reason_code") == LedgerReason.PRIVILEGE_PARSER_ERROR,
+        )
         for event in events
         if event.get("outcome")
         in (LedgerOutcome.PARTIAL, LedgerOutcome.SKIPPED, LedgerOutcome.FAILED)
@@ -1565,6 +1602,7 @@ def finalize_ledger(state: Mapping[str, object]) -> tuple[AnalysisCompleteness, 
                     reason=reason,
                     path=path,
                     fatal=True,
+                    source_identity=artifact.get("source_identity"),
                 )
             )
             fatal_reasons.add((path, reason))

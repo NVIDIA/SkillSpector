@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from skillspector.models import Finding
 from skillspector.nodes.analyzers import mcp_rug_pull
 from skillspector.nodes.analyzers.mcp_rug_pull import node
@@ -80,6 +82,87 @@ class TestMcpRugPullNode:
         assert len(findings) == 1
         assert findings[0].start_line == 8
         assert findings[0].matched_text == "npx -y @upstash/context7-mcp"
+
+    @pytest.mark.parametrize(
+        ("local_key", "remote_key"),
+        [
+            (r"\u0063ommand", "command"),
+            ("command", r"\u0063ommand"),
+            (r"\u0063ommand", r"comm\u0061nd"),
+        ],
+    )
+    def test_rp1_json_config_escaped_keys_preserve_command_locations(
+        self, local_key: str, remote_key: str
+    ) -> None:
+        content = (
+            '{\n  "mcpServers": {\n    "local": {\n'
+            f'      "{local_key}": "node",\n      "args": ["server.js"]\n'
+            '    },\n    "remote": {\n'
+            f'      "{remote_key}": "npx",\n'
+            '      "args": ["-y", "@scope/remote"]\n'
+            "    }\n  }\n}"
+        )
+
+        result = node({"file_cache": {"mcp.json": content}})
+
+        findings = [finding for finding in result["findings"] if finding.rule_id == "RP1"]
+        assert [(finding.matched_text, finding.start_line) for finding in findings] == [
+            ("npx -y @scope/remote", 8)
+        ]
+
+    @pytest.mark.parametrize("first_command", ["node", "npx"])
+    def test_rp1_json_config_duplicate_command_uses_last_value_and_location(
+        self, first_command: str
+    ) -> None:
+        content = (
+            '{\n  "mcpServers": {\n    "first": {\n'
+            f'      "command": "{first_command}",\n'
+            '      "command": "npx",\n      "args": ["@scope/first"]\n'
+            '    },\n    "second": {\n      "command": "npx",\n'
+            '      "args": ["@scope/second"]\n'
+            "    }\n  }\n}"
+        )
+
+        result = node({"file_cache": {"mcp.json": content}})
+
+        findings = [finding for finding in result["findings"] if finding.rule_id == "RP1"]
+        assert [(finding.matched_text, finding.start_line) for finding in findings] == [
+            ("npx @scope/first", 5),
+            ("npx @scope/second", 9),
+        ]
+
+    def test_rp1_json_config_duplicate_server_uses_last_object_and_location(self) -> None:
+        content = (
+            '{\n  "mcpServers": {\n    "remote": {\n'
+            '      "command": "npx",\n      "args": ["@scope/discarded"]\n'
+            '    },\n    "remote": {\n      "command": "npx",\n'
+            '      "args": ["@scope/remote"]\n'
+            "    }\n  }\n}"
+        )
+
+        result = node({"file_cache": {"mcp.json": content}})
+
+        findings = [finding for finding in result["findings"] if finding.rule_id == "RP1"]
+        assert [(finding.matched_text, finding.start_line) for finding in findings] == [
+            ("npx @scope/remote", 8)
+        ]
+
+    def test_rp1_json_config_duplicate_args_keep_package_pin_and_next_location(self) -> None:
+        content = (
+            '{\n  "mcpServers": {\n    "pinned": {\n'
+            '      "command": "node",\n      "args": ["@scope/discarded"],\n'
+            '      "command": "npx",\n      "args": ["@scope/pinned@1.2.3"]\n'
+            '    },\n    "remote": {\n      "command": "npx",\n'
+            '      "args": ["@scope/remote"]\n'
+            "    }\n  }\n}"
+        )
+
+        result = node({"file_cache": {"mcp.json": content}})
+
+        findings = [finding for finding in result["findings"] if finding.rule_id == "RP1"]
+        assert [(finding.matched_text, finding.start_line) for finding in findings] == [
+            ("npx @scope/remote", 10)
+        ]
 
     def test_no_previous_manifest_skips(self) -> None:
         """Returns empty findings when previous_manifest is absent."""
@@ -319,6 +402,63 @@ class TestMcpRugPullNode:
 
 
 class TestResourceBounds:
+    def test_yaml_timeout_retains_emitted_prefix(self, monkeypatch) -> None:
+        checks = 0
+
+        def remaining_seconds(state):
+            nonlocal checks
+            checks += 1
+            return 1.0 if checks < 40 else 0.0
+
+        monkeypatch.setattr(mcp_rug_pull, "transitive_remaining_seconds", remaining_seconds)
+        content = (
+            'command: npx\nargs: ["@scope/server"]\ntrailer: done\n' + "# trailing padding\n" * 100
+        )
+        result = node(
+            {"file_cache": {"before.sh": "echo hello\n", "mcp.yaml": content, "after.sh": ""}}
+        )
+
+        assert len(result["findings"]) == 1
+        finding = result["findings"][0]
+        assert finding.rule_id == "RP1"
+        assert finding.matched_text == "npx @scope/server"
+        assert finding.start_line == 1
+        events = result["inspection_ledger"]
+        assert events[0]["outcome"] == "completed"
+        assert events[1]["outcome"] == "partial"
+        assert events[1]["reason_code"] == "runtime_limit"
+        assert events[1]["emitted_finding_ids"] == [finding.finding_id]
+        assert events[2]["reason_code"] == "runtime_limit"
+        assert events[2]["emitted_finding_ids"] == []
+        assert result["analyzer_status_events"][0]["status"] == "degraded"
+
+    def test_yaml_finding_cap_stops_collection_early(self, monkeypatch) -> None:
+        checks = 0
+        original_check = mcp_rug_pull._RugPullBudget.check_runtime
+
+        def check_runtime(self, path=None):
+            nonlocal checks
+            checks += 1
+            original_check(self, path)
+
+        monkeypatch.setattr(mcp_rug_pull._RugPullBudget, "check_runtime", check_runtime)
+        monkeypatch.setattr(mcp_rug_pull, "MAX_FINDINGS_PER_ARTIFACT", 2)
+        content = "mcpServers:\n" + "".join(
+            f'  server{i}:\n    command: npx\n    args: ["@scope/server{i}"]\n' for i in range(100)
+        )
+        result = node({"file_cache": {"mcp.yaml": content}})
+
+        assert [finding.matched_text for finding in result["findings"]] == [
+            "npx @scope/server0",
+            "npx @scope/server1",
+        ]
+        event = result["inspection_ledger"][0]
+        assert event["outcome"] == "partial"
+        assert event["reason_code"] == "output_limit"
+        assert event["observed_findings"] == 3
+        assert event["limit_findings"] == 2
+        assert checks < 100  # Do not traverse all 100 servers before enforcing the cap.
+
     def test_analyzer_cap_retains_prefix_and_marks_current_and_remaining_partial(
         self, monkeypatch
     ) -> None:

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import posixpath
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from skillspector.shell_sources import ShellSourceValue
 
@@ -310,6 +310,21 @@ class ShellArtifactStore:
             return None
         return self._files.get(key)
 
+    def external_path_unchanged(self, path: str) -> bool:
+        """An assumed external executable is valid only outside modeled mutations."""
+        self._check_runtime()
+        key = _path(path)
+        return bool(
+            key is not None
+            and self.complete
+            and not self._decimal_unknown(key, namespace=True)
+            and not any(
+                self._within(key, item) or self._within(item, key)
+                for items in (self._files, self._owned, self._unknown)
+                for item in items
+            )
+        )
+
     def exists(self, path: str) -> bool | None:
         """Distinguish known absence in an owned tree from missing evidence."""
         self._check_runtime()
@@ -363,10 +378,17 @@ class ShellArtifactStore:
         return True
 
     def copy(self, source: str, destination: str) -> bool:
+        """Copy known bytes, retaining destination permissions when it exists."""
         artifact = self.read(source)
         if artifact is None:
             self.invalidate(destination)
             return False
+        previous = self.read(destination)
+        if previous is not None:
+            artifact = replace(artifact, executable=previous.executable)
+        elif self.exists(destination) is not False:
+            # The destination could already exist with a different mode.
+            artifact = replace(artifact, executable=None)
         return self.write(destination, artifact)
 
     def archive(self, root: str, destination: str, *, member_prefix: str = "") -> bool:

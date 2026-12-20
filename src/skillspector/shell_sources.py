@@ -86,6 +86,14 @@ def _canonical_path(path: str, *, allow_parent: bool = False) -> str | None:
     return "/".join(parts) or ("." if allow_parent else None)
 
 
+def bundled_script_sibling(path: str, suffix: str) -> str | None:
+    """Resolve a strict relative filename against a captured script location."""
+    if _canonical_path(path) != path or _canonical_path(suffix) != suffix:
+        return None
+    parent = path.rpartition("/")[0]
+    return f"{parent}/{suffix}" if parent else suffix
+
+
 class ShellSourceResolver:
     """Resolve ordered source bindings without executing shell or reading files.
 
@@ -331,7 +339,13 @@ class ShellSourceResolver:
         pending_owners: list[tuple[int, bool]] = []
         conditional = False
 
+        leading_input_redirect = False
+
         def finish(end: int, follows_operator: bool = False) -> None:
+            nonlocal leading_input_redirect
+            if leading_input_redirect and words:
+                self.input_redirect_commands.add(words[0][1])
+            leading_input_redirect = False
             if words or redirects:
                 if len(self.commands) + len(self.child_commands) >= 8192:
                     self.valid = False
@@ -439,6 +453,8 @@ class ShellSourceResolver:
                 cursor += 1
                 continue
             if character in "<>":
+                if character == "<" and not words:
+                    leading_input_redirect = True
                 if self.content.startswith("<<", cursor) and not self.content.startswith(
                     "<<<", cursor
                 ):
@@ -841,6 +857,38 @@ class ShellSourceResolver:
         self.values[key] = result
         return result
 
+    def literal_command_binding(self, index: int, start: int, end: int) -> bool:
+        """Recognize an immediately preceding plain assignment used by sh/bash -c."""
+        raw = self.content
+        use = re.fullmatch(
+            r'"[^"$`\\\r\n]*\$(?:([A-Za-z_]\w*+)|\{([A-Za-z_]\w*+)\})[^"$`\\\r\n]*"',
+            raw[start:end],
+            re.ASCII,
+        )
+        if not use or not index:
+            return False
+        command = self.commands[index]
+        assignment = self.commands[index - 1]
+        if (
+            re.fullmatch(r"(?:/bin/)?(?:sh|bash)[ \t]+-c[ \t]+", raw[command.start : start]) is None
+            or assignment.start not in self.definite_commands
+            or len(assignment.words) != 1
+            or assignment.redirects
+            or assignment.start in self.input_redirect_commands
+            or assignment.start in self.heredoc_counts
+        ):
+            return False
+        name = use[1] or use[2]
+        _, left, right = assignment.words[0]
+        if (
+            not raw.startswith(name + "=", left)
+            or re.fullmatch(r"[ \t]*(?:;|\n)[ \t\n]*", raw[right : command.start]) is None
+        ):
+            return False
+        # Resolve the RHS a second time with all expansions disabled. This
+        # excludes runtime values, pseudo-paths, and command substitutions.
+        return self.word(left + len(name) + 1, right, literal_only=True) is not None
+
     def generated_files(self) -> Iterator[GeneratedShellFile]:
         """Expose exact bytes from unconditional literal cat-to-file heredocs."""
         if not self.valid or not self.source_identity:
@@ -1079,14 +1127,15 @@ class ShellSourceResolver:
         if self.source_identity and re.fullmatch(r'dirname\s+"\$\{BASH_SOURCE\[0\]\}"', raw):
             parent = self.context.path.rpartition("/")[0] or "."
             return ShellSourceValue(parent, "bundle_path")
-        directory = re.fullmatch(r"cd\s+(.+?)\s*&&\s*pwd", raw, re.DOTALL)
+        directory = re.match(r"cd[ \t]+", raw)
         if directory is not None:
-            value = self.word(
-                start + directory.start(1),
-                start + directory.end(1),
-                depth=depth + 1,
-                fail_stop=True,
-            )
+            operand = directory.end()
+            word, stop, limited = self.read_word(raw, operand, self.check_runtime)
+            if word is None or limited or not self._spend(stop - operand):
+                return None
+            if re.fullmatch(r"[ \t]*&&[ \t\n]*pwd", raw[stop:]) is None:
+                return None
+            value = self.word(start + operand, start + stop, depth=depth + 1, fail_stop=True)
             return value if value is not None and value.kind == "bundle_path" else None
         words = self._words(start, end)
         if not words:

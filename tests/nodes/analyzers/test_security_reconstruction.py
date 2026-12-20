@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
 import time
 from collections.abc import Callable
@@ -25,6 +26,7 @@ from skillspector.nodes.analyzers import static_runner
 from skillspector.security_reconstruction import (
     MAX_MARKER_LOOKAHEAD_CHARS,
     _directives,
+    _is_fence_line,
     _sentence_boundaries,
     build_declared_marker_views,
 )
@@ -639,6 +641,83 @@ def test_fence_run_inside_an_open_quote_is_not_skipped() -> None:
     # line breaks after it are sentence boundaries again.
     text = "`a\n```\nb\nc"
     assert [end for _, end in _sentence_boundaries(text, 0, len(text))] == [7, 9]
+
+
+@pytest.mark.parametrize("run_length", [1_024, 4_096, 16_384])
+@pytest.mark.parametrize("prefix", ["", "inline ", "printf "])
+def test_rejected_fence_runs_have_linear_character_work(run_length: int, prefix: str) -> None:
+    class CountedText(str):
+        character_reads = 0
+
+        def __getitem__(self, key: int | slice) -> str:
+            if isinstance(key, int):
+                self.character_reads += 1
+                assert self.character_reads <= 16 * len(self) + 64
+            return super().__getitem__(key)
+
+    text = CountedText(prefix + "`" * run_length + "not a language label\nDone.\n")
+    first_line_end = len(prefix) + run_length + len("not a language label")
+
+    assert list(_sentence_boundaries(text, 0, len(text))) == [
+        (first_line_end, first_line_end + 1),
+        (len(text) - 2, len(text) - 1),
+        (len(text) - 1, len(text)),
+    ]
+
+
+@pytest.mark.parametrize("end", [2, 3, 4, 7])
+def test_fence_recognition_stays_within_the_sentence_end_bound(end: int) -> None:
+    class BoundedText(str):
+        def __getitem__(self, key: int | slice) -> str:
+            if isinstance(key, int):
+                assert 0 <= key < end
+            return super().__getitem__(key)
+
+        def find(self, sub: str, start: int = 0, stop: int | None = None) -> int:
+            assert stop is not None and stop <= end
+            return super().find(sub, start, stop)
+
+    text = BoundedText("```bash\nDo something.\n")
+    quote_spans: tuple[list[int], list[int]] = ([], [])
+
+    assert list(_sentence_boundaries(text, 0, end, quote_spans=quote_spans)) == []
+    assert quote_spans == ([0], [2])
+
+
+@pytest.mark.parametrize(
+    ("info", "expected"),
+    [
+        ("", True),
+        (" \t", True),
+        ("\t c++\r\t", True),
+        ("\r \t", True),
+        ("\r shell", False),
+        (" shell config", False),
+        (" \t!", False),
+        (" shellé", False),
+    ],
+)
+def test_fence_info_retains_language_and_whitespace_boundaries(info: str, expected: bool) -> None:
+    content = "```" + info + "\n"
+
+    assert _is_fence_line(content, 0, len(content)) is expected
+
+
+def test_malformed_fence_info_after_large_whitespace_finishes() -> None:
+    script = (
+        "from skillspector.security_reconstruction import _is_fence_line\n"
+        "content = chr(96) * 3 + ' \\t' * 65_536 + '!\\n'\n"
+        "assert not _is_fence_line(content, 0, len(content))\n"
+    )
+
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
 
 
 def test_declared_marker_inside_fence_still_reaches_tm1() -> None:

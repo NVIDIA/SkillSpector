@@ -5,7 +5,9 @@ SkillSpector can be installed into OpenCode as a local extension. The extension 
 ## Requirements
 
 - OpenCode installed.
-- Python `>=3.12,<3.15`.
+- Python in the [package's supported range](../pyproject.toml); Python 3.12 or 3.13
+  is recommended for prebuilt YARA wheels. See the
+  [installation notes](../README.md#python-installation-notes).
 - `uv` recommended.
 - This repo checked out locally.
 - Node 22+ to run the extension unit tests (type stripping, no extra dependencies).
@@ -45,6 +47,22 @@ that invocation: target reads (and remote fetches), report writes, external
 paths, and the CLI subprocess. A denied request stops the invocation before
 the subprocess starts.
 
+### Permissions and path checks
+
+- OpenCode saves an "always" answer as a wildcard rule, where `*` and `?`
+  match any text and `\` matches `/`. When a target, report path, URL or
+  binary path contains one of these characters literally (`\` only outside
+  Windows), the tool saves no rule, so the approval covers that call only.
+- Before starting the CLI, the tool refuses a local target, report path or
+  absolute binary path that passes through a symlink. The CLI repeats the
+  target and report checks when it opens files, without following symlinks,
+  so a symlink swapped in after the tool's check makes the scan fail instead
+  of reading or writing somewhere else.
+- The CLI binary is trusted by location: `SKILLSPECTOR_BIN`, the worktree's
+  `.venv`, or `PATH`. Anyone who can write to that location can change what
+  runs, with or without a symlink, so keep the binary where only you can
+  write.
+
 ## Tool parameters
 
 - `target`: path, URL, zip, Git repo, or `SKILL.md` to scan.
@@ -76,7 +94,7 @@ Use skillspector_scan on ./my-skill with noLlm=false.
 export SKILLSPECTOR_PROVIDER=nv_build
 export NVIDIA_INFERENCE_KEY=nvapi-...
 # Optional; omit to use nv_build's bundled default model.
-# export SKILLSPECTOR_MODEL=z-ai/glm-5.3
+# export SKILLSPECTOR_MODEL=z-ai/glm-5.3-flash
 ```
 
 Other valid providers and their credential variables are listed in the main

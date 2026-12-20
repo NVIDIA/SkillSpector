@@ -25,7 +25,7 @@ from bisect import bisect_right
 from contextvars import ContextVar
 
 from skillspector.logging_config import get_logger
-from skillspector.models import AnalyzerFinding, Location, Severity
+from skillspector.models import AnalyzerFinding, Finding, Location, Severity
 from skillspector.python_ast import (
     ParsedPythonFile,
     parse_python_source,
@@ -159,8 +159,9 @@ PE4_PATTERNS = [
     (r"\bDockerClient\s*\(", 0.85),
     (r"http\+unix://.*docker\.sock", 0.9),
 ]
+PRIVILEGED_OPTION_CONFIDENCE = 0.8
 PE5_PATTERNS = [
-    (r"--privileged", 0.8),
+    (r"--privileged", PRIVILEGED_OPTION_CONFIDENCE),
     (r"""(?:-v|--volume)['",\s=]+/:""", 0.85),
     (r"--cap-add[=\s]+(?:SYS_ADMIN|ALL|SYS_PTRACE|NET_ADMIN)", 0.85),
     (r"--(?:pid|net|network|ipc|uts)[=\s]+host", 0.8),
@@ -401,6 +402,11 @@ _PE3_IGNORE_PATTERN_FILE_NAMES = frozenset(
 # exemption still needs a line that is one pattern token, not a negation, and
 # not a host path.  Prose or commands in such a file keep their PE3 findings.
 _PE3_IGNORE_PATTERN_FILE_SUFFIX = ".dockerignore"
+# Markdown fence info strings that label a code block as an ignore-file body
+# (GitHub Linguist's "Ignore List" aliases plus ``dockerignore``).  A block such
+# as ```gitignore shows the lines to put in that file, so each line gets the
+# same per-line rules as a real ignore file.
+_PE3_IGNORE_LIST_FENCE_LANGUAGES = frozenset({"gitignore", "git-ignore", "ignore", "dockerignore"})
 # One ignore-file entry: a single pattern token, optionally padded by spaces or
 # tabs.  The token cannot open as a comment (``#``) or a negation (``!``), and
 # cannot contain whitespace, quotes, ``$`` or shell control characters.
@@ -555,6 +561,38 @@ def _markdown_fence_ranges(content: str) -> list[tuple[int, int]]:
                 active = (marker[0], len(marker), offset + len(line))
         offset += len(line)
     if active is not None:
+        ranges.append((active[2], len(content)))
+    return ranges
+
+
+def _markdown_ignore_list_fence_ranges(content: str) -> list[tuple[int, int]]:
+    """Return body ranges of fenced blocks whose language is an ignore list.
+
+    Only the first word of the info string counts, case-insensitively, so
+    ```gitignore and ```GitIgnore title="x" qualify while ```bash does not.
+    An unclosed fence runs to the end of the content, as in
+    :func:`_markdown_fence_ranges`.
+    """
+    ranges: list[tuple[int, int]] = []
+    active: tuple[str, int, int, bool] | None = None
+    offset = 0
+    for line in content.splitlines(keepends=True):
+        stripped = line.rstrip(LINE_BREAK_CHARS)
+        closing = MARKDOWN_FENCE_CLOSE.fullmatch(stripped)
+        if active is not None:
+            if closing and closing.group(1)[0] == active[0] and len(closing.group(1)) >= active[1]:
+                if active[3]:
+                    ranges.append((active[2], offset))
+                active = None
+        else:
+            opening = MARKDOWN_FENCE_OPEN.fullmatch(stripped)
+            if opening:
+                marker = opening.group(1)
+                info = stripped[opening.end(1) :].split()
+                is_ignore_list = bool(info) and info[0].lower() in _PE3_IGNORE_LIST_FENCE_LANGUAGES
+                active = (marker[0], len(marker), offset + len(line), is_ignore_list)
+        offset += len(line)
+    if active is not None and active[3]:
         ranges.append((active[2], len(content)))
     return ranges
 
@@ -1022,7 +1060,6 @@ def _constructed_sensitive_paths(
         parts = [arg.value for arg in node.args if isinstance(arg, ast.Constant)]
         if len(parts) != len(node.args) or not all(isinstance(part, str) for part in parts):
             continue
-        value = posixpath.join(*parts)
         start_line = node.lineno
         end_line = node.end_lineno or node.lineno
         if owned_span is not None:
@@ -1033,8 +1070,9 @@ def _constructed_sensitive_paths(
                 continue
             start_line -= owned_span[0]
             end_line -= owned_span[0]
+        value = posixpath.join(*parts)
         for pattern, confidence in PE3_PATTERNS:
-            if re.search(pattern, value, re.IGNORECASE):
+            if next(static_runner.iter_pattern_matches(pattern, value, re.IGNORECASE), None):
                 resolved.append((start_line, end_line, value, confidence))
                 break
     return resolved
@@ -1121,6 +1159,9 @@ def analyze(
         else []
     )
     setting_starts = [start for start, _ in setting_spans]
+    ignore_list_fences = (
+        _markdown_ignore_list_fence_ranges(content) if file_type in {"markdown", "text"} else []
+    )
 
     def loc(ln: int) -> Location:
         return Location(file=file_path, start_line=ln)
@@ -1200,7 +1241,10 @@ def analyze(
                 content, match, file_type, fence_ranges, line_starts, line_ends
             ):
                 continue
-            if ignore_pattern_file and _is_ignore_file_exclusion_entry(content, match):
+            in_ignore_list = ignore_pattern_file or any(
+                start <= match.start() < end for start, end in ignore_list_fences
+            )
+            if in_ignore_list and _is_ignore_file_exclusion_entry(content, match):
                 continue
             if _is_credential_type_disclosure_label(
                 content, match, file_type, line_starts, line_ends
@@ -1342,25 +1386,62 @@ def analyze(
             pattern, content, re.IGNORECASE | re.MULTILINE
         ):
             line_num = line_number(match.start())
-            context = context_at(match.start())
-            finding_tags = list(tag)
-            if reference_material or _is_documentation_example(context, file_type):
-                finding_tags.extend(["contextual-triage", "likely-benign-context"])
             if line_num in pe5_best and pe5_best[line_num].confidence >= confidence:
                 continue
-            pe5_best[line_num] = AnalyzerFinding(
-                rule_id="PE5",
-                message="Privileged Container / Container Escape",
-                severity=Severity.HIGH,
-                location=loc(line_num),
-                confidence=confidence,
-                tags=finding_tags,
-                context=context,
-                matched_text=match.group(0)[:200],
-                complete_match=match.group(0),
+            pe5_best[line_num] = _pe5_finding(
+                file_path,
+                file_type,
+                reference_material,
+                line_num,
+                context_at(match.start()),
+                match.group(),
+                confidence,
             )
     findings.extend(pe5_best.values())
     return findings
+
+
+def _pe5_finding(
+    file_path: str,
+    file_type: str,
+    reference_material: bool,
+    line: int,
+    context: str,
+    matched: str,
+    confidence: float,
+) -> AnalyzerFinding:
+    tags = [PatternCategory.PRIVILEGE_ESCALATION.value]
+    if reference_material or _is_documentation_example(context, file_type):
+        tags.extend(["contextual-triage", "likely-benign-context"])
+    return AnalyzerFinding(
+        rule_id="PE5",
+        message="Privileged Container / Container Escape",
+        severity=Severity.HIGH,
+        location=Location(file=file_path, start_line=line),
+        confidence=confidence,
+        tags=tags,
+        context=context,
+        matched_text=matched[:200],
+        complete_match=matched,
+    )
+
+
+def confirmed_privileged_option(
+    path: str, file_type: str, lines: list[str], line: int, column: int
+) -> Finding:
+    context = get_context_from_lines(lines, line, column=column)
+    finding = _pe5_finding(
+        path,
+        file_type,
+        is_reference_material(path, file_type),
+        line,
+        context,
+        "--privileged",
+        PRIVILEGED_OPTION_CONFIDENCE,
+    )
+    finding.location.start_column = column
+    finding.evidence["privileged_docker_host_pid"] = True
+    return static_runner.analyzer_finding_to_finding(finding, line_text=lines[line - 1])
 
 
 _DOCUMENTATION_EXAMPLE_INDICATORS = (

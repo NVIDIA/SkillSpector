@@ -16,7 +16,7 @@
 """Static patterns: supply chain (SC1–SC10) and trigger analysis (TR1–TR3).
 
 SC1–SC3: regex-based pattern matching (original implementation).
-SC4: Known vulnerable dependencies — live OSV.dev lookup with static fallback.
+SC4: Known vulnerable dependencies — OSV lookup with static fallback.
 SC5: Abandoned dependencies — flags known-abandoned or archived packages.
 SC6: Typosquatting — flags package names similar to popular packages.
 SC7: Untrusted container image — flags image signature / registry-verification bypass.
@@ -107,6 +107,7 @@ ANALYZER_ID = "static_patterns_supply_chain"
 # SC2 literal-XOR decoding and SC3 key on file_type, so Python executed via a
 # shebang (extensionless, .md, ...) must receive "python" rather than its suffix.
 USES_PYTHON_SOURCE_TYPE = True
+USES_RUNTIME_CHECK = True
 
 # Dependency work is supplemental to the canonical text scan and therefore
 # needs its own aggregate ceilings.  These apply across every manifest in a
@@ -201,9 +202,15 @@ _PIPE_TO_SHELL = re.compile(
 _MAX_WARNED_INSTALLER_LINE_CHARS = 4_096
 _MAX_LITERAL_XOR_KEY_BYTES = 256
 _MAX_LITERAL_XOR_VALUES = 4_096
+_LITERAL_XOR_CALL = re.compile(r"\b(?P<name>[A-Za-z_]\w*+)\(\s*\[(?P<values>[\d,\s]++)\]\s*\)")
+_LITERAL_XOR_FIELD = re.compile(r"[^,]+")
 
 
-def _decoded_literal_xor_calls(content: str) -> list[tuple[int, str]]:
+def _decoded_literal_xor_calls(
+    content: str,
+    line_starts: tuple[int, ...] | None = None,
+    check_runtime: Callable[[], None] = lambda: None,
+) -> list[tuple[int, str]]:
     """Decode literal byte arrays passed to a recognizable local XOR helper.
 
     This stays regex-based because the workflow shares one Python AST parse among
@@ -215,10 +222,11 @@ def _decoded_literal_xor_calls(content: str) -> list[tuple[int, str]]:
     # A backslash belongs only to an escape, so a missing closing quote cannot
     # explore exponentially many partitions of a run of backslashes.
     key_pattern = re.compile(r"\b\w+\s*=\s*b(['\"])(?P<key>(?:\\[\s\S]|[^'\"\\])*)\1")
-    decoded: list[tuple[int, str]] = []
+    helpers: list[tuple[str, bytes]] = []
     closing_paren = -1
     consumed_until = 0
     for function in function_pattern.finditer(content):
+        check_runtime()
         if function.start() < consumed_until:
             continue
         # Reuse the next closing parenthesis across malformed headers instead
@@ -243,20 +251,37 @@ def _decoded_literal_xor_calls(content: str) -> list[tuple[int, str]]:
             continue
         if not key or len(key) > _MAX_LITERAL_XOR_KEY_BYTES:
             continue
-        call_pattern = re.compile(
-            rf"\b{re.escape(function.group('name'))}\(\s*\[(?P<values>[\d,\s]+)\]\s*\)"
-        )
-        for call in call_pattern.finditer(content):
+        helpers.append((function["name"], key))
+
+    if not helpers:
+        return []
+    if line_starts is None:
+        line_starts = logical_line_starts(content)
+    calls: dict[str, list[tuple[int, bytearray]]] = {name: [] for name, _ in helpers}
+    for call in _LITERAL_XOR_CALL.finditer(content):
+        check_runtime()
+        if call["name"] not in calls:
+            continue
+        values = bytearray()
+        for field in _LITERAL_XOR_FIELD.finditer(content, *call.span("values")):
+            check_runtime()
+            value = field[0].strip()
+            if not value:
+                continue
+            if len(values) == _MAX_LITERAL_XOR_VALUES:
+                break
             try:
-                values = [int(value) for value in call.group("values").split(",") if value.strip()]
+                values.append(int(value))
             except ValueError:
-                continue
-            if (
-                not values
-                or len(values) > _MAX_LITERAL_XOR_VALUES
-                or any(value < 0 or value > 255 for value in values)
-            ):
-                continue
+                break
+        else:
+            if values:
+                calls[call["name"]].append((bisect_right(line_starts, call.start()), values))
+
+    decoded: list[tuple[int, str]] = []
+    for name, key in helpers:
+        for line, values in calls[name]:
+            check_runtime()
             try:
                 decoded_bytes = bytes(
                     value ^ key[index % len(key)] for index, value in enumerate(values)
@@ -264,7 +289,7 @@ def _decoded_literal_xor_calls(content: str) -> list[tuple[int, str]]:
                 command = decoded_bytes.decode("utf-8")
             except (UnicodeDecodeError, ValueError):
                 continue
-            decoded.append((get_line_number(content, call.start()), command))
+            decoded.append((line, command))
     return decoded
 
 
@@ -581,8 +606,6 @@ _POPULAR_PYPI: frozenset[str] = frozenset(
         "discord.py",
         "python-dotenv",
         "pycryptodome",
-        "perseus-ctx",
-        "mimir-mcp",
     }
 )
 
@@ -1353,6 +1376,29 @@ def _pinned_npm_version(spec: str) -> str | None:
     return None
 
 
+def _strip_leading_bom(content: str) -> str:
+    """Drop leading UTF-8 byte-order marks from dependency manifest text.
+
+    decode_text() decodes with plain "utf-8", which never strips a leading
+    byte-order mark. Left in place, U+FEFF makes the first requirement of a
+    requirements.txt unparseable, and json.loads() and tomllib.loads() reject
+    a JSON or TOML manifest outright, leaving the file to a dependency parse
+    error (a package.json keeps only what its line-scan fallback finds). pip
+    accepts the mark in requirements files, and npm, pipenv and uv accept it
+    in their own manifests and lockfiles. Only leading marks are removed: a
+    U+FEFF inside the file stays part of the text.
+
+    The strip is scoped to manifest parsing: decode_text() itself stays
+    untouched because other analyzers treat U+FEFF as a hidden-character
+    injection signal in file bodies. Removing it does not shift line numbers,
+    since the mark sits before the first line break.
+    """
+    # Single linear prefix strip: a per-character slicing loop would copy
+    # ~n(n-1)/2 characters for n leading BOMs before any parser limit is
+    # checked, with no cancellation point in this preprocessing step.
+    return content.lstrip("\ufeff")
+
+
 def _extract_packages_from_requirements(
     content: str,
     *,
@@ -1376,16 +1422,7 @@ def _extract_packages_from_requirements_detailed(
     largest_omitted: int | None = None
     if limit is not None and limit <= 0:
         return results, largest_omitted
-    # decode_text() decodes with plain "utf-8", which never strips a leading
-    # byte-order mark, so a BOM-prefixed requirements.txt would otherwise make
-    # the first requirement unparseable and silently drop it from SC4/OSV
-    # analysis. Strip leading BOMs here, scoped to manifest parsing only:
-    # decode_text() itself stays untouched because other analyzers treat
-    # U+FEFF as a hidden-character injection signal in file bodies.
-    # Single linear prefix strip: a per-character slicing loop here would
-    # copy ~n(n-1)/2 characters for n leading BOMs before any spec limit
-    # is checked, with no cancellation point in this preprocessing step.
-    content = content.lstrip("\ufeff")
+    content = _strip_leading_bom(content)
     for line_num, line in _logical_requirement_lines(content):
         line = line.strip()
         if not line or line.startswith("#") or line.startswith("-"):
@@ -1521,6 +1558,7 @@ def _extract_packages_from_package_json(
     """
     if limit is not None and limit <= 0:
         return []
+    content = _strip_leading_bom(content)
     try:
         data = json.loads(content)
     except (ValueError, TypeError) as error:
@@ -1565,6 +1603,97 @@ def _extract_packages_from_package_json(
     ]
 
 
+# A single concrete version: no whitespace, ``||`` disjunctions, commas or wildcards.
+_POETRY_CONCRETE_VERSION_RE = re.compile(r"[0-9][A-Za-z0-9.!+_-]*")
+
+
+def _poetry_constraint_spec(name: str, constraint: object) -> str:
+    """Render a Poetry ``name = constraint`` entry as a PEP 508 string.
+
+    Poetry treats a bare version (``"2.31.0"``) as an exact pin, so it becomes
+    ``name==2.31.0`` and reaches ``_pinned_version``. Ranges and Poetry-only operators
+    (``^2.28``, ``~2.28``, ``*``, ``>=1,<2``, ``1.2.3 || 1.2.4``) admit many releases and stay unpinned, as do
+    git/path/url dependencies and multiple-constraint lists. Lockfile reconciliation fills
+    exact versions from ``poetry.lock`` when present.
+    """
+    if isinstance(constraint, dict):
+        constraint = constraint.get("version")
+    if not isinstance(constraint, str):
+        return name
+    version = constraint.strip()
+    if version.startswith("=="):
+        version = version[2:].strip()
+    if _POETRY_CONCRETE_VERSION_RE.fullmatch(version):
+        return f"{name}=={version}"
+    return name
+
+
+def _collect_tool_table_specs(
+    tool: dict[str, object],
+    extend_specs: Callable[[object], None],
+    hints: dict[str, re.Pattern[str]],
+    *,
+    full: Callable[[], bool],
+) -> None:
+    """Feed Poetry/PDM/Hatch/uv dependency tables through the bounded ``extend_specs``.
+
+    Reads ``[tool.poetry.dependencies]``, ``[tool.poetry.dev-dependencies]``,
+    ``[tool.poetry.group.<name>.dependencies]``, ``[tool.pdm.dev-dependencies]``,
+    ``[tool.hatch.envs.<name>.dependencies]`` and ``[tool.uv.dev-dependencies]``.
+    Poetry's ``python`` key constrains the interpreter, not a package, and is skipped.
+    """
+
+    def poetry_table(table: object) -> None:
+        if not isinstance(table, dict):
+            return
+        for name, constraint in table.items():
+            if full():
+                return
+            if not isinstance(name, str) or name.lower() == "python":
+                continue
+            spec = _poetry_constraint_spec(name, constraint)
+            hints.setdefault(
+                spec,
+                re.compile(rf"(?m)^[ \t]*[\"']?{re.escape(name)}[\"']?[ \t]*="),
+            )
+            extend_specs([spec])
+
+    poetry = tool.get("poetry")
+    if isinstance(poetry, dict):
+        poetry_table(poetry.get("dependencies"))
+        poetry_table(poetry.get("dev-dependencies"))
+        groups = poetry.get("group")
+        if isinstance(groups, dict):
+            for group in groups.values():
+                if full():
+                    break
+                if isinstance(group, dict):
+                    poetry_table(group.get("dependencies"))
+
+    pdm = tool.get("pdm")
+    if isinstance(pdm, dict):
+        dev = pdm.get("dev-dependencies")
+        if isinstance(dev, dict):
+            for group in dev.values():
+                if full():
+                    break
+                extend_specs(group)
+
+    hatch = tool.get("hatch")
+    if isinstance(hatch, dict):
+        envs = hatch.get("envs")
+        if isinstance(envs, dict):
+            for env in envs.values():
+                if full():
+                    break
+                if isinstance(env, dict):
+                    extend_specs(env.get("dependencies"))
+
+    uv = tool.get("uv")
+    if isinstance(uv, dict):
+        extend_specs(uv.get("dev-dependencies"))
+
+
 def _extract_packages_from_pyproject(
     content: str,
     *,
@@ -1574,12 +1703,15 @@ def _extract_packages_from_pyproject(
     """Extract (package_name, version_or_None, line_number) from pyproject.toml.
 
     Reads PEP 621 ``[project]`` ``dependencies`` / ``optional-dependencies``,
-    PEP 735 ``[dependency-groups]``, and ``[build-system].requires``. Standard
+    PEP 735 ``[dependency-groups]``, ``[build-system].requires`` and the
+    tool-specific tables of Poetry, PDM, Hatch and uv (see
+    ``_collect_tool_table_specs``). Standard
     metadata keys (``requires-python``, ``name``, ``version``, ...) are not
     dependencies and must not be looked up as packages.
     """
     if limit is not None and limit <= 0:
         return []
+    content = _strip_leading_bom(content)
     try:
         data = tomllib.loads(content)
     except (ValueError, RecursionError) as error:
@@ -1588,6 +1720,7 @@ def _extract_packages_from_pyproject(
         return []
 
     specs: list[str] = []
+    hints: dict[str, re.Pattern[str]] = {}
 
     def extend_specs(values: object) -> None:
         if not isinstance(values, list):
@@ -1618,6 +1751,14 @@ def _extract_packages_from_pyproject(
     build_system = data.get("build-system")
     if isinstance(build_system, dict) and (limit is None or len(specs) < max(0, limit)):
         extend_specs(build_system.get("requires"))
+    tool = data.get("tool")
+    if isinstance(tool, dict):
+        _collect_tool_table_specs(
+            tool,
+            extend_specs,
+            hints,
+            full=lambda: limit is not None and len(specs) >= max(0, limit),
+        )
 
     results: list[tuple[str, str | None, int]] = []
     for spec in specs:
@@ -1625,7 +1766,12 @@ def _extract_packages_from_pyproject(
         if not requirement:
             continue
         name, version = requirement
-        idx = content.find(spec)
+        hint = hints.get(spec)
+        if hint is not None:
+            match = hint.search(content)
+            idx = match.start() if match else -1
+        else:
+            idx = content.find(spec)
         line_num = get_line_number(content, idx) if idx >= 0 else 1
         results.append((name, version, line_num))
         if limit is not None and len(results) >= max(0, limit):
@@ -1633,19 +1779,47 @@ def _extract_packages_from_pyproject(
     return results
 
 
-_LOCKFILE_PACKAGE_BLOCK_RE = re.compile(
-    r"(?ms)^\s*\[\[package\]\]\s*$.*?(?=^\s*\[\[package\]\]\s*$|\Z)"
-)
-
 _PIPFILE_METADATA_SECTIONS = frozenset({"source", "requires", "scripts", "pipenv"})
-_PIPFILE_KEY_RE = re.compile(r"""^[ \t]*("(?:\\.|[^"\\])*"|'[^']*'|[A-Za-z0-9_-]+)[ \t]*=""")
+_TOML_KEY_RE = re.compile(r"""^[ \t]*("(?:\\.|[^"\\])*"|'[^']*'|[A-Za-z0-9_-]+)[ \t]*=""")
 _JSON_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|[{}\[\]]')
 _JSON_KEY_SUFFIX_RE = re.compile(r"\s*:")
-_TOML_STRING_TOKEN_RE = re.compile(r'''"""|\x27{3}|"(?:\\.|[^"\\])*"|'[^']*'|\#.*''')
+_TOML_TOKEN_RE = re.compile(r'''"""|\x27{3}|"(?:\\.|[^"\\])*"|'[^']*'|\#.*|[\[\]{}]''')
 _TOML_MULTILINE_END_RE = {
-    '"""': re.compile(r'(?<!\\)(?:\\\\)*"""'),
-    "'''": re.compile("'''"),
+    '"""': re.compile(r'(?<!\\)(?:\\\\)*"{3,5}'),
+    "'''": re.compile("'{3,5}"),
 }
+
+
+def _toml_statement_lines(content: str) -> Iterator[tuple[int, str]]:
+    """Yield physical statement starts, excluding array and multiline-string contents."""
+    depth = 0
+    multiline_quote: str | None = None
+    for line_number, line in enumerate(io.StringIO(content), 1):
+        starts_statement = multiline_quote is None and depth == 0
+        position = 0
+        if multiline_quote is not None:
+            closing = _TOML_MULTILINE_END_RE[multiline_quote].search(line)
+            if closing is None:
+                continue
+            multiline_quote = None
+            position = closing.end()
+        while token := _TOML_TOKEN_RE.search(line, position):
+            quote = token.group(0)
+            if quote.startswith("#"):
+                break
+            position = token.end()
+            if quote in {"[", "{"}:
+                depth += 1
+            elif quote in {"]", "}"}:
+                depth -= 1
+            elif quote in _TOML_MULTILINE_END_RE:
+                closing = _TOML_MULTILINE_END_RE[quote].search(line, position)
+                if closing is None:
+                    multiline_quote = quote
+                    break
+                position = closing.end()
+        if starts_statement:
+            yield line_number, line
 
 
 def _pipenv_package_lines(
@@ -1677,29 +1851,7 @@ def _pipenv_package_lines(
         return locations
 
     section = ""
-    multiline_quote: str | None = None
-    for line_number, line in enumerate(io.StringIO(content), 1):
-        was_multiline = multiline_quote is not None
-        position = 0
-        if multiline_quote is not None:
-            closing = _TOML_MULTILINE_END_RE[multiline_quote].search(line)
-            if closing is None:
-                continue
-            multiline_quote = None
-            position = closing.end()
-        while token := _TOML_STRING_TOKEN_RE.search(line, position):
-            quote = token.group(0)
-            if quote.startswith("#"):
-                break
-            position = token.end()
-            if quote in _TOML_MULTILINE_END_RE:
-                closing = _TOML_MULTILINE_END_RE[quote].search(line, position)
-                if closing is None:
-                    multiline_quote = quote
-                    break
-                position = closing.end()
-        if was_multiline:
-            continue
+    for line_number, line in _toml_statement_lines(content):
         stripped = line.strip()
         if stripped.startswith("["):
             try:
@@ -1714,7 +1866,7 @@ def _pipenv_package_lines(
                     if (section, name) in requested:
                         locations[(section, name)] = line_number
             continue
-        key_match = _PIPFILE_KEY_RE.match(line)
+        key_match = _TOML_KEY_RE.match(line)
         if key_match is None:
             continue
         try:
@@ -1741,6 +1893,7 @@ def _extract_packages_from_pipenv(
     entry_limit = MAX_DEPENDENCY_PACKAGES_PER_FILE if limit is None else max(0, limit)
     if entry_limit == 0:
         return [], []
+    content = _strip_leading_bom(content)
     try:
         data = json.loads(content) if is_lockfile else tomllib.loads(content)
     except (ValueError, RecursionError) as error:
@@ -1915,6 +2068,7 @@ def _npm_lock_line_index(content: str) -> dict[str, int]:
 def _npm_lock_entries(
     content: str,
     *,
+    limit: int | None = None,
     on_parse_error: Callable[[str], None] | None = None,
 ) -> list[tuple[str, str, int, int]]:
     """Extract (name, version, line, depth) for every install recorded in an npm lockfile.
@@ -1931,6 +2085,9 @@ def _npm_lock_entries(
     entry per name would drop the others silently, and the dropped copy is as installed — and as
     exploitable — as the one that happened to be seen first.
     """
+    if limit is not None and limit <= 0:
+        return []
+    content = _strip_leading_bom(content)
     try:
         data = json.loads(content)
     except (ValueError, RecursionError) as error:
@@ -1969,17 +2126,26 @@ def _npm_lock_entries(
             if not isinstance(name, str) or not name.strip():
                 name = path.split("node_modules/")[-1]
             add(name, entry.get("version"), path, path.count("node_modules/") - 1)
+            if limit is not None and len(entries) >= limit:
+                return entries
 
-    def walk(tree: object, depth: int) -> None:
-        if not isinstance(tree, dict):
-            return
-        for name, entry in tree.items():
-            if not isinstance(entry, dict):
-                continue
-            add(name, entry.get("version"), name, depth)
-            walk(entry.get("dependencies"), depth + 1)
-
-    walk(data.get("dependencies"), 0)
+    # Keep one iterator per level so deep legacy locks retain depth-first installation order.
+    tree = data.get("dependencies")
+    frames = [iter(tree.items())] if isinstance(tree, dict) else []
+    while frames:
+        item = next(frames[-1], None)
+        if item is None:
+            frames.pop()
+            continue
+        name, entry = item
+        if not isinstance(entry, dict):
+            continue
+        add(name, entry.get("version"), name, len(frames) - 1)
+        if limit is not None and len(entries) >= limit:
+            break
+        children = entry.get("dependencies")
+        if isinstance(children, dict) and children:
+            frames.append(iter(children.items()))
     return entries
 
 
@@ -1990,13 +2156,34 @@ def _extract_packages_from_npm_lock(
     on_parse_error: Callable[[str], None] | None = None,
 ) -> list[tuple[str, str | None, int]]:
     """Extract exact package versions from an npm lockfile."""
-    if limit is not None and limit <= 0:
-        return []
-    found: list[tuple[str, str | None, int]] = [
+    return [
         (name, version, line)
-        for name, version, line, _depth in _npm_lock_entries(content, on_parse_error=on_parse_error)
+        for name, version, line, _depth in _npm_lock_entries(
+            content, limit=limit, on_parse_error=on_parse_error
+        )
     ]
-    return found if limit is None else found[:limit]
+
+
+def _toml_lock_package_lines(content: str) -> Iterator[int]:
+    """Yield the name line (or table header) for each package in table order."""
+    header = 0
+    for number, line in _toml_statement_lines(content):
+        stripped = line.lstrip(" \t")
+        if stripped.startswith("["):
+            if header:
+                yield header
+                header = 0
+            if stripped.startswith("[[") and tomllib.loads(stripped) == {"package": [{}]}:
+                header = number
+        elif header and (match := _TOML_KEY_RE.match(line)):
+            key = match[1]
+            if key in {"name", "'name'", '"name"'} or (
+                "\\" in key and "name" in tomllib.loads(f"{key} = 0")
+            ):
+                yield number
+                header = 0
+    if header:
+        yield header
 
 
 def _extract_packages_from_toml_lock(
@@ -2008,6 +2195,7 @@ def _extract_packages_from_toml_lock(
     """Extract exact package versions from TOML lockfiles such as uv.lock and poetry.lock."""
     if limit is not None and limit <= 0:
         return []
+    content = _strip_leading_bom(content)
     try:
         data = tomllib.loads(content)
     except (ValueError, RecursionError) as error:
@@ -2018,8 +2206,9 @@ def _extract_packages_from_toml_lock(
     if not isinstance(packages, list):
         return []
     results: list[tuple[str, str | None, int]] = []
-    blocks = _LOCKFILE_PACKAGE_BLOCK_RE.finditer(content)
-    for package, block in zip(packages, blocks, strict=False):
+    lines = _toml_lock_package_lines(content)
+    for package in packages:
+        line_num = next(lines, 1)
         if not isinstance(package, dict):
             continue
         name = package.get("name")
@@ -2027,9 +2216,6 @@ def _extract_packages_from_toml_lock(
         if not isinstance(name, str) or not name.strip():
             continue
         version_value = version.strip() if isinstance(version, str) and version.strip() else None
-        name_match = re.search(r"(?m)^\s*name\s*=", block.group(0))
-        idx = block.start() + name_match.start() if name_match else block.start()
-        line_num = get_line_number(content, idx)
         results.append((name, version_value, line_num))
         if limit is not None and len(results) >= max(0, limit):
             break
@@ -2231,7 +2417,7 @@ def _collect_npm_locked_versions(
             continue
         files_read += 1
         try:
-            data = json.loads(content)
+            data = json.loads(_strip_leading_bom(content))
         except (ValueError, TypeError, RecursionError):
             continue
         if not isinstance(data, dict):
@@ -2510,7 +2696,13 @@ def _iter_sc2_shell_matches(
             covered = match.end()
 
 
-def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFinding]:
+def analyze(
+    content: str,
+    file_path: str,
+    file_type: str,
+    *,
+    check_runtime: Callable[[], None] = lambda: None,
+) -> list[AnalyzerFinding]:
     """Analyze content for supply chain patterns (SC1–SC3, SC7)."""
     findings: list[AnalyzerFinding] = []
     line_starts = logical_line_starts(content)
@@ -2534,7 +2726,10 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
     tag = [PatternCategory.SUPPLY_CHAIN.value]
 
     is_dep_file = _is_dependency_manifest(file_path)
-    if is_dep_file:
+    # An npm lockfile pins every install to an exact version. The ranges it also
+    # records are the installed packages' own declared requirements, so they are
+    # not unpinned dependencies of the skill.
+    if is_dep_file and not _is_npm_lockfile(file_path):
         for pattern, confidence in SC1_PATTERNS:
             matches = (
                 static_runner.iter_paragraph_matches
@@ -2634,7 +2829,8 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
                 )
             )
     if file_type == "python":
-        for line_num, command in _decoded_literal_xor_calls(content):
+        for line_num, command in _decoded_literal_xor_calls(content, line_starts, check_runtime):
+            check_runtime()
             for pattern, confidence in SC2_PATTERNS:
                 if not re.search(pattern, command, re.IGNORECASE | re.MULTILINE):
                     continue
@@ -3096,7 +3292,7 @@ def _sc4_from_osv(
         one vulnerability.  Callers can use this to decide which packages
         still need a fallback lookup.
     """
-    findings, covered, _limitations = _sc4_from_osv_detailed(
+    findings, covered, _limitations, _local_checked = _sc4_from_osv_detailed(
         packages,
         ecosystem,
         file_path,
@@ -3113,7 +3309,7 @@ def _sc4_from_osv_detailed(
     *,
     timeout_seconds: float | None = None,
     budget: OsvQueryBudget | None = None,
-) -> tuple[list[AnalyzerFinding], set[str], list[OsvQueryLimitation]]:
+) -> tuple[list[AnalyzerFinding], set[str], list[OsvQueryLimitation], frozenset[int] | None]:
     """Run a bounded OSV lookup and retain its non-fatal limitation metadata."""
     pkg_pairs = [(name, version) for name, version, _ in packages]
     if budget is not None:
@@ -3197,7 +3393,10 @@ def _sc4_from_osv_detailed(
     limitations = (
         list(osv_results.limitations) if isinstance(osv_results, QueryBatchResults) else []
     )
-    return findings, covered, limitations
+    local_checked = (
+        osv_results.local_checked if isinstance(osv_results, QueryBatchResults) else None
+    )
+    return findings, covered, limitations, local_checked
 
 
 def _sc4_from_fallback(
@@ -3440,8 +3639,8 @@ def _analyze_dependencies_detailed(
             )
         findings.extend(extra[:remaining])
 
-    # SC4: Live OSV.dev lookup, then static fallback for uncovered packages
-    osv_findings, osv_covered, osv_limitations = _sc4_from_osv_detailed(
+    # SC4: OSV lookup, then static fallback for uncovered packages.
+    osv_findings, osv_covered, osv_limitations, local_checked = _sc4_from_osv_detailed(
         packages,
         ecosystem,
         file_path,
@@ -3451,13 +3650,25 @@ def _analyze_dependencies_detailed(
     )
     limitations.extend(osv_limitations)
     retain(osv_findings)
-    uncovered_packages = [p for p in packages if p[0].lower().replace("_", "-") not in osv_covered]
+    if local_checked is None:
+        uncovered_packages = [
+            p for p in packages if p[0].lower().replace("_", "-") not in osv_covered
+        ]
+    else:
+        # An empty, completed snapshot lookup is a valid result. Coverage is
+        # per coordinate so a match for one version cannot cover another.
+        uncovered_packages = [pkg for i, pkg in enumerate(packages) if i not in local_checked]
     fallback_findings = _sc4_from_fallback(uncovered_packages, fallback_db, file_path, tag)
     if fallback_findings:
         logger.debug(
             "SC4: using static fallback for %d uncovered packages", len(uncovered_packages)
         )
-    elif uncovered_packages and not osv_findings and not was_osv_reachable(osv_budget):
+    elif (
+        local_checked is None
+        and uncovered_packages
+        and not osv_findings
+        and not was_osv_reachable(osv_budget)
+    ):
         # OSV.dev was unreachable and fallback found nothing — surface the gap
         retain(
             [
@@ -4305,37 +4516,37 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
     dependency_packages_seen = 0
     dependency_findings_seen = 0
     osv_budget = OsvQueryBudget.create(dependency_remaining_seconds())
-    for path in components:
-        is_dep_file = _is_dependency_manifest(path)
-        if not is_dep_file:
-            continue
-        dependency_files_seen += 1
-        if dependency_files_seen > max(0, MAX_DEPENDENCY_FILES_PER_SCAN):
-            record_limitation(
-                path,
-                OsvQueryLimitation(
+    # Stop inspection at the shared cutoff and record each remaining manifest.
+    dependency_cutoff: OsvQueryLimitation | None = None
+    try:
+        for path in components:
+            if not _is_dependency_manifest(path):
+                continue
+            if dependency_cutoff is not None:
+                record_limitation(path, dependency_cutoff, f"{ANALYZER_ID}_dependencies")
+                continue
+            dependency_files_seen += 1
+            if dependency_files_seen > max(0, MAX_DEPENDENCY_FILES_PER_SCAN):
+                dependency_cutoff = OsvQueryLimitation(
                     reason=LedgerReason.OUTPUT_LIMIT,
                     observed_records=dependency_files_seen,
                     limit_records=max(0, MAX_DEPENDENCY_FILES_PER_SCAN),
-                ),
-                f"{ANALYZER_ID}_dependencies",
+                )
+                record_limitation(path, dependency_cutoff, f"{ANALYZER_ID}_dependencies")
+                continue
+            remaining_packages = max(
+                0,
+                MAX_DEPENDENCY_PACKAGES_PER_SCAN - dependency_packages_seen,
             )
-            break
-        remaining_packages = max(
-            0,
-            MAX_DEPENDENCY_PACKAGES_PER_SCAN - dependency_packages_seen,
-        )
-        remaining_dependency_findings = max(
-            0,
-            min(
-                MAX_DEPENDENCY_FINDINGS_PER_SCAN - dependency_findings_seen,
-                MAX_FINDING_OUTPUT_RECORDS - len(findings),
-            ),
-        )
-        if remaining_packages <= 0 or remaining_dependency_findings <= 0:
-            record_limitation(
-                path,
-                OsvQueryLimitation(
+            remaining_dependency_findings = max(
+                0,
+                min(
+                    MAX_DEPENDENCY_FINDINGS_PER_SCAN - dependency_findings_seen,
+                    MAX_FINDING_OUTPUT_RECORDS - len(findings),
+                ),
+            )
+            if remaining_packages <= 0 or remaining_dependency_findings <= 0:
+                dependency_cutoff = OsvQueryLimitation(
                     reason=LedgerReason.OUTPUT_LIMIT,
                     observed_records=(
                         dependency_packages_seen + 1
@@ -4347,50 +4558,53 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
                         if remaining_packages <= 0
                         else MAX_DEPENDENCY_FINDINGS_PER_SCAN
                     ),
-                ),
-                f"{ANALYZER_ID}_dependencies",
-            )
-            break
-        shared_remaining = dependency_remaining_seconds()
-        if shared_remaining <= 0:
-            record_limitation(
-                path,
-                OsvQueryLimitation(
+                )
+                record_limitation(path, dependency_cutoff, f"{ANALYZER_ID}_dependencies")
+                continue
+            shared_remaining = dependency_remaining_seconds()
+            if shared_remaining <= 0:
+                dependency_cutoff = OsvQueryLimitation(
                     reason=LedgerReason.RUNTIME_LIMIT,
                     observed_seconds=max(0.0, time.monotonic() - dependency_started_at),
                     limit_seconds=dependency_runtime_limit,
-                ),
-                f"{ANALYZER_ID}_dependencies",
-            )
-            break
-        content = file_cache.get(path)
-        if content is None:
-            continue
-        dep_findings, dependency_limitations, packages_seen = _analyze_dependencies_detailed(
-            content,
-            path,
-            locked_versions.get(_python_lock_scope(path)),
-            npm_locked_versions.get(str(Path(path).parent)),
-            max_packages=min(MAX_DEPENDENCY_PACKAGES_PER_FILE, remaining_packages),
-            max_findings=min(MAX_DEPENDENCY_FINDINGS_PER_FILE, remaining_dependency_findings),
-            timeout_seconds=shared_remaining,
-            osv_budget=osv_budget,
-        )
-        dependency_packages_seen += packages_seen
-        dependency_findings = [analyzer_finding_to_finding(af) for af in dep_findings]
-        dependency_findings_seen += len(dependency_findings)
-        findings.extend(dependency_findings)
-        record_extra_findings(
-            path,
-            dependency_findings,
-            f"{ANALYZER_ID}_dependencies",
-        )
-        for limitation in dependency_limitations:
-            record_limitation(
+                )
+                record_limitation(path, dependency_cutoff, f"{ANALYZER_ID}_dependencies")
+                continue
+            content = file_cache.get(path)
+            if content is None:
+                continue
+            dep_findings, dependency_limitations, packages_seen = _analyze_dependencies_detailed(
+                content,
                 path,
-                limitation,
+                locked_versions.get(_python_lock_scope(path)),
+                npm_locked_versions.get(str(Path(path).parent)),
+                max_packages=min(MAX_DEPENDENCY_PACKAGES_PER_FILE, remaining_packages),
+                max_findings=min(MAX_DEPENDENCY_FINDINGS_PER_FILE, remaining_dependency_findings),
+                timeout_seconds=shared_remaining,
+                osv_budget=osv_budget,
+            )
+            dependency_packages_seen += packages_seen
+            dependency_findings = [analyzer_finding_to_finding(af) for af in dep_findings]
+            dependency_findings_seen += len(dependency_findings)
+            findings.extend(dependency_findings)
+            record_extra_findings(
+                path,
+                dependency_findings,
                 f"{ANALYZER_ID}_dependencies",
             )
+            for limitation in dependency_limitations:
+                record_limitation(
+                    path,
+                    limitation,
+                    f"{ANALYZER_ID}_dependencies",
+                )
+        if osv_budget.local_db_path is not None:
+            response["osv_lookup"] = {
+                "source": "local",
+                "snapshots": osv_budget.snapshot_metadata(),
+            }
+    finally:
+        osv_budget.close()
 
     # TR1–TR3: trigger analysis from manifest
     manifest: dict[str, object] = state.get("manifest") or {}

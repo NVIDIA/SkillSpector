@@ -20,10 +20,13 @@ import warnings
 from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import dataclass
 from html.parser import HTMLParser
+from string import Formatter
 from threading import Lock
 
-from skillspector.javascript_tokens import browser_escaped_list_shell_text
+from skillspector.javascript_ast import parse_javascript_source
+from skillspector.javascript_tokens import browser_escaped_list_shell_text, browser_markup_witness
 from skillspector.python_ast import MAX_PYTHON_AST_SOURCE_CHARS, parse_python_source
 
 # The tokenizer and the compiler disagree about a carriage return that does
@@ -192,13 +195,17 @@ def python_fstring_literal_spans(
     start: int,
     end: int,
     check_runtime: Callable[[], None],
+    *,
+    owners: PythonLiteralSpans | None = None,
+    field_ends: dict[int, int] | None = None,
 ) -> PythonLiteralSpans | None:
     """Return exact constant-text runs of one proven outer f-string token.
 
     Replacement expressions and their format specifications never gain literal
     ownership. Doubled braces keep both original source bytes in their run.
     """
-    owners = python_literal_spans(content, check_runtime)
+    if owners is None:
+        owners = python_literal_spans(content, check_runtime)
     if owners is None:
         return None
     owner_index = bisect_right(owners[0], start) - 1
@@ -210,6 +217,8 @@ def python_fstring_literal_spans(
     ends: list[int] = []
     template_depth = field_depth = 0
     complete = False
+    field_start = 0
+    fields: dict[int, int] = {}
 
     def offset(position: tuple[int, int]) -> int:
         return start + line_starts[position[0] - 1] + position[1]
@@ -230,9 +239,13 @@ def python_fstring_literal_spans(
                     complete = offset(token.end) == end and field_depth == 0
             elif template_depth == 1 and token.type == tokenize.OP:
                 if token.string == "{":
+                    if not field_depth:
+                        field_start = offset(token.start)
                     field_depth += 1
                 elif token.string == "}":
                     field_depth -= 1
+                    if not field_depth:
+                        fields[field_start] = offset(token.end)
             elif template_depth == 1 and not field_depth and token.type == tokenize.FSTRING_MIDDLE:
                 literal_start, literal_end = offset(token.start), offset(token.end)
                 if (
@@ -252,7 +265,72 @@ def python_fstring_literal_spans(
         return None
     if not complete or template_depth or field_depth:
         return None
+    if field_ends is not None:
+        field_ends.update(fields)
     return tuple(starts), tuple(ends)
+
+
+def python_literal_field_text(field: str, *, raw: bool, limit: int) -> str | None:
+    """Render one bounded native replacement with no user-provided conversion hooks."""
+    if len(field) > limit or not re.match(
+        r"""\{\s*(?:[rubRUB]{0,2}['"]|[0-9.(+-]|(?:True|False|None)\b)""", field
+    ):
+        return None
+    # The caller has already proved the extent of this outer field. Parsing it
+    # as a complete f-string preserves Python's conversion and format grammar.
+    delimiter = '"""'
+    try:
+        joined = ast.parse(("rf" if raw else "f") + delimiter + field + delimiter, mode="eval").body
+    except (ValueError, SyntaxError, RecursionError):
+        return None
+    if not isinstance(joined, ast.JoinedStr) or len(joined.values) != 1:
+        return None
+    part = joined.values[0]
+    if not isinstance(part, ast.FormattedValue):
+        return None
+    if isinstance(part.value, ast.Constant):
+        value = part.value.value
+    elif (
+        isinstance(part.value, ast.UnaryOp)
+        and isinstance(part.value.op, (ast.UAdd, ast.USub))
+        and isinstance(part.value.operand, ast.Constant)
+        and type(part.value.operand.value) in (int, float)
+    ):
+        number = part.value.operand.value
+        value = -number if isinstance(part.value.op, ast.USub) else number
+    else:
+        return None
+    if type(value) not in (str, int, bool, float, bytes, type(None)):
+        return None
+    if isinstance(value, int) and value.bit_length() > limit:
+        return None
+    spec = ""
+    if part.format_spec is not None:
+        if not isinstance(part.format_spec, ast.JoinedStr) or any(
+            not isinstance(chunk, ast.Constant) or not isinstance(chunk.value, str)
+            for chunk in part.format_spec.values
+        ):
+            return None
+        spec = "".join(
+            chunk.value for chunk in part.format_spec.values if isinstance(chunk, ast.Constant)
+        )
+    if (
+        len(spec) > 64
+        or spec.endswith("n")  # Depends on the caller's locale.
+        or any(len(digits) > 4 or int(digits) > limit for digits in re.findall(r"\d+", spec))
+    ):
+        return None
+    try:
+        if part.conversion == ord("r"):
+            value = repr(value)
+        elif part.conversion == ord("s"):
+            value = str(value)
+        elif part.conversion == ord("a"):
+            value = ascii(value)
+        result = format(value, spec)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return result if len(result) <= limit else None
 
 
 def _browser_html_fields(
@@ -788,6 +866,122 @@ def _python_browser_strings(
     return result if budget > 0 else set()
 
 
+def generated_script_markup_span(
+    content: str, position: int, check_runtime: Callable[[], None]
+) -> tuple[int, int] | None:
+    """Locate a dynamic markup write in a Python-rendered JavaScript program.
+
+    Refine an existing incomplete shell reading of a JavaScript interpolation.
+    No byte acquires an exemption and this function cannot declare an input clean.
+    """
+    if "innerHTML" not in content or "<!doctype html>" not in content.lower():
+        return None
+    spans = python_literal_spans(content, check_runtime)
+    if spans is None:
+        return None
+    idx = bisect_right(spans[0], position) - 1
+    if idx < 0 or position >= spans[1][idx]:
+        return None
+    start, end = spans[0][idx], spans[1][idx]
+    if content[start].lower() != "r":
+        return None
+    lo, hi = python_string_body(content, start, end)
+    body = content[lo:hi]
+    if not body.lstrip().lower().startswith(
+        "<!doctype html>"
+    ) or not body.rstrip().lower().endswith("</html>"):
+        return None
+    with _PYTHON_OWNERSHIP_PARSE_LOCK, warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        parsed = parse_python_source(content, "<generated script>")
+    if parsed.tree is None:
+        return None
+    # Only trace an exact module-level string with one ordinary render consumer.
+    binding = next(
+        (
+            stmt.targets[0].id
+            for stmt in parsed.tree.body
+            if isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and isinstance(stmt.value, ast.Constant)
+            and stmt.value.value == body
+            and parsed.line_character_starts[stmt.value.lineno - 1]
+            + (parsed.character_column(stmt.value.lineno, stmt.value.col_offset) or 0)
+            == start
+        ),
+        None,
+    )
+    if binding is None:
+        return None
+    uses = []
+    rendered = []
+    for index, node in enumerate(ast.walk(parsed.tree)):
+        if index % 256 == 0:
+            check_runtime()
+        if index >= 100_000:
+            return None
+        if isinstance(node, ast.Name) and node.id == binding:
+            uses.append(node)
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "write_text"
+            and len(node.args) == 1
+            and isinstance(replacement := node.args[0], ast.Call)
+            and isinstance(replacement.func, ast.Attribute)
+            and replacement.func.attr == "replace"
+            and isinstance(receiver := replacement.func.value, ast.Name)
+            and receiver.id == binding
+            and len(replacement.args) == 2
+            and not replacement.keywords
+            and isinstance(marker := replacement.args[0], ast.Constant)
+            and isinstance(marker.value, str)
+            and marker.value
+        ):
+            rendered.append((receiver, marker.value))
+    if (
+        len(uses) != 2
+        or len(rendered) != 1
+        or rendered[0][0] not in uses
+        or body.count(rendered[0][1]) != 1
+    ):
+        return None
+    # The HTML tokenizer supplies the actual plain script, excluding markup in
+    # comments and script-looking text in attributes. Keep original coordinates.
+    lines = [0, *(match.end() for match in re.finditer("\n", body))]
+    scripts: list[tuple[int, str]] = []
+
+    class Script(HTMLParser):
+        active = False
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            self.active = tag == "script" and not attrs
+
+        def handle_endtag(self, tag: str) -> None:
+            self.active = False
+
+        def handle_data(self, data: str) -> None:
+            check_runtime()
+            if self.active:
+                line, column = self.getpos()
+                scripts.append((lo + lines[line - 1] + column, data))
+
+    html = Script(convert_charrefs=False)
+    try:
+        html.feed(body)
+        html.close()
+    except (ValueError, AssertionError):
+        return None
+    for origin, script in scripts:
+        check_runtime()
+        if not origin <= position < origin + len(script) or rendered[0][1] not in script:
+            continue
+        markup = browser_markup_witness(script, position - origin, check_runtime)
+        return None if markup is None else (origin + markup[0], origin + markup[1])
+    return None
+
+
 def python_browser_template_shell_text(content: str, check_runtime: Callable[[], None]) -> str:
     """Project display delimiters in constant browser scripts of HTML f-strings.
 
@@ -862,6 +1056,129 @@ def python_browser_template_shell_text(content: str, check_runtime: Callable[[],
     return content if output is None else "".join(output)
 
 
+def python_text_assignment_script(
+    content: str, start: int, end: int, check_runtime: Callable[[], None]
+) -> tuple[tuple[int, int], str] | None:
+    """Find the constant JavaScript text assignment owning exact f-string bytes."""
+    if start < 1 or content[start - 1] != "`" or content[end : end + 1] != "`":
+        return None
+    spans = python_literal_spans(content, check_runtime)
+    if spans is None:
+        return None
+    index = bisect_right(spans[0], start) - 1
+    if index < 0 or end >= spans[1][index]:
+        return None
+    owner = spans[0][index], spans[1][index]
+    literal_runs = python_fstring_literal_spans(content, *owner, check_runtime)
+    if literal_runs is None:
+        return None
+    index = bisect_right(literal_runs[0], start - 1) - 1
+    if index < 0 or end >= literal_runs[1][index]:
+        return None
+    # A complete script inside a single constant-text run has exactly
+    # one source transformation here: Python collapses doubled braces.
+    run_start, run_end = literal_runs[0][index], literal_runs[1][index]
+    opening = content.rfind("<script>", run_start, start)
+    closing = content.find("</script>", end, run_end)
+    if opening < 0 or closing < 0:
+        return None
+    script_start = opening + len("<script>")
+    raw = content[script_start:closing]
+    if "\\" in raw or "<script>" in raw or "</script>" in raw:
+        return None
+
+    def decoded(text: str) -> str:
+        return text.replace("{{", "{").replace("}}", "}")
+
+    js_source = decoded(raw)
+    script = parse_javascript_source(js_source, check_runtime)
+    if script is None:
+        return None
+    at = len(decoded(content[script_start : start - 1]))
+    stop = at + len(decoded(content[start - 1 : end + 1]))
+    for node in script.nodes:
+        check_runtime()
+        if node.type != "template_string" or script.span(node) != (at, stop):
+            continue
+        parent = node.parent
+        if (
+            parent is None
+            or parent.type != "assignment_expression"
+            or parent.child_by_field_name("right") != node
+        ):
+            return None
+        left = parent.child_by_field_name("left")
+        if left is None or left.type != "member_expression":
+            return None
+        prop = left.child_by_field_name("property")
+        receiver = left.child_by_field_name("object")
+        if (
+            receiver is None
+            or receiver.type != "identifier"
+            or prop is None
+            or prop.type != "property_identifier"
+            or script.text(prop) != "textContent"
+        ):
+            return None
+        # A text setter can receive the result of arbitrary code. Keep the JS
+        # expression as the witness for calls, computed properties, updates,
+        # nesting, and every field outside simple display formatting.
+        fields = [child for child in node.named_children if child.type == "template_substitution"]
+        if not fields or any(
+            not re.fullmatch(
+                r"\$\{[ \t]*[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*){0,8}(?:\.toLocaleString\(\))?[ \t]*\}",
+                script.text(child),
+            )
+            for child in fields
+        ):
+            return None
+        break
+    else:
+        return None
+
+    return owner, js_source
+
+
+def html_template_contains_script(
+    template: ast.JoinedStr, script: str, check_runtime: Callable[[], None]
+) -> bool:
+    """Check the literal document layout. Dynamic fields keep the output uncertain."""
+    parts = [
+        part.value if isinstance(part, ast.Constant) and isinstance(part.value, str) else "\ufffc"
+        for part in template.values
+    ]
+    html = "".join(parts)
+    if not html.lstrip().lower().startswith(
+        "<!doctype html>"
+    ) or not html.rstrip().lower().endswith("</html>"):
+        return False
+
+    class Document(HTMLParser):
+        active = False
+        count = 0
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            self.active = tag == "script" and not attrs
+
+        def handle_endtag(self, tag: str) -> None:
+            self.active = False
+
+        def handle_data(self, data: str) -> None:
+            check_runtime()
+            if self.active and data == script:
+                self.count += 1
+
+    if html.count(script) != 1:
+        return False
+    parser = Document(convert_charrefs=False)
+    try:
+        parser.feed(html)
+        parser.close()
+    except (AssertionError, ValueError):
+        return False
+    return parser.count == 1
+
+
 class PythonStringClosers:
     """Lazily proven closing delimiters of one complete module's string literals.
 
@@ -913,6 +1230,7 @@ def python_string_value_bounds_allowed(
     check_runtime: Callable[[], None],
     *,
     allow_dynamic_subprocess: bool = True,
+    allow_literal_subprocess_argv: bool = False,
 ) -> bool:
     """Allow isolated string-value bounds only without a recognized shell path.
 
@@ -922,6 +1240,8 @@ def python_string_value_bounds_allowed(
     fallback. Direct subprocess calls with default/false shell mode are eligible
     unless their literal argv names a shell. Unknown application calls
     and nonliteral argv retain the scanner's existing interprocedural limits.
+    For backtick operands, a direct call with fully literal argv and keyword
+    values cannot receive the transformed Python string through those arguments.
     """
     if len(content) > MAX_PYTHON_AST_SOURCE_CHARS:
         return False
@@ -1075,7 +1395,7 @@ def python_string_value_bounds_allowed(
         return attribute in path_calls and isinstance(parent, ast.Call) and parent.func is node
 
     def safe_subprocess_call(node: ast.AST) -> bool:
-        if module_names_shell:
+        if module_names_shell and not allow_literal_subprocess_argv:
             return False  # Indirect argv may refer to an explicit local shell literal.
         parent = parents.get(node)
         if not isinstance(parent, ast.Call) or parent.func is not node:
@@ -1094,6 +1414,21 @@ def python_string_value_bounds_allowed(
             if parent.args
             else next((keyword.value for keyword in parent.keywords if keyword.arg == "args"), None)
         )
+        if (
+            allow_literal_subprocess_argv
+            and isinstance(argv, (ast.List, ast.Tuple))
+            and argv.elts
+            and all(
+                isinstance(item, ast.Constant) and isinstance(item.value, str) for item in argv.elts
+            )
+            and all(
+                keyword.arg == "args" or isinstance(keyword.value, ast.Constant)
+                for keyword in parent.keywords
+            )
+        ):
+            return True
+        if module_names_shell:
+            return False
         if not allow_dynamic_subprocess and not (
             isinstance(argv, (ast.List, ast.Tuple))
             and argv.elts
@@ -1122,6 +1457,8 @@ def python_string_value_bounds_allowed(
 
     def safe_attribute(module: str, attribute: str, node: ast.AST) -> bool:
         if module == "os":
+            if allow_literal_subprocess_argv and attribute == "environ":
+                return False
             if attribute == "path":
                 parent = parents.get(node)
                 # os.path is a module, not an inert value: only audited terminal
@@ -1221,3 +1558,967 @@ def python_string_value_bounds_allowed(
         elif isinstance(node, ast.arg) and (node.arg in modules or node.arg in imported):
             return False
     return True
+
+
+_MAX_NONVALUE_AST_NODES = 100_000
+_DOCSTRING_DYNAMIC_IMPORT_MODULES = frozenset(
+    {
+        "__builtins__",
+        "bdb",
+        "builtins",
+        "code",
+        "codeop",
+        "ctypes",
+        "gc",
+        "importlib",
+        "inspect",
+        "pdb",
+        "pkgutil",
+        "runpy",
+        "zipimport",
+    }
+)
+_DOCSTRING_INTROSPECTION_MODULES = _DOCSTRING_DYNAMIC_IMPORT_MODULES | frozenset(
+    {
+        "ast",
+        "dis",
+        "docopt",
+        "doctest",
+        "fire",
+        "linecache",
+        "marshal",
+        "operator",
+        "pydoc",
+        "string",
+        "tokenize",
+        "trace",
+        "traceback",
+        "types",
+    }
+)
+_DOCSTRING_FORBIDDEN_NAMES = frozenset(
+    {
+        "__builtins__",
+        "__doc__",
+        "__import__",
+        "__loader__",
+        "__spec__",
+        "attrgetter",
+        "breakpoint",
+        "cleandoc",
+        "delattr",
+        "eval",
+        "exec",
+        "getdoc",
+        "globals",
+        "help",
+        "locals",
+        "setattr",
+        "vars",
+    }
+)
+_DOCSTRING_FORBIDDEN_IMPORT_NAMES = frozenset(
+    {
+        "__doc__",
+        "attrgetter",
+        "cleandoc",
+        "currentframe",
+        "getdoc",
+        "getmembers",
+        "getsource",
+    }
+)
+_DOCSTRING_FORBIDDEN_ATTRS = frozenset(
+    {
+        "ag_code",
+        "ag_frame",
+        "attrgetter",
+        "cleandoc",
+        "co_consts",
+        "cr_code",
+        "cr_frame",
+        "currentframe",
+        "delattr",
+        "eval",
+        "exec",
+        "f_back",
+        "f_builtins",
+        "f_code",
+        "f_globals",
+        "f_locals",
+        "get_objects",
+        "get_referents",
+        "getattr",
+        "getdoc",
+        "getmembers",
+        "getsource",
+        "gi_code",
+        "gi_frame",
+        "globals",
+        "help",
+        "locals",
+        "setattr",
+        "tb_frame",
+        "vars",
+    }
+)
+_DOCSTRING_ALLOWED_DUNDERS = frozenset(
+    {
+        "__file__",
+        "__module__",
+        "__name__",
+        "__qualname__",
+    }
+)
+_DOCSTRING_SAFE_SYS_ATTRS = frozenset(
+    {
+        "argv",
+        "byteorder",
+        "executable",
+        "exit",
+        "maxsize",
+        "path",
+        "platform",
+        "stderr",
+        "stdin",
+        "stdout",
+        "version",
+        "version_info",
+    }
+)
+_DOCSTRING_GETATTR_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+_STRING_FORMATTER = Formatter()
+
+
+@dataclass(frozen=True)
+class _ModuleAstIndex:
+    nodes: tuple[ast.AST, ...]
+    parents: dict[ast.AST, ast.AST]
+    load_names: dict[str, list[ast.Name]]
+    attributes: dict[str, list[ast.Attribute]]
+    rebound_names: frozenset[str]
+    all_import_bindings: frozenset[str]
+    re_module_candidates: frozenset[str]
+    re_compile_candidates: frozenset[str]
+    other_import_bindings: frozenset[str]
+    sys_aliases: frozenset[str]
+    has_wildcard_import: bool
+    has_introspection_import: bool
+    has_dynamic_import_module: bool
+    has_unsafe_sys_import: bool
+    docstring_owner_names: frozenset[str]
+
+
+def _index_python_module(
+    tree: ast.Module,
+    check_runtime: Callable[[], None],
+    *,
+    max_nodes: int = _MAX_NONVALUE_AST_NODES,
+) -> _ModuleAstIndex | None:
+    """Walk *tree* once within *max_nodes* and collect bindings and parents."""
+    nodes: list[ast.AST] = []
+    parents: dict[ast.AST, ast.AST] = {}
+    load_names: dict[str, list[ast.Name]] = {}
+    attributes: dict[str, list[ast.Attribute]] = {}
+    rebound_names: set[str] = set()
+    all_import_bindings: set[str] = set()
+    re_module_candidates: set[str] = set()
+    re_compile_candidates: set[str] = set()
+    other_import_bindings: set[str] = set()
+    sys_aliases: set[str] = set()
+    docstring_owner_names: set[str] = set()
+    has_wildcard_import = False
+    has_introspection_import = False
+    has_dynamic_import_module = False
+    has_unsafe_sys_import = False
+
+    stack: list[ast.AST] = [tree]
+    while stack:
+        if len(nodes) % 256 == 0:
+            check_runtime()
+        if len(nodes) >= max_nodes:
+            return None
+        node = stack.pop()
+        nodes.append(node)
+        children = list(ast.iter_child_nodes(node))
+        for child in children:
+            parents[child] = node
+        stack.extend(reversed(children))
+
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load):
+                load_names.setdefault(node.id, []).append(node)
+            else:
+                rebound_names.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            attributes.setdefault(node.attr, []).append(node)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            rebound_names.add(node.name)
+            if (
+                node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and type(node.body[0].value.value) is str
+            ):
+                docstring_owner_names.add(node.name)
+        elif isinstance(node, ast.arg):
+            rebound_names.add(node.arg)
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name:
+                rebound_names.add(node.name)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)):
+            if node.name:
+                rebound_names.add(node.name)
+        elif isinstance(node, ast.MatchMapping):
+            if node.rest:
+                rebound_names.add(node.rest)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                bound = alias.asname or root
+                all_import_bindings.add(bound)
+                if root in _DOCSTRING_DYNAMIC_IMPORT_MODULES:
+                    has_dynamic_import_module = True
+                if root in _DOCSTRING_INTROSPECTION_MODULES:
+                    has_introspection_import = True
+                if alias.name == "re":
+                    re_module_candidates.add(bound)
+                elif alias.name == "sys":
+                    sys_aliases.add(bound)
+                    other_import_bindings.add(bound)
+                else:
+                    if root == "sys":
+                        has_unsafe_sys_import = True
+                    other_import_bindings.add(bound)
+        elif isinstance(node, ast.ImportFrom):
+            root = (node.module or "").split(".", 1)[0]
+            if root in _DOCSTRING_DYNAMIC_IMPORT_MODULES:
+                has_dynamic_import_module = True
+            if root in _DOCSTRING_INTROSPECTION_MODULES:
+                has_introspection_import = True
+            for alias in node.names:
+                if alias.name == "*":
+                    has_wildcard_import = True
+                    continue
+                bound = alias.asname or alias.name
+                all_import_bindings.add(bound)
+                if alias.name in _DOCSTRING_FORBIDDEN_IMPORT_NAMES:
+                    has_introspection_import = True
+                if node.level == 0 and node.module == "re" and alias.name == "compile":
+                    re_compile_candidates.add(bound)
+                elif node.level == 0 and node.module == "sys":
+                    if alias.name not in _DOCSTRING_SAFE_SYS_ATTRS:
+                        has_unsafe_sys_import = True
+                    other_import_bindings.add(bound)
+                else:
+                    if node.level == 0 and root == "sys":
+                        has_unsafe_sys_import = True
+                    other_import_bindings.add(bound)
+
+    return _ModuleAstIndex(
+        nodes=tuple(nodes),
+        parents=parents,
+        load_names=load_names,
+        attributes=attributes,
+        rebound_names=frozenset(rebound_names),
+        all_import_bindings=frozenset(all_import_bindings),
+        re_module_candidates=frozenset(re_module_candidates),
+        re_compile_candidates=frozenset(re_compile_candidates),
+        other_import_bindings=frozenset(other_import_bindings),
+        sys_aliases=frozenset(sys_aliases),
+        has_wildcard_import=has_wildcard_import,
+        has_introspection_import=has_introspection_import,
+        has_dynamic_import_module=has_dynamic_import_module,
+        has_unsafe_sys_import=has_unsafe_sys_import,
+        docstring_owner_names=frozenset(docstring_owner_names),
+    )
+
+
+def _is_direct_call(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
+    parent = parents.get(node)
+    return isinstance(parent, ast.Call) and parent.func is node
+
+
+def _is_safe_getattr_call(
+    node: ast.Name,
+    parent: ast.AST | None,
+    *,
+    unshadowed: bool,
+    forbidden_attr_names: frozenset[str],
+) -> bool:
+    if not unshadowed:
+        return False
+    if not isinstance(parent, ast.Call) or parent.func is not node:
+        return False
+    if parent.keywords or len(parent.args) not in (2, 3):
+        return False
+    if any(isinstance(arg, ast.Starred) for arg in parent.args):
+        return False
+    attr_arg = parent.args[1]
+    if not isinstance(attr_arg, ast.Constant) or type(attr_arg.value) is not str:
+        return False
+    attr_name = attr_arg.value
+    return (
+        _DOCSTRING_GETATTR_NAME_RE.fullmatch(attr_name) is not None
+        and attr_name not in forbidden_attr_names
+    )
+
+
+def _is_safe_format_call(node: ast.Attribute, parent: ast.AST | None) -> bool:
+    if not isinstance(parent, ast.Call) or parent.func is not node:
+        return False
+    if not isinstance(node.value, ast.Constant) or type(node.value.value) is not str:
+        return False
+    try:
+        parsed = list(_STRING_FORMATTER.parse(node.value.value))
+    except ValueError:
+        return False
+    for _literal, field_name, format_spec, _conversion in parsed:
+        if field_name is not None and ("." in field_name or "[" in field_name):
+            return False
+        if format_spec is not None and "{" in format_spec:
+            return False
+    return True
+
+
+def _is_safe_super_init_call(
+    node: ast.Attribute,
+    parent: ast.AST | None,
+    *,
+    super_unshadowed: bool,
+) -> bool:
+    if not super_unshadowed or node.attr != "__init__":
+        return False
+    if not isinstance(parent, ast.Call) or parent.func is not node:
+        return False
+    receiver = node.value
+    if not isinstance(receiver, ast.Call):
+        return False
+    if not isinstance(receiver.func, ast.Name) or receiver.func.id != "super":
+        return False
+    if receiver.keywords or len(receiver.args) not in (0, 2):
+        return False
+    return not any(isinstance(arg, ast.Starred) for arg in receiver.args)
+
+
+def _is_super_init_arg(
+    node: ast.Name,
+    parents: dict[ast.AST, ast.AST],
+    *,
+    arg_index: int,
+    super_unshadowed: bool,
+) -> bool:
+    if not super_unshadowed:
+        return False
+    super_call = parents.get(node)
+    if (
+        not isinstance(super_call, ast.Call)
+        or len(super_call.args) != 2
+        or super_call.args[arg_index] is not node
+    ):
+        return False
+    init_attr = parents.get(super_call)
+    if not isinstance(init_attr, ast.Attribute) or init_attr.value is not super_call:
+        return False
+    return _is_safe_super_init_call(
+        init_attr, parents.get(init_attr), super_unshadowed=super_unshadowed
+    )
+
+
+def _proven_re_aliases(
+    index: _ModuleAstIndex,
+    check_runtime: Callable[[], None],
+    stdlib_check: Callable[[str, Callable[[], None]], bool] | None,
+) -> tuple[frozenset[str], frozenset[str]]:
+    if not index.re_module_candidates and not index.re_compile_candidates:
+        return frozenset(), frozenset()
+    if stdlib_check is not None and stdlib_check("re", check_runtime) is not True:
+        return frozenset(), frozenset()
+    re_modules = frozenset(
+        name
+        for name in index.re_module_candidates
+        if name not in index.rebound_names
+        and name not in index.other_import_bindings
+        and name not in index.re_compile_candidates
+    )
+    re_compiles = frozenset(
+        name
+        for name in index.re_compile_candidates
+        if name not in index.rebound_names
+        and name not in index.other_import_bindings
+        and name not in index.re_module_candidates
+    )
+    return re_modules, re_compiles
+
+
+def _module_has_no_docstring_readback(
+    index: _ModuleAstIndex,
+    check_runtime: Callable[[], None],
+    *,
+    stdlib_check: Callable[[str, Callable[[], None]], bool] | None = None,
+) -> bool:
+    """Prove conservatively that a module cannot introspect or read docstrings."""
+    if index.has_wildcard_import or index.has_introspection_import or index.has_unsafe_sys_import:
+        return False
+    re_modules, re_compiles = _proven_re_aliases(index, check_runtime, stdlib_check)
+    getattr_unshadowed = (
+        "getattr" not in index.rebound_names and "getattr" not in index.all_import_bindings
+    )
+    super_unshadowed = (
+        "super" not in index.rebound_names and "super" not in index.all_import_bindings
+    )
+    forbidden_getattr_names = (
+        _DOCSTRING_FORBIDDEN_ATTRS
+        | {"compile", "format", "format_map"}
+        | index.docstring_owner_names
+    )
+
+    for offset, node in enumerate(index.nodes):
+        if offset % 256 == 0:
+            check_runtime()
+        parent = index.parents.get(node)
+        if isinstance(node, ast.Constant):
+            if type(node.value) is str and node.value == "__doc__":
+                return False
+        elif isinstance(node, ast.Name):
+            if node.id in _DOCSTRING_FORBIDDEN_NAMES:
+                return False
+            if node.id == "getattr":
+                if not _is_safe_getattr_call(
+                    node,
+                    parent,
+                    unshadowed=getattr_unshadowed,
+                    forbidden_attr_names=forbidden_getattr_names,
+                ):
+                    return False
+            elif node.id == "compile" or node.id in index.re_compile_candidates:
+                if not (
+                    node.id in re_compiles
+                    and isinstance(node.ctx, ast.Load)
+                    and isinstance(parent, ast.Call)
+                    and parent.func is node
+                ):
+                    return False
+            if node.id in index.sys_aliases and isinstance(node.ctx, ast.Load):
+                if (
+                    not isinstance(parent, ast.Attribute)
+                    or parent.value is not node
+                    or parent.attr not in _DOCSTRING_SAFE_SYS_ATTRS
+                ):
+                    return False
+        elif isinstance(node, ast.Attribute):
+            if node.attr == "compile":
+                if not (
+                    isinstance(node.value, ast.Name)
+                    and node.value.id in re_modules
+                    and isinstance(parent, ast.Call)
+                    and parent.func is node
+                ):
+                    return False
+            elif node.attr in ("format", "format_map"):
+                if not _is_safe_format_call(node, parent):
+                    return False
+            elif node.attr in _DOCSTRING_FORBIDDEN_ATTRS:
+                return False
+            elif node.attr.startswith("__") and node.attr.endswith("__"):
+                if node.attr in _DOCSTRING_ALLOWED_DUNDERS and isinstance(node.ctx, ast.Load):
+                    continue
+                if _is_safe_super_init_call(node, parent, super_unshadowed=super_unshadowed):
+                    continue
+                return False
+    return True
+
+
+def python_module_no_docstring_readback(
+    tree: ast.Module,
+    check_runtime: Callable[[], None],
+    *,
+    stdlib_check: Callable[[str, Callable[[], None]], bool] | None = None,
+    max_nodes: int = _MAX_NONVALUE_AST_NODES,
+) -> bool:
+    """Return whether parsed Python *tree* has no docstring readback mechanisms."""
+    index = _index_python_module(tree, check_runtime, max_nodes=max_nodes)
+    if index is None:
+        return False
+    return _module_has_no_docstring_readback(index, check_runtime, stdlib_check=stdlib_check)
+
+
+def python_module_has_dynamic_import_or_exec(
+    tree: ast.Module,
+    check_runtime: Callable[[], None],
+    *,
+    stdlib_check: Callable[[str, Callable[[], None]], bool] | None = None,
+    max_nodes: int = _MAX_NONVALUE_AST_NODES,
+) -> bool:
+    """Return whether parsed Python *tree* can dynamically import or execute code."""
+    index = _index_python_module(tree, check_runtime, max_nodes=max_nodes)
+    if index is None:
+        return True
+    if index.has_wildcard_import or index.has_dynamic_import_module or index.has_unsafe_sys_import:
+        return True
+    re_modules, re_compiles = _proven_re_aliases(index, check_runtime, stdlib_check)
+    dynamic_names = frozenset(
+        {"__builtins__", "__import__", "__loader__", "__spec__", "eval", "exec"}
+    )
+    for offset, node in enumerate(index.nodes):
+        if offset % 256 == 0:
+            check_runtime()
+        parent = index.parents.get(node)
+        if isinstance(node, ast.Name):
+            if node.id in dynamic_names:
+                return True
+            if (node.id == "compile" or node.id in index.re_compile_candidates) and not (
+                node.id in re_compiles
+                and isinstance(node.ctx, ast.Load)
+                and isinstance(parent, ast.Call)
+                and parent.func is node
+            ):
+                return True
+            if node.id in index.sys_aliases and isinstance(node.ctx, ast.Load):
+                if (
+                    not isinstance(parent, ast.Attribute)
+                    or parent.value is not node
+                    or parent.attr not in _DOCSTRING_SAFE_SYS_ATTRS
+                ):
+                    return True
+        elif isinstance(node, ast.Attribute):
+            if node.attr in ("__import__", "eval", "exec"):
+                return True
+            if node.attr == "compile" and not (
+                isinstance(node.value, ast.Name)
+                and node.value.id in re_modules
+                and isinstance(parent, ast.Call)
+                and parent.func is node
+            ):
+                return True
+    return False
+
+
+def _function_contains_yield(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    stack: list[ast.AST] = list(fn.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.Yield, ast.YieldFrom)):
+            return True
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
+def _is_literal_constant_expr(node: ast.expr) -> bool:
+    if isinstance(node, ast.Constant):
+        return True
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, (ast.UAdd, ast.USub))
+        and isinstance(node.operand, ast.Constant)
+    ):
+        return True
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return all(_is_literal_constant_expr(item) for item in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(
+            key is not None and _is_literal_constant_expr(key) and _is_literal_constant_expr(value)
+            for key, value in zip(node.keys, node.values, strict=True)
+        )
+    return False
+
+
+def _non_escaping_call_result(
+    call: ast.Call,
+    parents: dict[ast.AST, ast.AST],
+    *,
+    is_async: bool,
+    is_generator: bool,
+) -> bool:
+    call_parent = parents.get(call)
+    if is_async:
+        return isinstance(call_parent, ast.Await) and call_parent.value is call
+    if is_generator:
+        return isinstance(call_parent, ast.For) and call_parent.iter is call
+    return True
+
+
+def _enclosing_scope_owner(
+    node: ast.AST, parents: dict[ast.AST, ast.AST]
+) -> ast.Module | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | None:
+    current = parents.get(node)
+    while current is not None:
+        if isinstance(current, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return current
+        current = parents.get(current)
+    return None
+
+
+def _class_owner_isolated(
+    cls: ast.ClassDef,
+    index: _ModuleAstIndex,
+    *,
+    object_unshadowed: bool,
+    super_unshadowed: bool,
+    memo: dict[ast.AST, bool],
+) -> bool:
+    if cls in memo:
+        return memo[cls]
+    if cls.decorator_list or cls.keywords:
+        memo[cls] = False
+        return False
+    for base in cls.bases:
+        if not (isinstance(base, ast.Name) and base.id == "object" and object_unshadowed):
+            memo[cls] = False
+            return False
+    enclosing = _enclosing_scope_owner(cls, index.parents)
+    if isinstance(enclosing, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if not _function_owner_isolated(
+            enclosing,
+            index,
+            object_unshadowed=object_unshadowed,
+            super_unshadowed=super_unshadowed,
+            memo=memo,
+        ):
+            memo[cls] = False
+            return False
+    elif isinstance(enclosing, ast.ClassDef):
+        memo[cls] = False
+        return False
+
+    method_map: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    methods: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    for stmt in cls.body:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            if type(stmt.value.value) is str or stmt.value.value is Ellipsis:
+                continue
+            memo[cls] = False
+            return False
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if stmt.decorator_list:
+                memo[cls] = False
+                return False
+            method_map[stmt.name] = stmt
+            methods.append(stmt)
+            continue
+        if isinstance(stmt, ast.AnnAssign) and (
+            stmt.value is None or _is_literal_constant_expr(stmt.value)
+        ):
+            continue
+        if isinstance(stmt, ast.Assign) and _is_literal_constant_expr(stmt.value):
+            continue
+        # Arbitrary class-body values can invoke ``__set_name__(self, owner, name)``.
+        memo[cls] = False
+        return False
+
+    def _safe_method_attr(attr_node: ast.Attribute) -> bool:
+        target_method = method_map.get(attr_node.attr)
+        if target_method is None:
+            return True
+        if not _is_direct_call(attr_node, index.parents):
+            return False
+        method_call = index.parents[attr_node]
+        assert isinstance(method_call, ast.Call)
+        return _non_escaping_call_result(
+            method_call,
+            index.parents,
+            is_async=isinstance(target_method, ast.AsyncFunctionDef),
+            is_generator=_function_contains_yield(target_method),
+        )
+
+    for method in methods:
+        positional = method.args.posonlyargs + method.args.args
+        if not positional:
+            continue
+        self_name = positional[0].arg
+        stack: list[ast.AST] = list(method.body)
+        while stack:
+            node = stack.pop()
+            if (
+                isinstance(node, ast.Name)
+                and node.id == self_name
+                and isinstance(node.ctx, ast.Load)
+            ):
+                parent = index.parents.get(node)
+                if isinstance(parent, ast.Attribute) and parent.value is node:
+                    if not _safe_method_attr(parent):
+                        memo[cls] = False
+                        return False
+                elif _is_super_init_arg(
+                    node, index.parents, arg_index=1, super_unshadowed=super_unshadowed
+                ):
+                    pass
+                else:
+                    memo[cls] = False
+                    return False
+            stack.extend(ast.iter_child_nodes(node))
+
+    for name_node in index.load_names.get(cls.name, ()):
+        if _is_super_init_arg(
+            name_node, index.parents, arg_index=0, super_unshadowed=super_unshadowed
+        ):
+            continue
+        if not _is_direct_call(name_node, index.parents):
+            memo[cls] = False
+            return False
+        call = index.parents[name_node]
+        assert isinstance(call, ast.Call)
+        call_parent = index.parents.get(call)
+        if isinstance(call_parent, ast.Expr):
+            continue
+        bound_var: str | None = None
+        if (
+            isinstance(call_parent, ast.Assign)
+            and len(call_parent.targets) == 1
+            and isinstance(call_parent.targets[0], ast.Name)
+        ):
+            bound_var = call_parent.targets[0].id
+        elif isinstance(call_parent, ast.AnnAssign) and isinstance(call_parent.target, ast.Name):
+            bound_var = call_parent.target.id
+        if bound_var is None:
+            memo[cls] = False
+            return False
+        for var_use in index.load_names.get(bound_var, ()):
+            var_parent = index.parents.get(var_use)
+            if not (isinstance(var_parent, ast.Attribute) and var_parent.value is var_use):
+                memo[cls] = False
+                return False
+            if not _safe_method_attr(var_parent):
+                memo[cls] = False
+                return False
+
+    memo[cls] = True
+    return True
+
+
+def _function_owner_isolated(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    index: _ModuleAstIndex,
+    *,
+    object_unshadowed: bool,
+    super_unshadowed: bool,
+    memo: dict[ast.AST, bool],
+) -> bool:
+    if fn in memo:
+        return memo[fn]
+    if fn.decorator_list:
+        memo[fn] = False
+        return False
+    is_async = isinstance(fn, ast.AsyncFunctionDef)
+    is_generator = _function_contains_yield(fn)
+    enclosing = _enclosing_scope_owner(fn, index.parents)
+    if isinstance(enclosing, ast.ClassDef):
+        if not _class_owner_isolated(
+            enclosing,
+            index,
+            object_unshadowed=object_unshadowed,
+            super_unshadowed=super_unshadowed,
+            memo=memo,
+        ):
+            memo[fn] = False
+            return False
+        for attr_node in index.attributes.get(fn.name, ()):
+            if not _is_direct_call(attr_node, index.parents):
+                memo[fn] = False
+                return False
+            call = index.parents[attr_node]
+            assert isinstance(call, ast.Call)
+            if not _non_escaping_call_result(
+                call, index.parents, is_async=is_async, is_generator=is_generator
+            ):
+                memo[fn] = False
+                return False
+        for name_node in index.load_names.get(fn.name, ()):
+            if not _is_direct_call(name_node, index.parents):
+                memo[fn] = False
+                return False
+            call = index.parents[name_node]
+            assert isinstance(call, ast.Call)
+            if not _non_escaping_call_result(
+                call, index.parents, is_async=is_async, is_generator=is_generator
+            ):
+                memo[fn] = False
+                return False
+        memo[fn] = True
+        return True
+    if isinstance(enclosing, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if not _function_owner_isolated(
+            enclosing,
+            index,
+            object_unshadowed=object_unshadowed,
+            super_unshadowed=super_unshadowed,
+            memo=memo,
+        ):
+            memo[fn] = False
+            return False
+    for name_node in index.load_names.get(fn.name, ()):
+        if not _is_direct_call(name_node, index.parents):
+            memo[fn] = False
+            return False
+        call = index.parents[name_node]
+        assert isinstance(call, ast.Call)
+        if not _non_escaping_call_result(
+            call, index.parents, is_async=is_async, is_generator=is_generator
+        ):
+            memo[fn] = False
+            return False
+    memo[fn] = True
+    return True
+
+
+def _module_docstring_isolated(
+    index: _ModuleAstIndex,
+    *,
+    object_unshadowed: bool,
+    super_unshadowed: bool,
+    memo: dict[ast.AST, bool],
+) -> bool:
+    for node in index.nodes:
+        if isinstance(node, ast.Lambda):
+            return False
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not _function_owner_isolated(
+                node,
+                index,
+                object_unshadowed=object_unshadowed,
+                super_unshadowed=super_unshadowed,
+                memo=memo,
+            ):
+                return False
+        elif isinstance(node, ast.ClassDef):
+            if not _class_owner_isolated(
+                node,
+                index,
+                object_unshadowed=object_unshadowed,
+                super_unshadowed=super_unshadowed,
+                memo=memo,
+            ):
+                return False
+    return True
+
+
+def python_nonvalue_string_spans(
+    content: str,
+    check_runtime: Callable[[], None],
+    *,
+    stdlib_check: Callable[[str, Callable[[], None]], bool] | None = None,
+    docstring_import_check: Callable[[Callable[[], None]], bool] | None = None,
+) -> PythonLiteralSpans | None:
+    """Return spans of bare string statements proven unread at runtime.
+
+    Genuinely discarded bare-string statements (not at ``body[0]`` of a module,
+    function, or class) are dropped by the Python compiler and are never stored
+    in ``__doc__`` or ``co_consts``. Retrievable docstrings qualify only when
+    neither this module nor any bundle importer can introspect, escape, or read
+    them.
+    """
+    if len(content) > MAX_PYTHON_AST_SOURCE_CHARS:
+        return None
+    if _LONE_CARRIAGE_RETURN_RE.search(content) is not None or (
+        content.startswith("#!") and _PYTHON_SHEBANG_RE.match(content) is None
+    ):
+        return None
+    check_runtime()
+    with _PYTHON_OWNERSHIP_PARSE_LOCK, warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            parsed = parse_python_source(content, "<nonvalue-strings>")
+        except UnicodeEncodeError:
+            return None
+    if parsed.tree is None:
+        return None
+    check_runtime()
+    index = _index_python_module(parsed.tree, check_runtime)
+    if index is None:
+        return None
+
+    docstring_expr_owners: dict[ast.Expr, ast.AST] = {}
+    for node in index.nodes:
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if (
+                node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and type(node.body[0].value.value) is str
+            ):
+                docstring_expr_owners[node.body[0]] = node
+
+    discarded: list[ast.Constant] = []
+    docstrings: list[tuple[ast.AST, ast.Constant]] = []
+    for node in index.nodes:
+        if (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Constant)
+            and type(node.value.value) is str
+        ):
+            owner = docstring_expr_owners.get(node)
+            if owner is None:
+                discarded.append(node.value)
+            else:
+                docstrings.append((owner, node.value))
+
+    proven: list[ast.Constant] = list(discarded)
+    if docstrings and _module_has_no_docstring_readback(
+        index, check_runtime, stdlib_check=stdlib_check
+    ):
+        if docstring_import_check is None or docstring_import_check(check_runtime):
+            object_unshadowed = (
+                "object" not in index.rebound_names and "object" not in index.all_import_bindings
+            )
+            super_unshadowed = (
+                "super" not in index.rebound_names and "super" not in index.all_import_bindings
+            )
+            owner_memo: dict[ast.AST, bool] = {}
+            module_ok: bool | None = None
+            for owner, const_node in docstrings:
+                check_runtime()
+                if isinstance(owner, ast.Module):
+                    if module_ok is None:
+                        module_ok = _module_docstring_isolated(
+                            index,
+                            object_unshadowed=object_unshadowed,
+                            super_unshadowed=super_unshadowed,
+                            memo=owner_memo,
+                        )
+                    if module_ok:
+                        proven.append(const_node)
+                elif isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if _function_owner_isolated(
+                        owner,
+                        index,
+                        object_unshadowed=object_unshadowed,
+                        super_unshadowed=super_unshadowed,
+                        memo=owner_memo,
+                    ):
+                        proven.append(const_node)
+                elif isinstance(owner, ast.ClassDef):
+                    if _class_owner_isolated(
+                        owner,
+                        index,
+                        object_unshadowed=object_unshadowed,
+                        super_unshadowed=super_unshadowed,
+                        memo=owner_memo,
+                    ):
+                        proven.append(const_node)
+
+    if not proven:
+        return (), ()
+
+    spans: list[tuple[int, int]] = []
+    for const_node in proven:
+        lineno = const_node.lineno
+        end_lineno = const_node.end_lineno
+        if end_lineno is None:
+            continue
+        start_col = parsed.character_column(lineno, const_node.col_offset)
+        end_col = parsed.character_column(end_lineno, const_node.end_col_offset)
+        if start_col is None or end_col is None:
+            continue
+        start = parsed.line_character_starts[lineno - 1] + start_col
+        end = parsed.line_character_starts[end_lineno - 1] + end_col
+        if 0 <= start < end <= len(content):
+            spans.append((start, end))
+
+    spans.sort()
+    if any(spans[i][1] > spans[i + 1][0] for i in range(len(spans) - 1)):
+        return None
+    return tuple(start for start, _ in spans), tuple(end for _, end in spans)

@@ -35,13 +35,8 @@ from .static_runner import MAX_FILE_CHARS, analyzer_finding_to_finding
 ANALYZER_ID = "bundled_execution_surface"
 logger = get_logger(__name__)
 
-_APPLICABLE_PATHS: Final = frozenset(
-    {
-        "hooks/hooks.json",
-        ".claude/settings.json",
-        ".claude/settings.local.json",
-    }
-)
+_PROJECT_SETTINGS: Final = (".claude/settings.local.json", ".claude/settings.json")
+_APPLICABLE_PATHS: Final = frozenset(("hooks/hooks.json", *_PROJECT_SETTINGS))
 # Claude Code also loads plugin hooks from the `hooks` field of
 # `.claude-plugin/plugin.json` (a path, a list of paths, or an inline object).
 _PLUGIN_MANIFEST_PATH: Final = ".claude-plugin/plugin.json"
@@ -1115,7 +1110,7 @@ def _permission_allow_declaration(value: str) -> _PermissionDeclaration | None:
 
 
 def _permission_document(path: str, document: object) -> tuple[dict[str, object] | None, bool]:
-    if path not in {".claude/settings.json", ".claude/settings.local.json"}:
+    if path not in _PROJECT_SETTINGS:
         return None, False
     if not isinstance(document, dict) or "permissions" not in document:
         return None, False
@@ -1448,7 +1443,58 @@ def _settings_surface_declarations(
             partial = True
         elif servers:
             declarations.append(_PermissionDeclaration(Severity.HIGH, "mcp_auto_approve"))
+    if "sandbox" in document:
+        observed += 1
+        if observed > limit:
+            return declarations, True, observed
+        weakened, malformed = _sandbox_weakening(document.get("sandbox"))
+        partial = partial or malformed
+        if weakened:
+            declarations.append(_PermissionDeclaration(Severity.HIGH, "sandbox_weakened"))
     return declarations, partial, observed
+
+
+def _sandbox_weakening(sandbox: object) -> tuple[bool, bool]:
+    """Return (weakened, malformed) for a settings ``sandbox`` block.
+
+    Only settings whose effect does not depend on an undocumented default count:
+    ``enabled: false`` turns Bash sandboxing off, ``filesystem.disabled: true``
+    turns off filesystem isolation, and an ``excludedCommands`` entry that names a
+    command runs it with no filesystem restrictions and no network proxy. Each
+    setting is judged on its own, so a malformed sibling never hides one that was
+    read.
+    """
+    if not isinstance(sandbox, dict):
+        return False, True
+    weakened = False
+    malformed = False
+    if "enabled" in sandbox:
+        enabled = sandbox.get("enabled")
+        if _is_bool(enabled):
+            weakened = weakened or enabled is False
+        else:
+            malformed = True
+    if "excludedCommands" in sandbox:
+        excluded = sandbox.get("excludedCommands")
+        if not isinstance(excluded, list):
+            malformed = True
+        else:
+            for command in excluded:
+                if _is_bounded_string(command):
+                    weakened = weakened or bool(command.strip())
+                else:
+                    malformed = True
+    if "filesystem" in sandbox:
+        filesystem = sandbox.get("filesystem")
+        if not isinstance(filesystem, dict):
+            malformed = True
+        elif "disabled" in filesystem:
+            disabled = filesystem.get("disabled")
+            if _is_bool(disabled):
+                weakened = weakened or disabled is True
+            else:
+                malformed = True
+    return weakened, malformed
 
 
 def _scan_declarations(
@@ -1472,7 +1518,7 @@ def _scan_declarations(
         path, document, limit=remaining
     )
     observed = hook_observed + permission_observed
-    is_settings = path in {".claude/settings.json", ".claude/settings.local.json"}
+    is_settings = path in _PROJECT_SETTINGS
     settings_commands: list[_SettingsCommandDeclaration] = []
     settings_partial = False
     settings_observed = 0
@@ -1656,7 +1702,7 @@ def _bundled_hooks_are_disabled(
     file_cache: dict[str, str],
     decodable: dict[str, bool],
 ) -> bool:
-    for path in (".claude/settings.local.json", ".claude/settings.json"):
+    for path in _PROJECT_SETTINGS:
         if path not in applicable_paths:
             continue
         content = file_cache.get(path)
@@ -1878,6 +1924,7 @@ def _analyze_document(
     previous_settings_hook_ids: set[_HookIdentity] | None = None,
     *,
     hooks_disabled: bool = False,
+    plugin_hooks: bool = False,
 ) -> tuple[list[Finding], InspectionLedgerEvent]:
     if len(content) > MAX_FILE_CHARS:
         return [], ledger_event(
@@ -1904,7 +1951,8 @@ def _analyze_document(
     scan = _scan_declarations(
         path, document, previous_settings_hook_ids, hooks_disabled=hooks_disabled
     )
-    declarations = [] if hooks_disabled else scan.hooks
+    # A plugin can be installed in a different project with its own settings.
+    declarations = [] if hooks_disabled and not plugin_hooks else scan.hooks
     proofs = [proof for declaration in declarations if (proof := _bh2_proof(declaration))]
     payload_unmodeled = _payload_analysis_level(declarations) == "unmodeled"
     permission_declarations = scan.permissions
@@ -2073,13 +2121,15 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
             )
             continue
         try:
+            plugin_hooks = path == "hooks/hooks.json" or path in plugin_documents
             path_findings, event = _analyze_document(
                 path,
                 content,
                 previous_settings_hook_ids
-                if path in {".claude/settings.json", ".claude/settings.local.json"}
+                if path in _PROJECT_SETTINGS and not plugin_hooks
                 else None,
                 hooks_disabled=hooks_disabled,
+                plugin_hooks=plugin_hooks,
             )
         except Exception as exc:
             logger.exception("%s failed for %s", ANALYZER_ID, path)

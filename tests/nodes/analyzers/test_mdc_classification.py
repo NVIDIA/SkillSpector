@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from skillspector import llm_analyzer_base
 from skillspector.inspection_ledger import LedgerOutcome, LedgerReason
 from skillspector.llm_analyzer_base import Batch, BatchExecutionResult
 from skillspector.nested_artifacts import _virtual_type
@@ -121,10 +122,11 @@ def test_mdc_inferred_metadata_selects_tp4_fence(
             ]
         )
 
-    analyzer = SimpleNamespace(
-        inference_usage=[], arun_batches_detailed=AsyncMock(side_effect=inspect_batches)
-    )
-    monkeypatch.setattr(mcp_tool_poisoning, "_TP4Analyzer", lambda *_args, **_kwargs: analyzer)
+    provider = SimpleNamespace(with_structured_output=lambda _schema: object())
+    dispatch = AsyncMock(side_effect=inspect_batches)
+    monkeypatch.setattr(llm_analyzer_base, "get_chat_model", lambda **_kwargs: provider)
+    monkeypatch.setattr(llm_analyzer_base, "get_max_input_tokens", lambda _model: 8192)
+    monkeypatch.setattr(mcp_tool_poisoning._TP4Analyzer, "arun_batches_detailed", dispatch)
     monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _model: 8192)
     monkeypatch.setattr(mcp_tool_poisoning, "estimate_tokens", lambda text: max(1, len(text) // 4))
     result = mcp_tool_poisoning._check_tp4(
@@ -137,7 +139,7 @@ def test_mdc_inferred_metadata_selects_tp4_fence(
         }
     )
 
-    analyzer.arun_batches_detailed.assert_awaited_once()
+    dispatch.assert_awaited_once()
     assert len(batches_seen) == 1
     batch = batches_seen[0]
     assert (batch.file_path, batch.start_line, batch.end_line) == (path, 4, 4)

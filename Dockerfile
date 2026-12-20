@@ -18,15 +18,16 @@ FROM python:3.12-slim-bookworm@sha256:8a7e7cc04fd3e2bd787f7f24e22d5d119aa590d429
 
 RUN apt-get update \
     && apt-get install --no-install-recommends -y git ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 --user-group skillspector
 
 COPY --from=builder /app/.venv /app/.venv
 
 # HOME=/tmp keeps git and caches working under any uid, including the host
-# uid passed with `docker run --user "$(id -u):$(id -g)"` to write into /scan.
+# uid passed with `docker run --user "$(id -u):$(id -g)"` to read a private
+# mount or write reports.
 ENV PATH="/app/.venv/bin:$PATH" \
     HOME=/tmp
-RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin skillspector
 WORKDIR /scan
 USER 10001
 

@@ -13,7 +13,7 @@ import pytest
 from typer.testing import CliRunner
 
 from skillspector.cli import app
-from skillspector.inspection_ledger import LedgerOutcome, LedgerReason
+from skillspector.inspection_ledger import LedgerOutcome, LedgerReason, ParserCause, ParserCheck
 from skillspector.mcp_server import run_scan
 from skillspector.nodes.analyzers import static_patterns_tool_misuse as tm_module
 from skillspector.nodes.analyzers import static_runner
@@ -49,20 +49,54 @@ def test_dynamic_command_brace_limits_reach_the_static_ledger(
     if file_type == "markdown":
         source = f"```bash\n{source}```\n"
         path = "SKILL.md"
+    # The substituted env command executes $CMD before the outer shell
+    # receives these arguments. Quoting a brace does not resolve that executable.
+    inner_unknown = command == "$(env $CMD)"
+    fully_inspected = complete and not inner_unknown
     assert (
         tm_module.has_bounded_parse_exhaustion(source, lambda: None, file_type=file_type)
-        is not complete
+        is not fully_inspected
     )
+    if complete and inner_unknown:
+        diagnostic = tm_module.bounded_parse_diagnostic(source, lambda: None, file_type=file_type)
+        assert diagnostic is not None
+        assert diagnostic.cause is ParserCause.RUNTIME_DEPENDENT
+        assert diagnostic.check is ParserCheck.COMMAND_IDENTITY
+        start = source.index("$CMD")
+        assert (diagnostic.start, diagnostic.end) == (start, start + len("$CMD"))
     result = static_runner.run_static_patterns_with_ledger(
         {"components": [path], "file_cache": {path: source}}, [tm_module]
     )
     row = result["inspection_ledger"][0]
     assert row["path"] == path
     assert row["analyzer_id"] == "static_patterns_tool_misuse"
-    assert row["outcome"] is (LedgerOutcome.COMPLETED if complete else LedgerOutcome.PARTIAL)
-    if not complete:
+    assert row["outcome"] is (LedgerOutcome.COMPLETED if fully_inspected else LedgerOutcome.PARTIAL)
+    if not fully_inspected:
         assert row["reason_code"] is LedgerReason.STATIC_PARSE_LIMIT
     assert result["findings"] == []
+
+
+@pytest.mark.parametrize("path", ["command.sh", "SKILL.md"])
+@pytest.mark.parametrize(
+    "target,destructive",
+    [("'{/,a,b,c,d,e,f,g,h}'", False), ("{/,a,b,c,d,e,f,g}", True)],
+)
+def test_known_substituted_command_checks_its_actual_outer_target(
+    path: str, target: str, destructive: bool
+) -> None:
+    command = f"$(env printf rm) -rf {target}"
+    source = f"```bash\n{command}\n```\n" if path == "SKILL.md" else command + "\n"
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": [path], "file_cache": {path: source}}, [tm_module]
+    )
+    assert result["inspection_ledger"][0]["outcome"] is LedgerOutcome.COMPLETED
+    if destructive:
+        assert any(
+            f.rule_id == "TM1" and f.severity == "HIGH" and f.matched_text == command
+            for f in result["findings"]
+        )
+    else:
+        assert result["findings"] == []
 
 
 @pytest.mark.parametrize("operands,complete", _OPERANDS)
