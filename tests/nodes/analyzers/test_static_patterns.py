@@ -1979,6 +1979,31 @@ class TestRunStaticPatternsAgentSnoopingAdditional:
         findings = static_runner.run_static_patterns(state, [agent_snooping_module])
         assert any(f.rule_id == "AS1" for f in findings)
 
+    def test_as2_shell_words_inside_prose_not_flagged(self):
+        """'less' inside 'unless' does not yield AS2 when mcp.json is mentioned."""
+        state = {
+            "components": ["SKILL.md"],
+            "file_cache": {
+                "SKILL.md": (
+                    "Unless you edit mcp.json, the defaults are fine.\n"
+                    "There is more detail about mcp.json in the docs.\n"
+                ),
+            },
+        }
+        findings = static_runner.run_static_patterns(state, [agent_snooping_module])
+        assert not any(f.rule_id == "AS2" for f in findings)
+
+    def test_as2_shell_command_still_flagged(self):
+        """A shell command that targets an MCP config file still yields AS2."""
+        state = {
+            "components": ["SKILL.md"],
+            "file_cache": {
+                "SKILL.md": "grep -r token mcp.json && cat .claude/mcp.json\n",
+            },
+        }
+        findings = static_runner.run_static_patterns(state, [agent_snooping_module])
+        assert any(f.rule_id == "AS2" for f in findings)
+
     def test_as2_mcp_config_access(self):
         """Accessing mcp.json files yields AS2."""
         state = {
