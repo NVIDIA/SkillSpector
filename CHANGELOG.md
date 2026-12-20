@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(providers): add gpt-6.2-sol and gpt-6.1-terra, OpenAI's replacements for gpt-5 and gpt-5-mini (shut down Dec 11, 2026), to the OpenAI model registry so they get their 1.05M context budget instead of the 128K fallback (#1378)
 * fix(opencode): do not save "always" approvals for report paths, scan targets, binary paths or remote URLs that contain a literal `*` or `?` (or, outside Windows, `\`), so the approval covers only the requested operation instead of a wildcard rule
 * fix(pi): publish `output` reports through the CLI's descriptor-relative writer, bound to the output directory validated before the scan, so a concurrent parent-directory swap cannot redirect the report outside the workspace
 * fix(coverage): report an unreferenced GIF- or PDF-prefixed file or Office printer-settings part whose readable text exceeds the 32,768-character inspection projection as partially inspected (`binary_text_projection_limit`), so a `SAFE` verdict becomes `CAUTION`. Large genuine images and PDFs are included: valid container framing does not cover readable text appended to or embedded in the file
