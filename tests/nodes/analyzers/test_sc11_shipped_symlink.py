@@ -668,11 +668,12 @@ def test_sc11_swapped_parent_is_recorded_as_a_limitation(
 
     result = supply_chain._scan_shipped_bytecode(str(skill))
 
-    assert [
-        (item.reason, item.error_class)
+    # The link is reported, and so is the directory the walker could not enter.
+    assert {
+        (item.path, item.reason, item.error_class)
         for item in result.limitations
         if item.error_class == "DirectoryChanged"
-    ] == [(supply_chain.LedgerReason.STAT_ERROR, "DirectoryChanged")]
+    } >= {("entry", supply_chain.LedgerReason.STAT_ERROR, "DirectoryChanged")}
 
 
 def test_sc11_without_directory_handles_reports_incomplete_confinement(
@@ -686,7 +687,12 @@ def test_sc11_without_directory_handles_reports_incomplete_confinement(
 
     result = supply_chain._scan_shipped_bytecode(str(skill))
 
-    assert sorted(f.file for f in result.findings if f.rule_id == "SC11") == ["a", "b"]
+    sc11 = [f for f in result.findings if f.rule_id == "SC11"]
+    assert sorted(f.file for f in sc11) == ["a", "b"]
+    # Without handles nothing can be confined, so every link fails closed.
+    assert {f.severity for f in sc11} == {"HIGH"}
+    assert all("could not be confined" in f.message for f in sc11)
+    assert all("->" not in f.matched_text for f in sc11)
     assert [
         (item.reason, item.error_class)
         for item in result.limitations
@@ -797,33 +803,76 @@ def test_sc11_shipped_link_is_read_through_its_pinned_parent(
     assert "/etc/passwd" not in finding.matched_text
 
 
-def test_sc11_without_directory_handles_probes_nothing_below_the_root(
+def test_sc11_without_directory_handles_fails_closed_and_touches_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     skill = _skill(tmp_path)
     calls: list[str] = []
-    real_lstat, real_stat = os.lstat, os.stat
+    names = ("lstat", "stat", "readlink", "scandir")
+    real = {name: getattr(os, name) for name in names}
 
     # Recorded, not raised: raising inside os.stat would also break pytest's own failure
     # reporting while the patches are active.
-    def recording(real):
+    def recording(name):
         def probe(path, *args, **kwargs):
-            calls.append(os.fspath(path))
-            return real(path, *args, **kwargs)
+            calls.append(f"{name}:{os.fspath(path)}")
+            return real[name](path, *args, **kwargs)
 
         return probe
 
-    monkeypatch.setattr(supply_chain.os, "lstat", recording(real_lstat))
-    monkeypatch.setattr(supply_chain.os, "stat", recording(real_stat))
+    for name in names:
+        monkeypatch.setattr(supply_chain.os, name, recording(name))
 
-    internal = supply_chain._sc11_classify_link(
-        skill, os.path.abspath(skill), "docs/entry", "a/b/../c", pinned=False
-    )
-    escaping = supply_chain._sc11_classify_link(
-        skill, os.path.abspath(skill), "docs/entry", "../../x", pinned=False
+    result = supply_chain._sc11_classify_link(
+        skill, os.path.abspath(skill), "docs/entry", pinned=False
     )
     monkeypatch.undo()
 
+    # Not even the shipped link is read: its parent cannot be pinned.
+    assert result == ("unverified", "docs", None)
     assert calls == []
-    assert internal == ("internal", "docs/a/c", "a/b/../c")
-    assert escaping[0] == "outside"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs directory handles")
+@pytest.mark.parametrize("vendor", ["node_modules", ".git"])
+def test_sc11_queued_vendor_directory_swapped_before_its_scan_is_not_enumerated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, vendor: str
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    os.symlink("/etc", outside / "evil")
+    skill = _skill(tmp_path)
+    (skill / vendor).mkdir()
+    _link("../SKILL.md", skill / vendor / "inside")
+    real_open, real_scandir = os.open, os.scandir
+    state = {"swapped": False}
+
+    def swap() -> None:
+        if not state["swapped"]:
+            state["swapped"] = True
+            (skill / vendor).rename(skill / "moved")
+            os.symlink(str(outside), str(skill / vendor))
+
+    def opening(path, *args, **kwargs):
+        if os.fspath(path) == vendor:
+            swap()
+        return real_open(path, *args, **kwargs)
+
+    def scanning(path=".", *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)) and os.fspath(path).endswith(vendor):
+            swap()
+        return real_scandir(path, *args, **kwargs)
+
+    monkeypatch.setattr(supply_chain.os, "open", opening)
+    monkeypatch.setattr(supply_chain.os, "scandir", scanning)
+
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+    monkeypatch.undo()
+
+    assert state["swapped"]
+    files = {f.file for f in result.findings if f.rule_id == "SC11"}
+    assert f"{vendor}/evil" not in files
+    assert any(
+        item.error_class == "DirectoryChanged" and item.path == vendor
+        for item in result.limitations
+    )

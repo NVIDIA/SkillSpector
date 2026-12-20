@@ -36,6 +36,7 @@ from __future__ import annotations
 import ast
 import base64
 import codecs
+import errno
 import functools
 import io
 import json
@@ -4184,18 +4185,14 @@ class _Sc11Probe:
     Every probe is relative to a directory handle opened with ``O_NOFOLLOW`` from the
     previous one, so replacing a directory with a link after it was checked cannot
     redirect a later probe: opening it fails and the link is reported as unverified.
-    Where handles are unavailable nothing below the root is probed at all; the path is
-    followed in the link text only (see ``_sc11_resolve``).
+    Only used where handles exist (``_sc11_can_pin``).
     """
 
-    def __init__(self, root: Path, parents: list[str], pinned: bool) -> None:
-        self._root = root
-        self.pinned = pinned
+    def __init__(self, root: Path, parents: list[str]) -> None:
         self._fds: list[int] = []
         self.walked: list[str] = []
         try:
-            if pinned:
-                self._fds.append(os.open(root, _SC11_OPEN_ROOT))
+            self._fds.append(os.open(root, _SC11_OPEN_ROOT))
             for name in parents:
                 self.enter(name)
         except (OSError, _Sc11UnverifiedError) as exc:
@@ -4208,21 +4205,14 @@ class _Sc11Probe:
     def readlink(self, name: str) -> str:
         return os.readlink(name, dir_fd=self._fds[-1])
 
-    def read_entry(self, name: str) -> str:
-        """Read the shipped link itself, relative to its pinned parent when possible."""
-        if self.pinned:
-            return self.readlink(name)
-        return os.readlink(self._root.joinpath(*self.walked, name))
-
     def enter(self, name: str) -> None:
         """Descend into a directory that was just seen to be a real directory."""
-        if self.pinned:
-            if len(self._fds) >= max(1, MAX_SC8_TRAVERSAL_DEPTH):
-                raise _Sc11UnverifiedError
-            try:
-                self._fds.append(os.open(name, _SC11_OPEN_CHILD, dir_fd=self._fds[-1]))
-            except OSError as exc:
-                raise _Sc11UnverifiedError from exc
+        if len(self._fds) >= max(1, MAX_SC8_TRAVERSAL_DEPTH):
+            raise _Sc11UnverifiedError
+        try:
+            self._fds.append(os.open(name, _SC11_OPEN_CHILD, dir_fd=self._fds[-1]))
+        except OSError as exc:
+            raise _Sc11UnverifiedError from exc
         self.walked.append(name)
 
     def enter_file(self, name: str) -> None:
@@ -4230,17 +4220,34 @@ class _Sc11Probe:
 
     def leave(self) -> None:
         self.walked.pop()
-        if self.pinned:
-            os.close(self._fds.pop())
+        os.close(self._fds.pop())
 
     def reset(self) -> None:
-        while self.walked and (not self.pinned or len(self._fds) > 1):
+        while self.walked and len(self._fds) > 1:
             self.leave()
         self.walked.clear()
 
     def close(self) -> None:
         while self._fds:
             os.close(self._fds.pop())
+
+
+def _sc11_open_pinned_directory(root: Path, relative_directory: str) -> int:
+    """Open a directory below the root through no-follow, handle-relative opens.
+
+    Raises ``OSError`` when any component is not a real directory any more, so a
+    directory replaced by a link after it was queued is never enumerated.
+    """
+    fd = os.open(root, _SC11_OPEN_ROOT)
+    try:
+        for name in (part for part in relative_directory.split("/") if part):
+            child = os.open(name, _SC11_OPEN_CHILD, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def _sc11_classify_link(
@@ -4260,21 +4267,23 @@ def _sc11_classify_link(
     directory handles (see ``_Sc11Probe``), and at most ``MAX_SC11_LINK_HOPS`` links are
     followed. The shipped link is read the same way when *raw_target* is not given.
     ``unverified`` means a directory changed, or the path was too deep to pin, while the
-    link was being resolved. Without handles nothing is probed: ``internal`` then means
-    only that the link text stays inside, and the caller records that. Returns
+    link was being resolved. Without handles the link fails closed as ``unverified``
+    and is not read: nothing below the root is touched. Returns
     ``(kind, evidence_path, link_text)``; *evidence_path* is skill-relative for
     internal/dangling/unverified links and the normalized link text for outward ones,
     and *link_text* is ``None`` when the link could not be read safely.
     """
     parents = [part for part in posixpath.dirname(link_rel).split("/") if part]
+    if not (_sc11_can_pin() if pinned is None else pinned):
+        return "unverified", "/".join(parents) or ".", raw_target
     try:
-        probe = _Sc11Probe(root, parents, _sc11_can_pin() if pinned is None else pinned)
+        probe = _Sc11Probe(root, parents)
     except _Sc11UnverifiedError:
         return "unverified", "/".join(parents) or ".", raw_target
     target = raw_target
     try:
         if target is None:
-            target = probe.read_entry(posixpath.basename(link_rel))
+            target = probe.readlink(posixpath.basename(link_rel))
         kind, evidence = _sc11_resolve(probe, root_text, _sc11_native_target(target))
         return kind, evidence, target
     except _Sc11UnverifiedError:
@@ -4329,11 +4338,6 @@ def _sc11_resolve(probe: _Sc11Probe, root_text: str, target: str) -> tuple[str, 
             if not probe.walked:
                 return "outside", outward_evidence
             probe.leave()
-            continue
-        if not probe.pinned:
-            # Nothing below the root is probed here, so the path is followed in the
-            # link text only: links in the middle of it are not expanded.
-            probe.enter_file(part)
             continue
         try:
             mode = probe.lstat(part).st_mode
@@ -4511,9 +4515,22 @@ def _scan_shipped_bytecode(
     if os.name == "nt":
         root_text = root_text.replace("\\", "/")
 
+    def note_unpinned(path: str) -> None:
+        """Say once that this platform cannot confine reads to the bundle."""
+        nonlocal unpinned_noted
+        if not pinned_traversal and not unpinned_noted:
+            unpinned_noted = True
+            add_limitation(
+                _SupplementalLimitation(
+                    path=path,
+                    reason=LedgerReason.STAT_ERROR,
+                    error_class="UnpinnedTraversal",
+                )
+            )
+
     def add_symlink_finding(relative_path: str, link_path: Path) -> None:
         """Emit SC11 for a link entry without probing anything outside the skill root."""
-        nonlocal link_limit_hit, sc11_seconds, sc11_time_hit, unpinned_noted
+        nonlocal link_limit_hit, sc11_seconds, sc11_time_hit
         if len(link_findings) >= link_limit:
             # Record once, then skip further links without reading them, so they
             # cost none of the runtime budget that SC8 also depends on.
@@ -4557,23 +4574,14 @@ def _scan_shipped_bytecode(
             )
             return
         sc11_seconds += max(0.0, time.thread_time() - link_started_at)
-        if kind == "unverified":
+        if not pinned_traversal:
+            note_unpinned(relative_path)
+        elif kind == "unverified":
             add_limitation(
                 _SupplementalLimitation(
                     path=relative_path,
                     reason=LedgerReason.STAT_ERROR,
                     error_class="DirectoryChanged",
-                )
-            )
-        elif not pinned_traversal and not unpinned_noted:
-            # Each probe resolved its whole path again, so confinement to the bundle is
-            # best effort on this platform. Say so once instead of per link.
-            unpinned_noted = True
-            add_limitation(
-                _SupplementalLimitation(
-                    path=relative_path,
-                    reason=LedgerReason.STAT_ERROR,
-                    error_class="UnpinnedTraversal",
                 )
             )
         inside = kind not in ("outside", "unverified")
@@ -4653,8 +4661,28 @@ def _scan_shipped_bytecode(
         entries: list[tuple[str, bool, bool, bool, str | None]] = []
         directory_overflow = False
         runtime_stop = False
+        dir_fd: int | None = None
+        if pinned_traversal:
+            try:
+                dir_fd = _sc11_open_pinned_directory(root, relative_directory)
+            except OSError as exc:
+                # Queued as a real directory, but no longer one: never enumerate it.
+                add_limitation(
+                    _SupplementalLimitation(
+                        path=scope_path(relative_directory),
+                        reason=LedgerReason.STAT_ERROR,
+                        error_class=(
+                            "DirectoryChanged"
+                            if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENOENT)
+                            else type(exc).__name__
+                        ),
+                    )
+                )
+                continue
+        elif links_only:
+            note_unpinned(scope_path(relative_directory))
         try:
-            with os.scandir(directory) as scanner:
+            with os.scandir(directory if dir_fd is None else dir_fd) as scanner:
                 for entry in scanner:
                     if runtime_exhausted(relative_directory):
                         directory_overflow = True
@@ -4675,7 +4703,9 @@ def _scan_shipped_bytecode(
                         directory_overflow = True
                         break
                     try:
-                        is_link = entry.is_symlink() or Path(entry.path).is_junction()
+                        is_link = entry.is_symlink() or (
+                            dir_fd is None and Path(entry.path).is_junction()
+                        )
                         is_directory = not is_link and entry.is_dir(follow_symlinks=False)
                         is_file = entry.is_file(follow_symlinks=False)
                         error_class = None
@@ -4694,6 +4724,9 @@ def _scan_shipped_bytecode(
                 )
             )
             continue
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
         if directory_overflow:
             if runtime_stop:
                 break
