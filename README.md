@@ -196,6 +196,8 @@ make docker-build
 docker run --rm -v "$PWD/my-skill:/scan:ro" skillspector scan /scan --no-llm
 ```
 
+If the skill directory is private to you (for example mode `0700`), add `--user "$(id -u):$(id -g)"` so the container runs as you and can read it. The same flag lets it write reports into a mounted directory, as shown below, and keeps them owned by you.
+
 **Scan with LLM analysis** by passing credentials with a local `.env` file:
 
 ```bash

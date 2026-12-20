@@ -454,7 +454,7 @@ def test_gap_fill_failure_is_incomplete_and_preserves_findings(
 
     def invoke(prompt):
         calls.append(prompt)
-        if "File: partial.md" in prompt:
+        if 'JSON-encoded): "partial.md"' in prompt:
             return AIMessage(
                 content=json.dumps(
                     {
