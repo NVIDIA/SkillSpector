@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import shlex
+from time import process_time
 from types import SimpleNamespace
 
 import pytest
@@ -1396,6 +1397,19 @@ def test_printf_storage_requires_a_proven_data_consumer(script: str) -> None:
 def test_plain_array_binding_and_literal_output_remain_inspectable() -> None:
     source = """declare -a parts\nparts+=("$(printf '%q' "$input")")\nprintf '%s' "${parts[0]}" """
     assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell") is None
+
+
+@pytest.mark.parametrize(
+    ("ending", "last_open"), [("/", -1), ("!", 0)], ids=["supported", "unsupported"]
+)
+def test_printf_display_parameter_at_line_limit(ending: str, last_open: int) -> None:
+    prefix = 'echo "$'
+    suffix = ending + '"'
+    line = prefix + "a" * (8192 - len(prefix) - len(suffix)) + suffix
+    started = process_time()
+    assert tm._last_open_printf_statement(line, lambda: None) == last_open
+    assert process_time() - started < 0.25
+    assert tm._last_open_printf_statement(line[:-1] + 'x"', lambda: None) == 0
 
 
 _FILTER_DATA = """$(printf '%s' "$ref" | tr 'A-F' 'a-f')"""

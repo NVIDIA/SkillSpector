@@ -93,6 +93,20 @@ class TestAnthropicProxyProviderChatModel:
         assert llm.model == "claude-sonnet-4-6"
         assert llm.max_tokens == 4096
 
+    @pytest.mark.parametrize(
+        ("endpoint", "verify", "error"),
+        [
+            ("https://proxy.example/predict", " FaLsE ", "SKILLSPECTOR_SSL_VERIFY"),
+            ("http://proxy.example/predict", "true", "HTTPS"),
+        ],
+    )
+    def test_rejects_unverified_proxy(self, monkeypatch, endpoint, verify, error) -> None:
+        monkeypatch.setenv("ANTHROPIC_PROXY_ENDPOINT_URL", endpoint)
+        monkeypatch.setenv("ANTHROPIC_PROXY_API_KEY", "dummy")
+        monkeypatch.setenv("SKILLSPECTOR_SSL_VERIFY", verify)
+        with pytest.raises(ValueError, match=error):
+            AnthropicProxyProvider().create_chat_model("claude-sonnet-4-6", max_tokens=1024)
+
     @pytest.mark.parametrize("effort", ["provider-specific-value"])
     def test_reasoning_effort_passthrough(
         self, monkeypatch: pytest.MonkeyPatch, effort: str
@@ -190,7 +204,6 @@ class TestProxyTransport:
         transport = _ProxyTransport(
             endpoint_url="https://proxy.example.com/models/claude:predict",
             bearer_token="my-token",
-            verify=False,
         )
 
         original_request = httpx.Request(

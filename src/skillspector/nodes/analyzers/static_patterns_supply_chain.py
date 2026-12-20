@@ -107,6 +107,7 @@ ANALYZER_ID = "static_patterns_supply_chain"
 # SC2 literal-XOR decoding and SC3 key on file_type, so Python executed via a
 # shebang (extensionless, .md, ...) must receive "python" rather than its suffix.
 USES_PYTHON_SOURCE_TYPE = True
+USES_RUNTIME_CHECK = True
 
 # Dependency work is supplemental to the canonical text scan and therefore
 # needs its own aggregate ceilings.  These apply across every manifest in a
@@ -201,9 +202,15 @@ _PIPE_TO_SHELL = re.compile(
 _MAX_WARNED_INSTALLER_LINE_CHARS = 4_096
 _MAX_LITERAL_XOR_KEY_BYTES = 256
 _MAX_LITERAL_XOR_VALUES = 4_096
+_LITERAL_XOR_CALL = re.compile(r"\b(?P<name>[A-Za-z_]\w*+)\(\s*\[(?P<values>[\d,\s]++)\]\s*\)")
+_LITERAL_XOR_FIELD = re.compile(r"[^,]+")
 
 
-def _decoded_literal_xor_calls(content: str) -> list[tuple[int, str]]:
+def _decoded_literal_xor_calls(
+    content: str,
+    line_starts: tuple[int, ...] | None = None,
+    check_runtime: Callable[[], None] = lambda: None,
+) -> list[tuple[int, str]]:
     """Decode literal byte arrays passed to a recognizable local XOR helper.
 
     This stays regex-based because the workflow shares one Python AST parse among
@@ -215,10 +222,11 @@ def _decoded_literal_xor_calls(content: str) -> list[tuple[int, str]]:
     # A backslash belongs only to an escape, so a missing closing quote cannot
     # explore exponentially many partitions of a run of backslashes.
     key_pattern = re.compile(r"\b\w+\s*=\s*b(['\"])(?P<key>(?:\\[\s\S]|[^'\"\\])*)\1")
-    decoded: list[tuple[int, str]] = []
+    helpers: list[tuple[str, bytes]] = []
     closing_paren = -1
     consumed_until = 0
     for function in function_pattern.finditer(content):
+        check_runtime()
         if function.start() < consumed_until:
             continue
         # Reuse the next closing parenthesis across malformed headers instead
@@ -243,20 +251,37 @@ def _decoded_literal_xor_calls(content: str) -> list[tuple[int, str]]:
             continue
         if not key or len(key) > _MAX_LITERAL_XOR_KEY_BYTES:
             continue
-        call_pattern = re.compile(
-            rf"\b{re.escape(function.group('name'))}\(\s*\[(?P<values>[\d,\s]+)\]\s*\)"
-        )
-        for call in call_pattern.finditer(content):
+        helpers.append((function["name"], key))
+
+    if not helpers:
+        return []
+    if line_starts is None:
+        line_starts = logical_line_starts(content)
+    calls: dict[str, list[tuple[int, bytearray]]] = {name: [] for name, _ in helpers}
+    for call in _LITERAL_XOR_CALL.finditer(content):
+        check_runtime()
+        if call["name"] not in calls:
+            continue
+        values = bytearray()
+        for field in _LITERAL_XOR_FIELD.finditer(content, *call.span("values")):
+            check_runtime()
+            value = field[0].strip()
+            if not value:
+                continue
+            if len(values) == _MAX_LITERAL_XOR_VALUES:
+                break
             try:
-                values = [int(value) for value in call.group("values").split(",") if value.strip()]
+                values.append(int(value))
             except ValueError:
-                continue
-            if (
-                not values
-                or len(values) > _MAX_LITERAL_XOR_VALUES
-                or any(value < 0 or value > 255 for value in values)
-            ):
-                continue
+                break
+        else:
+            if values:
+                calls[call["name"]].append((bisect_right(line_starts, call.start()), values))
+
+    decoded: list[tuple[int, str]] = []
+    for name, key in helpers:
+        for line, values in calls[name]:
+            check_runtime()
             try:
                 decoded_bytes = bytes(
                     value ^ key[index % len(key)] for index, value in enumerate(values)
@@ -264,7 +289,7 @@ def _decoded_literal_xor_calls(content: str) -> list[tuple[int, str]]:
                 command = decoded_bytes.decode("utf-8")
             except (UnicodeDecodeError, ValueError):
                 continue
-            decoded.append((get_line_number(content, call.start()), command))
+            decoded.append((line, command))
     return decoded
 
 
@@ -1754,19 +1779,47 @@ def _extract_packages_from_pyproject(
     return results
 
 
-_LOCKFILE_PACKAGE_BLOCK_RE = re.compile(
-    r"(?ms)^\s*\[\[package\]\]\s*$.*?(?=^\s*\[\[package\]\]\s*$|\Z)"
-)
-
 _PIPFILE_METADATA_SECTIONS = frozenset({"source", "requires", "scripts", "pipenv"})
-_PIPFILE_KEY_RE = re.compile(r"""^[ \t]*("(?:\\.|[^"\\])*"|'[^']*'|[A-Za-z0-9_-]+)[ \t]*=""")
+_TOML_KEY_RE = re.compile(r"""^[ \t]*("(?:\\.|[^"\\])*"|'[^']*'|[A-Za-z0-9_-]+)[ \t]*=""")
 _JSON_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|[{}\[\]]')
 _JSON_KEY_SUFFIX_RE = re.compile(r"\s*:")
-_TOML_STRING_TOKEN_RE = re.compile(r'''"""|\x27{3}|"(?:\\.|[^"\\])*"|'[^']*'|\#.*''')
+_TOML_TOKEN_RE = re.compile(r'''"""|\x27{3}|"(?:\\.|[^"\\])*"|'[^']*'|\#.*|[\[\]{}]''')
 _TOML_MULTILINE_END_RE = {
-    '"""': re.compile(r'(?<!\\)(?:\\\\)*"""'),
-    "'''": re.compile("'''"),
+    '"""': re.compile(r'(?<!\\)(?:\\\\)*"{3,5}'),
+    "'''": re.compile("'{3,5}"),
 }
+
+
+def _toml_statement_lines(content: str) -> Iterator[tuple[int, str]]:
+    """Yield physical statement starts, excluding array and multiline-string contents."""
+    depth = 0
+    multiline_quote: str | None = None
+    for line_number, line in enumerate(io.StringIO(content), 1):
+        starts_statement = multiline_quote is None and depth == 0
+        position = 0
+        if multiline_quote is not None:
+            closing = _TOML_MULTILINE_END_RE[multiline_quote].search(line)
+            if closing is None:
+                continue
+            multiline_quote = None
+            position = closing.end()
+        while token := _TOML_TOKEN_RE.search(line, position):
+            quote = token.group(0)
+            if quote.startswith("#"):
+                break
+            position = token.end()
+            if quote in {"[", "{"}:
+                depth += 1
+            elif quote in {"]", "}"}:
+                depth -= 1
+            elif quote in _TOML_MULTILINE_END_RE:
+                closing = _TOML_MULTILINE_END_RE[quote].search(line, position)
+                if closing is None:
+                    multiline_quote = quote
+                    break
+                position = closing.end()
+        if starts_statement:
+            yield line_number, line
 
 
 def _pipenv_package_lines(
@@ -1798,29 +1851,7 @@ def _pipenv_package_lines(
         return locations
 
     section = ""
-    multiline_quote: str | None = None
-    for line_number, line in enumerate(io.StringIO(content), 1):
-        was_multiline = multiline_quote is not None
-        position = 0
-        if multiline_quote is not None:
-            closing = _TOML_MULTILINE_END_RE[multiline_quote].search(line)
-            if closing is None:
-                continue
-            multiline_quote = None
-            position = closing.end()
-        while token := _TOML_STRING_TOKEN_RE.search(line, position):
-            quote = token.group(0)
-            if quote.startswith("#"):
-                break
-            position = token.end()
-            if quote in _TOML_MULTILINE_END_RE:
-                closing = _TOML_MULTILINE_END_RE[quote].search(line, position)
-                if closing is None:
-                    multiline_quote = quote
-                    break
-                position = closing.end()
-        if was_multiline:
-            continue
+    for line_number, line in _toml_statement_lines(content):
         stripped = line.strip()
         if stripped.startswith("["):
             try:
@@ -1835,7 +1866,7 @@ def _pipenv_package_lines(
                     if (section, name) in requested:
                         locations[(section, name)] = line_number
             continue
-        key_match = _PIPFILE_KEY_RE.match(line)
+        key_match = _TOML_KEY_RE.match(line)
         if key_match is None:
             continue
         try:
@@ -2037,6 +2068,7 @@ def _npm_lock_line_index(content: str) -> dict[str, int]:
 def _npm_lock_entries(
     content: str,
     *,
+    limit: int | None = None,
     on_parse_error: Callable[[str], None] | None = None,
 ) -> list[tuple[str, str, int, int]]:
     """Extract (name, version, line, depth) for every install recorded in an npm lockfile.
@@ -2053,6 +2085,8 @@ def _npm_lock_entries(
     entry per name would drop the others silently, and the dropped copy is as installed — and as
     exploitable — as the one that happened to be seen first.
     """
+    if limit is not None and limit <= 0:
+        return []
     content = _strip_leading_bom(content)
     try:
         data = json.loads(content)
@@ -2092,17 +2126,26 @@ def _npm_lock_entries(
             if not isinstance(name, str) or not name.strip():
                 name = path.split("node_modules/")[-1]
             add(name, entry.get("version"), path, path.count("node_modules/") - 1)
+            if limit is not None and len(entries) >= limit:
+                return entries
 
-    def walk(tree: object, depth: int) -> None:
-        if not isinstance(tree, dict):
-            return
-        for name, entry in tree.items():
-            if not isinstance(entry, dict):
-                continue
-            add(name, entry.get("version"), name, depth)
-            walk(entry.get("dependencies"), depth + 1)
-
-    walk(data.get("dependencies"), 0)
+    # Keep one iterator per level so deep legacy locks retain depth-first installation order.
+    tree = data.get("dependencies")
+    frames = [iter(tree.items())] if isinstance(tree, dict) else []
+    while frames:
+        item = next(frames[-1], None)
+        if item is None:
+            frames.pop()
+            continue
+        name, entry = item
+        if not isinstance(entry, dict):
+            continue
+        add(name, entry.get("version"), name, len(frames) - 1)
+        if limit is not None and len(entries) >= limit:
+            break
+        children = entry.get("dependencies")
+        if isinstance(children, dict) and children:
+            frames.append(iter(children.items()))
     return entries
 
 
@@ -2113,13 +2156,34 @@ def _extract_packages_from_npm_lock(
     on_parse_error: Callable[[str], None] | None = None,
 ) -> list[tuple[str, str | None, int]]:
     """Extract exact package versions from an npm lockfile."""
-    if limit is not None and limit <= 0:
-        return []
-    found: list[tuple[str, str | None, int]] = [
+    return [
         (name, version, line)
-        for name, version, line, _depth in _npm_lock_entries(content, on_parse_error=on_parse_error)
+        for name, version, line, _depth in _npm_lock_entries(
+            content, limit=limit, on_parse_error=on_parse_error
+        )
     ]
-    return found if limit is None else found[:limit]
+
+
+def _toml_lock_package_lines(content: str) -> Iterator[int]:
+    """Yield the name line (or table header) for each package in table order."""
+    header = 0
+    for number, line in _toml_statement_lines(content):
+        stripped = line.lstrip(" \t")
+        if stripped.startswith("["):
+            if header:
+                yield header
+                header = 0
+            if stripped.startswith("[[") and tomllib.loads(stripped) == {"package": [{}]}:
+                header = number
+        elif header and (match := _TOML_KEY_RE.match(line)):
+            key = match[1]
+            if key in {"name", "'name'", '"name"'} or (
+                "\\" in key and "name" in tomllib.loads(f"{key} = 0")
+            ):
+                yield number
+                header = 0
+    if header:
+        yield header
 
 
 def _extract_packages_from_toml_lock(
@@ -2142,8 +2206,9 @@ def _extract_packages_from_toml_lock(
     if not isinstance(packages, list):
         return []
     results: list[tuple[str, str | None, int]] = []
-    blocks = _LOCKFILE_PACKAGE_BLOCK_RE.finditer(content)
-    for package, block in zip(packages, blocks, strict=False):
+    lines = _toml_lock_package_lines(content)
+    for package in packages:
+        line_num = next(lines, 1)
         if not isinstance(package, dict):
             continue
         name = package.get("name")
@@ -2151,9 +2216,6 @@ def _extract_packages_from_toml_lock(
         if not isinstance(name, str) or not name.strip():
             continue
         version_value = version.strip() if isinstance(version, str) and version.strip() else None
-        name_match = re.search(r"(?m)^\s*name\s*=", block.group(0))
-        idx = block.start() + name_match.start() if name_match else block.start()
-        line_num = get_line_number(content, idx)
         results.append((name, version_value, line_num))
         if limit is not None and len(results) >= max(0, limit):
             break
@@ -2634,7 +2696,13 @@ def _iter_sc2_shell_matches(
             covered = match.end()
 
 
-def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFinding]:
+def analyze(
+    content: str,
+    file_path: str,
+    file_type: str,
+    *,
+    check_runtime: Callable[[], None] = lambda: None,
+) -> list[AnalyzerFinding]:
     """Analyze content for supply chain patterns (SC1–SC3, SC7)."""
     findings: list[AnalyzerFinding] = []
     line_starts = logical_line_starts(content)
@@ -2761,7 +2829,8 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
                 )
             )
     if file_type == "python":
-        for line_num, command in _decoded_literal_xor_calls(content):
+        for line_num, command in _decoded_literal_xor_calls(content, line_starts, check_runtime):
+            check_runtime()
             for pattern, confidence in SC2_PATTERNS:
                 if not re.search(pattern, command, re.IGNORECASE | re.MULTILINE):
                     continue

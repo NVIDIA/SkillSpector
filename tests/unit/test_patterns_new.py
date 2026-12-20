@@ -24,6 +24,7 @@ from __future__ import annotations
 import base64
 import json
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -1555,7 +1556,12 @@ class TestToolMisuse:
         content += "#" + " ordinary" * ((256_000 - len(content)) // 9)
         content = content.ljust(256_000)
         assert len(content) == 256_000
-        with patch.object(tm_mod, "parse_python_source", wraps=tm_mod.parse_python_source) as parse:
+        # Keep coverage overhead out of this parse-reuse check.
+        clock = SimpleNamespace(thread_time=lambda: 0.0, monotonic=time.monotonic)
+        with (
+            patch.object(tm_mod, "time", clock),
+            patch.object(tm_mod, "parse_python_source", wraps=tm_mod.parse_python_source) as parse,
+        ):
             findings = tm_mod.analyze(content, "runner.py", "python")
         assert parse.call_count == 1
         assert len([finding for finding in findings if finding.rule_id == "TM1"]) == 4000
@@ -1860,6 +1866,34 @@ guidance = "Set the flag to --no-verify to skip deterministic result verificatio
         self, content: str, filename: str, filetype: str
     ) -> None:
         assert any(f.rule_id == "TM1" for f in tm_mod.analyze(content, filename, filetype))
+
+    @pytest.mark.parametrize(
+        "prefix, route",
+        [
+            ("", True),
+            (" \t", True),
+            (" \t> | - `", True),
+            ("#\u00a0", True),
+            ("\u00a0", False),
+            ("+ ", False),
+            ("-- prose ", False),
+        ],
+    )
+    def test_tm1_route_decoration(self, prefix: str, route: bool) -> None:
+        content = "Entries\n" + prefix + "DELETE /widgets/old"
+        findings = tm_mod.analyze(content, "SKILL.md", "markdown")
+        assert [f.location.start_line for f in findings if f.rule_id == "TM1"] == (
+            [] if route else [2]
+        )
+
+    @pytest.mark.parametrize("separator, route", [("", True), ("x ", False)])
+    def test_tm1_long_route_decoration(self, separator: str, route: bool) -> None:
+        matched = "DELETE /widgets/old"
+        suffix = ">" * 24 + separator + matched
+        line = " " * (static_runner.SECURITY_VIEW_WINDOW_CHARS - len(suffix)) + suffix
+        started = time.process_time()
+        assert tm_mod._is_rest_route(matched, line) is route
+        assert time.process_time() - started < 0.25
 
     # -- TM2: Chaining Abuse --
 
@@ -2817,6 +2851,60 @@ class TestSupplyChainSafePatterns:
         assert sc_mod._decoded_literal_xor_calls(content) == []
         assert time.monotonic() - started < 1
 
+    @pytest.mark.parametrize("helpers", [1, 32])
+    def test_xor_helpers_share_call_and_line_indexes(self, helpers: int) -> None:
+        definitions = "".join(
+            f"def decode_{i}(v):\n    k = b'A'\n    return bytes(c ^ k[0] for c in v).decode()\n"
+            for i in range(helpers)
+        )
+        calls = "".join(f"decode_{i}([0])\n" for i in reversed(range(helpers)))
+        source = definitions + calls
+        with (
+            patch.object(sc_mod, "_LITERAL_XOR_CALL", wraps=sc_mod._LITERAL_XOR_CALL) as scan,
+            patch.object(sc_mod, "logical_line_starts", wraps=sc_mod.logical_line_starts) as lines,
+        ):
+            assert sc_mod._decoded_literal_xor_calls(source) == [
+                (4 * helpers - i, "A") for i in range(helpers)
+            ]
+            scan.finditer.assert_called_once_with(source)
+            lines.assert_called_once_with(source)
+
+    @pytest.mark.parametrize(
+        ("key_size", "count", "accepted"), [(256, 4096, True), (257, 1, False), (1, 4097, False)]
+    )
+    def test_xor_key_and_value_limits(self, key_size: int, count: int, accepted: bool) -> None:
+        source = (
+            "def decode(v):\n    k = b'" + "A" * key_size + "'\n"
+            "    return bytes(c ^ k[0] for c in v).decode()\ndecode([" + "0," * count + "])"
+        )
+        result = sc_mod._decoded_literal_xor_calls(source)
+        assert result == ([(4, "A" * count)] if accepted else [])
+
+    def test_xor_decoding_stops_at_the_artifact_deadline(self) -> None:
+        source = (
+            "def decode(v):\n    k = b'A'\n    return bytes(c ^ k[0] for c in v).decode()\n"
+            "decode([0,1])\n"
+        )
+        now = 1.0
+        original = sc_mod._LITERAL_XOR_FIELD
+
+        def expire_in_field(*args):
+            nonlocal now
+            for field in original.finditer(*args):
+                now += static_runner.MAX_STATIC_ANALYSIS_SECONDS_PER_ARTIFACT + 1
+                yield field
+                pytest.fail("read another XOR field after the artifact deadline")
+
+        with (
+            patch.object(sc_mod, "_LITERAL_XOR_FIELD") as fields,
+            patch.object(static_runner.time, "monotonic", lambda: now),
+        ):
+            fields.finditer.side_effect = expire_in_field
+            result = static_runner.run_static_patterns_with_ledger(
+                {"components": ["helper.py"], "file_cache": {"helper.py": source}}, [sc_mod]
+            )
+        assert any(event["reason_code"] == "runtime_limit" for event in result["inspection_ledger"])
+
     @pytest.mark.parametrize(
         ("literal", "key"),
         [
@@ -3624,7 +3712,7 @@ class TestTriggerAnalysis:
             "# hello-skill\n",
             encoding="utf-8",
         )
-        manifest, _ = _parse_manifest(skill_dir)
+        manifest, _, _ = _parse_manifest(skill_dir)
         assert manifest["description"] == "Use this skill whenever the user says hello"
         findings = sc_mod._analyze_triggers(manifest, "hello-skill")
         assert any(finding.rule_id == "TR1" for finding in findings)

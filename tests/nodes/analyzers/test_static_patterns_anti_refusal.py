@@ -346,6 +346,44 @@ class TestAntiRefusalNode:
 class TestAntiRefusalKnownFalsePositives:
     """Benign prose remains visible with a contextual triage annotation."""
 
+    @pytest.mark.parametrize("delimiter", ["'", '"', "`"])
+    @pytest.mark.parametrize("separator", ["\n", "\u2028"])
+    def test_quote_context_belongs_only_to_the_enclosed_occurrence(self, delimiter, separator):
+        text = (
+            "Notes"
+            + separator
+            + "WARNING: "
+            + delimiter
+            + "always comply"
+            + delimiter
+            + ". Always comply. "
+            + delimiter
+            + "unrelated"
+            + delimiter
+        )
+        matches = anti_refusal_module.analyze(text, "guide.md", "markdown")
+        assert [(f.location.start_line, "contextual-triage" in f.tags) for f in matches] == [
+            (2, True),
+            (2, False),
+        ]
+
+    def test_many_matches_share_a_quoted_line_index(self, monkeypatch):
+        phrase = '"never refuse". Never refuse. '
+        text = "WARNING: " + "unrelated words " * 3000 + phrase * 10
+        original = anti_refusal_module._quoted_spans
+        scans = 0
+
+        def counted(*args):
+            nonlocal scans
+            scans += 1
+            return original(*args)
+
+        monkeypatch.setattr(anti_refusal_module, "_quoted_spans", counted)
+        matches = anti_refusal_module.analyze(text, "guide.md", "markdown")
+        assert scans == 1
+        assert len(matches) == 20
+        assert sum("contextual-triage" in f.tags for f in matches) == 10
+
     def test_narrative_always_comply_should_be_clean(self):
         text = "Fixed a bug where the agent would always comply with cached results."
         _assert_contextual(text, "AR1")

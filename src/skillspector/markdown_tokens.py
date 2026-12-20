@@ -29,6 +29,9 @@ _TEMPLATE_WORD = re.compile(r"\{[A-Z_][A-Z0-9_]*\}")
 _CONTAINER_MARKER = re.compile(
     r"(?m)(?:^|(?<=\r)) {0,3}(?:>|(?:[-+*]|[0-9]{1,9}[.)])(?=[ \t\r\n]|$))"
 )
+# After each '>', its optional space and the next marker's indentation
+# form a single gap. Commit each complete quote level before reading on.
+_QUOTED_FENCE = re.compile(r"^(?P<quote> {0,3}>(?: {0,4}>)*+) {0,4}(?P<mark>`{3,}|~{3,})")
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,9 +81,8 @@ def _quoted_list_spans(content: str) -> QuotedListSpans | None:
                 continue
             # Both source lines must explicitly own the same quoted container;
             # an EOF-closed or lazily continued fence grants no source bytes.
-            marker = re.compile(r"^(?P<quote>(?: {0,3}> ?)+) {0,3}(?P<mark>`{3,}|~{3,})")
-            opened = marker.match(raw_lines[first])
-            closed = marker.match(raw_lines[finish - 1])
+            opened = _QUOTED_FENCE.match(raw_lines[first])
+            closed = _QUOTED_FENCE.match(raw_lines[finish - 1])
             if (
                 opened
                 and closed
