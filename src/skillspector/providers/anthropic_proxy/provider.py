@@ -98,6 +98,7 @@ def _rewrite_proxy_request(
         url=endpoint_url,
         headers=headers,
         content=encoded_body,
+        extensions=request.extensions,
     )
 
 

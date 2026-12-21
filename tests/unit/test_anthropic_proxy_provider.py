@@ -195,7 +195,11 @@ class TestProxyTransport:
     """Transport request-rewriting tests."""
 
     def _make_request(
-        self, body: dict, *, monkeypatch: pytest.MonkeyPatch | None = None
+        self,
+        body: dict,
+        *,
+        monkeypatch: pytest.MonkeyPatch | None = None,
+        extensions: dict | None = None,
     ) -> tuple[httpx.Request, dict]:
         """Create a transport and capture the rewritten request.
 
@@ -215,6 +219,7 @@ class TestProxyTransport:
                 "content-type": "application/json",
             },
             content=json.dumps(body).encode("utf-8"),
+            extensions=extensions,
         )
 
         captured: list[httpx.Request] = []
@@ -287,6 +292,14 @@ class TestProxyTransport:
         assert body["messages"] == [{"role": "user", "content": "hi"}]
         assert body["max_tokens"] == 200
         assert body["temperature"] == 0.5
+
+    def test_preserves_request_timeout(self) -> None:
+        timeout = {"connect": 2.0, "read": 2.0, "write": 2.0, "pool": 2.0}
+        rewritten, _ = self._make_request(
+            {"model": "claude-sonnet-4-6", "messages": [], "max_tokens": 100},
+            extensions={"timeout": timeout},
+        )
+        assert rewritten.extensions["timeout"] == timeout
 
     def test_preserves_output_config_effort(self) -> None:
         _, body = self._make_request(
