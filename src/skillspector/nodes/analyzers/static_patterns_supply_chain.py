@@ -4359,7 +4359,8 @@ def _sc11_resolve(probe: _Sc11Probe, root_text: str, target: str) -> tuple[str, 
             if stat.S_ISLNK(mode):
                 hops += 1
                 if hops >= max(1, MAX_SC11_LINK_HOPS):
-                    return "dangling", evidence
+                    # Not proof of a dangling link: resolution simply stopped here.
+                    return "truncated", evidence
                 link_text = _sc11_native_target(probe.readlink(part))
                 continue
         except OSError:
@@ -4445,7 +4446,10 @@ def _scan_shipped_bytecode_walk(
     if not skill_path or not isinstance(skill_path, str):
         return _ShippedBytecodeScanResult(findings, limitations)
     root = Path(skill_path)
-    if not root.is_dir():
+    # A handle that was opened as a directory decides what the bundle is; the pathname
+    # is only consulted when there is no handle, so a root swapped after the open
+    # cannot make the scan silently return nothing.
+    if root_fd is None and not root.is_dir():
         return _ShippedBytecodeScanResult(findings, limitations)
 
     started_at = time.monotonic()
@@ -4611,7 +4615,9 @@ def _scan_shipped_bytecode_walk(
                 root, root_text, relative_path, pinned=pinned_traversal, root_fd=root_fd
             )
         except OSError as exc:
-            sc11_seconds += max(0.0, time.thread_time() - link_started_at)
+            # The entry is known to be a shipped link even though it could not be read.
+            # Keep the error as a limitation and still report the link, unverified and
+            # without target text, so it cannot disappear from the findings.
             add_limitation(
                 _SupplementalLimitation(
                     path=relative_path,
@@ -4619,9 +4625,16 @@ def _scan_shipped_bytecode_walk(
                     error_class=type(exc).__name__,
                 )
             )
-            return
+            kind = "unverified"
+            evidence = posixpath.dirname(relative_path) or "."
+            target = None
+            read_failed = True
+        else:
+            read_failed = False
         sc11_seconds += max(0.0, time.thread_time() - link_started_at)
-        if not pinned_traversal:
+        if read_failed:
+            pass
+        elif not pinned_traversal:
             note_unpinned(relative_path)
         elif kind == "unverified":
             add_limitation(
@@ -4631,7 +4644,16 @@ def _scan_shipped_bytecode_walk(
                     error_class="DirectoryChanged",
                 )
             )
-        inside = kind not in ("outside", "unverified")
+        elif kind == "truncated":
+            add_limitation(
+                _SupplementalLimitation(
+                    path=relative_path,
+                    reason=LedgerReason.TRAVERSAL_DEPTH_LIMIT,
+                    observed_depth=max(1, MAX_SC11_LINK_HOPS) + 1,
+                    limit_depth=max(1, MAX_SC11_LINK_HOPS),
+                )
+            )
+        inside = kind not in ("outside", "unverified", "truncated")
         dangling = kind == "dangling"
         # Sensitivity is judged on the link text for outward links and on the
         # skill-relative destination for internal ones, so the install location
@@ -4647,6 +4669,12 @@ def _scan_shipped_bytecode_walk(
                 if pinned_traversal
                 else "link could not be confined to the bundle: this platform cannot "
                 "pin directories, so the link was not resolved"
+            )
+        elif kind == "truncated":
+            severity, confidence = Severity.HIGH, 0.8
+            why = (
+                f"link chain passes through more than {max(1, MAX_SC11_LINK_HOPS)} hops "
+                "(hop limit), so it was not fully resolved"
             )
         elif not inside:
             severity, confidence = Severity.HIGH, 0.9

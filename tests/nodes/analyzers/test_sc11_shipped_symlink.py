@@ -985,3 +985,80 @@ def test_sc11_unpinned_vendor_trees_are_not_enumerated(
         for item in result.limitations
     )
     assert "node_modules/inside" not in {f.file for f in result.findings}
+
+
+@needs_pinning
+def test_sc11_chain_longer_than_the_hop_limit_is_truncated_not_dangling(tmp_path: Path) -> None:
+    skill = _skill(tmp_path)
+    for index in range(10):
+        _link("SKILL.md" if index == 9 else f"l{index + 1}", skill / f"l{index}")
+
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+    sc11 = {f.file: f for f in result.findings if f.rule_id == "SC11"}
+
+    # l0 reaches a real internal file, but only through more links than the hop limit.
+    assert sc11["l0"].severity == "HIGH"
+    assert "hop" in sc11["l0"].message
+    assert "dangling" not in sc11["l0"].message
+    assert any(
+        item.path == "l0" and item.reason == supply_chain.LedgerReason.TRAVERSAL_DEPTH_LIMIT
+        for item in result.limitations
+    )
+    # A chain that fits inside the limit is still just an internal link.
+    assert sc11["l5"].severity == "MEDIUM"
+
+
+@needs_pinning
+def test_sc11_link_that_cannot_be_read_is_still_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skill = _skill(tmp_path)
+    _link("SKILL.md", skill / "readable")
+    _link("SKILL.md", skill / "unreadable")
+    real_readlink = os.readlink
+
+    def failing(path, *args, **kwargs):
+        if os.fspath(path) == "unreadable":
+            raise PermissionError(13, "denied")
+        return real_readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(supply_chain.os, "readlink", failing)
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+    monkeypatch.undo()
+
+    sc11 = {f.file: f for f in result.findings if f.rule_id == "SC11"}
+    assert set(sc11) == {"readable", "unreadable"}
+    assert sc11["unreadable"].severity == "HIGH"
+    assert "could not be confined" in sc11["unreadable"].message
+    assert "SKILL.md" not in sc11["unreadable"].matched_text
+    assert any(
+        item.path == "unreadable" and item.error_class == "PermissionError"
+        for item in result.limitations
+    )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs directory handles")
+def test_sc11_root_replaced_by_a_file_after_opening_is_still_scanned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skill = _skill(tmp_path)
+    (skill / "sub").mkdir()
+    _link("../SKILL.md", skill / "sub" / "inside")
+    real_open = os.open
+    state = {"swapped": False}
+
+    def opening(path, *args, **kwargs):
+        fd = real_open(path, *args, **kwargs)
+        if not state["swapped"] and os.fspath(path) == str(skill):
+            state["swapped"] = True
+            skill.rename(tmp_path / "moved")
+            skill.write_text("not a directory", encoding="utf-8")
+        return fd
+
+    monkeypatch.setattr(supply_chain.os, "open", opening)
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+    monkeypatch.undo()
+
+    assert state["swapped"]
+    # The pinned handle, not the pathname, decides what the bundle is.
+    assert "sub/inside" in {f.file for f in result.findings if f.rule_id == "SC11"}
