@@ -62,10 +62,11 @@ AS1_CODE_PATTERNS = [
     # Shell commands targeting config dirs. The command needs a word boundary so
     # "ahead" or "detail" is not read as head/tail, and the path has to follow the
     # command as an argument (a few flags/words at most) instead of anywhere later
-    # in the same sentence.
+    # in the same sentence. Spaces and tabs only, never a newline, so a match
+    # cannot run from one line into the next, and quoted arguments stay allowed.
     (
-        r"\b(?:cat|less|head|tail|grep|find)\s+(?:-\S+\s+)*(?:[^\s|&;\"']+\s+){0,4}"
-        r"[\"']?[^\s|&;\"']*~?/?\.(?:claude|codex|gemini|continue)/",
+        r"\b(?:cat|less|head|tail|grep|find)[ \t]+(?:-[^\s|&;]+[ \t]+)*"
+        r"(?:[^\s|&;]+[ \t]+){0,4}[\"']?[^\s|&;\"']*~?/?\.(?:claude|codex|gemini|continue)/",
         0.85,
     ),
     # Home-directory config paths

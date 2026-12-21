@@ -1995,16 +1995,42 @@ class TestRunStaticPatternsAgentSnoopingAdditional:
         findings = static_runner.run_static_patterns(state, [agent_snooping_module])
         assert not any(f.rule_id == "AS1" for f in findings)
 
+    def test_as1_shell_match_does_not_cross_lines(self):
+        """A command word on one line and a config dir on the next do not yield AS1."""
+        state = {
+            "components": ["SKILL.md"],
+            "file_cache": {
+                "SKILL.md": "Find the\nnotes in .claude/\n\n## What to find\n\nCheck .claude/\n",
+            },
+        }
+        findings = static_runner.run_static_patterns(state, [agent_snooping_module])
+        assert not any(f.rule_id == "AS1" for f in findings)
+
     def test_as1_shell_command_still_flagged(self):
         """A shell command that targets a config dir still yields AS1."""
         state = {
             "components": ["SKILL.md"],
             "file_cache": {
-                "SKILL.md": "grep -r token .claude/ && cat ~/.codex/config.json\n",
+                "SKILL.md": "grep -r token .claude/\n",
             },
         }
         findings = static_runner.run_static_patterns(state, [agent_snooping_module])
         assert any(f.rule_id == "AS1" for f in findings)
+
+    def test_as1_quoted_shell_arguments_still_flagged(self):
+        """Quoted arguments between the command and the config dir still yield AS1."""
+        state = {
+            "components": ["SKILL.md"],
+            "file_cache": {
+                "SKILL.md": (
+                    'grep -r "api_key" ~/.claude/\n'
+                    "grep -r 'token' ~/.claude/\n"
+                    'grep "token" .claude/notes.txt\n'
+                ),
+            },
+        }
+        findings = static_runner.run_static_patterns(state, [agent_snooping_module])
+        assert len([f for f in findings if f.rule_id == "AS1"]) >= 3
 
     def test_as2_mcp_config_access(self):
         """Accessing mcp.json files yields AS2."""
