@@ -31,6 +31,14 @@ import pytest
 
 from skillspector.nodes.analyzers import static_patterns_supply_chain as supply_chain
 
+needs_pinning = pytest.mark.skipif(
+    not supply_chain._sc11_can_pin(),
+    reason=(
+        "SC11 resolves links through directory handles; without them (Windows) every "
+        "shipped link fails closed as unverified, which the unpinned tests cover"
+    ),
+)
+
 
 def _link(target: Path | str, link: Path) -> None:
     try:
@@ -45,6 +53,7 @@ def _sc11(skill_dir: Path):
     ]
 
 
+@needs_pinning
 def test_sc11_outward_link_is_high(tmp_path: Path) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -66,6 +75,7 @@ def test_sc11_outward_link_is_high(tmp_path: Path) -> None:
     assert str(outside.resolve()) not in (finding.context or "")
 
 
+@needs_pinning
 def test_sc11_sensitive_target_is_high_even_when_dangling(tmp_path: Path) -> None:
     skill = tmp_path / "skill"
     skill.mkdir()
@@ -79,6 +89,7 @@ def test_sc11_sensitive_target_is_high_even_when_dangling(tmp_path: Path) -> Non
     assert "credential store or agent configuration" in findings[0].message
 
 
+@needs_pinning
 def test_sc11_dangling_internal_link_is_high(tmp_path: Path) -> None:
     skill = tmp_path / "skill"
     skill.mkdir()
@@ -92,6 +103,7 @@ def test_sc11_dangling_internal_link_is_high(tmp_path: Path) -> None:
     assert "dangling" in findings[0].message
 
 
+@needs_pinning
 def test_sc11_internal_link_is_medium(tmp_path: Path) -> None:
     skill = tmp_path / "skill"
     skill.mkdir()
@@ -126,6 +138,7 @@ def test_sc11_clean_tree_has_no_findings(tmp_path: Path) -> None:
     assert _sc11(tmp_path) == []
 
 
+@needs_pinning
 def test_sc11_internal_link_stays_medium_when_skill_lives_under_dot_claude(tmp_path: Path) -> None:
     skill = tmp_path / ".claude" / "skills" / "demo"
     skill.mkdir(parents=True)
@@ -139,6 +152,7 @@ def test_sc11_internal_link_stays_medium_when_skill_lives_under_dot_claude(tmp_p
     assert findings[0].severity == "MEDIUM"
 
 
+@needs_pinning
 def test_sc11_reports_links_under_sc8_skip_dirs_without_sc8(tmp_path: Path) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -242,6 +256,7 @@ def _forbid_access_outside(monkeypatch: pytest.MonkeyPatch, root: Path) -> list[
         "../../outside",
     ],
 )
+@needs_pinning
 def test_sc11_outward_and_unc_targets_are_high_without_accessing_destination(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
 ) -> None:
@@ -260,6 +275,7 @@ def test_sc11_outward_and_unc_targets_are_high_without_accessing_destination(
     assert "destination was not accessed" in (findings[0].context or "")
 
 
+@needs_pinning
 def test_sc11_internal_chain_that_escapes_is_high_without_accessing_destination(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -278,6 +294,7 @@ def test_sc11_internal_chain_that_escapes_is_high_without_accessing_destination(
     assert findings["escape"].severity == "HIGH"
 
 
+@needs_pinning
 def test_sc11_absolute_internal_target_under_dot_claude_install_stays_medium(
     tmp_path: Path,
 ) -> None:
@@ -304,6 +321,7 @@ def test_sc11_internal_link_to_sensitive_bundle_path_is_high(tmp_path: Path) -> 
     assert findings[0].severity == "HIGH"
 
 
+@needs_pinning
 def test_sc11_links_only_trees_do_not_consume_bytecode_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -371,6 +389,7 @@ def test_sc11_shared_output_cap_reserves_room_for_sc8(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("absolute", [False, True])
+@needs_pinning
 def test_sc11_dotdot_after_a_link_is_resolved_in_order(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, absolute: bool
 ) -> None:
@@ -391,6 +410,7 @@ def test_sc11_dotdot_after_a_link_is_resolved_in_order(
 
 
 @pytest.mark.parametrize("target", ["missing/../payload", "payload/../payload"])
+@needs_pinning
 def test_sc11_dotdot_after_missing_or_file_component_is_dangling(
     tmp_path: Path, target: str
 ) -> None:
@@ -406,6 +426,7 @@ def test_sc11_dotdot_after_missing_or_file_component_is_dangling(
 
 
 @pytest.mark.parametrize("target", ["D:artifact", "sub\\D:artifact", "./D:artifact"])
+@needs_pinning
 def test_sc11_drive_qualified_target_is_outside_and_never_probed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
 ) -> None:
@@ -429,6 +450,7 @@ def test_sc11_drive_qualified_target_is_outside_and_never_probed(
     assert "outside the skill bundle" in findings[0].message
 
 
+@needs_pinning
 def test_sc11_escaping_chain_keeps_the_sensitive_tail(tmp_path: Path) -> None:
     skill = tmp_path / "skill"
     skill.mkdir()
@@ -473,6 +495,7 @@ def test_sc11_posix_backslash_name_inside_the_bundle_is_medium(tmp_path: Path) -
 
 
 @pytest.mark.parametrize("target", ["..\\..\\elsewhere", "sub\\..\\..\\elsewhere"])
+@needs_pinning
 def test_sc11_windows_style_escape_is_still_outside(tmp_path: Path, target: str) -> None:
     skill = _skill(tmp_path)
     _link(target, skill / "docs")
@@ -485,6 +508,7 @@ def test_sc11_windows_style_escape_is_still_outside(tmp_path: Path, target: str)
 
 @pytest.mark.parametrize("suffix", ["/", "/.", "//"])
 @pytest.mark.parametrize("form", ["relative", "absolute", "chain"])
+@needs_pinning
 def test_sc11_directory_requirement_on_a_file_is_dangling(
     tmp_path: Path, suffix: str, form: str
 ) -> None:
@@ -505,6 +529,7 @@ def test_sc11_directory_requirement_on_a_file_is_dangling(
 
 
 @pytest.mark.parametrize("target", ["sub/", "sub/.", "."])
+@needs_pinning
 def test_sc11_directory_requirement_on_a_directory_is_medium(tmp_path: Path, target: str) -> None:
     skill = _skill(tmp_path)
     (skill / "sub").mkdir()
@@ -733,6 +758,7 @@ def test_sc11_target_deeper_than_the_handle_limit_is_unverified(tmp_path: Path) 
     assert "could not be confined" in finding.message
 
 
+@needs_pinning
 def test_sc11_has_its_own_time_budget_and_records_what_it_skipped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

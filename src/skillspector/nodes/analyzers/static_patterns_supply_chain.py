@@ -4642,7 +4642,12 @@ def _scan_shipped_bytecode_walk(
             why = "link target names a credential store or agent configuration path"
         elif kind == "unverified":
             severity, confidence = Severity.HIGH, 0.8
-            why = "link could not be confined to the bundle while it was resolved"
+            why = (
+                "link could not be confined to the bundle while it was resolved"
+                if pinned_traversal
+                else "link could not be confined to the bundle: this platform cannot "
+                "pin directories, so the link was not resolved"
+            )
         elif not inside:
             severity, confidence = Severity.HIGH, 0.9
             why = "link resolves outside the skill bundle"
@@ -4731,6 +4736,13 @@ def _scan_shipped_bytecode_walk(
             # cannot be entered safely (a swapped junction would be followed), so they
             # are skipped and the limitation says so.
             note_unpinned(scope_path(relative_directory))
+            add_limitation(
+                _SupplementalLimitation(
+                    path=scope_path(relative_directory),
+                    reason=LedgerReason.STAT_ERROR,
+                    error_class="UnpinnedTraversal",
+                )
+            )
             continue
         try:
             with os.scandir(directory if dir_fd is None else dir_fd) as scanner:
