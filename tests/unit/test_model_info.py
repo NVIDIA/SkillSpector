@@ -394,3 +394,36 @@ class TestPublicApi:
             assert mod.get_max_output_tokens("shared/model") == 20
         finally:
             reset_provider(second_token)
+
+    @pytest.mark.parametrize(
+        ("nvidia_key", "expected_input", "expected_output"),
+        [
+            pytest.param("", 750, 100, id="openai-fallback"),
+            pytest.param("nvapi-test", 150, 20, id="configured-provider"),
+        ],
+    )
+    def test_token_limits_follow_provider_that_builds_chat_model(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        nvidia_key: str,
+        expected_input: int,
+        expected_output: int,
+    ) -> None:
+        """Budgets come from the OpenAI fallback only when it builds the chat model."""
+        from skillspector.providers.nv_build import NvBuildProvider
+        from skillspector.providers.openai import OpenAIProvider
+
+        for key in ("SKILLSPECTOR_MODEL_REGISTRY", "OPENAI_BASE_URL", "SKILLSPECTOR_MODEL"):
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv("SKILLSPECTOR_PROVIDER", "nv_build")
+        monkeypatch.setenv("NVIDIA_INFERENCE_KEY", nvidia_key)
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test-openai-only")
+        monkeypatch.setattr(OpenAIProvider, "get_context_length", lambda self, model: 1_000)
+        monkeypatch.setattr(OpenAIProvider, "get_max_output_tokens", lambda self, model: 100)
+        monkeypatch.setattr(NvBuildProvider, "get_context_length", lambda self, model: 200)
+        monkeypatch.setattr(NvBuildProvider, "get_max_output_tokens", lambda self, model: 20)
+
+        mod = _get_real_functions()
+
+        assert mod.get_max_input_tokens("shared/model") == expected_input
+        assert mod.get_max_output_tokens("shared/model") == expected_output
