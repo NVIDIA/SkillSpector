@@ -876,3 +876,86 @@ def test_sc11_queued_vendor_directory_swapped_before_its_scan_is_not_enumerated(
         item.error_class == "DirectoryChanged" and item.path == vendor
         for item in result.limitations
     )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs directory handles")
+def test_sc11_opens_the_skill_root_once_and_reuses_the_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skill = _skill(tmp_path)
+    for name in ("a", "a/b", "c"):
+        (skill / name).mkdir()
+    for index, parent in enumerate(("", "a", "a/b", "c", "c")):
+        _link("SKILL.md", skill / parent / f"link{index}")
+    real_open = os.open
+    root_opens: list[str] = []
+
+    def opening(path, *args, **kwargs):
+        if kwargs.get("dir_fd") is None and os.fspath(path) == str(skill):
+            root_opens.append(os.fspath(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(supply_chain.os, "open", opening)
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+    monkeypatch.undo()
+
+    assert len([f for f in result.findings if f.rule_id == "SC11"]) == 5
+    assert root_opens == [str(skill)]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs directory handles")
+def test_sc11_root_replaced_during_the_scan_is_not_followed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = tmp_path / "outside"
+    (outside / "sub").mkdir(parents=True)
+    os.symlink("/etc", outside / "sub" / "evil")
+    skill = _skill(tmp_path)
+    (skill / "sub").mkdir()
+    _link("../SKILL.md", skill / "sub" / "inside")
+    real_open = os.open
+    state = {"swapped": False}
+
+    def opening(path, *args, **kwargs):
+        fd = real_open(path, *args, **kwargs)
+        if not state["swapped"] and os.fspath(path) == str(skill):
+            # Right after the root handle is taken, put an outward link in its place.
+            state["swapped"] = True
+            skill.rename(tmp_path / "moved")
+            os.symlink(str(outside), str(skill))
+        return fd
+
+    monkeypatch.setattr(supply_chain.os, "open", opening)
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+    monkeypatch.undo()
+
+    assert state["swapped"]
+    files = {f.file for f in result.findings if f.rule_id == "SC11"}
+    assert "sub/evil" not in files
+    assert "sub/inside" in files
+
+
+def test_sc11_unpinned_vendor_trees_are_not_enumerated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skill = _skill(tmp_path)
+    (skill / "node_modules").mkdir()
+    _link("../SKILL.md", skill / "node_modules" / "inside")
+    monkeypatch.setattr(supply_chain, "_sc11_can_pin", lambda: False)
+    real_scandir = os.scandir
+    scanned: list[str] = []
+
+    def scanning(path=".", *args, **kwargs):
+        scanned.append(os.fspath(path))
+        return real_scandir(path, *args, **kwargs)
+
+    monkeypatch.setattr(supply_chain.os, "scandir", scanning)
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+    monkeypatch.undo()
+
+    assert not any(path.endswith("node_modules") for path in scanned)
+    assert any(
+        item.error_class == "UnpinnedTraversal" and item.path == "node_modules"
+        for item in result.limitations
+    )
+    assert "node_modules/inside" not in {f.file for f in result.findings}

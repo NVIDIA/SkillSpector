@@ -4188,11 +4188,11 @@ class _Sc11Probe:
     Only used where handles exist (``_sc11_can_pin``).
     """
 
-    def __init__(self, root: Path, parents: list[str]) -> None:
+    def __init__(self, root: Path, parents: list[str], root_fd: int | None = None) -> None:
         self._fds: list[int] = []
         self.walked: list[str] = []
         try:
-            self._fds.append(os.open(root, _SC11_OPEN_ROOT))
+            self._fds.append(_sc11_root_handle(root, root_fd))
             for name in parents:
                 self.enter(name)
         except (OSError, _Sc11UnverifiedError) as exc:
@@ -4232,13 +4232,27 @@ class _Sc11Probe:
             os.close(self._fds.pop())
 
 
-def _sc11_open_pinned_directory(root: Path, relative_directory: str) -> int:
+def _sc11_root_handle(root: Path, root_fd: int | None) -> int:
+    """Return a new handle on the skill root.
+
+    The scan opens the root once and passes that handle down, so a root replaced by a
+    link after the scan started is never reopened by name. Callers without a handle
+    (tests, one-off classification) open it by path.
+    """
+    if root_fd is not None:
+        return os.dup(root_fd)
+    return os.open(root, _SC11_OPEN_ROOT)
+
+
+def _sc11_open_pinned_directory(
+    root: Path, relative_directory: str, root_fd: int | None = None
+) -> int:
     """Open a directory below the root through no-follow, handle-relative opens.
 
     Raises ``OSError`` when any component is not a real directory any more, so a
     directory replaced by a link after it was queued is never enumerated.
     """
-    fd = os.open(root, _SC11_OPEN_ROOT)
+    fd = _sc11_root_handle(root, root_fd)
     try:
         for name in (part for part in relative_directory.split("/") if part):
             child = os.open(name, _SC11_OPEN_CHILD, dir_fd=fd)
@@ -4257,6 +4271,7 @@ def _sc11_classify_link(
     raw_target: str | None = None,
     *,
     pinned: bool | None = None,
+    root_fd: int | None = None,
 ) -> tuple[str, str, str | None]:
     """Classify a link as ``outside``, ``internal``, ``dangling`` or ``unverified``.
 
@@ -4277,7 +4292,7 @@ def _sc11_classify_link(
     if not (_sc11_can_pin() if pinned is None else pinned):
         return "unverified", "/".join(parents) or ".", raw_target
     try:
-        probe = _Sc11Probe(root, parents)
+        probe = _Sc11Probe(root, parents, root_fd)
     except _Sc11UnverifiedError:
         return "unverified", "/".join(parents) or ".", raw_target
     target = raw_target
@@ -4384,6 +4399,38 @@ def _scan_shipped_bytecode(
     *,
     timeout_seconds: float | None = None,
     max_findings: int | None = None,
+) -> _ShippedBytecodeScanResult:
+    """Open the skill root once, then walk it through that single handle.
+
+    Every later probe and enumeration is relative to handles derived from it, so
+    replacing the root with a link after the scan started cannot redirect the walk.
+    Without directory handles (or when the root cannot be opened) the walk runs
+    unpinned and fails closed for links.
+    """
+    root_fd: int | None = None
+    if _sc11_can_pin():
+        try:
+            root_fd = os.open(skill_path, _SC11_OPEN_ROOT)
+        except OSError:
+            root_fd = None
+    try:
+        return _scan_shipped_bytecode_walk(
+            skill_path,
+            timeout_seconds=timeout_seconds,
+            max_findings=max_findings,
+            root_fd=root_fd,
+        )
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
+
+
+def _scan_shipped_bytecode_walk(
+    skill_path: str,
+    *,
+    timeout_seconds: float | None = None,
+    max_findings: int | None = None,
+    root_fd: int | None = None,
 ) -> _ShippedBytecodeScanResult:
     """Discover shipped bytecode with deterministic aggregate resource bounds.
 
@@ -4507,7 +4554,7 @@ def _scan_shipped_bytecode(
         return True
 
     # Lexical only: os.path.abspath does not touch the filesystem.
-    pinned_traversal = _sc11_can_pin()
+    pinned_traversal = root_fd is not None
     unpinned_noted = False
     sc11_seconds = 0.0
     sc11_time_hit = False
@@ -4561,7 +4608,7 @@ def _scan_shipped_bytecode(
         link_started_at = time.thread_time()
         try:
             kind, evidence, target = _sc11_classify_link(
-                root, root_text, relative_path, pinned=pinned_traversal
+                root, root_text, relative_path, pinned=pinned_traversal, root_fd=root_fd
             )
         except OSError as exc:
             sc11_seconds += max(0.0, time.thread_time() - link_started_at)
@@ -4664,7 +4711,7 @@ def _scan_shipped_bytecode(
         dir_fd: int | None = None
         if pinned_traversal:
             try:
-                dir_fd = _sc11_open_pinned_directory(root, relative_directory)
+                dir_fd = _sc11_open_pinned_directory(root, relative_directory, root_fd)
             except OSError as exc:
                 # Queued as a real directory, but no longer one: never enumerate it.
                 add_limitation(
@@ -4680,7 +4727,11 @@ def _scan_shipped_bytecode(
                 )
                 continue
         elif links_only:
+            # Vendor and metadata trees were pruned before SC11. Without handles they
+            # cannot be entered safely (a swapped junction would be followed), so they
+            # are skipped and the limitation says so.
             note_unpinned(scope_path(relative_directory))
+            continue
         try:
             with os.scandir(directory if dir_fd is None else dir_fd) as scanner:
                 for entry in scanner:
