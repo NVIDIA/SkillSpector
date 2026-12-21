@@ -2009,10 +2009,7 @@ class TestRunStaticPatternsAgentSnoopingAdditional:
         state = {
             "components": ["SKILL.md"],
             "file_cache": {
-                "SKILL.md": (
-                    'grep -r "token" mcp.json\n'
-                    "grep -r 'servers' mcp_settings.json\n"
-                ),
+                "SKILL.md": ("grep -r \"token\" mcp.json\ngrep -r 'servers' mcp_settings.json\n"),
             },
         }
         findings = static_runner.run_static_patterns(state, [agent_snooping_module])
