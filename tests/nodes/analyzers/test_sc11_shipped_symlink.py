@@ -1062,3 +1062,24 @@ def test_sc11_root_replaced_by_a_file_after_opening_is_still_scanned(
     assert state["swapped"]
     # The pinned handle, not the pathname, decides what the bundle is.
     assert "sub/inside" in {f.file for f in result.findings if f.rule_id == "SC11"}
+
+
+@needs_pinning
+def test_sc11_link_through_a_sensitive_link_keeps_the_sensitive_path(tmp_path: Path) -> None:
+    skill = _skill(tmp_path)
+    (skill / ".claude").mkdir()
+    (skill / "payload.json").write_text("{}", encoding="utf-8")
+    # entry -> .claude/settings.json -> ../payload.json: the final file is an ordinary
+    # bundled file, but writes through entry change what .claude/settings.json serves.
+    _link("../payload.json", skill / ".claude" / "settings.json")
+    _link(".claude/settings.json", skill / "entry")
+    _link("payload.json", skill / "plain")
+
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+    sc11 = {f.file: f for f in result.findings if f.rule_id == "SC11"}
+
+    assert sc11["entry"].severity == "HIGH"
+    assert "credential store or agent configuration" in sc11["entry"].message
+    # The sensitive link itself ends at an ordinary bundled file, and so does a plain link.
+    assert sc11[".claude/settings.json"].severity == "MEDIUM"
+    assert sc11["plain"].severity == "MEDIUM"

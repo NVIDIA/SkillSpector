@@ -4311,6 +4311,9 @@ def _sc11_resolve(probe: _Sc11Probe, root_text: str, target: str) -> tuple[str, 
     pending: list[str] = []
     at_file = False
     hops = 0
+    # The first sensitive link the chain passes through. A chain that ends on an ordinary
+    # bundled file is still a way to write to that sensitive path, so it is kept.
+    sensitive_hop: str | None = None
     link_text: str | None = target
     while True:
         if link_text is not None:
@@ -4342,11 +4345,11 @@ def _sc11_resolve(probe: _Sc11Probe, root_text: str, target: str) -> tuple[str, 
             pending = parts + pending
             link_text = None
         if not pending:
-            return "internal", "/".join(probe.walked) or "."
+            return "internal", sensitive_hop or "/".join(probe.walked) or "."
         part = pending.pop(0)
         evidence = "/".join([*probe.walked, part, *pending])
         if at_file:
-            return "dangling", evidence
+            return "dangling", sensitive_hop or evidence
         if part == ".":
             continue
         if part == "..":
@@ -4357,6 +4360,10 @@ def _sc11_resolve(probe: _Sc11Probe, root_text: str, target: str) -> tuple[str, 
         try:
             mode = probe.lstat(part).st_mode
             if stat.S_ISLNK(mode):
+                if sensitive_hop is None:
+                    hop_path = "/".join([*probe.walked, part])
+                    if _SC11_SENSITIVE_TARGET.search(hop_path):
+                        sensitive_hop = hop_path
                 hops += 1
                 if hops >= max(1, MAX_SC11_LINK_HOPS):
                     # Not proof of a dangling link: resolution simply stopped here.
@@ -4364,7 +4371,7 @@ def _sc11_resolve(probe: _Sc11Probe, root_text: str, target: str) -> tuple[str, 
                 link_text = _sc11_native_target(probe.readlink(part))
                 continue
         except OSError:
-            return "dangling", evidence
+            return "dangling", sensitive_hop or evidence
         if stat.S_ISDIR(mode):
             probe.enter(part)
         else:
