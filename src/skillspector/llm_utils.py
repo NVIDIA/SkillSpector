@@ -44,9 +44,8 @@ import weakref
 from collections.abc import Coroutine, Mapping
 from typing import Any, NoReturn
 
-from google.auth.exceptions import RefreshError
+from langchain_core import language_models
 from langchain_core.exceptions import OutputParserException
-from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.runnables import Runnable, RunnableConfig, RunnableLambda
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import BaseModel
@@ -162,6 +161,8 @@ def is_llm_available(timeout: float | None = 120) -> tuple[bool, str | None]:
     rejects a requested control makes the LLM unavailable, with the reason
     from :func:`unsupported_control_error`.
     """
+    from google.auth.exceptions import RefreshError
+
     from skillspector.providers.gemini import GeminiProvider
 
     try:
@@ -611,6 +612,7 @@ def bind_structured_output(
     rejects ``response_format`` has already shown the configured method does
     not work, so recovery must not re-read it.
     """
+    from langchain_core.language_models.chat_models import BaseChatModel
     from langchain_openai.chat_models.base import BaseChatOpenAI
     from openai import (
         ContentFilterFinishReasonError,
@@ -857,7 +859,7 @@ def _validate_tool_call_result(
 
 def get_chat_model(
     model: str | None = None, *, timeout: float | None = None
-) -> BaseChatModel | AgentCLIChatModel:
+) -> language_models.BaseChatModel | AgentCLIChatModel:
     """Return a chat model for the active provider.
 
     For CLI providers (``claude_cli``, ``codex_cli``, ``gemini_cli``,
