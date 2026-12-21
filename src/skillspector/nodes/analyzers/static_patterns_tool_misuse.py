@@ -67,7 +67,7 @@ from skillspector.inspection_ledger import (
     ResourceMeasurements,
     StaticParserDiagnostic,
 )
-from skillspector.javascript_ast import ParseFailure
+from skillspector.javascript_ast import ParseFailure, parse_javascript_source
 from skillspector.javascript_tokens import JavaScriptTemplateSpans, assertion_template_shell_text
 from skillspector.javascript_tokens import javascript_template_spans as _javascript_template_spans
 from skillspector.json_tokens import JSONSourceOwnership, prepare_json_source
@@ -11419,6 +11419,106 @@ def _markdown_syntax_example(content: str, start: int, end: int) -> bool:
     )
 
 
+_HTML_SCRIPT_OPEN_RE = re.compile(r"<script(?=[ \t\r\n\f/>])", re.IGNORECASE)
+_HTML_SCRIPT_CLOSE_RE = re.compile(r"</script(?=[ \t\r\n\f/>])", re.IGNORECASE)
+_HTML_SCRIPT_TYPE_RE = re.compile(
+    r"(?<![\w-])type[ \t\r\n]*=[ \t\r\n]*"
+    r"(?:\"(?P<double>[^\"]*)\"|'(?P<single>[^']*)'|(?P<bare>[^\s\"'>]+))",
+    re.IGNORECASE,
+)
+_JAVASCRIPT_SCRIPT_TYPES = frozenset(
+    {
+        "",
+        "module",
+        "text/javascript",
+        "application/javascript",
+        "text/ecmascript",
+        "application/ecmascript",
+    }
+)
+
+
+def _html_script_comment_apostrophes(
+    section: str,
+    check_runtime: Callable[[], None],
+) -> set[int]:
+    """Return word apostrophes in JS comments inside HTML script blocks.
+
+    Only the apostrophe is masked by the caller; every other comment byte
+    stays visible to the shell and finding readers. A script whose type is
+    not JavaScript, or whose body does not parse as complete JavaScript,
+    gets no proof. HTML comments and raw-text elements can make an apparent
+    script tag inert, so their presence also withholds proof. The scan is
+    linear: each opener pairs with the first following closer, and a closer
+    that is not a plain ``</script>`` ends the block without proof.
+    """
+    if "'" not in section or _HTML_SCRIPT_OPEN_RE.search(section) is None:
+        return set()
+    if (
+        "<!--" in section
+        or "<?" in section
+        or re.search(
+            r"<(?:textarea|title|style|pre|xmp|noscript|noembed|noframes|iframe|plaintext)"
+            r"(?=[ \t\r\n\f/>])",
+            section,
+            re.IGNORECASE,
+        )
+    ):
+        return set()
+    apostrophes: set[int] = set()
+    cursor = 0
+    tag_end = -1
+    while opener := _HTML_SCRIPT_OPEN_RE.search(section, cursor):
+        check_runtime()
+        if tag_end < opener.end():
+            tag_end = section.find(">", opener.end())
+            if tag_end < 0:
+                break
+        nested = section.find("<", opener.end(), tag_end)
+        if nested >= 0:
+            cursor = nested
+            continue
+        attrs = section[opener.end() : tag_end]
+        closer = _HTML_SCRIPT_CLOSE_RE.search(section, tag_end + 1)
+        if closer is None:
+            break
+        close_end = section.find(">", closer.end())
+        if close_end < 0:
+            break
+        cursor = close_end + 1
+        if section[closer.end() : close_end].strip(" \t\r\n\f"):
+            continue
+        if attrs.count('"') % 2 or attrs.count("'") % 2:
+            # A quoted attribute value may contain the ">" that ended the
+            # tag scan, so the real attributes are not proven.
+            continue
+        script_types = {
+            next(value for value in match.groupdict().values() if value is not None)
+            .split(";", 1)[0]
+            .strip()
+            .casefold()
+            for match in _HTML_SCRIPT_TYPE_RE.finditer(attrs)
+        }
+        if not script_types <= _JAVASCRIPT_SCRIPT_TYPES:
+            continue
+        body_start = tag_end + 1
+        body = section[body_start : closer.start()]
+        if "'" not in body:
+            continue
+        program = parse_javascript_source(body, check_runtime)
+        if program is None:
+            continue
+        for node in program.nodes:
+            check_runtime()
+            if node.type != "comment":
+                continue
+            start, end = program.span(node)
+            comment = body[start:end]
+            for word in _MARKDOWN_WORD_APOSTROPHE_RE.finditer(comment):
+                apostrophes.add(body_start + start + word.start("apostrophe"))
+    return apostrophes
+
+
 def _markdown_shell_text(
     content: str,
     check_runtime: Callable[[], None],
@@ -11943,6 +12043,11 @@ def _markdown_shell_text(
                     for message in _CONSOLE_PATH_ERROR.finditer(content, fence_body_start, offset):
                         check_runtime()
                         output[message.start("open")] = output[message.start("close")] = " "
+                if complete_context and fence[3] in {"html", "htm"}:
+                    for apostrophe in _html_script_comment_apostrophes(
+                        content[fence_body_start:offset], check_runtime
+                    ):
+                        prose_apostrophes.add(fence_body_start + apostrophe)
                 if complete_context and fence[3] == "text":
                     for arrow in _SEQUENCE_DIAGRAM_ARROW.finditer(
                         content, fence_body_start, offset

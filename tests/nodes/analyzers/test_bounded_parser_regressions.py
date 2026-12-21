@@ -186,6 +186,79 @@ def test_typed_fence_does_not_hide_destructive_content() -> None:
     assert "rm -rf /" in projected
 
 
+@pytest.mark.parametrize("wording", ["do not", "don't"])
+def test_html_script_comment_wording_scans_complete(wording: str) -> None:
+    source = (
+        "---\nname: example\ndescription: A text formatting example.\n---\n\n"
+        "```html\n<script>\n"
+        f"  // Please {wording} call play() manually\n"
+        "</script>\n```\n\n"
+        + "".join(
+            f"Paragraph {index} contains plain text for the example.\n" for index in range(110)
+        )
+    )
+    assert not _exhausted(source)
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "/* The user's setting shouldn't change. */\n",
+        "play(); // don't call it twice\n",
+        "// café: don't call it twice\n",
+    ],
+)
+def test_html_script_comment_apostrophes_are_owned(script: str) -> None:
+    source = f'```html\n<script type="module">\n{script}</script>\n```\n' + "plain text\n" * 500
+    assert not _exhausted(source)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "```html\n<script>\nconst = ; // don't\n</script>\n```\n",
+        '```html\n<script type="text/plain">\n// don\'t\n</script>\n```\n',
+        "```html\n<script>\n// don't\n</script>\n",
+    ],
+)
+def test_html_script_comment_without_js_proof_stays_conservative(source: str) -> None:
+    assert _exhausted(source + "plain text\n" * 500)
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["'" + "<script>\n" * 20000, "'" + "<script <" * 20000 + ">"],
+)
+def test_html_script_many_unclosed_openers_stays_linear(body: str) -> None:
+    started = process_time()
+    assert _exhausted(f"```html\n{body}```\n")
+    assert process_time() - started < 5
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "```HTML\n<script>\n// don't\n</script>\n```\n",
+    ],
+)
+def test_html_script_uppercase_fence_scans_complete(source: str) -> None:
+    assert not _exhausted(source + "plain text\n" * 500)
+
+
+def test_html_comment_script_gets_no_proof() -> None:
+    source = "```html\n<!-- <script>\n// don't\n</script> -->\n```\n"
+    assert _exhausted(source + "plain text\n" * 500)
+
+
+def test_html_script_comment_does_not_hide_destructive_content() -> None:
+    projected = tm._markdown_shell_text(
+        "```html\n<script>\n// don't run rm -rf /\n</script>\n```\n",
+        lambda: None,
+    )
+    assert "rm -rf /" in projected
+    assert "don t" in projected
+
+
 @pytest.mark.parametrize("language", ["tcl", "verilog", "systemverilog", "sv", "svh"])
 def test_typed_fence_does_not_treat_shell_quote_as_unsized_literal(language: str) -> None:
     _assert_static_parse_limit(
