@@ -8248,6 +8248,7 @@ class _PythonFenceStrings:
         self._fence_names: dict[int, PythonSnippetNames | None] = {}
         self._proofs: dict[frozenset[int], bool] = {}
         self._hidden_shell_path: bool | None = None
+        self._groups: list[frozenset[int]] | None = None
 
     def _section(self, index: int) -> tuple[str, int] | None:
         """Return the fence as Python source and the document offset of its first byte."""
@@ -8277,28 +8278,49 @@ class _PythonFenceStrings:
         return self._fence_names[index]
 
     def _linked(self, index: int) -> frozenset[int]:
-        """Return the fence and the fences linked to it, directly or through others.
+        """Return the fence and the fences linked to it, directly or through others."""
+        if self._groups is None:
+            self._groups = self._link_groups()
+        return self._groups[index]
 
-        A fence whose names cannot be bounded links every fence.
+    def _link_groups(self) -> list[frozenset[int]]:
+        """Group the fences once, by the names that link them.
+
+        A fence links to the fences that define a name it reads, and to the
+        fences that read a name it reads that no fence defines and that is not
+        a builtin. A fence whose names cannot be bounded links every fence.
         """
-        names = [self._names(other) for other in range(len(self._fences))]
+        count = len(self._fences)
+        names = [self._names(index) for index in range(count)]
         if any(fence_names is None for fence_names in names):
-            return frozenset(range(len(self._fences)))
-        defined = frozenset().union(*(fence_names.defines for fence_names in names))
-        outside = [fence_names.reads - defined - _BUILTIN_NAMES for fence_names in names]
-        linked = {index}
-        pending = [index]
-        while pending:
-            current = pending.pop()
-            for other, other_names in enumerate(names):
-                if other not in linked and (
-                    names[current].reads & other_names.defines
-                    or names[current].defines & other_names.reads
-                    or outside[current] & outside[other]
-                ):
-                    linked.add(other)
-                    pending.append(other)
-        return frozenset(linked)
+            return [frozenset(range(count))] * count
+        definers: dict[str, list[int]] = {}
+        readers: dict[str, list[int]] = {}
+        for index, fence_names in enumerate(names):
+            for name in fence_names.defines:
+                definers.setdefault(name, []).append(index)
+            for name in fence_names.reads:
+                readers.setdefault(name, []).append(index)
+        parents = list(range(count))
+
+        def root(index: int) -> int:
+            while parents[index] != index:
+                parents[index] = parents[parents[index]]
+                index = parents[index]
+            return index
+
+        for name, reading in readers.items():
+            self._check_runtime()
+            defining = definers.get(name, [])
+            if not defining and name in _BUILTIN_NAMES:
+                continue
+            first = root(reading[0])
+            for index in (*reading[1:], *defining):
+                parents[root(index)] = first
+        members: dict[int, set[int]] = {}
+        for index in range(count):
+            members.setdefault(root(index), set()).add(index)
+        return [frozenset(members[root(index)]) for index in range(count)]
 
     def _proven(self, linked: frozenset[int]) -> bool:
         """Return whether the linked fences form one program without a shell path.

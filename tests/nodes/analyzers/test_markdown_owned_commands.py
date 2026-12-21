@@ -1301,3 +1301,28 @@ def test_fence_with_too_many_statements_that_do_not_parse_links_every_fence() ->
     outcome = _fences_outcome(fences, "")
 
     assert outcome == LedgerOutcome.PARTIAL
+
+
+@pytest.mark.parametrize("indent", ["", "  "], ids=["top-level", "nested"])
+def test_fenced_python_string_through_a_module_another_fence_mutates_stays_partial(
+    indent: str,
+) -> None:
+    fences = [
+        "import os, registry\nregistry.HANDLERS.update(run=os.system)\n",
+        'from registry import HANDLERS\nHANDLERS["run"]("".join(["username required", "!"]))\n',
+    ]
+
+    outcome = _fences_outcome(fences, indent)
+
+    assert outcome == LedgerOutcome.PARTIAL
+
+
+@pytest.mark.parametrize("indent", ["", "  "], ids=["top-level", "nested"])
+def test_fenced_python_string_passed_to_a_name_bound_by_a_match_pattern_stays_partial(
+    indent: str,
+) -> None:
+    fences = ["import os\nmatch os.system:\n    case go:\n        pass\n", _HELPER_CALL]
+
+    outcome = _fences_outcome(fences, indent)
+
+    assert outcome == LedgerOutcome.PARTIAL

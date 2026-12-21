@@ -1318,12 +1318,21 @@ def python_snippet_names(
         )
         if isinstance(node, ast.Name):
             (reads if isinstance(node.ctx, ast.Load) else defines).add(node.id)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            defines.add(node.name)
         elif isinstance(node, ast.arg):
             defines.add(node.arg)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             defines.update((alias.asname or alias.name).split(".")[0] for alias in node.names)
+            if isinstance(node, ast.ImportFrom) and node.module:
+                # The imported names can carry what another snippet put in the module.
+                reads.add(node.module.split(".")[0])
+        elif not isinstance(node, ast.alias):
+            # Definitions, match captures, exception targets and type parameters
+            # bind the string in their ``name`` or ``rest`` field.
+            defines.update(
+                value
+                for value in (getattr(node, "name", None), getattr(node, "rest", None))
+                if isinstance(value, str)
+            )
     return PythonSnippetNames(
         source,
         frozenset(defines),
