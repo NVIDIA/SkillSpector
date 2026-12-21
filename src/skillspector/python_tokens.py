@@ -20,6 +20,7 @@ import warnings
 from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from threading import Lock
 
@@ -1221,6 +1222,115 @@ def python_string_body(content: str, start: int, end: int) -> tuple[int, int]:
         opener += 1
     width = 3 if content.startswith(content[opener] * 3, opener, end) else 1
     return opener + width, end - width
+
+
+_PYTHON_NAMESPACE_BUILTINS = frozenset(
+    {"compile", "delattr", "eval", "exec", "globals", "locals", "setattr", "vars", "__import__"}
+)
+
+
+_MAX_DROPPED_STATEMENTS = 64
+_IDENTIFIER_RE = re.compile(r"[^\W\d]\w*")
+
+
+@dataclass(frozen=True)
+class PythonSnippetNames:
+    """The names a Python snippet defines and reads, and whether it can change others.
+
+    ``source`` is the snippet without its top-level statements that do not
+    parse, and ``unknown`` holds every identifier of those statements.
+    ``hidden`` marks a snippet that can change a name another snippet reads
+    without naming it: a star import, an attribute or item assignment, a dunder
+    attribute, or a builtin that reads or writes a namespace.
+    """
+
+    source: str
+    defines: frozenset[str]
+    reads: frozenset[str]
+    unknown: frozenset[str]
+    hidden: bool
+
+
+def _parse_dropping_invalid_statements(
+    content: str, check_runtime: Callable[[], None]
+) -> tuple[ast.Module, str, str] | None:
+    """Parse ``content`` after dropping each top-level statement that does not parse.
+
+    Return the tree, the source it parsed and the dropped text, or ``None``
+    past ``_MAX_DROPPED_STATEMENTS``, since each drop parses the snippet again.
+    """
+    lines = content.splitlines(keepends=True)
+    dropped: list[str] = []
+    for _ in range(_MAX_DROPPED_STATEMENTS + 1):
+        check_runtime()
+        source = "".join(lines)
+        with _PYTHON_OWNERSHIP_PARSE_LOCK, warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            try:
+                return ast.parse(source), source, "".join(dropped)
+            except SyntaxError as exc:
+                error = exc
+            except (ValueError, RecursionError):
+                return None
+        if error.lineno is None or not 1 <= error.lineno <= len(lines):
+            return None
+        start = error.lineno - 1
+        while start > 0 and not _starts_top_level_statement(lines[start]):
+            start -= 1
+        end = error.lineno
+        while end < len(lines) and not _starts_top_level_statement(lines[end]):
+            end += 1
+        dropped.extend(lines[start:end])
+        del lines[start:end]
+    return None
+
+
+def _starts_top_level_statement(line: str) -> bool:
+    return line[:1] not in {"", " ", "\t", "\r", "\n", "#"}
+
+
+def python_snippet_names(
+    content: str, check_runtime: Callable[[], None]
+) -> PythonSnippetNames | None:
+    """Return the names through which a Python snippet can depend on another one.
+
+    ``None`` means the snippet is too large, or its statements cannot be
+    separated from text that does not parse.
+    """
+    if len(content) > MAX_PYTHON_AST_SOURCE_CHARS:
+        return None
+    parsed = _parse_dropping_invalid_statements(content, check_runtime)
+    if parsed is None:
+        return None
+    tree, source, dropped = parsed
+    defines: set[str] = set()
+    reads: set[str] = set()
+    hidden = False
+    for node in ast.walk(tree):
+        check_runtime()
+        hidden = hidden or (
+            (isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names))
+            or (
+                isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, ast.Store)
+            )
+            or (isinstance(node, ast.Attribute) and node.attr.startswith("__"))
+            or (isinstance(node, ast.Name) and node.id in _PYTHON_NAMESPACE_BUILTINS)
+        )
+        if isinstance(node, ast.Name):
+            (reads if isinstance(node.ctx, ast.Load) else defines).add(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defines.add(node.name)
+        elif isinstance(node, ast.arg):
+            defines.add(node.arg)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            defines.update((alias.asname or alias.name).split(".")[0] for alias in node.names)
+    return PythonSnippetNames(
+        source,
+        frozenset(defines),
+        frozenset(reads),
+        frozenset(_IDENTIFIER_RE.findall(dropped)),
+        hidden,
+    )
 
 
 def python_string_value_bounds_allowed(

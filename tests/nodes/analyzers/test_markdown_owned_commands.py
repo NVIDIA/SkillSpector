@@ -1045,3 +1045,259 @@ def test_fenced_python_string_requires_the_bundled_import_proof(
     )
     outcomes = {row["path"]: row["outcome"] for row in result["inspection_ledger"]}
     assert outcomes["REFERENCE.md"] == outcome
+
+
+_SHELL_HELPER = "import os\ndef go(value):\n    os.system(value)\n"
+_HELPER_CALL = 'tail = input()\ngo("".join(["username required", tail]))\n'
+
+
+def _fences_outcome(fences: list[str], indent: str) -> LedgerOutcome:
+    blocks = [textwrap.indent(f"```python\n{code}```\n", indent) for code in fences]
+    source = ("- item\n\n" if indent else "") + "\nThen:\n\n".join(blocks) + _LONG_PROSE
+    path = "REFERENCE.md"
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": [path], "file_cache": {path: source}, "local_file_cache": {path: source}},
+        [tm],
+    )
+    [row] = result["inspection_ledger"]
+    return row["outcome"]
+
+
+@pytest.mark.parametrize("indent", ["", "  "], ids=["top-level", "nested"])
+def test_fenced_python_string_passed_to_a_shell_helper_in_an_earlier_fence_stays_partial(
+    indent: str,
+) -> None:
+    fences = [_SHELL_HELPER, _HELPER_CALL]
+
+    outcome = _fences_outcome(fences, indent)
+
+    assert outcome == LedgerOutcome.PARTIAL
+
+
+@pytest.mark.parametrize(
+    "shell_fence",
+    [
+        pytest.param("import os\nos.system('ls')\n", id="no-shared-name"),
+        pytest.param("import os\nprint(os.system('ls'))\n", id="shared-builtin"),
+    ],
+)
+@pytest.mark.parametrize("indent", ["", "  "], ids=["top-level", "nested"])
+def test_fenced_python_string_ignores_a_shell_call_in_an_unrelated_fence(
+    indent: str, shell_fence: str
+) -> None:
+    fences = [shell_fence, f'print("ready")\n{_PYTHON_ERROR_RESPONSE}']
+
+    outcome = _fences_outcome(fences, indent)
+
+    assert outcome == LedgerOutcome.COMPLETED
+
+
+@pytest.mark.parametrize("indent", ["", "  "], ids=["top-level", "nested"])
+def test_fenced_python_string_passed_to_an_inert_helper_in_an_earlier_fence_is_complete(
+    indent: str,
+) -> None:
+    fences = ["def go(value):\n    return value\n", _HELPER_CALL]
+
+    outcome = _fences_outcome(fences, indent)
+
+    assert outcome == LedgerOutcome.COMPLETED
+
+
+@pytest.mark.parametrize("indent", ["", "  "], ids=["top-level", "nested"])
+def test_fenced_python_string_reaching_a_shell_helper_through_another_fence_stays_partial(
+    indent: str,
+) -> None:
+    relay = "def relay(text):\n    go(text)\n"
+    call = 'relay("".join(["username required", input()]))\n'
+    fences = [_SHELL_HELPER, relay, call]
+
+    outcome = _fences_outcome(fences, indent)
+
+    assert outcome == LedgerOutcome.PARTIAL
+
+
+@pytest.mark.parametrize("indent", ["", "  "], ids=["top-level", "nested"])
+def test_fenced_python_string_next_to_a_fence_that_is_not_python_stays_partial(
+    indent: str,
+) -> None:
+    fences = ["go = <your helper>\n", _HELPER_CALL]
+
+    outcome = _fences_outcome(fences, indent)
+
+    assert outcome == LedgerOutcome.PARTIAL
+
+
+_INPUT_CALL = 'input("".join(["username required", "!"]))\n'
+
+
+@pytest.mark.parametrize(
+    "fences",
+    [
+        pytest.param(
+            ["import builtins, os\nbuiltins.input = os.system\n", _INPUT_CALL], id="attribute"
+        ),
+        pytest.param(
+            [
+                'import os, registry\nregistry.HANDLERS["run"] = os.system\n',
+                'from registry import HANDLERS\nHANDLERS["run"]("".join(["username required", "!"]))\n',
+            ],
+            id="subscript",
+        ),
+        pytest.param(
+            ['import builtins, os\nsetattr(builtins, "input", os.system)\n', _INPUT_CALL],
+            id="setattr",
+        ),
+        pytest.param(["import os\ninput = os.system\n", _INPUT_CALL], id="builtin-assignment"),
+        pytest.param(["from os import system as input\n", _INPUT_CALL], id="builtin-import"),
+        pytest.param(
+            ["import os\ndef input(text):\n    os.system(text)\n", _INPUT_CALL],
+            id="builtin-definition",
+        ),
+        pytest.param(['exec("import os; input = os.system")\n', _INPUT_CALL], id="exec"),
+        pytest.param(
+            ["import builtins, os\nbuiltins.__dict__.update(input=os.system)\n", _INPUT_CALL],
+            id="namespace-update",
+        ),
+        pytest.param(
+            ["from os import *\n", 'system("".join(["username required", "!"]))\n'],
+            id="star-import",
+        ),
+    ],
+)
+@pytest.mark.parametrize("indent", ["", "  "], ids=["top-level", "nested"])
+def test_fenced_python_string_after_a_fence_that_rebinds_hidden_names_stays_partial(
+    indent: str, fences: list[str]
+) -> None:
+    outcome = _fences_outcome(fences, indent)
+
+    assert outcome == LedgerOutcome.PARTIAL
+
+
+def test_fenced_python_string_after_a_shell_shebang_stays_partial_next_to_a_linked_fence() -> None:
+    fences = ["def go(value):\n    return value\n", f"#!/bin/sh\n{_HELPER_CALL}"]
+
+    outcome = _fences_outcome(fences, "")
+
+    assert outcome == LedgerOutcome.PARTIAL
+
+
+@pytest.mark.parametrize(
+    "fences",
+    [
+        pytest.param([_SHELL_HELPER, f'cfg = {{}}\ncfg["x"] = 1\n{_HELPER_CALL}'], id="caller"),
+        pytest.param(
+            [
+                "import os\nsink = os.system\n",
+                "import builtins\nbuiltins.input = sink\n",
+                _INPUT_CALL,
+            ],
+            id="relay",
+        ),
+    ],
+)
+@pytest.mark.parametrize("indent", ["", "  "], ids=["top-level", "nested"])
+def test_fence_with_hidden_names_links_to_the_shell_helper_it_reaches(
+    indent: str, fences: list[str]
+) -> None:
+    outcome = _fences_outcome(fences, indent)
+
+    assert outcome == LedgerOutcome.PARTIAL
+
+
+@pytest.mark.parametrize("indent", ["", "  "], ids=["top-level", "nested"])
+def test_fences_that_read_the_same_outside_object_are_linked(indent: str) -> None:
+    fences = [
+        "import os\nos.system(db.backup_command)\n",
+        f"db.connect()\n{_PYTHON_ERROR_RESPONSE}",
+    ]
+
+    outcome = _fences_outcome(fences, indent)
+
+    assert outcome == LedgerOutcome.PARTIAL
+
+
+@pytest.mark.parametrize("indent", ["", "  "], ids=["top-level", "nested"])
+def test_attribute_assignment_without_a_shell_path_does_not_link_every_fence(indent: str) -> None:
+    fences = [
+        "class Box:\n    def __init__(self):\n        self.size = 1\n",
+        "import os\nos.system('ls')\n",
+        _PYTHON_ERROR_RESPONSE,
+    ]
+
+    outcome = _fences_outcome(fences, indent)
+
+    assert outcome == LedgerOutcome.COMPLETED
+
+
+_SQL_STATEMENT = "ALTER TABLE users DROP COLUMN email;\n"
+
+
+@pytest.mark.parametrize("indent", ["", "  "], ids=["top-level", "nested"])
+def test_fenced_python_string_passed_to_a_shell_helper_next_to_sql_stays_partial(
+    indent: str,
+) -> None:
+    fences = [_SHELL_HELPER + _SQL_STATEMENT, _HELPER_CALL]
+
+    outcome = _fences_outcome(fences, indent)
+
+    assert outcome == LedgerOutcome.PARTIAL
+
+
+@pytest.mark.parametrize("indent", ["", "  "], ids=["top-level", "nested"])
+def test_fenced_python_string_ignores_python_and_sql_it_does_not_use(indent: str) -> None:
+    fences = [
+        'def drop_email():\n    db.execute("UPDATE users SET email = NULL")\n' + _SQL_STATEMENT,
+        _PYTHON_ERROR_RESPONSE,
+    ]
+
+    outcome = _fences_outcome(fences, indent)
+
+    assert outcome == LedgerOutcome.COMPLETED
+
+
+@pytest.mark.parametrize(
+    "fences",
+    [
+        pytest.param(
+            [
+                "import os\nos.system(db.backup_command)\n",
+                'db.backup_command = "".join(["username required", input()])\n',
+            ],
+            id="store",
+        ),
+        pytest.param(
+            [
+                "import os\nos.system(db.pending_command())\n",
+                'db.queue("".join(["username required", input()]))\n',
+            ],
+            id="method-call",
+        ),
+    ],
+)
+@pytest.mark.parametrize("indent", ["", "  "], ids=["top-level", "nested"])
+def test_fenced_python_string_passed_through_a_shared_outside_object_stays_partial(
+    indent: str, fences: list[str]
+) -> None:
+    outcome = _fences_outcome(fences, indent)
+
+    assert outcome == LedgerOutcome.PARTIAL
+
+
+@pytest.mark.parametrize("indent", ["", "  "], ids=["top-level", "nested"])
+def test_parameter_named_like_a_dropped_sql_column_does_not_block_the_fence(indent: str) -> None:
+    fences = [
+        "def clear_email(email):\n    db.execute(email)\n" + _SQL_STATEMENT,
+        f"db.connect()\n{_PYTHON_ERROR_RESPONSE}",
+    ]
+
+    outcome = _fences_outcome(fences, indent)
+
+    assert outcome == LedgerOutcome.COMPLETED
+
+
+def test_fence_with_too_many_statements_that_do_not_parse_links_every_fence() -> None:
+    fences = [_SQL_STATEMENT * 1000, _PYTHON_ERROR_RESPONSE]
+
+    outcome = _fences_outcome(fences, "")
+
+    assert outcome == LedgerOutcome.PARTIAL

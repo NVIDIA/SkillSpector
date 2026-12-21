@@ -25,11 +25,13 @@ Framework: ASI02.
 from __future__ import annotations
 
 import ast
+import builtins
 import codecs
 import heapq
 import re
 import shlex
 import sys
+import textwrap
 import time
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterator, Mapping
@@ -83,11 +85,13 @@ from skillspector.python_ast import ParsedPythonFile, parse_python_source
 from skillspector.python_string_constants import python_constant_string_fields
 from skillspector.python_tokens import (
     PythonLiteralSpans,
+    PythonSnippetNames,
     generated_script_markup_span,
     html_template_contains_script,
     python_browser_template_shell_text,
     python_fstring_literal_spans,
     python_literal_field_text,
+    python_snippet_names,
     python_string_value_bounds_allowed,
     python_text_assignment_script,
 )
@@ -8208,15 +8212,24 @@ class _PythonSourceOwnership:
 
 
 _PYTHON_FENCE_BLOCK_HEADER = "if True:\n"
+_BUILTIN_NAMES = frozenset(dir(builtins))
 
 
 class _PythonFenceStrings:
     """Lazily proven string literals in the closed Python fences of a Markdown document.
 
     A shell word that starts inside such a literal cannot continue past its
-    closing quote into later code, prose or fences. Fences that are not valid
-    Python, that have a recognized shell path, or that import a bundled module
-    without a completed import proof, own nothing.
+    closing quote into later code, prose or fences. A fence is proven as one
+    program with the fences it is linked to, directly or through other fences:
+    a fence links to another when it reads a name the other defines, or when
+    both read a name that no fence defines and that is not a builtin, such as
+    a shared ``db`` object. Top-level statements that do not parse are left out
+    of that program, and a program that reads a name only such a statement
+    could define stays unproven. A fence that changes names
+    without naming them, such as by an attribute assignment, leaves every fence
+    unproven when its own program has a shell path. Fences that are not valid
+    Python, or whose program has a recognized shell path or imports a bundled
+    module without a completed import proof, own nothing.
     """
 
     def __init__(
@@ -8232,12 +8245,12 @@ class _PythonFenceStrings:
         self._starts = [start for start, _ in fences]
         self._check_runtime = check_runtime
         self._spans: dict[int, PythonLiteralSpans | None] = {}
+        self._fence_names: dict[int, PythonSnippetNames | None] = {}
+        self._proofs: dict[frozenset[int], bool] = {}
+        self._hidden_shell_path: bool | None = None
 
-    def word_end(self, position: int) -> int | None:
-        """Return the closing quote of the literal whose body holds ``position``."""
-        index = bisect_right(self._starts, position) - 1
-        if index < 0 or position >= self._fences[index][1]:
-            return None
+    def _section(self, index: int) -> tuple[str, int] | None:
+        """Return the fence as Python source and the document offset of its first byte."""
         start, end = self._fences[index]
         section = self._document[start:end]
         if section.lstrip("\r\n")[:1] in {" ", "\t"}:
@@ -8248,14 +8261,94 @@ class _PythonFenceStrings:
             # header makes it valid Python and shifts every offset equally.
             section = _PYTHON_FENCE_BLOCK_HEADER + section
             start -= len(_PYTHON_FENCE_BLOCK_HEADER)
+        return section, start
+
+    def _names(self, index: int) -> PythonSnippetNames | None:
+        """Return the names through which the fence can depend on another one."""
+        if index not in self._fence_names:
+            start, end = self._fences[index]
+            self._fence_names[index] = (
+                None
+                if self._section(index) is None
+                else python_snippet_names(
+                    textwrap.dedent(self._document[start:end]), self._check_runtime
+                )
+            )
+        return self._fence_names[index]
+
+    def _linked(self, index: int) -> frozenset[int]:
+        """Return the fence and the fences linked to it, directly or through others.
+
+        A fence whose names cannot be bounded links every fence.
+        """
+        names = [self._names(other) for other in range(len(self._fences))]
+        if any(fence_names is None for fence_names in names):
+            return frozenset(range(len(self._fences)))
+        defined = frozenset().union(*(fence_names.defines for fence_names in names))
+        outside = [fence_names.reads - defined - _BUILTIN_NAMES for fence_names in names]
+        linked = {index}
+        pending = [index]
+        while pending:
+            current = pending.pop()
+            for other, other_names in enumerate(names):
+                if other not in linked and (
+                    names[current].reads & other_names.defines
+                    or names[current].defines & other_names.reads
+                    or outside[current] & outside[other]
+                ):
+                    linked.add(other)
+                    pending.append(other)
+        return frozenset(linked)
+
+    def _proven(self, linked: frozenset[int]) -> bool:
+        """Return whether the linked fences form one program without a shell path.
+
+        A program that reads a name no fence defines and a dropped statement
+        holds is unproven.
+        """
+        if linked not in self._proofs:
+            names = [self._names(index) for index in range(len(self._fences))]
+            members = [names[index] for index in sorted(linked)]
+            known = [fence_names for fence_names in names if fence_names is not None]
+            unknown = frozenset().union(*(fence_names.unknown for fence_names in known))
+            defined = frozenset().union(*(fence_names.defines for fence_names in known))
+            program = (
+                None
+                if any(member is None or (member.reads - defined) & unknown for member in members)
+                else "\n".join(member.source for member in members)
+            )
+            self._proofs[linked] = (
+                program is not None
+                and python_string_value_bounds_allowed(program, self._check_runtime)
+                and (
+                    self._python_import_check is None
+                    or self._python_import_check(self._check_runtime, program)
+                )
+            )
+        return self._proofs[linked]
+
+    def _has_hidden_shell_path(self) -> bool:
+        """Return whether a fence that changes names without naming them reaches a shell."""
+        if self._hidden_shell_path is None:
+            self._hidden_shell_path = any(
+                names is not None and names.hidden and not self._proven(self._linked(index))
+                for index, names in enumerate(map(self._names, range(len(self._fences))))
+            )
+        return self._hidden_shell_path
+
+    def word_end(self, position: int) -> int | None:
+        """Return the closing quote of the literal whose body holds ``position``."""
+        index = bisect_right(self._starts, position) - 1
+        if index < 0 or position >= self._fences[index][1]:
+            return None
+        fence = self._section(index)
+        if fence is None:
+            return None
+        section, start = fence
         if index not in self._spans:
             self._spans[index] = (
                 _python_literal_spans(section, self._check_runtime)
-                if python_string_value_bounds_allowed(section, self._check_runtime)
-                and (
-                    self._python_import_check is None
-                    or self._python_import_check(self._check_runtime, section)
-                )
+                if not self._has_hidden_shell_path() and self._proven(self._linked(index))
                 else None
             )
         spans = self._spans[index]
