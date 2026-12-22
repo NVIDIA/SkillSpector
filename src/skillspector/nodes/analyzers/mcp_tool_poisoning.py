@@ -1656,14 +1656,17 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
             # head cut this replaces kept the preceding side whole and dropped
             # the trailing instruction first. Shrink the context first and
             # drop it before ever touching code.
-            header_tokens = estimate_tokens(header)
             code_floor = TP4_MIN_CODE_TOKENS
             if had_context:
+                # The floor protects any line that can fit the bare code
+                # budget, so optional framing is shrunk or dropped first. A
+                # ceiling reduced by header and criteria would let a line that
+                # fits only without framing be split or omitted as SIZE_LIMIT.
                 code_floor = max(
                     code_floor,
                     _tp4_max_line_tokens(
                         candidate.content,
-                        max_tokens=code_token_budget - header_tokens - criteria_tokens,
+                        max_tokens=code_token_budget,
                     ),
                 )
             fixed = len(header) + len(_TP4_CONTEXT_OPEN) + 1 + len(_TP4_CONTEXT_CLOSE)

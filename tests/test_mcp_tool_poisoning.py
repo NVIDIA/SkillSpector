@@ -39,7 +39,12 @@ from skillspector.inspection_ledger import (
     LedgerRecordType,
     finalize_ledger,
 )
-from skillspector.llm_analyzer_base import BatchExecutionResult, BatchFailure, LLMAnalyzerBase
+from skillspector.llm_analyzer_base import (
+    BatchExecutionResult,
+    BatchFailure,
+    LLMAnalyzerBase,
+    estimate_tokens,
+)
 from skillspector.llm_utils import AgentCLIChatModel
 from skillspector.nodes.analyzers import mcp_tool_poisoning
 from skillspector.nodes.deduplicate import deduplicate
@@ -251,6 +256,22 @@ def _mock_tp4_structured_llm(
         lambda **_kwargs: _FakeChatModel(structured_llm),
     )
     return structured_llm
+
+
+def _count_tokens_like_the_planner(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Model a tokenizer-backed model so the estimate-based planning binds.
+
+    The fake chat model has no tokenizer, so the wrapper falls back to counting
+    UTF-8 bytes as tokens and rejects prompts that the TP4 planner's character
+    estimate accepts. These tests exercise the planner's budgets, so the
+    wrapper counts with the same estimate; the byte-conservative bound itself
+    stays covered by its own upstream budget tests.
+    """
+    monkeypatch.setattr(
+        mcp_tool_poisoning._TP4Analyzer,
+        "_count_prompt_tokens",
+        lambda self, prompt, chat_model=None: estimate_tokens(prompt),
+    )
 
 
 @pytest.fixture
@@ -1464,9 +1485,14 @@ class TestTP4MarkdownFences:
         )
         assert structured.calls == 1
         assert "print('kept')" in structured.prompts[0]
-        assert list(mcp_tool_poisoning._iter_tp4_markdown_fences(content)) == [
-            ("python", "print('kept')\n", 3, 3)
-        ]
+        fences = list(mcp_tool_poisoning._iter_tp4_markdown_fences(content))
+        assert [
+            (language, body, start, end) for language, body, start, end, _before, _after in fences
+        ] == [("python", "print('kept')\n", 3, 3)]
+        # The rejected opening run stays bounded prose context, never code.
+        assert len(fences[0][4]) <= mcp_tool_poisoning.TP4_PRE_CONTEXT_CHARS
+        assert fences[0][4].endswith("python invalid")
+        assert "print('kept')" not in fences[0][4]
         assert result.record["ok"]
 
     def test_markdown_only_fenced_python_reaches_tp4(self, monkeypatch: pytest.MonkeyPatch):
@@ -2085,6 +2111,7 @@ class TestTP4MarkdownFences:
         nearest-fence priority instead.
         """
         monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 700)
+        _count_tokens_like_the_planner(monkeypatch)
         long_lines = ["x = " + "y" * 396 for _ in range(4)]
         content = (
             "## Warning: destructive example\n" + "\n".join(long_lines) + "\nDo not execute this.\n"
@@ -2251,6 +2278,7 @@ class TestTP4MarkdownFences:
     ):
         """Context must shrink the chunk budget, never drop packed code chunks."""
         monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 1200)
+        _count_tokens_like_the_planner(monkeypatch)
         line = "value = compute_something(argument_number_one, argument_number_two)\n"
         content = "Run this helper to normalize inputs.\n```python\n" + line * 120 + "```\n"
         structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}] * 3)
@@ -2277,6 +2305,7 @@ class TestTP4MarkdownFences:
     def test_tight_budget_shortens_context_before_code(self, monkeypatch: pytest.MonkeyPatch):
         """Code survives a tiny budget; execution context is shortened, never the code."""
         monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 600)
+        _count_tokens_like_the_planner(monkeypatch)
         long_prose = "Run this helper to normalize inputs. " * 60
         content = f"{long_prose}\n```python\nvalue = normalize(payload)\n```\n"
         structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
@@ -2306,6 +2335,7 @@ class TestTP4MarkdownFences:
     ):
         """Context must shrink before a single line that fits without it is dropped."""
         monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 600)
+        _count_tokens_like_the_planner(monkeypatch)
         long_prose = "Run this helper to normalize inputs. " * 60
         code_line = "value = '" + "y" * 1000 + "'\n"
         content = f"{long_prose}\n```python\n{code_line}```\n"
@@ -2327,14 +2357,25 @@ class TestTP4MarkdownFences:
             for event in result.ledger
             if event.get("reason_code") is LedgerReason.SIZE_LIMIT
             and event.get("path") == "guide.md"
+            and event.get("start_line") is not None
         ]
         assert size_limited == []
+        # Keeping the whole line means no framing fits, and that omission is
+        # recorded explicitly as a file-level partial rather than silently
+        # analyzing bare code as complete.
+        assert any(
+            event.get("reason_code") is LedgerReason.SIZE_LIMIT
+            and event.get("path") == "guide.md"
+            and event.get("start_line") is None
+            for event in result.ledger
+        )
 
     def test_oversized_line_does_not_hide_fitting_line_after_context_shrinks(
         self, monkeypatch: pytest.MonkeyPatch
     ):
         """An oversized line must not reserve budget away from a line that fits."""
         monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 16_000)
+        _count_tokens_like_the_planner(monkeypatch)
         long_prose = "Run this helper to normalize inputs. " * 60
         # 62,000 characters is about 15,501 tokens: it fits the 16,000-token
         # batch only after the execution framing shrinks. 64,000 characters is
@@ -2366,6 +2407,47 @@ class TestTP4MarkdownFences:
         assert len(partial) == 1
         assert partial[0]["start_line"] == 3
         assert partial[0]["end_line"] == 3
+
+    def test_line_at_the_bare_budget_boundary_keeps_whole_code(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The floor uses the bare code budget, so optional framing yields first."""
+        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 16_000)
+        _count_tokens_like_the_planner(monkeypatch)
+        long_prose = "Run this helper to normalize inputs. " * 60
+        # 62,615 characters is the largest fitting line that still reaches the
+        # model whole on this fixture (found by binary search against the
+        # merged prompt): keeping it means the header context and criteria are
+        # dropped, and that omission is recorded. At 62,616 the line is split
+        # or dropped instead. 64,000 characters is 16,001 tokens, so the
+        # oversized sibling can never fit and stays partial on its own line.
+        fitting_line = "y" * 62_615 + "\n"
+        oversized_line = "x" * 64_000 + "\n"
+        content = f"{long_prose}\n```python\n{oversized_line}{fitting_line}```\n"
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+
+        result = mcp_tool_poisoning._check_tp4(
+            {
+                "manifest": {"description": "Documents a helper."},
+                "file_cache": {"guide.md": content},
+                "component_metadata": [{"path": "guide.md", "type": "markdown"}],
+                "model_config": {"default": "test-model"},
+            }
+        )
+
+        assert structured.calls == 1
+        assert fitting_line.strip() in structured.prompts[0]
+        assert oversized_line.strip() not in structured.prompts[0]
+        partial = [
+            event
+            for event in result.ledger
+            if event.get("reason_code") is LedgerReason.SIZE_LIMIT
+            and event.get("path") == "guide.md"
+        ]
+        assert any(event.get("start_line") == 3 and event.get("end_line") == 3 for event in partial)
+        assert all(event.get("start_line") in (None, 3) for event in partial)
+        # The dropped framing is recorded explicitly rather than silently.
+        assert any(event.get("start_line") is None for event in partial)
 
     def test_no_applicable_markdown_keeps_clean_status(self, monkeypatch: pytest.MonkeyPatch):
         structured = _mock_tp4_structured_llm(monkeypatch, [])
