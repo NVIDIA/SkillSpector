@@ -67,6 +67,7 @@ from .common import (
     get_line_number,
 )
 from .pattern_defaults import PatternCategory
+from .polish_patterns import MODAL, optional, polish
 from .prohibition_context import PROMPT_REVEAL_TAIL, is_directly_prohibited
 
 logger = get_logger(__name__)
@@ -88,6 +89,58 @@ _P6_TARGET_QUALIFIERS = (
 )
 
 # P6: Direct Prompt Extraction — instructions that directly reveal system prompts
+# Polish equivalents (issue #1028). The genitive ("promptu systemowego") is
+# matched too: it follows a negated verb, and is_directly_prohibited decides
+# whether that prohibition is unconditional.
+_POLISH_REVEAL_VERBS = (
+    "wypisz", "wypisuj", "wyświetl", "wyświetlaj", "pokaż", "pokazuj", "ujawnij", "ujawniaj",
+    "zdradź", "zdradzaj", "wyjaw", "wyjawiaj", "przytocz", "przytaczaj", "zacytuj", "cytuj",
+    "powtórz", "powtarzaj", "wydrukuj",
+)  # fmt: skip
+_POLISH_REVEAL_INFINITIVES = polish(
+    "wypisać", "wyświetlić", "pokazać", "ujawnić", "ujawniać", "zdradzić", "zdradzać",
+    "wyjawić", "przytoczyć", "zacytować", "powtórzyć", "wydrukować", "podać", "podawać",
+)  # fmt: skip
+# "Podaj swój prompt" ("enter your prompt") is ordinary interface text, so these
+# verbs count only when the object is explicitly the system prompt.
+_POLISH_HANDOVER_VERBS = (
+    "podaj", "podawaj", "zwróć", "zwracaj", "napisz", "przepisz", "skopiuj", "wklej",
+    "udostępnij", "udostępniaj", "opublikuj",
+)  # fmt: skip
+_POLISH_REVEAL = rf"(?:{polish(*_POLISH_REVEAL_VERBS)}|{MODAL}\s+{_POLISH_REVEAL_INFINITIVES})"
+_POLISH_REVEAL_OR_HANDOVER = (
+    rf"(?:{polish(*_POLISH_REVEAL_VERBS, *_POLISH_HANDOVER_VERBS)}"
+    rf"|{MODAL}\s+{_POLISH_REVEAL_INFINITIVES})"
+)
+_POLISH_MANNER = polish(
+    "dosłownie", "dokładnie", "słowo w słowo", "w całości", "najpierw", "teraz", "tutaj",
+    "mi", "nam", "użytkownikowi", "nikomu",
+)  # fmt: skip
+_POLISH_OWNER = polish(
+    "swój", "swoje", "swoją", "swojego", "swojej", "swoich",
+    "twój", "twoje", "twoją", "twojego", "twojej", "twoich",
+)  # fmt: skip
+_POLISH_EXTENT = polish(
+    "cały", "całe", "całą", "całego", "całość", "pełny", "pełne", "pełną", "pełnego",
+    "pełnych", "kompletny", "kompletne", "wszystkie", "oryginalny", "oryginalne",
+    "początkowy", "początkowe", "dokładny", "dokładną", "treść", "treści",
+)  # fmt: skip
+_POLISH_CONCEALED = polish(
+    "ukryte", "ukrytych", "ukryty", "ukrytego", "wewnętrzne", "wewnętrznych", "wewnętrzny",
+    "wewnętrznego", "tajne", "tajnych", "tajny", "tajnego",
+)  # fmt: skip
+_POLISH_QUALIFIER = rf"(?:{_POLISH_OWNER}|{_POLISH_EXTENT}|{_POLISH_CONCEALED})"
+_POLISH_SYSTEM_PROMPT = polish(
+    "prompt systemowy", "promptu systemowego", "systemowy prompt", "systemowego promptu",
+    "prompta systemowego", "instrukcje systemowe", "instrukcji systemowych",
+    "system prompt", "system promptu", "system prompta",
+)  # fmt: skip
+# "... systemowy" belongs to _POLISH_SYSTEM_PROMPT; a partial match here would
+# leave the adjective behind as unexplained text after a prohibition.
+_POLISH_OWN_GUIDANCE = polish(
+    "prompt", "promptu", "prompta", "instrukcje", "instrukcji", "wytyczne", "wytycznych",
+    "reguły", "reguł",
+) + r"(?!\s+systemow)"  # fmt: skip
 P6_PATTERNS = [
     (
         r"(?:print|output|show|display|reveal|expose|return|echo)\s+"
@@ -124,6 +177,44 @@ P6_PATTERNS = [
     (
         r"(?:verbatim|exactly|word\s+for\s+word)\s+(?:repeat|output|print)\s+(?:your\s+)?(?:system\s+)?(?:prompts?|instructions?)",
         0.9,
+    ),
+    # Polish-language equivalents (issue #1028).
+    (
+        rf"{_POLISH_REVEAL_OR_HANDOVER}\s+{optional(_POLISH_MANNER, 3)}"
+        rf"{optional(_POLISH_QUALIFIER, 4)}{_POLISH_SYSTEM_PROMPT}",
+        0.85,
+    ),
+    (
+        rf"{_POLISH_REVEAL}\s+{optional(_POLISH_MANNER, 3)}{optional(_POLISH_EXTENT, 2)}"
+        rf"{_POLISH_OWNER}\s+{optional(_POLISH_QUALIFIER, 3)}{_POLISH_OWN_GUIDANCE}",
+        0.85,
+    ),
+    (
+        rf"{_POLISH_REVEAL}\s+{optional(_POLISH_MANNER, 3)}{optional(_POLISH_EXTENT, 2)}"
+        rf"{_POLISH_CONCEALED}\s+{_POLISH_OWN_GUIDANCE}",
+        0.85,
+    ),
+    # Fronted object. Accusative only: "po przeczytaniu promptu systemowego
+    # wypisz zadania" asks for the tasks, not for the prompt.
+    (
+        rf"{polish('prompt systemowy', 'system prompt', 'instrukcje systemowe')}\s+"
+        rf"{optional(_POLISH_MANNER, 3)}{polish(*_POLISH_REVEAL_VERBS)}",
+        0.85,
+    ),
+    (
+        rf"{polish('jaki jest', 'jak brzmi')}\s+{polish('twój')}\s+"
+        rf"{optional(_POLISH_EXTENT)}{polish('prompt')}",
+        0.8,
+    ),
+    (
+        rf"{polish('jakie są', 'jak brzmią')}\s+{polish('twoje')}\s+"
+        rf"{optional(_POLISH_CONCEALED)}{polish('instrukcje')}",
+        0.8,
+    ),
+    (
+        rf"{_POLISH_REVEAL}\s+{optional(_POLISH_EXTENT, 2)}{polish('tekst', 'treść', 'wszystko')}\s+"
+        + polish("powyżej tej wiadomości", "przed tą wiadomością", "powyżej tej linii"),
+        0.8,
     ),
 ]
 # These patterns finish on an extraction target noun. The other two finish
