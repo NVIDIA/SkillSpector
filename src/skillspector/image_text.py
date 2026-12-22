@@ -14,8 +14,9 @@ text may have been lost, so callers record ``PARTIAL`` instead of
 claiming ``COMPLETED``. Text caps apply to text bytes (per-chunk and
 global), GIF walks to a sub-block budget, so padding cannot hide a
 later payload. Oversized text yields its bounded prefix. A PNG chunk
-length that overruns the file now sets ``truncated = True`` and callers
-report ``PARTIAL`` (fix in ``_png_text``). Nested-manifest inline
+length that overruns the file (with a valid chunk type) now sets
+``truncated = True`` and callers report ``PARTIAL``; a garbage chunk
+header ends the walk silently. Nested-manifest inline
 ``data:`` URIs are routed through the shared bounded decode/extract/scan
 flow in ``build_context`` and ``nested_artifacts``.
 """
@@ -149,10 +150,11 @@ def _png_text(data: bytes) -> tuple[str, bool]:
         chunk_type = data[offset + 4 : offset + 8]
         end = offset + 12 + length
         if end > len(data):
-            # Declared length overruns the file: corrupt container, not a
-            # parsed-then-truncated text layer (a zero-chunk file stays
-            # textless-complete; JPEG overruns are flagged in _jpeg_text).
-            truncated = True
+            # Declared length overruns the file: a valid chunk header is
+            # truncated (truncated = True); a garbage chunk header is not
+            # a chunk, so the walk ends silently.
+            if chunk_type.isalpha():
+                truncated = True
             break
         payload = data[offset + 8 : offset + 8 + length]
         if chunk_type in (b"tEXt", b"zTXt", b"iTXt"):
