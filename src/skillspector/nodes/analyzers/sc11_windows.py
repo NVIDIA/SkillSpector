@@ -26,12 +26,15 @@ on Windows.
 from __future__ import annotations
 
 import errno
+import logging
 import ntpath
 import os
 import stat
 import struct
 from collections.abc import Iterator
 from dataclasses import dataclass
+
+_LOG = logging.getLogger(__name__)
 
 IO_REPARSE_TAG_SYMLINK = 0xA000000C
 IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
@@ -149,6 +152,35 @@ def nt_path(path: str | os.PathLike[str]) -> str:
     if text.startswith("\\\\"):
         return "\\??\\UNC\\" + text[2:]
     return "\\??\\" + text
+
+
+def expand_short_names(path: str) -> str:
+    """*path* with any 8.3 short names spelled out, or *path* itself if that is not possible.
+
+    Windows keeps a link target as its creator wrote it, so a scan root handed in as
+    ``C:\\Users\\RUNNER~1\\...`` never matches a target written in the long form. The
+    caller keeps the spelling it was given as well, for targets written the same way.
+    Windows reads the names along the path to do this and follows no link.
+    A path without ``~`` is returned as it is, without asking Windows, and nothing
+    here may raise: a failed lookup leaves the root as it was, which only costs a
+    false "outside" report.
+    """
+    if os.name != "nt" or "~" not in path or "\0" in path:
+        return path
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        get_long = ctypes.WinDLL("kernel32").GetLongPathNameW  # type: ignore[attr-defined]
+        get_long.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+        get_long.restype = wintypes.DWORD
+        size = 32768
+        buffer = ctypes.create_unicode_buffer(size)
+        written = get_long(path, buffer, size)
+        return buffer.value if 0 < written < size else path
+    except Exception:  # noqa: BLE001 - a name lookup must never abort a scan
+        _LOG.debug("8.3 name expansion failed for the scan root", exc_info=True)
+        return path
 
 
 _STATUS_ERRNO = {

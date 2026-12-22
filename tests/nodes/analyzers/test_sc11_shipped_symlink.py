@@ -1259,6 +1259,59 @@ def test_sc11_lookup_error_that_is_not_a_missing_name_is_unverified_not_dangling
     )
 
 
+def _read_fails_for(monkeypatch: pytest.MonkeyPatch, name: str, code: int) -> None:
+    handles = supply_chain._SC11_HANDLES
+    real_readlink = handles.readlink
+
+    def failing(parent, entry):
+        if entry == name:
+            raise OSError(code, os.strerror(code), entry)
+        return real_readlink(parent, entry)
+
+    monkeypatch.setattr(handles, "readlink", failing)
+
+
+@needs_pinning
+@pytest.mark.parametrize("code", [errno.EINVAL, errno.EIO])
+def test_sc11_chained_link_that_cannot_be_read_is_unverified_not_dangling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    skill = _skill(tmp_path)
+    _link("SKILL.md", skill / "middle")
+    _link("middle", skill / "entry")
+    _read_fails_for(monkeypatch, "middle", code)
+
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+    monkeypatch.undo()
+
+    finding = next(f for f in result.findings if f.rule_id == "SC11" and f.file == "entry")
+    assert "could not be confined" in finding.message
+    assert "dangling" not in finding.message
+    assert any(
+        item.path == "entry"
+        and item.reason == supply_chain.LedgerReason.STAT_ERROR
+        and item.error_class == "OSError"
+        for item in result.limitations
+    )
+
+
+@needs_pinning
+def test_sc11_chained_link_that_vanished_while_read_is_dangling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skill = _skill(tmp_path)
+    _link("SKILL.md", skill / "middle")
+    _link("middle", skill / "entry")
+    _read_fails_for(monkeypatch, "middle", errno.ENOENT)
+
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+    monkeypatch.undo()
+
+    finding = next(f for f in result.findings if f.rule_id == "SC11" and f.file == "entry")
+    assert "dangling" in finding.message
+    assert not any(item.path == "entry" for item in result.limitations)
+
+
 @needs_pinning
 @pytest.mark.parametrize("code", [errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG])
 def test_sc11_name_that_cannot_exist_is_still_dangling(
@@ -1350,3 +1403,133 @@ def test_sc11_windows_name_lookup_leaves_the_handle_listing_whole(tmp_path: Path
     finally:
         handles.close(copy)
         handles.close(root)
+
+
+@needs_pinning
+def test_sc11_truncated_chain_does_not_claim_the_link_points_outside(tmp_path: Path) -> None:
+    skill = _skill(tmp_path)
+    count = supply_chain.MAX_SC11_LINK_HOPS + 2
+    for index in range(count):
+        _link("SKILL.md" if index == count - 1 else f"l{index + 1}", skill / f"l{index}")
+
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+    finding = next(f for f in result.findings if f.rule_id == "SC11" and f.file == "l0")
+
+    assert (finding.severity, finding.confidence) == ("HIGH", 0.8)
+    assert "(hop limit)" in finding.message
+    # The scan stopped before it knew where the chain leads.
+    assert "outside the skill bundle" not in (finding.context or "")
+    assert "not resolved within the hop limit" in (finding.context or "")
+
+
+@needs_pinning
+def test_sc11_outward_link_context_still_says_it_points_outside(tmp_path: Path) -> None:
+    skill = _skill(tmp_path)
+    (tmp_path / "outside.txt").write_text("x", encoding="utf-8")
+    _link("../outside.txt", skill / "outward")
+
+    finding = next(f for f in _sc11(skill) if f.file == "outward")
+
+    assert "points outside the skill bundle" in (finding.context or "")
+
+
+@needs_pinning
+@pytest.mark.skipif(os.name != "nt", reason="8.3 short names exist only on Windows")
+def test_sc11_windows_root_given_as_a_short_path_still_matches_inside_links(
+    tmp_path: Path,
+) -> None:
+    import ctypes
+
+    skill = tmp_path / "a_long_skill_directory_name"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+    (skill / "doc.txt").write_text("x", encoding="utf-8")
+    _link(skill / "doc.txt", skill / "absolute_inside")
+    _link("C:\\Windows\\win.ini", skill / "absolute_outside")
+    buffer = ctypes.create_unicode_buffer(1024)
+    if not ctypes.windll.kernel32.GetShortPathNameW(str(skill), buffer, 1024):  # type: ignore[attr-defined]
+        pytest.skip("8.3 short names are disabled on this volume")
+    short_root = buffer.value
+    if Path(short_root).name.lower() == skill.name.lower():
+        pytest.skip("8.3 short names are disabled on this volume")
+
+    # A target written in the short form of the same root (Windows keeps it as written).
+    short_target = ctypes.create_unicode_buffer(1024)
+    ctypes.windll.kernel32.GetShortPathNameW(  # type: ignore[attr-defined]
+        str(skill / "doc.txt"), short_target, 1024
+    )
+    _link(short_target.value, skill / "absolute_inside_short")
+
+    sibling = tmp_path / (skill.name + "2")
+    sibling.mkdir()
+    (sibling / "doc.txt").write_text("x", encoding="utf-8")
+    _link(sibling / "doc.txt", skill / "absolute_sibling")
+
+    findings = {f.file: f for f in _sc11(Path(short_root))}
+
+    assert {name: f.severity for name, f in findings.items()} == {
+        "absolute_inside": "MEDIUM",
+        "absolute_inside_short": "MEDIUM",
+        "absolute_outside": "HIGH",
+        "absolute_sibling": "HIGH",
+    }
+    assert findings["absolute_inside"].severity == "MEDIUM"
+    assert findings["absolute_inside_short"].severity == "MEDIUM"
+    assert findings["absolute_outside"].severity == "HIGH"
+    assert "outside the skill bundle" in findings["absolute_outside"].message
+
+
+@needs_pinning
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("{root}/doc.txt", "internal"),
+        ("{root}/sub/../doc.txt", "internal"),
+        ("{root}2/doc.txt", "outside"),
+        ("{root}/../doc.txt", "outside"),
+        ("{root}/sub/../../doc.txt", "outside"),
+        ("{root}_evil/doc.txt", "outside"),
+    ],
+    ids=[
+        "inside",
+        "dotdot-inside",
+        "sibling-prefix",
+        "dotdot-out",
+        "deep-dotdot-out",
+        "sibling-suffix",
+    ],
+)
+def test_sc11_root_alias_matches_whole_components_only(
+    tmp_path: Path, target: str, expected: str
+) -> None:
+    skill = _skill(tmp_path)
+    (skill / "doc.txt").write_text("x", encoding="utf-8")
+    (skill / "sub").mkdir()
+    spelled = str(skill).replace("\\", "/")
+    _link(target.format(root=spelled), skill / "entry")
+
+    without = supply_chain._sc11_classify_link(skill, "/elsewhere/skill", "entry")
+    with_alias = supply_chain._sc11_classify_link(
+        skill, "/elsewhere/skill", "entry", root_alias=spelled
+    )
+
+    assert without[0] == "outside"
+    assert with_alias[0] == expected
+
+
+@needs_pinning
+def test_sc11_scan_passes_the_root_alias_to_the_classifier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skill = _skill(tmp_path)
+    (skill / "doc.txt").write_text("x", encoding="utf-8")
+    _link(str(skill / "doc.txt"), skill / "entry")
+    spelled = str(skill).replace("\\", "/")
+
+    assert next(f for f in _sc11(skill) if f.file == "entry").severity == "MEDIUM"
+    monkeypatch.setattr(supply_chain, "_sc11_root_texts", lambda _path: ("/elsewhere/skill", None))
+    assert next(f for f in _sc11(skill) if f.file == "entry").severity == "HIGH"
+    monkeypatch.setattr(
+        supply_chain, "_sc11_root_texts", lambda _path: ("/elsewhere/skill", spelled)
+    )
+    assert next(f for f in _sc11(skill) if f.file == "entry").severity == "MEDIUM"

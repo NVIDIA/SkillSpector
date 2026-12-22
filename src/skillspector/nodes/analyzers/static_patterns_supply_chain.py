@@ -4331,6 +4331,7 @@ def _sc11_classify_link(
     *,
     pinned: bool | None = None,
     root_fd: int | None = None,
+    root_alias: str | None = None,
 ) -> tuple[str, str, str | None]:
     """Classify a link as ``outside``, ``internal``, ``dangling`` or ``unverified``.
 
@@ -4358,7 +4359,7 @@ def _sc11_classify_link(
     try:
         if target is None:
             target = probe.readlink(posixpath.basename(link_rel))
-        kind, evidence = _sc11_resolve(probe, root_text, _sc11_native_target(target))
+        kind, evidence = _sc11_resolve(probe, root_text, _sc11_native_target(target), root_alias)
         return kind, evidence, target
     except _Sc11UnverifiedError:
         return "unverified", "/".join(probe.walked) or ".", target
@@ -4371,7 +4372,24 @@ def _sc11_classify_link(
 _SC11_MISSING_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG})
 
 
-def _sc11_resolve(probe: _Sc11Probe, root_text: str, target: str) -> tuple[str, str]:
+def _sc11_root_texts(skill_path: str) -> tuple[str, str | None]:
+    """The scan root as text for matching link targets, and the spelling it was given in.
+
+    Only Windows has a second spelling: the root with its 8.3 short names spelled out is
+    the main text, because tools write long paths, and the spelling the scan was started
+    with is kept for targets written the same way. Lexical apart from that one lookup.
+    """
+    given = os.path.abspath(skill_path)
+    if os.name != "nt":
+        return given, None
+    given = given.replace("\\", "/")
+    expanded = sc11_windows.expand_short_names(os.path.abspath(skill_path)).replace("\\", "/")
+    return expanded, (given if given != expanded else None)
+
+
+def _sc11_resolve(
+    probe: _Sc11Probe, root_text: str, target: str, root_alias: str | None = None
+) -> tuple[str, str]:
     pending: list[str] = []
     at_file = False
     hops = 0
@@ -4393,6 +4411,10 @@ def _sc11_resolve(probe: _Sc11Probe, root_text: str, target: str) -> tuple[str, 
                 return "outside", outward_evidence
             if _sc11_is_absolute(link_text):
                 parts = _sc11_parts_below_root(link_text, root_text)
+                if parts is None and root_alias is not None:
+                    # A target written with the root's own spelling (an 8.3 short path
+                    # the scan was started from) names the same directory.
+                    parts = _sc11_parts_below_root(link_text, root_alias)
                 if parts is None:
                     return "outside", outward_evidence
                 probe.reset()
@@ -4654,9 +4676,7 @@ def _scan_shipped_bytecode_walk(
     unpinned_noted = False
     sc11_seconds = 0.0
     sc11_time_hit = False
-    root_text = os.path.abspath(skill_path)
-    if os.name == "nt":
-        root_text = root_text.replace("\\", "/")
+    root_text, root_alias = _sc11_root_texts(skill_path)
 
     def note_unpinned(path: str) -> None:
         """Say once that this platform cannot confine reads to the bundle."""
@@ -4704,7 +4724,12 @@ def _scan_shipped_bytecode_walk(
         link_started_at = time.thread_time()
         try:
             kind, evidence, target = _sc11_classify_link(
-                root, root_text, relative_path, pinned=pinned_traversal, root_fd=root_fd
+                root,
+                root_text,
+                relative_path,
+                pinned=pinned_traversal,
+                root_fd=root_fd,
+                root_alias=root_alias,
             )
         except OSError as exc:
             # The entry is known to be a shipped link even though it could not be read.
@@ -4795,6 +4820,9 @@ def _scan_shipped_bytecode_walk(
                     "A directory on its path changed, or was too deep to pin, while the "
                     "link was resolved; nothing outside the bundle was accessed."
                     if kind == "unverified"
+                    else "The link was not resolved within the hop limit, so where it leads "
+                    "is unknown; nothing outside the bundle was accessed."
+                    if kind == "truncated"
                     else "The link points outside the skill bundle; its destination was not accessed."
                     if not inside
                     else f"Within the bundle it resolves to {evidence}."

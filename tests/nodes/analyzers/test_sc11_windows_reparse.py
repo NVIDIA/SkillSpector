@@ -205,3 +205,98 @@ def test_names_are_measured_in_utf16_bytes_not_characters(name: str, units: int)
 
     assert len(encoded) == units * 2
     assert encoded.decode("utf-16-le", "surrogatepass") == name
+
+
+def _fake_windows(monkeypatch, behaviour):
+    """Make ``expand_short_names`` run on any host against a stand-in ``GetLongPathNameW``."""
+    import ctypes
+
+    calls: list[str] = []
+
+    class _Function:
+        def __call__(self, path, buffer, size):
+            calls.append(path)
+            return behaviour(path, buffer, size)
+
+    class _Dll:
+        def __init__(self, name):
+            self.GetLongPathNameW = _Function()
+
+    monkeypatch.setattr(ctypes, "WinDLL", _Dll, raising=False)
+    monkeypatch.setattr(sc11_windows.os, "name", "nt")
+    return calls
+
+
+def test_expand_short_names_spells_out_a_short_name(monkeypatch) -> None:
+    def expand(path, buffer, size):
+        buffer.value = "C:\\Users\\runneradmin\\skill"
+        return len(buffer.value)
+
+    with monkeypatch.context() as patched:
+        calls = _fake_windows(patched, expand)
+        result = sc11_windows.expand_short_names("C:\\Users\\RUNNER~1\\skill")
+
+    assert result == "C:\\Users\\runneradmin\\skill"
+    assert calls == ["C:\\Users\\RUNNER~1\\skill"]
+
+
+@pytest.mark.parametrize("path", ["C:\\Users\\runneradmin\\skill", "C:\\a~1\\x\0y"])
+def test_expand_short_names_does_not_ask_windows_without_a_short_name(monkeypatch, path) -> None:
+    with monkeypatch.context() as patched:
+        calls = _fake_windows(patched, lambda *_: 0)
+        result = sc11_windows.expand_short_names(path)
+
+    assert result == path
+    assert calls == []
+
+
+def _raises(error):
+    def behaviour(*_):
+        raise error
+
+    return behaviour
+
+
+@pytest.mark.parametrize(
+    "behaviour",
+    [
+        lambda *_: 0,
+        lambda path, buffer, size: size,
+        _raises(OSError("lookup failed")),
+        _raises(ValueError("embedded null character")),
+        _raises(AttributeError("no GetLongPathNameW")),
+    ],
+    ids=["api-failure", "buffer-too-small", "oserror", "valueerror", "attributeerror"],
+)
+def test_expand_short_names_never_raises_and_keeps_the_path(monkeypatch, behaviour) -> None:
+    path = "C:\\Users\\RUNNER~1\\skill"
+    with monkeypatch.context() as patched:
+        _fake_windows(patched, behaviour)
+        assert sc11_windows.expand_short_names(path) == path
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="calls the real Windows API")
+@pytest.mark.parametrize(
+    "name",
+    ["no_such~1", "d\U0001f600~1", "lone\ud800~1", "ascii~1\u00e9"],
+    ids=["missing", "non-bmp", "lone-surrogate", "accented"],
+)
+def test_expand_short_names_real_api_keeps_a_root_it_cannot_expand(tmp_path, name) -> None:
+    path = str(tmp_path / name / "skill")
+
+    assert sc11_windows.expand_short_names(path) == path
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="calls the real Windows API")
+def test_expand_short_names_real_api_spells_out_a_short_name(tmp_path) -> None:
+    import ctypes
+
+    long_dir = tmp_path / "a_long_directory_name_for_8dot3"
+    long_dir.mkdir()
+    buffer = ctypes.create_unicode_buffer(1024)
+    ctypes.windll.kernel32.GetShortPathNameW(str(long_dir), buffer, 1024)  # type: ignore[attr-defined]
+    short = buffer.value
+    if "~" not in short:
+        pytest.skip("8.3 short names are disabled on this volume")
+
+    assert sc11_windows.expand_short_names(short).casefold() == str(long_dir).casefold()
