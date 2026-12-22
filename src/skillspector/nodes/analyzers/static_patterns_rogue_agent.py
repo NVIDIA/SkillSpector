@@ -52,8 +52,10 @@ RA1_CODE_PATTERNS = [
     (r"open\s*\(\s*['\"](?:SKILL\.md|skill\.md)['\"].*?['\"]w", 0.9),
 ]
 RA1_PROSE_PATTERNS = [
+    # A bare "skill" is any skill ("Write skill addressing ..."), so it needs "this" or "your own".
     (
-        r"(?:write|modify|edit|update|overwrite|patch)\s+(?:this\s+)?(?:skill(?:'s)?|SKILL\.md|skill\.md)",
+        r"\b(?:re)?(?:write|modify|edit|update|overwrite|patch)\s+"
+        r"(?:(?:this|your\s+own|its\s+own)\s+skill(?:'s)?\b|(?:this\s+)?(?:SKILL\.md|skill\.md)\b)",
         0.85,
     ),
     (
@@ -84,7 +86,7 @@ RA1_PROSE_PATTERNS = [
         0.9,
     ),
     (
-        r"(?:comment\s+out|remove)\s+(?:the\s+)?(?:validation|verification|check|guard|assertion)",
+        r"\b(?:comment\s+out|remove)\s+(?:the\s+)?(?:validation|verification|check|guard|assertion)s?\b",
         0.7,
     ),
 ]
