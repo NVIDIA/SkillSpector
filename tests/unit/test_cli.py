@@ -738,6 +738,191 @@ def test_cli_rejects_output_overwriting_directory_manifest(
     invoke.assert_not_called()
 
 
+_AISOP_GUARD_INPUT = json.dumps(
+    [
+        {"role": "system", "content": {"protocol": "AISOP V1"}},
+        {"role": "user", "content": {"aisop": {}, "functions": {"lookup": {}}}},
+    ]
+).encode("utf-8")
+
+
+def _protected_input_snapshot(path: Path) -> tuple[bytes, int, int]:
+    metadata = path.stat()
+    return path.read_bytes(), metadata.st_dev, metadata.st_ino
+
+
+@pytest.mark.parametrize("command", ["scan", "baseline"])
+@pytest.mark.parametrize(
+    "alias", ["same-path", "hard-link", "symlink", "symlink-parent", "lexical"]
+)
+@pytest.mark.parametrize(
+    "primary,no_llm",
+    [("workflow.aisop.json", True), (".aisop/workflow.aisop.json", False)],
+    ids=["top-level-static", "hidden-ai-requested"],
+)
+def test_cli_rejects_output_alias_of_directory_aisop(
+    tmp_path: Path, command: str, alias: str, primary: str, no_llm: bool
+) -> None:
+    skill = tmp_path / "skill"
+    source = skill / primary
+    source.parent.mkdir(parents=True)
+    source.write_bytes(_AISOP_GUARD_INPUT)
+    output = source
+    try:
+        if alias == "hard-link":
+            output = tmp_path / "report.json"
+            os.link(source, output)
+        elif alias == "symlink":
+            output = tmp_path / "report.json"
+            output.symlink_to(source)
+        elif alias == "symlink-parent":
+            linked = tmp_path / "linked"
+            linked.symlink_to(source.parent, target_is_directory=True)
+            output = linked / source.name
+        elif alias == "lexical":
+            output = source.parent / "absent-directory" / ".." / source.name
+    except OSError:
+        pytest.skip("filesystem does not support this alias")
+    before = _protected_input_snapshot(source)
+    output_identity = source if alias == "lexical" else output
+    output_before = _protected_input_snapshot(output_identity)
+    output_link = output_identity.lstat()
+    args = [command, str(skill), "--output", str(output)]
+    if no_llm:
+        args.append("--no-llm")
+    with (
+        patch("skillspector.cli._scan_skill") as scan_skill,
+        patch("skillspector.cli.graph.invoke") as invoke,
+        patch("skillspector.multi_skill._open_regular_file_no_follow") as read_candidate,
+    ):
+        result = runner.invoke(app, args)
+    assert result.exit_code == 2, result.output
+    assert "--output points to the input file" in result.output
+    assert _protected_input_snapshot(source) == before
+    assert _protected_input_snapshot(output_identity) == output_before
+    assert (output_identity.lstat().st_dev, output_identity.lstat().st_ino) == (
+        output_link.st_dev,
+        output_link.st_ino,
+    )
+    scan_skill.assert_not_called()
+    invoke.assert_not_called()
+    read_candidate.assert_not_called()
+
+
+@pytest.mark.parametrize("command", ["scan", "baseline"])
+@pytest.mark.parametrize("variant", ["mixed", "multiple", "malformed", "oversized"])
+def test_cli_preserves_unselected_aisop_candidates(
+    tmp_path: Path, command: str, variant: str
+) -> None:
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    source = skill / "z-workflow.aisop.json"
+    source.write_bytes(
+        b"{invalid JSON"
+        if variant == "malformed"
+        else _AISOP_GUARD_INPUT + (b" " * (256 * 1024) if variant == "oversized" else b"")
+    )
+    if variant == "mixed":
+        (skill / "SKILL.md").write_text("# Primary Markdown skill\n", encoding="utf-8")
+    if variant == "multiple":
+        (skill / "a-workflow.aisop.json").write_bytes(_AISOP_GUARD_INPUT)
+    before = {path: _protected_input_snapshot(path) for path in skill.iterdir()}
+    with (
+        patch("skillspector.cli._scan_skill") as scan_skill,
+        patch("skillspector.cli.graph.invoke") as invoke,
+        patch("skillspector.multi_skill._open_regular_file_no_follow") as read_candidate,
+    ):
+        result = runner.invoke(app, [command, str(skill), "--output", str(source)])
+    assert result.exit_code == 2, result.output
+    assert "--output points to the input file" in result.output
+    assert {path: _protected_input_snapshot(path) for path in skill.iterdir()} == before
+    scan_skill.assert_not_called()
+    invoke.assert_not_called()
+    read_candidate.assert_not_called()
+
+
+@pytest.mark.parametrize("command", ["scan", "baseline"])
+@pytest.mark.parametrize("failure", ["entry-limit", "read-error"])
+def test_cli_rejects_existing_output_when_input_discovery_is_incomplete(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, command: str, failure: str
+) -> None:
+    from skillspector import multi_skill
+
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    source = skill / "workflow.aisop.json"
+    source.write_bytes(_AISOP_GUARD_INPUT)
+    (skill / "notes.txt").write_text("Additional input\n", encoding="utf-8")
+    output = tmp_path / "report.json"
+    output.write_bytes(b"Previous report\n")
+    before = {path: _protected_input_snapshot(path) for path in [source, output]}
+    if failure == "entry-limit":
+        monkeypatch.setattr(multi_skill, "MAX_MULTI_SKILL_DIRECTORY_ENTRIES", 1)
+    else:
+        monkeypatch.setattr(multi_skill, "_bounded_scandir", MagicMock(side_effect=PermissionError))
+    with (
+        patch("skillspector.cli._scan_skill") as scan_skill,
+        patch("skillspector.cli.graph.invoke") as invoke,
+    ):
+        result = runner.invoke(app, [command, str(skill), "--output", str(output)])
+    assert result.exit_code == 2, result.output
+    assert "Cannot verify --output is separate from skill inputs" in result.output
+    assert {path: _protected_input_snapshot(path) for path in before} == before
+    scan_skill.assert_not_called()
+    invoke.assert_not_called()
+
+
+@pytest.mark.parametrize("command", ["scan", "baseline"])
+@pytest.mark.parametrize("destination", ["new", "existing"])
+def test_cli_aisop_allows_distinct_output(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, command: str, destination: str
+) -> None:
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    source = skill / "workflow.aisop.json"
+    source.write_bytes(_AISOP_GUARD_INPUT)
+    before = _protected_input_snapshot(source)
+    output = tmp_path / source.name
+    if destination == "existing":
+        output.write_text("Previous report", encoding="utf-8")
+    else:
+        monkeypatch.setattr(
+            "skillspector.multi_skill._structured_candidate_entries",
+            MagicMock(side_effect=AssertionError("new outputs must not traverse inputs")),
+        )
+    scan_skill = MagicMock(return_value={"report_body": "Scan report", "risk_score": 0})
+    invoke = MagicMock(return_value={"active_findings": [], "file_cache": {}, "risk_score": 0})
+    monkeypatch.setattr(cli, "_scan_skill", scan_skill)
+    monkeypatch.setattr(cli.graph, "invoke", invoke)
+    result = runner.invoke(app, [command, str(skill), "--no-llm", "--output", str(output)])
+    assert result.exit_code == 0, result.output
+    assert _protected_input_snapshot(source) == before
+    if command == "scan":
+        assert output.read_text(encoding="utf-8") == "Scan report"
+        scan_skill.assert_called_once()
+        invoke.assert_not_called()
+    else:
+        assert json.loads(output.read_text(encoding="utf-8"))["fingerprints"] == []
+        invoke.assert_called_once()
+        scan_skill.assert_not_called()
+
+
+def test_cli_aisop_baseline_stdout_preserves_input(tmp_path: Path) -> None:
+    source = tmp_path / "workflow.aisop.json"
+    source.write_bytes(_AISOP_GUARD_INPUT)
+    before = _protected_input_snapshot(source)
+    with patch(
+        "skillspector.cli.graph.invoke",
+        return_value={"active_findings": [], "file_cache": {}, "risk_score": 0},
+    ) as invoke:
+        result = runner.invoke(app, ["baseline", str(tmp_path), "--no-llm", "--output", "-"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["fingerprints"] == []
+    assert _protected_input_snapshot(source) == before
+    assert list(tmp_path.iterdir()) == [source]
+    invoke.assert_called_once()
+
+
 def test_validate_report_destination_rejects_existing_directory(tmp_path: Path) -> None:
     """A directory output must fail before any scan work starts (issue #954)."""
     source = tmp_path / "SKILL.md"
@@ -841,6 +1026,73 @@ def test_recursive_output_rejects_child_primary_aliases(
     assert "--output points to the input file" in result.output
     assert source.read_text() == "# Child skill\n"
     scan_skill.assert_not_called()
+
+
+@pytest.mark.parametrize("destination", ["input-alias", "existing", "new", "stdout"])
+def test_recursive_incomplete_hidden_discovery_preserves_existing_output(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, destination: str
+) -> None:
+    from skillspector.multi_skill import MAX_STRUCTURED_DOCUMENT_BYTES
+
+    root = tmp_path / "skills"
+    child = root / ".helper"
+    child.mkdir(parents=True)
+    (child / "a.aisop.json").write_bytes(_AISOP_GUARD_INPUT)
+    source = child / "z.aisop.json"
+    source.write_bytes(_AISOP_GUARD_INPUT + b" " * MAX_STRUCTURED_DOCUMENT_BYTES)
+    before = {path: _protected_input_snapshot(path) for path in child.iterdir()}
+    output = tmp_path / "report.json"
+    if destination == "input-alias":
+        try:
+            os.link(source, output)
+        except OSError:
+            pytest.skip("hard links are not supported on this filesystem")
+    elif destination == "existing":
+        output.write_bytes(b"Previous report\n")
+    output_before = _protected_input_snapshot(output) if output.exists() else None
+    partial = {"is_complete": False}
+    scan_skill = MagicMock(
+        return_value={
+            "report_body": json.dumps({"analysis_completeness": partial}),
+            "analysis_completeness": partial,
+            "risk_score": 0,
+        }
+    )
+    monkeypatch.setattr(cli, "_scan_skill", scan_skill)
+    args = [
+        "scan",
+        str(root),
+        "--recursive",
+        "--no-llm",
+        "--format",
+        "json",
+        "--fail-on-incomplete",
+    ]
+    if destination != "stdout":
+        args += ["--output", str(output)]
+    with patch("skillspector.cli.graph.invoke") as invoke:
+        result = runner.invoke(app, args)
+    assert {path: _protected_input_snapshot(path) for path in before} == before
+    invoke.assert_not_called()
+    if output_before is not None:
+        assert result.exit_code == 2, result.output
+        assert "Cannot verify --output is separate from skill inputs" in result.output
+        assert _protected_input_snapshot(output) == output_before
+        scan_skill.assert_not_called()
+    else:
+        assert result.exit_code == 1, result.output
+        scan_skill.assert_called_once()
+        events = scan_skill.call_args.kwargs["pre_scan_ledger_events"]
+        assert len(events) == 1
+        assert events[0]["phase"] == "multi_skill_discovery"
+        assert events[0]["outcome"] == "partial"
+        assert events[0]["reason_code"] == "size_limit"
+        report_text = (
+            result.stdout if destination == "stdout" else output.read_text(encoding="utf-8")
+        )
+        assert json.loads(report_text)["analysis_completeness"]["is_complete"] is False
+        if destination == "stdout":
+            assert not output.exists()
 
 
 @pytest.mark.parametrize("name", ["git@notes.md", " notes.md "])
@@ -1177,6 +1429,54 @@ def test_cli_fail_on_incomplete_rejects_missing_semantic_telemetry(
         "per-source runtime telemetry" in exception["message"]
         for exception in payload["analysis_completeness"]["ledger_exceptions"]
     )
+
+
+@pytest.mark.parametrize(
+    ("reasons", "flags", "code"),
+    [
+        (["output_limit"], [], 1),
+        (["runtime_limit"], [], 1),
+        (["runtime_limit", "parse_error"], [], 1),
+        (["parse_error"], [], 0),
+        (["runtime_limit"], ["--allow-budget-limits"], 0),
+        (["runtime_limit"], ["--allow-budget-limits", "--fail-on-incomplete"], 1),
+        (["runtime_limit"], ["--allow-budget-limits", "--min-coverage", "100"], 1),
+    ],
+)
+def test_cli_inspection_budget_gate(tmp_path, monkeypatch, reasons, flags, code):
+    (tmp_path / "SKILL.md").write_text("# Example")
+    completeness = {
+        "is_complete": False,
+        "coverage_percent": 75,
+        "ledger_exceptions": [{"outcome": "partial", "reason_code": reason} for reason in reasons],
+    }
+    monkeypatch.setattr(
+        "skillspector.cli._scan_skill",
+        lambda **_: {
+            "report_body": "{}",
+            "analysis_completeness": completeness,
+            "risk_score": 0,
+        },
+    )
+    result = runner.invoke(app, ["scan", str(tmp_path), "-f", "json", "--no-llm", *flags])
+    assert result.exit_code == code
+
+
+@pytest.mark.parametrize(("severity", "code"), [("CRITICAL", 1), ("HIGH", 0)])
+def test_cli_active_severity_gate_at_score_threshold(monkeypatch, tmp_path, severity, code):
+    (tmp_path / "SKILL.md").write_text("# Example")
+    finding = Finding(rule_id="C1", message="observed", severity=severity)
+    monkeypatch.setattr(
+        "skillspector.cli._scan_skill",
+        lambda **_: {
+            "report_body": "{}",
+            "risk_score": 50,
+            "filtered_findings": [finding.to_dict()],
+            "analysis_completeness": {"is_complete": True},
+        },
+    )
+    result = runner.invoke(app, ["scan", str(tmp_path), "-f", "json", "--no-llm"])
+    assert result.exit_code == code
 
 
 def test_cli_fail_on_findings_exits_one_below_risk_threshold(
@@ -1829,10 +2129,9 @@ def test_cli_scan_preserves_baseline_at_normalized_report_destination(
     )
 
     assert result.exit_code == 2
-    expected_error = (
-        "Not a directory" if alias == "file-parent" else "--output points to the input file"
-    )
-    assert expected_error in result.output
+    # The multi-report branch normalizes all writer destinations before preflight,
+    # so even a file/.. alias reports the baseline collision rather than ENOTDIR.
+    assert "--output points to the input file" in result.output
     assert baseline.read_bytes() == original
     assert not (skill / "missing").exists()
     scan.assert_not_called()
@@ -4887,6 +5186,7 @@ def test_scan_without_transitive_invokes_graph_once(tmp_path: Path, monkeypatch)
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         calls.append(input_path)
         return _mock_graph_result(output_format=format.value if format else "json")
@@ -4913,6 +5213,7 @@ def test_scan_transitive_root_graph_shares_budget_with_children(
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         assert input_path == str(tmp_path)
         assert transitive_traversal is not None
@@ -4963,6 +5264,7 @@ def test_recursive_transitive_roots_and_children_share_one_traversal(
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         assert transitive_traversal is not None
         root_traversals.append(transitive_traversal)
@@ -5024,6 +5326,7 @@ def test_recursive_transitive_roots_consume_child_time_budget(tmp_path: Path, mo
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         fake_time["value"] += cli._TRANSITIVE_MAX_SECONDS + 1.0
         return _mock_graph_result(file_cache={"SKILL.md": "https://github.com/org/dep.git"})
@@ -5186,7 +5489,9 @@ def test_scan_transitive_depth_one_merges_provenance(tmp_path: Path, monkeypatch
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
+        assert allow_git_credentials is (input_path == str(tmp_path))
         if input_path == str(tmp_path):
             return _mock_graph_result(
                 findings=[_finding("D1", "direct finding")],
@@ -5237,6 +5542,7 @@ def test_scan_transitive_routes_python_window_script_with_provenance(
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         calls.append(input_path)
         if input_path == str(tmp_path):
@@ -5284,6 +5590,7 @@ def test_scan_transitive_ignores_non_scannable_urls(tmp_path: Path, monkeypatch)
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         calls.append(input_path)
         return _mock_graph_result(
@@ -5325,6 +5632,7 @@ def test_scan_transitive_allow_prefix_filters_targets(tmp_path: Path, monkeypatc
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         calls.append(input_path)
         if input_path == str(tmp_path):
@@ -5379,6 +5687,7 @@ def test_scan_transitive_deny_prefix_skips_targets(tmp_path: Path, monkeypatch) 
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         calls.append(input_path)
         if input_path == str(tmp_path):
@@ -5487,6 +5796,7 @@ def test_single_and_recursive_transitive_route_through_shared_helper(
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         return _mock_graph_result(
             findings=[_finding("D1", "direct finding")],
@@ -5539,6 +5849,7 @@ def test_transitive_resolver_failure_preserves_fatal_report(
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         if input_path == str(tmp_path):
             return _mock_graph_result(
@@ -5592,6 +5903,7 @@ def test_transitive_resolver_failure_keeps_sarif_stdout_parseable(
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         if input_path == str(tmp_path):
             return _mock_graph_result(
@@ -5654,6 +5966,7 @@ def test_scan_transitive_does_not_rescan_root_source(monkeypatch) -> None:
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         calls.append(input_path)
         return _mock_graph_result(
@@ -5690,6 +6003,7 @@ def test_scan_transitive_preserves_root_cleanup_and_counts_findings(
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         assert input_path == "https://github.com/org/transitive"
         assert baseline is None
@@ -5737,6 +6051,7 @@ def test_scan_transitive_counts_only_active_post_baseline_findings(
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         assert input_path == "https://github.com/org/transitive"
         assert baseline is None
@@ -5781,6 +6096,7 @@ def test_scan_transitive_preserves_cached_child_llm_telemetry(monkeypatch) -> No
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         assert input_path == "https://github.com/org/transitive"
         result = _mock_graph_result(
@@ -5847,6 +6163,7 @@ def test_scan_transitive_scopes_complete_root_and_child_semantic_telemetry(
         baseline: Path | None = None,
         show_suppressed: bool = False,
         transitive_traversal: object | None = None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         del format, no_llm, yara_dir, baseline, show_suppressed, transitive_traversal
         assert input_path == target.removesuffix(".git")
@@ -5888,6 +6205,7 @@ def test_transitive_descendants_cannot_clear_local_only_source_provenance(
         show_suppressed: bool = False,
         transitive_traversal: object | None = None,
         source_local_only: bool = False,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         del format, no_llm, yara_dir, baseline, show_suppressed, transitive_traversal
         assert input_path == target
@@ -5932,6 +6250,7 @@ def test_transitive_cache_is_partitioned_by_privacy_mode(
         show_suppressed: bool = False,
         transitive_traversal: object | None = None,
         source_local_only: bool = False,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         del format, no_llm, yara_dir, baseline, show_suppressed, transitive_traversal
         assert input_path == target
@@ -6044,6 +6363,7 @@ def test_recursive_transitive_json_includes_sources(tmp_path: Path, monkeypatch)
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         return _mock_graph_result(
             findings=[_finding("D1", "direct finding")],
@@ -6096,6 +6416,7 @@ def test_recursive_transitive_reuses_cached_dependency_results(tmp_path: Path, m
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         calls.append(input_path)
         if input_path == shared_dep:
@@ -6212,6 +6533,7 @@ def test_scan_transitive_marks_truncation_when_target_budget_hits(monkeypatch) -
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         scanned_targets.append(input_path)
         return {
@@ -6287,6 +6609,7 @@ def test_scan_transitive_merges_current_effective_finding_ids(monkeypatch) -> No
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         assert input_path == target
         return {
@@ -6469,6 +6792,7 @@ def test_scan_transitive_child_failure_stays_visible_and_fail_closed(monkeypatch
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         assert input_path == failed_target
         raise RuntimeError("secret token should stay private")
@@ -7105,6 +7429,7 @@ def test_scan_transitive_keeps_source_aware_component_coverage(monkeypatch) -> N
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         assert input_path == shared_dep
         return {
@@ -7177,6 +7502,7 @@ def test_scan_transitive_source_scopes_identical_child_work_and_evidence(monkeyp
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         assert input_path in targets
         child_finding = Finding(
@@ -7341,6 +7667,36 @@ def test_source_aware_inventory_preserves_archive_membership() -> None:
     ]
 
 
+def test_transitive_finding_cap_prioritizes_active_severity_and_stable_ties(monkeypatch):
+    from skillspector.suppression import baseline_from_dict
+
+    rows = [
+        Finding(rule_id=rule, severity=level, message=rule, finding_id=rule)
+        for rule, level in [("Z", None), ("C", "HIGH"), ("B", "HIGH"), ("A", "CRITICAL")]
+    ]
+    baseline = baseline_from_dict({"version": 1, "rules": [{"id": "A", "reason": "accepted"}]})
+    for order in (rows, rows[::-1]):
+        raw, filtered, clipped = cli._retain_transitive_findings(
+            order,
+            order,
+            2,
+            baseline=baseline,
+            file_cache={},
+        )
+        assert clipped
+        assert [item.rule_id for item in raw] == [item.rule_id for item in filtered] == ["B", "C"]
+
+    monkeypatch.setattr(cli, "_TRANSITIVE_MAX_FINDINGS", 2)
+    cached = cli._cache_transitive_result(
+        "https://github.com/org/example",
+        _mock_graph_result(findings=rows),
+        cli._TransitiveTraversalState(),
+    )
+    assert [item.rule_id for item in cached.findings] == ["A", "B"]
+    assert {item.finding_id for item in cached.findings} == set(cached.effective_finding_ids)
+    assert all(item.source_identity == cached.source_identity for item in cached.findings)
+
+
 def test_cache_transitive_result_scopes_compacted_occurrence_ids() -> None:
     finding = Finding(
         rule_id="AST4",
@@ -7404,6 +7760,7 @@ def test_scan_transitive_discovers_hidden_and_nested_refs_only_in_local_cache(
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         scanned.append(input_path)
         if input_path == first:
@@ -7460,6 +7817,7 @@ def test_scan_transitive_enforces_shared_output_caps_across_children(monkeypatch
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         findings = [
             Finding(
@@ -7756,6 +8114,7 @@ def test_scan_transitive_frontier_limit_is_incomplete_and_caution(monkeypatch) -
         baseline=None,
         show_suppressed: bool = False,
         transitive_traversal=None,
+        allow_git_credentials: bool = True,
     ) -> dict[str, object]:
         scanned.append(input_path)
         return {
@@ -8282,7 +8641,7 @@ def test_recursive_sarif_uses_real_encoded_directory_and_preserves_external_sour
 
 @pytest.mark.skipif(os.name != "posix", reason="descriptor-relative output requires POSIX")
 @pytest.mark.parametrize("race", ["leaf", "parent-before-open", "parent-after-open", "hard-link"])
-@pytest.mark.parametrize("writer", ["report", "baseline"])
+@pytest.mark.parametrize("writer", ["report", "staged report", "baseline"])
 def test_report_output_cannot_redirect_to_external_file(tmp_path, monkeypatch, race, writer):
     from skillspector import file_output
     from skillspector.suppression import dump_baseline
@@ -8290,11 +8649,17 @@ def test_report_output_cannot_redirect_to_external_file(tmp_path, monkeypatch, r
     def write_output(path):
         if writer == "baseline":
             dump_baseline({"version": 2}, path)
+        elif writer == "staged report":
+            file_output.copy_report_no_follow(staged_report, path, parent_identity)
         else:
             file_output.write_text_no_follow(path, "report")
 
     parent = tmp_path / "reports"
     parent.mkdir()
+    parent_stat = parent.stat()
+    parent_identity = (parent_stat.st_dev, parent_stat.st_ino)
+    staged_report = tmp_path / "staged"
+    staged_report.write_bytes(b"report")
     moved = tmp_path / "original-reports"
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -8343,6 +8708,59 @@ def test_report_output_cannot_redirect_to_external_file(tmp_path, monkeypatch, r
         assert written.stat().st_mode & 0o777 == expected_mode
         assert not written.is_symlink()
     assert protected.read_text(encoding="utf-8") == "protected"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="descriptor-relative output requires POSIX")
+@pytest.mark.parametrize("replace_parent", [False, True])
+def test_publish_report_uses_the_validated_parent(tmp_path, replace_parent):
+    source = tmp_path / "staged"
+    report = b"report bytes\r\n"
+    source.write_bytes(report)
+    parent = tmp_path / "reports"
+    parent.mkdir()
+    identity = parent.stat()
+    output = parent / "report.json"
+    if replace_parent:
+        parent.rename(tmp_path / "original-reports")
+        parent.mkdir()
+    output.write_bytes(b"existing report")
+
+    result = CliRunner().invoke(
+        app,
+        ["publish-report", str(source), str(output), str(identity.st_dev), str(identity.st_ino)],
+    )
+
+    if replace_parent:
+        assert result.exit_code == 2
+        assert "Report output directory changed" in result.output
+        assert output.read_bytes() == b"existing report"
+    else:
+        assert result.exit_code == 0, result.output
+        assert output.read_bytes() == report
+        assert output.stat().st_mode & 0o777 == 0o600
+    assert not list(parent.glob(".skillspector-output-*"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="descriptor-relative output requires POSIX")
+@pytest.mark.parametrize("source_kind", ["missing", "symlink"])
+def test_publish_report_rejects_invalid_staged_input(tmp_path, source_kind):
+    source = tmp_path / "staged"
+    if source_kind == "symlink":
+        other = tmp_path / "other"
+        other.write_bytes(b"other file")
+        source.symlink_to(other)
+    output = tmp_path / "report.json"
+    output.write_bytes(b"existing report")
+    identity = tmp_path.stat()
+
+    result = CliRunner().invoke(
+        app,
+        ["publish-report", str(source), str(output), str(identity.st_dev), str(identity.st_ino)],
+    )
+
+    assert result.exit_code == 2
+    assert "Could not safely open file" in result.output or "File not found" in result.output
+    assert output.read_bytes() == b"existing report"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="descriptor-relative output requires POSIX")

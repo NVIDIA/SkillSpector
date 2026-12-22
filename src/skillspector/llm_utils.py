@@ -86,7 +86,8 @@ from skillspector.structured_response import (
 )
 
 _CHAT_MODEL_PROVIDERS: dict[int, tuple[weakref.ReferenceType[object], str]] = {}
-_CHAT_MODEL_PROVIDERS_LOCK = threading.Lock()
+# Cyclic GC may synchronously reenter this registry through weakref cleanup.
+_CHAT_MODEL_PROVIDERS_LOCK = threading.RLock()
 
 
 def register_chat_model_provider(chat_model: object, provider: object) -> None:
@@ -522,16 +523,16 @@ def is_structured_output_rejection(
 def _gateway_output_preference(llm: object, model: str) -> str | None:
     """Use the verified gateway method without overriding reasoning or explicit choices.
 
-    The exact OpenAI-route Opus 5 model wraps JSON-schema results in argument
-    envelopes across analyzers. This shares TP4's existing workaround; aliases
-    and other providers retain their own method choices.
+    These OpenAI-compatible routes can wrap JSON-schema results in an extra
+    object. Request one named tool call so the arguments match the schema
+    directly. Aliases and other providers retain their own method choices.
     """
     from langchain_openai.chat_models.base import BaseChatOpenAI
 
     if not (
         isinstance(llm, BaseChatOpenAI)
         and chat_model_provider_name(llm) == "openai"
-        and model == "azure/anthropic/claude-opus-5"
+        and model in {"azure/anthropic/claude-opus-5", "aws/anthropic/bedrock-claude-sonnet-5"}
     ):
         return None
     if resolve_reasoning_effort() is not None:

@@ -19,11 +19,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 import tomllib
 from pathlib import Path
 from urllib.parse import quote
+
+from check_release_approval import require_release_approval
 
 
 def _project_version(path: Path) -> str:
@@ -140,8 +143,8 @@ def _ensure_tag_at_target(repository: str, tag: str, target: str) -> None:
         )
 
 
-def _release_exists(repository: str, tag: str) -> bool:
-    """Report whether GitHub has a published or draft release for *tag*."""
+def _existing_release(repository: str, tag: str) -> dict[str, object] | None:
+    """Read GitHub’s asset metadata for a published or draft release."""
     result = subprocess.run(
         [
             "gh",
@@ -151,7 +154,7 @@ def _release_exists(repository: str, tag: str) -> bool:
             "--repo",
             repository,
             "--json",
-            "isDraft",
+            "databaseId",
         ],
         check=False,
         capture_output=True,
@@ -160,26 +163,54 @@ def _release_exists(repository: str, tag: str) -> bool:
     if result.returncode != 0:
         error_message = result.stderr.lower()
         if "release not found" in error_message or "http 404" in error_message:
-            return False
+            return None
         result.check_returncode()
 
     try:
         payload = json.loads(result.stdout)
     except json.JSONDecodeError as error:
         raise RuntimeError(f"GitHub CLI returned invalid release JSON for {tag}") from error
-    if not isinstance(payload, dict) or not isinstance(payload.get("isDraft"), bool):
+    release_id = payload.get("databaseId") if isinstance(payload, dict) else None
+    if type(release_id) is not int or release_id < 1:
         raise RuntimeError(f"GitHub CLI returned an unexpected release response for {tag}")
-    return True
+    escaped_repository = quote(repository, safe="/")
+    release = _github_api_json(f"repos/{escaped_repository}/releases/{release_id}")
+    if release is None or type(release.get("draft")) is not bool:
+        raise RuntimeError(f"GitHub API returned an unexpected release response for {tag}")
+    return release
+
+
+def _missing_asset_paths(
+    release: dict[str, object], assets: list[Path], digests: dict[str, str]
+) -> list[str]:
+    """Reject a same-name conflict before uploading anything to the existing release."""
+    existing = release.get("assets")
+    if not isinstance(existing, list) or not all(isinstance(asset, dict) for asset in existing):
+        raise RuntimeError("GitHub release did not provide asset metadata")
+    missing = []
+    for asset in assets:
+        matches = [record for record in existing if record.get("name") == asset.name]
+        if not matches:
+            missing.append(str(asset))
+        elif (
+            len(matches) != 1
+            or matches[0].get("state") != "uploaded"
+            or matches[0].get("digest") != f"sha256:{digests[asset.name]}"
+        ):
+            raise RuntimeError(f"GitHub release already has a conflicting asset: {asset.name}")
+    return missing
 
 
 def _reconcile_existing_release(
     repository: str,
     tag: str,
     release_notes: Path,
-    asset_paths: list[str],
+    missing_assets: list[str],
+    *,
+    draft: bool,
 ) -> None:
-    """Update and publish an existing release after reconciling its artifacts."""
-    if asset_paths:
+    """Upload only missing artifacts, then finish publishing a draft if needed."""
+    if missing_assets:
         subprocess.run(
             [
                 "gh",
@@ -188,31 +219,63 @@ def _reconcile_existing_release(
                 tag,
                 "--repo",
                 repository,
-                "--clobber",
-                *asset_paths,
+                *missing_assets,
             ],
             check=True,
         )
-    subprocess.run(
-        [
-            "gh",
-            "release",
-            "edit",
-            tag,
-            "--repo",
-            repository,
-            "--notes-file",
-            str(release_notes),
-            "--draft=false",
-        ],
-        check=True,
-    )
+    if draft:
+        subprocess.run(
+            [
+                "gh",
+                "release",
+                "edit",
+                tag,
+                "--repo",
+                repository,
+                "--notes-file",
+                str(release_notes),
+                "--draft=false",
+            ],
+            check=True,
+        )
+
+
+def _require_distribution_evidence(
+    report: Path, assets: list[Path], version: str
+) -> dict[str, str]:
+    evidence = json.loads(report.read_text(encoding="utf-8"))
+    if not isinstance(evidence, dict) or evidence.get("passed") is not True:
+        raise ValueError("release report must record a passing regression gate")
+    records = evidence.get("artifacts")
+    roles = {
+        f"skillspector-{version}-py3-none-any.whl": "candidate-wheel",
+        f"skillspector-{version}.tar.gz": "candidate-sdist",
+    }
+    if len(assets) != 2 or {asset.name for asset in assets} != roles.keys():
+        raise ValueError("release assets must be the tested wheel and source distribution")
+    if not isinstance(records, dict):
+        raise ValueError("release report is missing distribution evidence")
+    digests = {}
+    for asset in assets:
+        record = records.get(roles[asset.name])
+        with asset.open("rb") as distribution:
+            actual = hashlib.file_digest(distribution, "sha256").hexdigest()
+        if (
+            not isinstance(record, dict)
+            or record.get("name") != asset.name
+            or record.get("sha256") != actual
+        ):
+            raise ValueError(f"release report SHA-256 does not match {asset.name}")
+        digests[asset.name] = actual
+    return digests
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", required=True, help="GitHub repository (OWNER/REPO)")
     parser.add_argument("--target", required=True, help="Commit SHA for the release tag")
+    parser.add_argument("--pull-request", type=int, help="Peer-approved merged release PR number")
+    parser.add_argument("--release-report", type=Path, help="Passing installed-artifact report")
     parser.add_argument(
         "--asset",
         action="append",
@@ -234,19 +297,33 @@ def main() -> None:
         print(f"Would create GitHub release {tag} in {args.repository} at {args.target}")
         return
 
+    if args.release_report is None or args.pull_request is None:
+        parser.error("publishing requires a release report and its merged release pull request")
+
     missing_assets = [asset for asset in args.asset if not asset.is_file()]
     if missing_assets:
         parser.error(
             "Release assets must be existing files: "
             + ", ".join(str(asset) for asset in missing_assets)
         )
-    asset_paths = [str(asset) for asset in args.asset]
-
-    _ensure_tag_at_target(args.repository, tag, args.target)
-    if _release_exists(args.repository, tag):
-        _reconcile_existing_release(args.repository, tag, release_notes, asset_paths)
+    try:
+        digests = _require_distribution_evidence(args.release_report, args.asset, version)
+        require_release_approval(
+            args.repository, commit=args.target, pull_request=args.pull_request
+        )
+    except (OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+    release = _existing_release(args.repository, tag)
+    if release is not None:
+        missing = _missing_asset_paths(release, args.asset, digests)
+        _ensure_tag_at_target(args.repository, tag, args.target)
+        _reconcile_existing_release(
+            args.repository, tag, release_notes, missing, draft=release["draft"] is True
+        )
         return
 
+    asset_paths = [str(asset) for asset in args.asset]
+    _ensure_tag_at_target(args.repository, tag, args.target)
     subprocess.run(
         [
             "gh",

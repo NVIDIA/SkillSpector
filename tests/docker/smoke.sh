@@ -18,8 +18,7 @@ validate_json_report() {
   report_path="$1"
 
   test -s "${REPO_DIR}/${report_path}"
-  run docker run --rm --entrypoint python -v "${REPO_DIR}:/scan" "${IMAGE}" \
-    -m json.tool "/scan/${report_path}" >/dev/null
+  docker run --rm -i --entrypoint python "${IMAGE}" -m json.tool <"${REPO_DIR}/${report_path}" >/dev/null
   return
 }
 
@@ -27,19 +26,18 @@ assert_report_contains_component() {
   report_path="$1"
   expected_component="$2"
 
-  run docker run --rm --entrypoint python -v "${REPO_DIR}:/scan" "${IMAGE}" \
-    -c 'import json, sys; data = json.load(open("/scan/" + sys.argv[1])); expected = sys.argv[2]; assert any(c.get("path") == expected for c in data.get("components", [])), f"missing component: {expected}"' \
-    "${report_path}" "${expected_component}"
+  docker run --rm -i --entrypoint python "${IMAGE}" \
+    -c 'import json, sys; data = json.load(sys.stdin); expected = sys.argv[1]; assert any(c.get("path") == expected for c in data.get("components", [])), f"missing component: {expected}"' \
+    "${expected_component}" <"${REPO_DIR}/${report_path}"
   return
 }
 
 scan_github_url() {
-  printf "\n>> docker run --rm -v %s:/scan %s scan %s --no-llm --format json --output /scan/%s\n" \
-    "${REPO_DIR}" "${IMAGE}" "${GITHUB_URL}" "${GITHUB_REPORT}"
+  printf '\n>> Scanning %s into %s\n' "${GITHUB_URL}" "${GITHUB_REPORT}"
 
   set +e
-  docker run --rm -v "${REPO_DIR}:/scan" "${IMAGE}" scan "${GITHUB_URL}" \
-    --no-llm --format json --output "/scan/${GITHUB_REPORT}"
+  docker run --rm "${IMAGE}" scan "${GITHUB_URL}" \
+    --no-llm --format json >"${REPO_DIR}/${GITHUB_REPORT}"
   github_scan_status="$?"
   set -e
 
@@ -57,8 +55,9 @@ scan_github_url() {
 run docker run --rm "${IMAGE}" --version
 run docker run --rm --entrypoint git "${IMAGE}" --version
 
-run docker run --rm -v "${REPO_DIR}:/scan" "${IMAGE}" scan tests/fixtures/safe_skill \
-  --no-llm --format json --output "/scan/${LOCAL_REPORT}"
+run docker run --rm --entrypoint python "${IMAGE}" -c 'import os; assert os.geteuid() != 0'
+docker run --rm -v "${REPO_DIR}/tests/fixtures/safe_skill:/scan:ro" "${IMAGE}" scan /scan \
+  --no-llm --format json >"${REPO_DIR}/${LOCAL_REPORT}"
 validate_json_report "${LOCAL_REPORT}"
 
 scan_github_url

@@ -3,15 +3,42 @@
 We welcome contributions to SkillSpector! By contributing, you agree to abide
 by the [Developer Certificate of Origin](#developer-certificate-of-origin).
 
+Follow the [Code of Conduct](CODE_OF_CONDUCT.md) when participating in the
+SkillSpector community. Its [reporting instructions](CODE_OF_CONDUCT.md#reporting-an-issue)
+explain how to share a conduct concern privately.
+
 > **Security vulnerabilities:** Report suspected vulnerabilities, including in
 > SkillSpector itself, privately to NVIDIA PSIRT by following [SECURITY.md](SECURITY.md).
 > Do not report them through GitHub issues, pull requests, or Discussions.
 
+## Ways to contribute
+
+Each of these examples starts with the [issue-first workflow](#how-to-contribute).
+
+- **Documentation.** Point to the page and the task a reader is trying to
+  complete. Verify the revised steps and links.
+- **Non-security false positives.** Share a minimal, sanitized example with
+  the SkillSpector version, rule ID, and expected and actual results.
+- **Regression fixtures.** Pair a small synthetic input with a focused test.
+  See the [testing guide](docs/DEVELOPMENT.md#7-testing) and the
+  [benign skill fixture](tests/fixtures/safe_skill/SKILL.md).
+- **Analyzer or pattern changes.** Follow the
+  [analyzer guide](docs/DEVELOPMENT.md#9-adding-or-modifying-analyzer-nodes).
+  Include a focused test that exercises the intended behavior.
+- **Batch or provider changes.** Describe the affected workflow and expected
+  behavior. For batch scanning, start with the
+  [batch contributor guide](contrib/batch_scan/CONTRIBUTING.md). For a supported
+  provider, find its [adapter](src/skillspector/providers/) and follow the
+  [provider unit tests](tests/unit/test_providers.py) for a focused check.
+
 ## How to Contribute
 
-1. **Open an issue** describing the non-security bug, false positive, or feature you'd like to work on.
+1. **Start with a [GitHub issue](https://github.com/NVIDIA/SkillSpector/issues)**
+   describing the non-security problem or proposed change.
 2. **Fork** the repository and create a branch for your change.
-3. **Make your changes**, ensuring all tests pass (`make test`).
+3. **Make your changes** and ensure `make test` passes before opening a ready-for-review PR.
+   If you cannot run the integration tests, follow the
+   [draft PR path](#when-you-cannot-run-integration-tests).
 4. **Sign off** every commit (see below).
 5. **Open a pull request** referencing the issue.
 
@@ -30,11 +57,39 @@ make lint
 make format-check
 ```
 
-These initial checks do not replace the `make test` requirement above.
-`make test` also runs integration tests, which may call a configured LLM provider
-and send test content to it. Review the provider prerequisites in the setup guide
-before running the full target. The unit-test marker selection does not cover
-every CI job or guarantee network isolation.
+If you can only run the initial checks, follow the draft PR path below.
+For full validation, `make test` runs the unit and integration suites. Check for
+skipped required tests even when the command exits successfully.
+`make test-integration` may call a configured LLM provider and send test content to it. Review the
+[testing guide](docs/DEVELOPMENT.md#7-testing) and provider prerequisites before
+running the full target. The unit-test marker selection does not cover every CI
+job or guarantee network isolation.
+
+### When you cannot run integration tests
+
+You can open a **draft pull request** to start review once the initial local checks above pass.
+Reference the issue and sign off every commit. In the PR description, record the
+tested commit SHA, the checks that passed, and each integration check you
+could not run with the reason. Refresh the note after you push changes,
+using the SHA and outcomes of the checks you actually ran.
+
+```text
+Tested commit: <commit SHA>
+Passed: make test-unit, make lint, make format-check
+Not run: make test-integration (no LLM provider configured)
+```
+
+The maintainer responsible for merging records in the draft PR which integration
+checks are required, who will obtain the results, and the tested commit for each
+result. The maintainer arranges an approved test environment for provider-backed
+checks and summarizes failures or blockers in the PR. Share results without
+credentials or private test data.
+
+Public unit CI does not cover the integration suite. Failed, skipped, or
+unavailable required checks stay outstanding. After a new push, the maintainer
+records which checks were rerun and why any earlier result still applies. Keep
+the PR in draft until the maintainer verifies that passing evidence for every
+required check applies to the revision being merged.
 
 ### Antivirus alerts on test fixtures
 
@@ -58,16 +113,45 @@ hash. An alert on another file or revision needs its own investigation.
 
 ## Publishing releases
 
-A release PR must come from a branch in `NVIDIA/SkillSpector` and be merged
-into `main` with the `release:publish` label. Update the version in
-`pyproject.toml` and add its notes under `docs/release/` in the release PR.
-The [release workflow](.github/workflows/release.yml) builds and checks the
-wheel and source distribution from the merge commit. It verifies the metadata
-and bundled YARA rules and provider registries before attaching both artifacts
-to the GitHub release and passing them to the package index job.
+Merge fixes and enhancements into `main` through their own pull requests.
+Cut the release branch from the latest `main` and open the release PR against
+`main`. Keep the release PR current with `main`. Update the version in
+`pyproject.toml` and `uv.lock`, add notes under `docs/release/`, and apply the
+`release:publish` label while the PR is open.
+
+Review the `release-evidence-*` artifact linked from the PR check.
+It records the published control, candidate wheel, and candidate installation
+built from the sdist for each case. It includes package checksums, per-case
+logs, dependency versions, and any open reporter fixtures. A repository peer
+other than the PR author must approve the current head. Update the PR and
+get a fresh approval if its contents change.
+
+After merge, the [release workflow](.github/workflows/release.yml) checks that
+the merged and approved source trees match. It builds both distributions,
+verifies their metadata and bundled assets, and repeats the installed-package
+gate. It creates the `vX.Y.Z` tag at the release PR's exact merge commit on
+`main`. GitHub and the package index receive the same validated files.
+Protect stable release tags with a repository tag ruleset that restricts
+updates and deletions. Run the gate locally on Linux or macOS with Python
+3.12, uv, and already built distributions.
+
+```bash
+uv export --locked --no-default-groups --no-emit-project --no-hashes > runtime-constraints.txt
+python scripts/release/public/check_release_regressions.py \
+  --wheel dist/*.whl --sdist dist/*.tar.gz \
+  --constraints runtime-constraints.txt --output release-evidence
+```
+
+The output directory must be new. Each required case must pass on its
+checksum-pinned published control and both candidate formats. The workflow
+uses the same locked dependency constraints for those installations. The report
+labels the historical internal copy-store check as diagnostic. The JSON
+evidence and process logs remain available when a case fails or times out.
+When a reporter supplies an open fixture, add a minimal offline case with a
+published control that demonstrates the expected behavior.
 
 Before enabling uploads, configure these GitHub Actions environments with
-`main` as the deployment branch and release maintainers as required reviewers:
+`main` as the deployment branch and release maintainers as required reviewers.
 
 | Index | GitHub environment | Repository variable `SKILLSPECTOR_PUBLISH_INDEX` |
 | --- | --- | --- |
@@ -93,8 +177,9 @@ version if the distributions need correction.
 To upload an existing GitHub release, set the variable to the intended index
 and run **Publish GitHub Release** manually from `main`. Supply the published
 release tag, the index, and the SHA-256 values of the approved wheel and source
-distribution. The workflow checks those values against the release metadata
-and the downloaded files before uploading the existing distributions.
+distribution. The workflow verifies the original release PR approval and
+merge on `main`, validates the download against the published checksums, and
+runs the installed-package gate before uploading the existing files.
 
 ## Coding Standards
 
@@ -116,6 +201,11 @@ feat(analyzer): add new detection rule for X
 
 Signed-off-by: Your Name <your.email@example.com>
 ```
+
+Sign off your own merge commits with `git merge --signoff`. The DCO check accepts
+an automated update of a repository branch when GitHub verifies its signature
+and Git reproduces the same tree by merging the protected base into that branch.
+Each contributing commit still needs its own sign-off.
 
 This sign-off certifies that you agree to the Developer Certificate of Origin
 (DCO) below.

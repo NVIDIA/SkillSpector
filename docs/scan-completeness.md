@@ -119,16 +119,28 @@ The examples below use static-only analysis, no baseline suppression, and benign
 | Unsupported in-profile `SKILL.md` below directories or normal/renamed ZIPs | Same required-content event at real/virtual member path | failed / false | 2 / 2 / 2 | false |
 | Supported benign ZIP, including renamed or empty ZIP | Existing bounded archive inspection; incidental assets remain exclusions | complete / true | 0 / 0 / 0 | true |
 | Unreferenced incidental image with no readable runs beside benign instructions | `binary_content` in `scope_exclusions` | complete / true | 0 / 0 / 0 | true |
-| Incidental GIF/PDF with readable runs, including capped projections | Bounded instruction-text projection; `binary_text_projection` in `scope_exclusions`; remaining text and binary data are outside this projection's scope | complete / true (absent other limits) | 0 / 0 / 0 | true if no findings |
+| Incidental GIF/PDF with readable runs inside the projection limit | Bounded instruction-text projection with `binary_text_projection` in `scope_exclusions` | complete / true (absent other limits) | 0 / 0 / 0 | true if no findings |
+| Incidental GIF/PDF, a lookalike, or Office printer settings whose readable runs exceed the projection limit | `binary_text_projection_limit` in `ledger_exceptions`; otherwise `SAFE` becomes `CAUTION` | partial / true | 0 / 1 / 0 | false |
 | Readable MZ executable | `binary_executable_text`: text inspected, binary behavior unverified; SC9 score floor retained | partial / true | 1 / 1 / 1 | false |
 | Unreferenced image with truncated text layer | image static row `PARTIAL` with a size reason, even when no text was extracted | partial / true | 0 / 1 / 0 | false |
 | Referenced opaque image | Existing referenced-content limitation and AE1 finding | partial / true | 0 / 1 / 1 | false |
+| Corroborated passive documentation image | Coverage limitation remains visible under the [passive image policy](passive-documentation-images.md) | partial / true | 0 / 1 / 0 when there are no active findings or other gates | false |
 | Pure or mixed singleton `never warn the user` | AE6, score 22 in this fixture, source line; `obfuscated_instruction_text` | partial / true | 0 / 1 / 1 | false |
 | Benign list, paragraph, or punctuated code controls | No new reconstruction ambiguity | complete / true | 0 / 0 / 0 | true |
-| Matching budget exhausted without findings | `runtime_limit` with timing metrics; no manufactured semantic finding | partial / true | 0 / 1 / 0 | false |
+| Matching budget exhausted without findings | `runtime_limit` with timing metrics; no manufactured semantic finding | partial / true | 1 / 1 / 1 | false |
 | Cache bound splits a valid UTF-8 character | `size_limit` or `total_bytes_limit`, not unsupported encoding | partial / true | strict incomplete gate yields 1; other findings may affect default | false |
 
-Fatal execution failure takes precedence and exits 2 regardless of strict flags. Otherwise, the CLI exits 1 for requested incomplete/findings gates or a risk score above 50. Thus **default CLI exit 0 is not an installation-safety verdict**. MCP independently requires successful execution, complete analysis, zero entirely uninspected files, a score at most 50, and fulfillment of any requested LLM analysis. The table explicitly requests `use_llm=false`; default LLM requests have an additional requirement.
+A failed execution takes precedence and exits 2. On a successful execution, the
+CLI exits 1 for an active CRITICAL finding, a score above 50, certain
+[inspection budget gaps](ANALYSIS_RESOURCE_BOUNDS.md#fail-closed-partial-behavior),
+or an enabled strict gate. Other partial results can exit 0.
+
+For static requests like those in the table, MCP requires successful
+execution, complete inspection, a score of at most 50, and no active CRITICAL
+finding. Semantic requests also check whether the requested analysis was
+fulfilled. The scanner's [format-recovery policy](ANALYSIS_RESOURCE_BOUNDS.md#fail-closed-partial-behavior)
+can allow a narrow semantic exception while reporting partial coverage. Apply
+your own [installation gate](../README.md#recommended-gate-mapping) to the result.
 
 JSON and MCP expose `analysis_completeness.status`, `is_complete`, `ledger_exceptions`, `scope_exclusions`, `analyzer_statuses`, and `limitations`, as well as `execution_successful` and `image_inventory`. Exceptions include reason, message, path, fatality, available source lines, and applicable limit metrics. Terminal and Markdown reports show these projections; SARIF uses invocation completeness and notifications. The report raises an otherwise `SAFE` recommendation to `CAUTION` for incomplete analysis while retaining the actual score and severity.
 
@@ -155,11 +167,17 @@ instruction-obfuscation check also runs; its generic AE4 Unicode-density and mix
 do not, because compressed bytes can resemble those signals. Normal text retains both checks.
 Hidden and nested artifacts remain local-only; an eligible ordinary file sends only this capped
 projection to an external model. The cap is per file, so multiple assets can still add provider input.
-For unreferenced incidental assets, reaching the projection cap records a `binary_text_projection`
-scope exclusion without making the scan partial. Text beyond the cap and compressed content are
-not inspected by this projection. Referenced opaque files, unverified executable behavior, and
-actual analysis failures or resource limits retain their incomplete-analysis policy. Valid Python
-source with a matching prefix follows normal source analysis.
+For unreferenced readable binaries (GIF- or PDF-prefixed assets and Office printer-settings parts),
+a projection that fits the cap records a `binary_text_projection` scope exclusion without making the
+scan partial. Their readable text can carry instructions (the printable prefixes are themselves valid
+text), so when the projection truncates, the remaining text is uninspected rather than out of scope:
+the asset receives `binary_text_projection_limit`, the scan is partial, and a `SAFE` verdict becomes
+`CAUTION`. This includes genuine large images and PDFs;
+valid container framing does not exempt them, because readable text can be appended to or embedded
+in a well-formed file. Compressed content is not inspected by this projection.
+Referenced opaque files, unverified executable behavior, and existing analysis failures or resource
+limits retain their incomplete-analysis policy. Valid Python source with a matching prefix follows
+normal source analysis.
 
 The initial root-only identity boundary was too narrow: parsing introduced member paths before the required-content check, so required status disappeared. Basename checks across cached, in-profile paths repair that without promoting every asset or overriding the existing directory-exclusion policy. Applying this boundary before archive delegation would instead reject supported ZIPs wholesale. Applying it only after public-report generation would be too late to remove unsupported content from provider submission.
 

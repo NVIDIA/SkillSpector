@@ -31,6 +31,7 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from functools import partial
 from hashlib import sha256
+from heapq import nsmallest
 from pathlib import Path
 from stat import S_ISDIR
 from time import monotonic
@@ -49,8 +50,12 @@ from skillspector.cleanup import TempDirTracker, cleanup_result
 from skillspector.cli_entry import create_app
 from skillspector.cli_entry import main as main
 from skillspector.cli_entry import version_callback as version_callback
-from skillspector.file_output import require_secure_file_output, write_text_no_follow
-from skillspector.graph_proxy import graph
+from skillspector.file_output import (
+    copy_report_no_follow,
+    require_secure_file_output,
+    write_text_no_follow,
+)
+from skillspector.graph_proxy import GraphLoadError, graph
 from skillspector.input_handler import _normalize_root_owned_alias, validate_local_input_path
 from skillspector.inspection_ledger import (
     MAX_INSPECTION_LEDGER_EVENTS,
@@ -71,15 +76,22 @@ from skillspector.multi_skill import (
     SkillDirectory,
     _manifest_file,
     detect_skills,
+    is_skill_input_alias,
 )
+from skillspector.report_outputs import parse_reports
 from skillspector.sarif_models import SARIF_SCHEMA_URI, validate_sarif_report
-from skillspector.scan_policy import RISK_THRESHOLD
+from skillspector.scan_policy import RISK_THRESHOLD, has_active_critical
 from skillspector.semantic_runtime import (
     has_semantic_runtime_event,
     semantic_runtime_intent,
     semantic_runtime_ledger_event,
 )
-from skillspector.state import MAX_WORKFLOW_BYTES, MAX_WORKFLOW_SECONDS
+from skillspector.state import (
+    MAX_WORKFLOW_BYTES,
+    MAX_WORKFLOW_SECONDS,
+    PreparedReport,
+    SkillspectorState,
+)
 from skillspector.suppression import (
     Baseline,
     build_baseline_dict,
@@ -93,6 +105,8 @@ from skillspector.suppression import (
 from skillspector.terminal_text import visible_terminal_text as _visible_terminal_text
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
     from langchain_core.runnables import RunnableConfig
 
     from skillspector.state import SkillspectorState
@@ -244,6 +258,7 @@ class _CachedTransitiveResult:
     execution_successful: bool
     meta_review_required: bool
     refs: list[str]
+    findings_limited: bool = False
 
 
 @dataclass(slots=True)
@@ -412,19 +427,22 @@ def _result_body(result: dict) -> str:
     return report_body
 
 
+def _existing_report_destinations(output: Path | None) -> tuple[Path, ...]:
+    # The writer collapses lexical aliases (including missing/..). Retain the
+    # original-path check too: a symlink followed by .. can name a different file.
+    if output is None:
+        return ()
+    return tuple(
+        candidate
+        for candidate in dict.fromkeys((output, _normalize_root_owned_alias(output)))
+        if candidate.exists()
+    )
+
+
 def _validate_report_destination(input_path: Path, output: Path | None) -> None:
     """Reject reports that would overwrite an input, including path aliases."""
     if output is None:
         return
-    if input_path.is_dir():
-        input_path = _manifest_file(input_path) or input_path
-    # The writer collapses lexical aliases (including missing/..). Retain the
-    # original-path check too: a symlink followed by .. can name a different file.
-    if input_path.is_file() and any(
-        candidate.exists() and candidate.samefile(input_path)
-        for candidate in (output, _normalize_root_owned_alias(output))
-    ):
-        raise ValueError("--output points to the input file. Choose a different output path.")
     # Reject an existing directory output before any scan work starts:
     # write_text_no_follow() would refuse it only after the analysis has
     # already consumed its tokens. Only directories are rejected here:
@@ -442,6 +460,14 @@ def _validate_report_destination(input_path: Path, output: Path | None) -> None:
                 f"--output points to a non-regular path {str(output)!r}. "
                 "Choose a regular file path for the report."
             )
+    for candidate in _existing_report_destinations(output):
+        aliases_input = (
+            is_skill_input_alias(input_path, candidate)
+            if input_path.is_dir()
+            else input_path.is_file() and candidate.samefile(input_path)
+        )
+        if aliases_input:
+            raise ValueError("--output points to the input file. Choose a different output path.")
 
 
 def _write_result(
@@ -464,6 +490,59 @@ def _write_result(
             print(report_body)
 
 
+def _render_report(result: dict[str, object], format: FormatChoice) -> dict[str, object]:
+    """Render only a finalized snapshot; never rerun report-time assessment."""
+    from skillspector.nodes.report import render_report
+
+    prepared = result.get("prepared_report")
+    if not isinstance(prepared, PreparedReport):
+        raise ValueError("Additional reports require a finalized report snapshot.")
+    return render_report(prepared, format.value)
+
+
+def _validate_additional_report(input_path: Path, output: Path) -> None:
+    _validate_report_destination(input_path, output)
+    if (
+        input_path.is_dir()
+        and output.exists()
+        and output.resolve().is_relative_to(input_path.resolve())
+    ):
+        raise ValueError("--report must not overwrite an existing file in the scan input.")
+
+
+def _validate_recursive_report_destinations(
+    detection: MultiSkillDetectionResult,
+    output: Path | None,
+    reports: list[tuple[FormatChoice, Path]] | None,
+) -> None:
+    additional_reports = reports or []
+    # Report known aliases first, including children that the scan budget can omit.
+    for skill in detection.skills:
+        _validate_report_destination(skill.path, output)
+        for _, destination in additional_reports:
+            _validate_additional_report(skill.path, destination)
+    if not detection.complete and any(
+        _existing_report_destinations(destination)
+        for destination in (output, *(path for _, path in additional_reports))
+    ):
+        raise ValueError(
+            "Cannot verify --output is separate from skill inputs. Choose a new output path."
+        )
+
+
+def _write_reports(
+    result: dict[str, object],
+    format: FormatChoice,
+    output: Path | None,
+    reports: list[tuple[FormatChoice, Path]],
+) -> None:
+    _write_result(result, output, format)
+    for report_format, report_output in reports:
+        rendered = result if report_format == format else _render_report(result, report_format)
+        write_text_no_follow(report_output, _result_body(rendered))
+        err_console.print(_literal_line("Report saved to", "", report_output))
+
+
 def _exit_on_unsupported_llm_controls(no_llm: bool) -> None:
     """Exit 2 before any analysis when a configured model rejects a requested control."""
     if no_llm:
@@ -479,6 +558,21 @@ def _validate_min_coverage(value: float | None) -> float | None:
     if value is not None and (not math.isfinite(value) or not 0 <= value <= 100):
         raise typer.BadParameter("must be a finite number between 0 and 100")
     return value
+
+
+def _has_inspection_budget_gap(result: dict[str, object]) -> bool:
+    """Identify partial inspection caused by scanner runtime or output limits."""
+    completeness = result.get("analysis_completeness")
+    if not isinstance(completeness, dict) or completeness.get("is_complete") is not False:
+        return False
+    return any(
+        isinstance(event, dict)
+        and event.get("outcome") != LedgerOutcome.COMPLETED
+        and event.get("reason_code") in (LedgerReason.RUNTIME_LIMIT, LedgerReason.OUTPUT_LIMIT)
+        for events in (completeness.get("ledger_exceptions"), result.get("inspection_ledger"))
+        if isinstance(events, list)
+        for event in events
+    )
 
 
 def _coverage_below_threshold(result: dict[str, object], threshold: float | None) -> bool:
@@ -549,6 +643,16 @@ def _multi_skill_limitation_events(
     return events
 
 
+@app.command(hidden=True)
+def publish_report(source: Path, destination: Path, device: int, inode: int) -> None:
+    """Publish a staged report for the Pi extension."""
+    try:
+        copy_report_no_follow(source, destination, (device, inode))
+    except (OSError, ValueError) as exc:
+        err_console.print(_error_line(exc))
+        raise typer.Exit(code=2) from exc
+
+
 @app.command()
 def scan(
     ctx: typer.Context,
@@ -573,6 +677,15 @@ def scan(
             "--output",
             "-o",
             help="Output file path. If not specified, prints to stdout.",
+        ),
+    ] = None,
+    reports: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--report",
+            metavar="FORMAT=PATH",
+            help="Additional file report (repeatable): terminal, json, markdown, sarif. "
+            "Uses the same scan results; --format/--output still select the primary report.",
         ),
     ] = None,
     exclude: Annotated[
@@ -682,6 +795,13 @@ def scan(
             help=("Skip transitive targets matching any canonical prefix. Repeatable."),
         ),
     ] = None,
+    allow_budget_limits: Annotated[
+        bool,
+        typer.Option(
+            "--allow-budget-limits",
+            help="Allow scanner runtime or output limits to pass the default CLI gate. Explicit coverage gates still apply.",
+        ),
+    ] = False,
     fail_on_incomplete: Annotated[
         bool,
         typer.Option(
@@ -776,6 +896,16 @@ def scan(
         authentication session. codex_cli is registered but disabled because
         its read-only sandbox permits host-file reads; use another provider.
     """
+    try:
+        if output is not None:
+            output = _normalize_root_owned_alias(output)
+        additional_reports = [
+            (FormatChoice(name), path)
+            for name, path in parse_reports(reports, tuple(FormatChoice), output)
+        ]
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--report") from exc
+
     if max_skills is not None and (not recursive or mcp_registry or not Path(input_path).is_dir()):
         err_console.print(
             "[red]Error:[/red] --max-skills requires a local --recursive multi-skill directory"
@@ -797,7 +927,7 @@ def scan(
         )
         raise typer.Exit(code=2)
 
-    if output is not None:
+    if output is not None or additional_reports:
         try:
             require_secure_file_output()
         except ValueError as exc:
@@ -826,7 +956,9 @@ def scan(
                 "--transitive-depth, --transitive-allow-prefix, or --transitive-deny-prefix"
             )
             raise typer.Exit(code=2)
-        if format != FormatChoice.json:
+        if format != FormatChoice.json or any(
+            choice != FormatChoice.json for choice, _ in additional_reports
+        ):
             err_console.print(
                 "[red]Error:[/red] --mcp-registry currently supports only --format json"
             )
@@ -835,17 +967,21 @@ def scan(
             _validate_report_destination(Path(input_path), output)
             if mcp_registry_compare is not None:
                 _validate_report_destination(mcp_registry_compare, output)
+            for _, destination in additional_reports:
+                _validate_additional_report(Path(input_path), destination)
+                if mcp_registry_compare is not None:
+                    _validate_report_destination(mcp_registry_compare, destination)
             result = (
                 scan_registry(input_path, compare_path=mcp_registry_compare)
                 if mcp_registry_compare is not None
                 else scan_registry(input_path)
             )
-            report = json.dumps(result, indent=2)
-            if output:
-                write_text_no_follow(output, report)
-                console.print(_literal_line("Report saved to", "", output))
-            else:
-                print(report)
+            _write_reports(
+                {**result, "report_body": json.dumps(result, indent=2)},
+                format,
+                output,
+                additional_reports,
+            )
             if fail_on_findings and result["findings"]:
                 raise typer.Exit(code=1)
             if result["risk_score"] > RISK_THRESHOLD:
@@ -861,10 +997,19 @@ def scan(
         set_level("DEBUG")
 
     resolved_path = Path(input_path)
+    if baseline is not None:
+        try:
+            for destination in [output, *(path for _, path in additional_reports)]:
+                _validate_report_destination(baseline, destination)
+        except (OSError, ValueError) as e:
+            err_console.print(_error_line(e))
+            raise typer.Exit(code=2) from e
     if not input_path.startswith(("http://", "https://", "git@")):
         try:
             resolved_path = validate_local_input_path(resolved_path)
             _validate_report_destination(resolved_path, output)
+            for _, destination in additional_reports:
+                _validate_additional_report(resolved_path, destination)
         except (OSError, ValueError) as e:
             err_console.print(_error_line(e))
             raise typer.Exit(code=2) from e
@@ -886,6 +1031,11 @@ def scan(
         detection = detect_skills(resolved_path)
         recursive_omitted_skills = detection.omitted_symlink_entries
         if not detection.complete:
+            try:
+                _validate_recursive_report_destinations(detection, output, additional_reports)
+            except (OSError, ValueError) as exc:
+                err_console.print(_error_line(exc))
+                raise typer.Exit(code=2) from exc
             pre_scan_ledger_events = _multi_skill_limitation_events(detection)
             err_console.print(
                 "[yellow]Warning:[/yellow] Recursive skill discovery was incomplete; "
@@ -913,6 +1063,10 @@ def scan(
                     if inspect_dependencies
                     else _scan_multi_skill
                 )
+                if allow_budget_limits:
+                    scan_multi_skill = partial(scan_multi_skill, allow_budget_limits=True)
+                if additional_reports:
+                    scan_multi_skill = partial(scan_multi_skill, reports=additional_reports)
                 scan_multi_skill(
                     detection,
                     format=format,
@@ -982,6 +1136,13 @@ def scan(
         _shipped_baseline_notice(shipped, resolved_path, use_shipped_baseline)
         if use_shipped_baseline:
             baseline = shipped
+            if baseline is not None:
+                try:
+                    for destination in [output, *(path for _, path in additional_reports)]:
+                        _validate_report_destination(baseline, destination)
+                except (OSError, ValueError) as e:
+                    err_console.print(_error_line(e))
+                    raise typer.Exit(code=2) from e
 
     result = None
     try:
@@ -1006,7 +1167,7 @@ def scan(
             transitive_deny_prefix=transitive_deny_prefix,
             pre_scan_ledger_events=pre_scan_ledger_events,
         )
-        _write_result(result, output, format)
+        _write_reports(result, format, output, additional_reports)
 
         if result.get("execution_successful") is False:
             raise typer.Exit(code=2)
@@ -1016,9 +1177,12 @@ def scan(
             if isinstance(completeness_value, dict)
             else True
         )
+        if not allow_budget_limits and _has_inspection_budget_gap(result):
+            raise typer.Exit(code=1)
         if fail_on_incomplete and not is_complete:
             raise typer.Exit(code=1)
-        if fail_on_findings and effective_findings(result):
+        active = effective_findings(result)
+        if has_active_critical(active) or (fail_on_findings and active):
             raise typer.Exit(code=1)
         if _coverage_below_threshold(result, min_coverage) or _omissions_fail_threshold(
             recursive_omitted_skills, min_coverage
@@ -1458,10 +1622,94 @@ def _transitive_limit_event(
     return dict(event)
 
 
+def _retain_transitive_findings(
+    raw: list[Finding],
+    filtered: list[Finding],
+    limit: int,
+    *,
+    baseline: Baseline | None,
+    file_cache: Mapping[str, str],
+    scope: Callable[[Finding], Finding] | None = None,
+) -> tuple[list[Finding], list[Finding], bool]:
+    """Preserve canonical findings and their filtered projection under one shared cap."""
+    candidates = {item.finding_id: item for item in raw}
+    for item in filtered:
+        candidates.setdefault(item.finding_id, item)
+    if len(candidates) <= limit:
+        return list(candidates.values()), filtered, False
+
+    from skillspector.nodes.report import _sanitize_finding
+    from skillspector.suppression import _component_content
+
+    severity = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+
+    def priority(item: Finding) -> tuple:
+        suppressed = False
+        if baseline and not baseline.is_empty():
+            bound = _sanitize_finding(scope(item) if scope else item)
+            content = _component_content(
+                file_cache,
+                bound.file,
+                source_identity=bound.source_identity,
+                source_url=bound.source_url,
+            )
+            suppressed = (
+                baseline.reason_for(bound, file_content=content, scanner_version=__version__)
+                is not None
+            )
+        return (
+            suppressed,
+            severity.get((item.severity or "LOW").upper(), 4),
+            -item.confidence,
+            item.source_identity or "",
+            item.file,
+            item.start_line,
+            item.start_column if item.start_column is not None else -1,
+            item.end_line or item.start_line,
+            item.end_column if item.end_column is not None else -1,
+            item.rule_id,
+            item.match_fingerprint or item.matched_text or item.finding or "",
+            item.message,
+            item.finding_id,
+        )
+
+    retained = nsmallest(limit, candidates.values(), key=priority)
+    filtered_by_id = {item.finding_id: item for item in filtered}
+    return (
+        retained,
+        [filtered_by_id[item.finding_id] for item in retained if item.finding_id in filtered_by_id],
+        True,
+    )
+
+
+def _retained_finding_ids(findings: list[Finding]) -> set[str]:
+    ids = {item.finding_id for item in findings}
+    ids.update(
+        occurrence_id
+        for item in findings
+        for occurrence in item.occurrences
+        if isinstance((occurrence_id := occurrence.get(OCCURRENCE_FINDING_ID_KEY)), str)
+    )
+    return ids
+
+
+def _limit_ledger_finding_ids(events: list[dict[str, object]], retained_ids: set[str]) -> None:
+    for event in events:
+        for key in ("input_finding_ids", "emitted_finding_ids"):
+            ids = event.get(key)
+            if isinstance(ids, list):
+                event[key] = [
+                    item for item in ids if isinstance(item, str) and item in retained_ids
+                ]
+
+
 def _cache_transitive_result(
     target: str,
     child_result: dict[str, object],
     traversal: _TransitiveTraversalState,
+    *,
+    baseline: Baseline | None = None,
+    depth: int = 1,
 ) -> _CachedTransitiveResult:
     child_local_cache = _coerce_file_cache(
         child_result.get("local_file_cache") or child_result.get("file_cache")
@@ -1502,17 +1750,24 @@ def _cache_transitive_result(
             occurrences=occurrences,
         )
 
-    scoped_filtered = [_scope_finding(item) for item in child_filtered[:_TRANSITIVE_MAX_FINDINGS]]
-    scoped_findings = [_scope_finding(item) for item in child_findings[:_TRANSITIVE_MAX_FINDINGS]]
-    scoped_finding_ids = {item.finding_id for item in scoped_findings}
-    scoped_findings.extend(
-        item for item in scoped_filtered if item.finding_id not in scoped_finding_ids
+    scoped_cache = _source_aware_file_cache(child_local_cache, source_identity)
+    retained, filtered, findings_limited = _retain_transitive_findings(
+        child_findings,
+        child_filtered,
+        _TRANSITIVE_MAX_FINDINGS,
+        baseline=baseline,
+        file_cache=scoped_cache,
+        scope=lambda item: replace(
+            item,
+            source_identity=source_identity,
+            source_digest=source_digest,
+            source_url=target,
+            transitive_depth=depth,
+        ),
     )
-    scoped_findings = scoped_findings[:_TRANSITIVE_MAX_FINDINGS]
-    if (
-        len(child_filtered) > _TRANSITIVE_MAX_FINDINGS
-        or len(child_findings) > _TRANSITIVE_MAX_FINDINGS
-    ):
+    scoped_filtered = [_scope_finding(item) for item in filtered]
+    scoped_findings = [_scope_finding(item) for item in retained]
+    if findings_limited:
         traversal.note_truncation(
             f"finding budget {_TRANSITIVE_MAX_FINDINGS} reached for {source_identity}"
         )
@@ -1525,14 +1780,8 @@ def _cache_transitive_result(
         finding_id_map=finding_id_map,
     )
     required_failure_events = _distinct_failed_ledger_events(scoped_ledger)
-    retained_finding_ids = {item.finding_id for item in scoped_findings}
-    for event in scoped_ledger:
-        for id_field in ("input_finding_ids", "emitted_finding_ids"):
-            ids = event.get(id_field)
-            if isinstance(ids, list):
-                event[id_field] = [
-                    item for item in ids if isinstance(item, str) and item in retained_finding_ids
-                ]
+    retained_finding_ids = _retained_finding_ids(scoped_findings)
+    _limit_ledger_finding_ids(scoped_ledger, retained_finding_ids)
     extraction_deadline = monotonic() + traversal.remaining_seconds()
     extraction = transitive.extract_external_refs_with_metadata(
         child_local_cache,
@@ -1596,9 +1845,11 @@ def _cache_transitive_result(
         filtered_findings=scoped_filtered,
         findings=scoped_findings,
         effective_finding_ids=[
-            finding_id_map.get(item, _scoped_finding_id(source_identity, item))
-            for item in _effective_finding_ids(child_result)[:_TRANSITIVE_MAX_FINDINGS]
-        ],
+            finding_id_map[item]
+            for item in _effective_finding_ids(child_result)
+            if finding_id_map[item] in retained_finding_ids
+        ][:_TRANSITIVE_MAX_FINDINGS],
+        findings_limited=findings_limited,
         inspection_ledger=scoped_ledger,
         analyzer_status_events=scoped_statuses,
         llm_call_log=_source_aware_llm_call_log(
@@ -1611,7 +1862,7 @@ def _cache_transitive_result(
         components=_source_aware_components(child_components, source_identity),
         component_metadata=child_metadata,
         file_cache=_source_aware_file_cache(child_file_cache, source_identity),
-        local_file_cache=_source_aware_file_cache(child_local_cache, source_identity),
+        local_file_cache=scoped_cache,
         artifact_inventory=_source_aware_inventory(
             child_result.get("artifact_inventory"),
             source_url=target,
@@ -1696,6 +1947,7 @@ def _run_graph_scan(
     exclude_patterns: list[str] | None = None,
     inspect_dependencies: bool = False,
     use_shipped_baseline: bool = False,
+    allow_git_credentials: bool = True,
 ) -> dict[str, object]:
     state = _scan_state(
         input_path=input_path,
@@ -1708,6 +1960,7 @@ def _run_graph_scan(
         exclude_patterns=exclude_patterns,
         use_shipped_baseline=use_shipped_baseline,
     )
+    state["allow_git_credentials"] = allow_git_credentials
     if inspect_dependencies:
         state["inspect_dependencies"] = True
     if transitive_traversal is not None:
@@ -1721,6 +1974,11 @@ def _run_graph_scan(
     trace_config["callbacks"] = [temp_dir_tracker]
     if not stream_progress:
         with temp_dir_tracker.removing_on_error():
+            # A workflow load failure surfaces as GraphLoadError from
+            # LazyGraph._get_compiled(). Errors raised while an already
+            # loaded workflow executes propagate unchanged, so a lazy
+            # component reached by one scan is never mistaken for a
+            # systemic load failure.
             return cast(dict[str, object], graph.invoke(state, config=trace_config))
 
     analyzer_node_ids = _wired_analyzer_node_ids()
@@ -1746,6 +2004,8 @@ def _run_graph_scan(
         num_files = 0
         analyzers_done = 0
 
+        # As above, only LazyGraph load failures arrive as GraphLoadError;
+        # execution errors from the stream propagate unchanged.
         stream = graph.stream(
             state,
             config=trace_config,
@@ -1813,11 +2073,14 @@ def _run_graph_scan_for_source(
     exclude_patterns: list[str] | None = None,
     inspect_dependencies: bool = False,
     use_shipped_baseline: bool = False,
+    allow_git_credentials: bool = True,
 ) -> dict[str, object]:
     """Invoke a scan without widening the legacy call contract for public sources."""
     run_graph_scan = (
         partial(_run_graph_scan, stream_progress=True) if stream_progress else _run_graph_scan
     )
+    if not allow_git_credentials:
+        run_graph_scan = partial(run_graph_scan, allow_git_credentials=False)
     if exclude_patterns:
         run_graph_scan = partial(run_graph_scan, exclude_patterns=exclude_patterns)
     if inspect_dependencies:
@@ -2165,16 +2428,22 @@ def _scan_transitive(
         else _run_graph_scan_for_source
     )
     if max_depth <= 0:
-        report_result = cast(dict[str, object], report(initial_result))
-        report_result["temp_dir_for_cleanup"] = initial_result.get("temp_dir_for_cleanup")
-        report_result["transitive_finding_count"] = 0
-        report_result["transitive_sources"] = []
-        report_result["transitive_targets_scanned"] = 0
-        report_result["transitive_bytes_scanned"] = 0
-        report_result["transitive_artifacts_scanned"] = 0
-        report_result["transitive_truncated"] = False
-        report_result["transitive_truncation_reasons"] = []
-        report_result["analysis_completeness"] = initial_result.get("analysis_completeness", {})
+        # Keep canonical scan inputs; the report node returns only a projection.
+        report_result = {
+            **initial_result,
+            "temp_dir_for_cleanup": initial_result.get("temp_dir_for_cleanup"),
+            "transitive_finding_count": 0,
+            "transitive_sources": [],
+            "transitive_targets_scanned": 0,
+            "transitive_bytes_scanned": 0,
+            "transitive_artifacts_scanned": 0,
+            "transitive_truncated": False,
+            "transitive_truncation_reasons": [],
+        }
+        if isinstance(initial_result.get("prepared_report"), PreparedReport):
+            report_result.update(_render_report(initial_result, format))
+        else:
+            report_result.update(report(report_result))
         return report_result
 
     if traversal is None:
@@ -2185,21 +2454,29 @@ def _scan_transitive(
     elif scan_cache is not None and traversal.cache is not scan_cache:
         traversal.cache = scan_cache
     transitive_sources: set[str] = set()
-    merged_filtered_findings = _coerce_findings_list(initial_result.get("filtered_findings"))[
-        : traversal.budget.max_findings
-    ]
-    merged_findings = _coerce_findings_list(initial_result.get("findings"))[
-        : traversal.budget.max_findings
-    ]
+    root_baseline = initial_result.get("baseline", baseline)
+    selection_baseline = root_baseline if isinstance(root_baseline, Baseline) else None
+    merged_findings, merged_filtered_findings, findings_limited = _retain_transitive_findings(
+        _coerce_findings_list(initial_result.get("findings")),
+        _coerce_findings_list(initial_result.get("filtered_findings")),
+        traversal.budget.max_findings,
+        baseline=selection_baseline,
+        file_cache=_coerce_file_cache(
+            initial_result.get("local_file_cache") or initial_result.get("file_cache")
+        ),
+    )
+    if findings_limited:
+        traversal.note_truncation(f"finding budget {traversal.budget.max_findings} reached at root")
     merged_llm_call_log = _coerce_llm_call_log(initial_result.get("llm_call_log"))[
         :MAX_INSPECTION_LEDGER_EVENTS
     ]
     merged_inference_usage = _coerce_dict_list(initial_result.get("inference_usage"))[
         :MAX_INSPECTION_LEDGER_EVENTS
     ]
-    merged_effective_finding_ids = _effective_finding_ids(initial_result)[
-        : traversal.budget.max_findings
-    ]
+    retained_ids = _retained_finding_ids(merged_findings)
+    merged_effective_finding_ids = [
+        item for item in _effective_finding_ids(initial_result) if item in retained_ids
+    ][: traversal.budget.max_findings]
     root_inspection_ledger = _coerce_dict_list(initial_result.get("inspection_ledger"))
     required_root_failure_events = _distinct_failed_ledger_events(root_inspection_ledger)
     merged_inspection_ledger = _merge_bounded_ledger(
@@ -2319,9 +2596,15 @@ def _scan_transitive(
                 # pass or leak provider-derived state into a local-only scan.
                 cache_key = (target, source_local_only)
                 cached = traversal.cache.get(cache_key)
-                if cached is None:
+                # A truncated cache entry may have discarded a finding that a different
+                # source-bound baseline or depth would retain. Re-evaluate that selection.
+                exact_baseline = selection_baseline is not None and bool(
+                    selection_baseline.fingerprints
+                )
+                if cached is None or (cached.findings_limited and exact_baseline):
                     traversal.record_scan()
                     child_result = scan_child(
+                        allow_git_credentials=False,
                         input_path=target,
                         format=format,
                         no_llm=no_llm,
@@ -2334,8 +2617,15 @@ def _scan_transitive(
                         transitive_traversal=traversal,
                         source_local_only=source_local_only,
                     )
-                    cached = _cache_transitive_result(target, child_result, traversal)
-                    traversal.cache[cache_key] = cached
+                    cached = _cache_transitive_result(
+                        target,
+                        child_result,
+                        traversal,
+                        baseline=selection_baseline,
+                        depth=current_depth,
+                    )
+                    if not (cached.findings_limited and exact_baseline):
+                        traversal.cache[cache_key] = cached
                 if not cached.execution_successful:
                     traversal.note_child_scan_failure(target)
                     if not any(
@@ -2421,35 +2711,48 @@ def _scan_transitive(
                     source_digest=cached.source_digest,
                     transitive_depth=current_depth,
                 )
-                _bounded_extend(
-                    merged_filtered_findings,
-                    annotated_filtered,
-                    limit=traversal.budget.max_findings,
+                _bounded_cache_update(
+                    merged_local_file_cache,
+                    cached.local_file_cache,
+                    limit=traversal.budget.max_components,
                     traversal=traversal,
-                    resource="finding",
+                    resource="local cache",
                 )
-                _bounded_extend(
-                    merged_findings,
-                    annotated_findings,
-                    limit=traversal.budget.max_findings,
-                    traversal=traversal,
-                    resource="finding",
-                )
-                _bounded_extend(
-                    merged_effective_finding_ids,
-                    [
-                        item
-                        for item in cached.effective_finding_ids
-                        if item
-                        in {
-                            finding.finding_id
-                            for finding in [*annotated_findings, *annotated_filtered]
-                        }
-                    ],
-                    limit=traversal.budget.max_findings,
-                    traversal=traversal,
-                    resource="effective finding",
-                )
+                if (
+                    len(merged_findings) + len(annotated_findings) <= traversal.budget.max_findings
+                    and len(merged_effective_finding_ids) + len(cached.effective_finding_ids)
+                    <= traversal.budget.max_findings
+                ):
+                    merged_findings.extend(annotated_findings)
+                    merged_filtered_findings.extend(annotated_filtered)
+                    merged_effective_finding_ids.extend(cached.effective_finding_ids)
+                    findings_limited |= cached.findings_limited
+                else:
+                    merged_findings, merged_filtered_findings, clipped = (
+                        _retain_transitive_findings(
+                            [*merged_findings, *annotated_findings],
+                            [*merged_filtered_findings, *annotated_filtered],
+                            traversal.budget.max_findings,
+                            baseline=selection_baseline,
+                            file_cache=merged_local_file_cache,
+                        )
+                    )
+                    if clipped:
+                        traversal.note_truncation(
+                            f"aggregate finding budget {traversal.budget.max_findings} reached"
+                        )
+                    findings_limited |= clipped or cached.findings_limited
+                    retained_ids = _retained_finding_ids(merged_findings)
+                    merged_effective_finding_ids = list(
+                        dict.fromkeys(
+                            item
+                            for item in [
+                                *merged_effective_finding_ids,
+                                *cached.effective_finding_ids,
+                            ]
+                            if item in retained_ids
+                        )
+                    )[: traversal.budget.max_findings]
 
                 _bounded_extend(
                     component_metadata,
@@ -2475,13 +2778,6 @@ def _scan_transitive(
                     limit=traversal.budget.max_components,
                     traversal=traversal,
                     resource="provider cache",
-                )
-                _bounded_cache_update(
-                    merged_local_file_cache,
-                    cached.local_file_cache,
-                    limit=traversal.budget.max_components,
-                    traversal=traversal,
-                    resource="local cache",
                 )
                 _bounded_extend(
                     merged_artifact_inventory,
@@ -2586,6 +2882,10 @@ def _scan_transitive(
         limit=traversal.budget.max_status_events,
     )
 
+    if findings_limited:
+        # Cached events can be reused by another recursive root with a different selection.
+        merged_inspection_ledger = [dict(event) for event in merged_inspection_ledger]
+        _limit_ledger_finding_ids(merged_inspection_ledger, _retained_finding_ids(merged_findings))
     merged_result: dict[str, object] = {
         **initial_result,
         "filtered_findings": merged_filtered_findings,
@@ -2646,8 +2946,7 @@ def _scan_transitive(
         merged_result["analysis_completeness"] = completeness
         merged_result["execution_successful"] = completeness["execution_successful"]
         merged_result["effective_finding_ids"] = effective_ids
-    report_result = cast(dict[str, object], report(merged_result))
-    report_result["analysis_completeness"] = merged_result.get("analysis_completeness", {})
+    report_result = {**merged_result, **report(merged_result)}
     report_result["meta_review_required"] = merged_meta_review_required
     report_result["temp_dir_for_cleanup"] = initial_result.get("temp_dir_for_cleanup")
     active_findings = _coerce_findings_list(report_result.get("filtered_findings"))
@@ -2931,10 +3230,11 @@ def _multi_skill_risk_assessment(
     *,
     execution_failed: bool,
     analysis_incomplete: bool,
+    has_critical: bool = False,
 ) -> dict[str, object]:
     """Return bounded aggregate risk evidence independent of child retention."""
     severity, recommendation = risk_severity_and_recommendation(max_score)
-    if execution_failed:
+    if execution_failed or has_critical:
         recommendation = "DO_NOT_INSTALL"
     elif analysis_incomplete and recommendation == "SAFE":
         recommendation = "CAUTION"
@@ -3114,10 +3414,12 @@ def _scan_multi_skill(
     yara_dir: str | None = None,
     verbose: bool = False,
     fail_on_incomplete: bool = False,
+    allow_budget_limits: bool = False,
     min_coverage: float | None = None,
     fail_on_findings: bool = False,
     max_skills: int | None = None,
     inspect_dependencies: bool = False,
+    reports: list[tuple[FormatChoice, Path]] | None = None,
     **legacy_kwargs: object,
 ) -> None:
     """Scan each detected sub-skill independently and produce a combined report."""
@@ -3127,9 +3429,7 @@ def _scan_multi_skill(
     if yara_dir is None and isinstance(legacy_kwargs.get("yara_rules_dir"), Path):
         yara_dir = str(legacy_kwargs["yara_rules_dir"])
     skills = detection.skills
-    # Check every discovered input before scan budgets can omit a child.
-    for skill in skills:
-        _validate_report_destination(skill.primary_path or skill.path, output)
+    _validate_recursive_report_destinations(detection, output, reports)
     progress_console = (
         err_console if output is None and format is not FormatChoice.terminal else console
     )
@@ -3152,6 +3452,7 @@ def _scan_multi_skill(
     transitive_sources: set[str] = set()
     analysis_incomplete = not detection.complete
     has_findings = False
+    has_critical = False
     aggregate_limitations = [
         f"recursive discovery {limitation.resource} limit reached"
         for limitation in detection.limitations[:256]
@@ -3224,7 +3525,10 @@ def _scan_multi_skill(
                 source_local_only=skill.local_only,
             )
             child_failed = result.get("execution_successful") is False
-            if not child_failed and _coverage_below_threshold(result, min_coverage):
+            if not child_failed and (
+                _coverage_below_threshold(result, min_coverage)
+                or (not allow_budget_limits and _has_inspection_budget_gap(result))
+            ):
                 coverage_failed = True
             completeness_value = result.get("analysis_completeness")
             child_partial = (
@@ -3248,7 +3552,9 @@ def _scan_multi_skill(
             result_body = _result_body(result)
             result_characters = len(result_body)
             result_records = _multi_skill_public_record_count(result)
-            child_has_findings = bool(effective_findings(result))
+            active = effective_findings(result)
+            child_has_findings = bool(active)
+            has_critical = has_critical or has_active_critical(active)
             exceeds_record_limit = (
                 retained_public_records + result_records > _MULTI_SKILL_MAX_PUBLIC_RECORDS
             )
@@ -3288,18 +3594,30 @@ def _scan_multi_skill(
             processed_skills.append(skill)
             retained_public_records += result_records
             retained_report_characters += result_characters
-        except Exception:
+        except Exception as exc:
             if result is not None and not any(item is result for item in results):
                 try:
                     cleanup_result(result)
                 except Exception:
                     logger.warning("Recursive child result cleanup failed")
             error_message = _RECURSIVE_CHILD_SCAN_FAILED_MESSAGE
+            # Only a typed load failure from LazyGraph._get_compiled() is
+            # systemic: the workflow cannot load at all, so every remaining
+            # child would fail the same way. A native import failure raised
+            # while an already loaded workflow executes stays local to this
+            # child and keeps the generic message.
+            load_failure = exc if isinstance(exc, GraphLoadError) else None
+            if load_failure is not None:
+                diagnostic = str(load_failure)
+                error_message = f"{error_message} {diagnostic}"
+                aggregate_limitations.append(diagnostic)
             err_console.print(f"         [red]Error:[/red] {error_message}\n")
             execution_failed = True
             failed_skill_count += 1
             results.append({"skill_name": skill.name, "error": error_message})
             processed_skills.append(skill)
+            if load_failure is not None:
+                break
 
     scanned_skill_count = complete_skill_count + partial_skill_count + failed_skill_count
     unscanned_skill_count = max(
@@ -3346,6 +3664,7 @@ def _scan_multi_skill(
     analysis_incomplete = not bool(aggregate_completeness["is_complete"])
     aggregate_risk_assessment = _multi_skill_risk_assessment(
         max_score,
+        has_critical=has_critical,
         execution_failed=execution_failed,
         analysis_incomplete=analysis_incomplete,
     )
@@ -3393,186 +3712,229 @@ def _scan_multi_skill(
             "after an aggregate safety limit or skipped as symlinks."
         )
 
-    if format == FormatChoice.json:
-        combined: dict[str, object] = {
-            "multi_skill": True,
-            "skill_count": len(skills),
-            "max_risk_score": max_score,
-            "risk_severity": aggregate_risk_assessment["severity"],
-            "execution_successful": not execution_failed,
-            "risk_recommendation": aggregate_risk_assessment["recommendation"],
-            "analysis_completeness": aggregate_completeness,
-            "skills_scanned": scanned_skill_count,
-            "skills_omitted": skills_omitted_total,
-            "skills_output_omitted": output_omitted_skill_count,
-            "public_finding_records": retained_public_records,
-            "report_characters": retained_report_characters,
-            "transitive_finding_count": transitive_finding_count,
-            "transitive_sources": sorted(transitive_sources),
-            "skills": [],
-        }
-        combined_skills = cast(list[dict[str, object]], combined["skills"])
-        for skill, result in zip(processed_skills, results, strict=True):
-            if "error" in result:
-                combined_skills.append({"name": skill.name, "error": result["error"]})
-            else:
-                payload = _recursive_json_payload(result) or {}
-                finding_count = len(effective_findings(result))
-                entry = {
-                    "name": skill.name,
-                    "path": skill.relative_path,
-                    "risk_score": result.get("risk_score", 0),
-                    "risk_severity": result.get("risk_severity", "LOW"),
-                    "finding_count": finding_count,
-                    "execution_successful": result.get("execution_successful", True),
-                    "transitive_finding_count": result.get("transitive_finding_count", 0),
-                    "transitive_sources": result.get("transitive_sources", []),
-                }
-                entry.update(payload)
-                entry["name"] = skill.name
-                entry["path"] = skill.relative_path
-                entry["risk_score"] = result.get("risk_score", 0)
-                entry["risk_severity"] = result.get("risk_severity", "LOW")
-                entry["finding_count"] = finding_count
-                entry["execution_successful"] = result.get("execution_successful", True)
-                combined_skills.append(entry)
-                entry["transitive_finding_count"] = result.get("transitive_finding_count", 0)
-                entry["transitive_sources"] = result.get("transitive_sources", [])
-        if output_omitted_skill_count:
-            combined_skills.append(
-                {
-                    "omitted": True,
-                    "omitted_count": output_omitted_skill_count,
-                    "reason": "aggregate_output_limit",
-                }
-            )
-        if unscanned_skill_count:
-            combined_skills.append(
-                {
-                    "omitted": True,
-                    "omitted_count": unscanned_skill_count,
-                    "reason": "aggregate_scan_limit",
-                }
-            )
-        if omitted_symlink_entry_count:
-            combined_skills.append(
-                {
-                    "omitted": True,
-                    "omitted_count": omitted_symlink_entry_count,
-                    "reason": "symlink_not_followed",
-                }
-            )
-        rendered = json.dumps(combined, indent=2)
-        if len(rendered) > _MULTI_SKILL_MAX_REPORT_CHARACTERS:
-            analysis_incomplete = True
-            aggregate_completeness, aggregate_limitations = _mark_recursive_output_limited(
-                aggregate_completeness,
-            )
-            combined = {
-                "multi_skill": True,
-                "skill_count": len(skills),
-                "max_risk_score": max_score,
-                "risk_severity": aggregate_risk_assessment["severity"],
-                "execution_successful": not execution_failed,
-                "risk_recommendation": _multi_skill_risk_assessment(
-                    max_score,
-                    execution_failed=execution_failed,
-                    analysis_incomplete=True,
-                )["recommendation"],
-                "analysis_completeness": aggregate_completeness,
-                "skills_scanned": scanned_skill_count,
-                "skills_omitted": unscanned_skill_count,
-                "skills_output_omitted": scanned_skill_count,
-                "public_finding_records": 0,
-                "transitive_finding_count": transitive_finding_count,
-                "transitive_sources": [],
-                "skills": [
-                    {
-                        "omitted": True,
-                        "omitted_count": scanned_skill_count,
-                        "reason": "aggregate_output_limit",
-                    }
-                ],
-            }
-            rendered = json.dumps(combined, indent=2)
-        _ensure_recursive_output_bound(rendered)
-        if output is not None:
-            write_text_no_follow(output, rendered)
-            progress_console.print(_literal_line("Combined report saved to", "green", output))
-        else:
-            sys.stdout.write(rendered)
-    elif format == FormatChoice.sarif:
-        merged_sarif = _multi_skill_sarif_report(
-            processed_skills,
-            results,
-            aggregate_completeness,
-            aggregate_risk_assessment,
-        )
-        rendered = json.dumps(merged_sarif, indent=2)
-        if len(rendered) > _MULTI_SKILL_MAX_REPORT_CHARACTERS:
-            analysis_incomplete = True
-            aggregate_completeness, aggregate_limitations = _mark_recursive_output_limited(
-                aggregate_completeness,
-            )
-            aggregate_risk_assessment = _multi_skill_risk_assessment(
-                max_score,
-                execution_failed=execution_failed,
-                analysis_incomplete=True,
-            )
-            merged_sarif = _multi_skill_sarif_report(
-                [], [], aggregate_completeness, aggregate_risk_assessment
-            )
-            rendered = json.dumps(merged_sarif, indent=2)
-        _ensure_recursive_output_bound(rendered)
-        if output is not None:
-            write_text_no_follow(output, rendered)
-            progress_console.print(_literal_line("Combined report saved to", "green", output))
-        else:
-            sys.stdout.write(rendered)
-    else:
-        sections: list[str] = []
-        for skill, result in zip(processed_skills, results, strict=True):
-            if "error" not in result:
-                sections.append(f"--- {skill.relative_path} ---\n\n{_result_body(result)}")
-        if analysis_incomplete or detection.excluded_root_paths:
-            sections.append(
-                _multi_skill_text_summary(
-                    aggregate_completeness,
-                    aggregate_risk_assessment,
+    report_state = (analysis_incomplete, aggregate_completeness, aggregate_risk_assessment)
+    primary_incomplete = analysis_incomplete
+    try:
+        for index, (report_format, report_output) in enumerate(
+            [(format, output), *(reports or [])]
+        ):
+            # Each output starts from the same scan summary, not another format's fallback.
+            analysis_incomplete, aggregate_completeness, aggregate_risk_assessment = report_state
+            report_results: list[dict[str, object]] = []
+            report_characters = 0
+            report_output_limited = False
+            for result in results:
+                report_result = (
+                    result
+                    if "error" in result or report_format == format
+                    else {**result, **_render_report(result, report_format)}
                 )
-            )
-        rendered = "\n\n".join(sections)
-        if len(rendered) > _MULTI_SKILL_MAX_REPORT_CHARACTERS:
-            analysis_incomplete = True
-            aggregate_completeness, aggregate_limitations = _mark_recursive_output_limited(
-                aggregate_completeness,
-            )
-            aggregate_risk_assessment = _multi_skill_risk_assessment(
-                max_score,
-                execution_failed=execution_failed,
-                analysis_incomplete=True,
-            )
-            rendered = _multi_skill_text_summary(
-                aggregate_completeness,
-                aggregate_risk_assessment,
-            )
-        _ensure_recursive_output_bound(rendered)
-        if output is not None:
-            write_text_no_follow(output, rendered)
-            progress_console.print(_literal_line("Combined report saved to", "green", output))
-        elif format is FormatChoice.terminal:
-            console.print(rendered, markup=False, emoji=False)
-        else:
-            sys.stdout.write(rendered)
+                if report_format != format:
+                    report_characters += len(_result_body(report_result))
+                    if report_characters > _MULTI_SKILL_MAX_REPORT_CHARACTERS:
+                        # Stop before parsing/merging this format's child bodies.
+                        # A small primary does not bound alternative representations.
+                        report_output_limited = True
+                        report_results.clear()
+                        break
+                report_results.append(report_result)
+            report_skills = [] if report_output_limited else processed_skills
+            if report_format == FormatChoice.json:
+                combined: dict[str, object] = {
+                    "multi_skill": True,
+                    "skill_count": len(skills),
+                    "max_risk_score": max_score,
+                    "risk_severity": aggregate_risk_assessment["severity"],
+                    "execution_successful": not execution_failed,
+                    "risk_recommendation": aggregate_risk_assessment["recommendation"],
+                    "analysis_completeness": aggregate_completeness,
+                    "skills_scanned": scanned_skill_count,
+                    "skills_omitted": skills_omitted_total,
+                    "skills_output_omitted": output_omitted_skill_count,
+                    "public_finding_records": retained_public_records,
+                    "report_characters": retained_report_characters,
+                    "transitive_finding_count": transitive_finding_count,
+                    "transitive_sources": sorted(transitive_sources),
+                    "skills": [],
+                }
+                combined_skills = cast(list[dict[str, object]], combined["skills"])
+                for skill, result in zip(report_skills, report_results, strict=True):
+                    if "error" in result:
+                        combined_skills.append({"name": skill.name, "error": result["error"]})
+                    else:
+                        payload = _recursive_json_payload(result) or {}
+                        finding_count = len(effective_findings(result))
+                        entry = {
+                            "name": skill.name,
+                            "path": skill.relative_path,
+                            "risk_score": result.get("risk_score", 0),
+                            "risk_severity": result.get("risk_severity", "LOW"),
+                            "finding_count": finding_count,
+                            "execution_successful": result.get("execution_successful", True),
+                            "transitive_finding_count": result.get("transitive_finding_count", 0),
+                            "transitive_sources": result.get("transitive_sources", []),
+                        }
+                        entry.update(payload)
+                        entry["name"] = skill.name
+                        entry["path"] = skill.relative_path
+                        entry["risk_score"] = result.get("risk_score", 0)
+                        entry["risk_severity"] = result.get("risk_severity", "LOW")
+                        entry["finding_count"] = finding_count
+                        entry["execution_successful"] = result.get("execution_successful", True)
+                        combined_skills.append(entry)
+                        entry["transitive_finding_count"] = result.get(
+                            "transitive_finding_count", 0
+                        )
+                        entry["transitive_sources"] = result.get("transitive_sources", [])
+                if output_omitted_skill_count:
+                    combined_skills.append(
+                        {
+                            "omitted": True,
+                            "omitted_count": output_omitted_skill_count,
+                            "reason": "aggregate_output_limit",
+                        }
+                    )
+                if unscanned_skill_count:
+                    combined_skills.append(
+                        {
+                            "omitted": True,
+                            "omitted_count": unscanned_skill_count,
+                            "reason": "aggregate_scan_limit",
+                        }
+                    )
+                if omitted_symlink_entry_count:
+                    combined_skills.append(
+                        {
+                            "omitted": True,
+                            "omitted_count": omitted_symlink_entry_count,
+                            "reason": "symlink_not_followed",
+                        }
+                    )
+                rendered = "" if report_output_limited else json.dumps(combined, indent=2)
+                if report_output_limited or len(rendered) > _MULTI_SKILL_MAX_REPORT_CHARACTERS:
+                    analysis_incomplete = True
+                    aggregate_completeness, aggregate_limitations = _mark_recursive_output_limited(
+                        aggregate_completeness,
+                    )
+                    combined = {
+                        "multi_skill": True,
+                        "skill_count": len(skills),
+                        "max_risk_score": max_score,
+                        "risk_severity": aggregate_risk_assessment["severity"],
+                        "execution_successful": not execution_failed,
+                        "risk_recommendation": _multi_skill_risk_assessment(
+                            max_score,
+                            has_critical=has_critical,
+                            execution_failed=execution_failed,
+                            analysis_incomplete=True,
+                        )["recommendation"],
+                        "analysis_completeness": aggregate_completeness,
+                        "skills_scanned": scanned_skill_count,
+                        "skills_omitted": unscanned_skill_count,
+                        "skills_output_omitted": scanned_skill_count,
+                        "public_finding_records": 0,
+                        "transitive_finding_count": transitive_finding_count,
+                        "transitive_sources": [],
+                        "skills": [
+                            {
+                                "omitted": True,
+                                "omitted_count": scanned_skill_count,
+                                "reason": "aggregate_output_limit",
+                            }
+                        ],
+                    }
+                    rendered = json.dumps(combined, indent=2)
+                _ensure_recursive_output_bound(rendered)
+                if report_output is not None:
+                    write_text_no_follow(report_output, rendered)
+                    progress_console.print(
+                        _literal_line("Combined report saved to", "green", report_output)
+                    )
+                else:
+                    sys.stdout.write(rendered)
+            elif report_format == FormatChoice.sarif:
+                rendered = ""
+                if not report_output_limited:
+                    merged_sarif = _multi_skill_sarif_report(
+                        report_skills,
+                        report_results,
+                        aggregate_completeness,
+                        aggregate_risk_assessment,
+                    )
+                    rendered = json.dumps(merged_sarif, indent=2)
+                if report_output_limited or len(rendered) > _MULTI_SKILL_MAX_REPORT_CHARACTERS:
+                    analysis_incomplete = True
+                    aggregate_completeness, aggregate_limitations = _mark_recursive_output_limited(
+                        aggregate_completeness,
+                    )
+                    aggregate_risk_assessment = _multi_skill_risk_assessment(
+                        max_score,
+                        has_critical=has_critical,
+                        execution_failed=execution_failed,
+                        analysis_incomplete=True,
+                    )
+                    merged_sarif = _multi_skill_sarif_report(
+                        [], [], aggregate_completeness, aggregate_risk_assessment
+                    )
+                    rendered = json.dumps(merged_sarif, indent=2)
+                _ensure_recursive_output_bound(rendered)
+                if report_output is not None:
+                    write_text_no_follow(report_output, rendered)
+                    progress_console.print(
+                        _literal_line("Combined report saved to", "green", report_output)
+                    )
+                else:
+                    sys.stdout.write(rendered)
+            else:
+                sections: list[str] = []
+                for skill, result in zip(report_skills, report_results, strict=True):
+                    if "error" not in result:
+                        sections.append(f"--- {skill.relative_path} ---\n\n{_result_body(result)}")
+                if analysis_incomplete or detection.excluded_root_paths:
+                    sections.append(
+                        _multi_skill_text_summary(
+                            aggregate_completeness,
+                            aggregate_risk_assessment,
+                        )
+                    )
+                rendered = "\n\n".join(sections)
+                if report_output_limited or len(rendered) > _MULTI_SKILL_MAX_REPORT_CHARACTERS:
+                    analysis_incomplete = True
+                    aggregate_completeness, aggregate_limitations = _mark_recursive_output_limited(
+                        aggregate_completeness,
+                    )
+                    aggregate_risk_assessment = _multi_skill_risk_assessment(
+                        max_score,
+                        has_critical=has_critical,
+                        execution_failed=execution_failed,
+                        analysis_incomplete=True,
+                    )
+                    rendered = _multi_skill_text_summary(
+                        aggregate_completeness,
+                        aggregate_risk_assessment,
+                    )
+                _ensure_recursive_output_bound(rendered)
+                if report_output is not None:
+                    write_text_no_follow(report_output, rendered)
+                    progress_console.print(
+                        _literal_line("Combined report saved to", "green", report_output)
+                    )
+                elif report_format is FormatChoice.terminal:
+                    console.print(rendered, markup=False, emoji=False)
+                else:
+                    sys.stdout.write(rendered)
 
-    for result in results:
-        cleanup_result(result)
+            if index == 0:
+                primary_incomplete = analysis_incomplete
+    finally:
+        for result in results:
+            cleanup_result(result)
 
     if execution_failed:
         raise typer.Exit(code=2)
-    if fail_on_incomplete and analysis_incomplete:
+    if fail_on_incomplete and primary_incomplete:
         raise typer.Exit(code=1)
-    if fail_on_findings and has_findings:
+    if has_critical or (fail_on_findings and has_findings):
         raise typer.Exit(code=1)
     if coverage_failed:
         raise typer.Exit(code=1)

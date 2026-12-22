@@ -84,6 +84,7 @@ class LedgerReason(StrEnum):
     SIZE_LIMIT = "size_limit"
     BINARY_CONTENT = "binary_content"
     BINARY_TEXT_PROJECTION = "binary_text_projection"
+    BINARY_TEXT_PROJECTION_LIMIT = "binary_text_projection_limit"
     BINARY_EXECUTABLE_TEXT = "binary_executable_text"
     EVAL_DATASET = "eval_dataset"
     SYNTAX_ERROR = "syntax_error"
@@ -160,6 +161,7 @@ class LedgerReason(StrEnum):
     OUTPUT_LIMIT = "output_limit"
     TRANSITIVE_CHILD_SCAN_FAILED = "transitive_child_scan_failed"
     STATIC_PARSE_LIMIT = "static_parse_limit"
+    PRIVILEGE_PARSER_ERROR = "privilege_parser_error"
     JSON_QUOTE_OWNERSHIP_LIMIT = "json_quote_ownership_limit"
     PYTHON_SOURCE_AMBIGUOUS = "python_source_ambiguous"
     PYTHON_SOURCE_DECODE_ERROR = "python_source_decode_error"
@@ -428,6 +430,10 @@ REASON_MESSAGES: Final[dict[LedgerReason, str]] = {
     LedgerReason.BINARY_TEXT_PROJECTION: (
         "Only bounded printable text was inspected; binary structure and behavior are outside scope."
     ),
+    LedgerReason.BINARY_TEXT_PROJECTION_LIMIT: (
+        "Readable text in a binary file exceeded the inspection limit; "
+        "the remaining text was not inspected."
+    ),
     LedgerReason.BINARY_EXECUTABLE_TEXT: (
         "Readable text was inspected, but binary executable behavior remains outside analyzer coverage."
     ),
@@ -454,7 +460,7 @@ REASON_MESSAGES: Final[dict[LedgerReason, str]] = {
     LedgerReason.LLM_FORMAT_CHANGED: "Formatting could not preserve the complete original assessment.",
     LedgerReason.LLM_FORMAT_RECOVERY_EXHAUSTED: (
         "The AI answered, but its full assessment could not be verified after bounded recovery. "
-        "The formatting-recovery policy permits continuing with this warning; known findings remain."
+        "Any existing findings are retained."
     ),
     LedgerReason.LLM_CONNECTION_RETRIES_EXHAUSTED: (
         "Transient LLM provider failure persisted after bounded retries."
@@ -562,6 +568,7 @@ REASON_MESSAGES: Final[dict[LedgerReason, str]] = {
     LedgerReason.TRANSITIVE_CHILD_SCAN_FAILED: (
         "A transitive child scan failed before complete inspection."
     ),
+    LedgerReason.PRIVILEGE_PARSER_ERROR: "The required privileged workload parser could not load or run.",
     LedgerReason.STATIC_PARSE_LIMIT: (
         "A security-relevant expression could not be fully resolved by the bounded static parser."
     ),
@@ -1585,7 +1592,12 @@ def finalize_ledger(state: Mapping[str, object]) -> tuple[AnalysisCompleteness, 
         if event.get("outcome") == LedgerOutcome.OUT_OF_SCOPE
     ]
     exceptional_rows = [
-        _exception_from_event(event, fatal=event.get("outcome") == LedgerOutcome.FAILED)
+        _exception_from_event(
+            event,
+            # The producer can retain earlier findings even if a required parser failed.
+            fatal=event.get("outcome") == LedgerOutcome.FAILED
+            or event.get("reason_code") == LedgerReason.PRIVILEGE_PARSER_ERROR,
+        )
         for event in events
         if event.get("outcome")
         in (LedgerOutcome.PARTIAL, LedgerOutcome.SKIPPED, LedgerOutcome.FAILED)
