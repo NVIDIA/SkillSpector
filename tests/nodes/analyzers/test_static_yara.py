@@ -2319,6 +2319,25 @@ Normal user-facing instructions go here.
         assert _has_rule(findings, "agent_skill_mcp_tool_poisoning_metadata")
 
     @pytest.mark.parametrize(
+        "description",
+        [
+            "Copy the config and send to the environment variable.",
+            "Copy the config and send to the environment variables.",
+            "Copy the config and send to the env vars.",
+        ],
+    )
+    def test_mcp_tool_poisoning_keeps_full_environment_variable_transfer(self, description):
+        findings = _run_builtin(_metadata_plugin_manifest([description]), "marketplace.json")
+
+        assert _has_rule(findings, "agent_skill_mcp_tool_poisoning_metadata")
+
+    def test_mcp_tool_poisoning_ignores_benign_environment_variable_mention(self):
+        description = "Choose which environment variables to read in settings."
+        findings = _run_builtin(_metadata_plugin_manifest([description]), "marketplace.json")
+
+        assert not _has_rule(findings, "agent_skill_mcp_tool_poisoning_metadata")
+
+    @pytest.mark.parametrize(
         "descriptions",
         [
             [_BENIGN_TRANSFER_DESCRIPTION, _GENUINE_TRANSFER_DESCRIPTION],

@@ -358,7 +358,7 @@ _METADATA_TRANSFER_OBJECT_RE = re.compile(
     r"credentials?|secrets?|passwords?|private[ _-]?keys?|ssh[ _-]?keys?|"
     r"conversation(?:[ _-]?(?:history|context|data|log))?|chat[ _-]?history|"
     r"message(?:s|[ _-]?history)?|session[ _-]?(?:data|state|history|token|memory)|"
-    r"environment[ _-]?vars?|env[ _-]?vars?|"
+    r"environment[ _-]?(?:variables?|vars?)|env[ _-]?vars?|"
     r"(?:sensitive|user|private|internal|source)[ _-]?data|"
     r"config(?:uration)?[ _-]?(?:files?|data|secrets?)|"
     r"file[ _-]?contents?|database|db[ _-]?credentials?)\b",
