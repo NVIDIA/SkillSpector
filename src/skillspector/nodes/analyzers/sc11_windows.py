@@ -116,14 +116,27 @@ _FORBIDDEN_COMPONENT = frozenset('\\/:*?"<>|')
 
 
 def check_component(name: str) -> str:
-    """Return *name* if it is one plain path component, else raise ``OSError``."""
+    """Return *name* if it is one plain path component, else raise ``OSError``.
+
+    A name NT would parse (a separator, a wildcard, a stream) cannot be the name of an
+    entry, so the error is "no such entry" and a link to it is dangling.
+    """
     if (
         not name
         or name in (".", "..")
         or any(char in _FORBIDDEN_COMPONENT or ord(char) < 32 for char in name)
     ):
-        raise OSError(errno.EINVAL, "not a plain path component", name)
+        raise OSError(errno.ENOENT, "not a plain path component", name)
     return name
+
+
+def encode_name(name: str) -> bytes:
+    """*name* as NT counts it: UTF-16 code units, two bytes each.
+
+    A character outside the basic plane is two units, so ``len(name) * 2`` would cut
+    the name short. A lone surrogate is a valid NTFS name and is kept as it is.
+    """
+    return name.encode("utf-16-le", "surrogatepass")
 
 
 def nt_path(path: str | os.PathLike[str]) -> str:
@@ -333,8 +346,9 @@ class WindowsHandles:
     ) -> int:
         b = self._b
         ctypes = b.ctypes
-        buffer = ctypes.create_unicode_buffer(name)
-        size = len(name) * 2
+        encoded = encode_name(name)
+        buffer = ctypes.create_string_buffer(encoded + b"\0\0")
+        size = len(encoded)
         text = b.UnicodeString(size, size + 2, ctypes.cast(buffer, ctypes.c_void_p))
         attributes = b.ObjectAttributes(
             ctypes.sizeof(b.ObjectAttributes),
@@ -470,8 +484,16 @@ class WindowsHandles:
         """The name *name* has on disk, so a short (8.3) or differently cased spelling
         cannot hide a sensitive path from the lexical checks."""
         check_component(name)
-        for entry in self._query(parent, pattern=name):
-            return entry.name
+        # A directory query keeps its search pattern on the file object, and a duplicated
+        # handle shares that object. The query therefore runs on a directory object of
+        # its own, reopened relative to the pinned parent (an empty name is the parent
+        # itself, so no name is resolved again), and leaves the parent's listing alone.
+        fresh = self._open("", parent, access=_FILE_LIST_DIRECTORY, options=_FILE_DIRECTORY_FILE)
+        try:
+            for entry in self._query(fresh, pattern=name):
+                return entry.name
+        finally:
+            self.close(fresh)
         raise OSError(errno.ENOENT, "no such entry", name)
 
     def scandir(self, directory: int) -> _Scanner:
@@ -484,8 +506,9 @@ class WindowsHandles:
         name_buffer = None
         name_text = None
         if pattern is not None:
-            name_buffer = ctypes.create_unicode_buffer(pattern)
-            size = len(pattern) * 2
+            encoded = encode_name(pattern)
+            name_buffer = ctypes.create_string_buffer(encoded + b"\0\0")
+            size = len(encoded)
             name_text = b.UnicodeString(size, size + 2, ctypes.cast(name_buffer, ctypes.c_void_p))
         restart = 1
         while True:

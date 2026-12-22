@@ -22,6 +22,7 @@ walker still never reads through it.
 
 from __future__ import annotations
 
+import errno
 import os
 import subprocess
 import sys
@@ -1220,3 +1221,132 @@ def test_sc11_windows_stream_syntax_in_a_target_is_not_reported_as_internal(
     # ``name::$DATA`` opens ``name`` itself, so the name must never be judged by its parts.
     assert finding.severity == "HIGH"
     assert "stays inside" not in finding.message
+
+
+def _lookup_fails_for(monkeypatch: pytest.MonkeyPatch, name: str, code: int) -> None:
+    handles = supply_chain._SC11_HANDLES
+    real_lstat = handles.lstat
+
+    def failing(parent, entry):
+        if entry == name:
+            raise OSError(code, os.strerror(code), entry)
+        return real_lstat(parent, entry)
+
+    monkeypatch.setattr(handles, "lstat", failing)
+
+
+@needs_pinning
+@pytest.mark.parametrize("code", [errno.EACCES, errno.EIO])
+def test_sc11_lookup_error_that_is_not_a_missing_name_is_unverified_not_dangling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    skill = _skill(tmp_path)
+    (skill / "target").write_text("x", encoding="utf-8")
+    _link("target", skill / "entry")
+    _lookup_fails_for(monkeypatch, "target", code)
+
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+    monkeypatch.undo()
+
+    finding = next(f for f in result.findings if f.rule_id == "SC11" and f.file == "entry")
+    assert "could not be confined" in finding.message
+    assert "dangling" not in finding.message
+    assert any(
+        item.path == "entry"
+        and item.reason == supply_chain.LedgerReason.STAT_ERROR
+        and item.error_class in {"PermissionError", "OSError"}
+        for item in result.limitations
+    )
+
+
+@needs_pinning
+@pytest.mark.parametrize("code", [errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG])
+def test_sc11_name_that_cannot_exist_is_still_dangling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    skill = _skill(tmp_path)
+    (skill / "target").write_text("x", encoding="utf-8")
+    _link("target", skill / "entry")
+    _lookup_fails_for(monkeypatch, "target", code)
+
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+    monkeypatch.undo()
+
+    finding = next(f for f in result.findings if f.rule_id == "SC11" and f.file == "entry")
+    assert "dangling" in finding.message
+    assert not any(item.path == "entry" for item in result.limitations)
+
+
+@needs_pinning
+@pytest.mark.skipif(
+    os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="needs a POSIX user that directory permissions apply to",
+)
+def test_sc11_directory_that_cannot_be_searched_is_unverified_not_dangling(
+    tmp_path: Path,
+) -> None:
+    skill = _skill(tmp_path)
+    locked = skill / "locked"
+    locked.mkdir()
+    (locked / "file").write_text("x", encoding="utf-8")
+    _link("locked/file", skill / "entry")
+    _link("missing/file", skill / "gone")
+    locked.chmod(0o400)  # listable, but its entries cannot be looked up
+    try:
+        result = supply_chain._scan_shipped_bytecode(str(skill))
+    finally:
+        locked.chmod(0o700)
+
+    sc11 = {f.file: f for f in result.findings if f.rule_id == "SC11"}
+    assert "could not be confined" in sc11["entry"].message
+    assert "dangling" in sc11["gone"].message
+    assert any(
+        item.path == "entry" and item.error_class == "PermissionError"
+        for item in result.limitations
+    )
+
+
+@needs_pinning
+@pytest.mark.skipif(os.name != "nt", reason="Windows names are UTF-16")
+def test_sc11_windows_names_outside_the_basic_plane_are_found(tmp_path: Path) -> None:
+    skill = _skill(tmp_path)
+    emoji = "\U0001f600"
+    try:
+        (skill / f"t{emoji}.txt").write_text("x", encoding="utf-8")
+        (skill / f"d{emoji}").mkdir()
+        (skill / f"d{emoji}" / "f").write_text("x", encoding="utf-8")
+    except (OSError, UnicodeError):
+        pytest.skip("this volume cannot hold names outside the basic plane")
+    _link(f"t{emoji}.txt", skill / "to_file")
+    _link(f"d{emoji}\\f", skill / "to_nested")
+    _link("SKILL.md", skill / f"l{emoji}")
+
+    findings = {f.file: f for f in _sc11(skill)}
+
+    assert set(findings) == {"to_file", "to_nested", f"l{emoji}"}
+    for finding in findings.values():
+        assert finding.severity == "MEDIUM", finding.matched_text
+
+
+@needs_pinning
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory queries keep state on the handle")
+def test_sc11_windows_name_lookup_leaves_the_handle_listing_whole(tmp_path: Path) -> None:
+    for name in ("alpha.txt", "beta.txt", "gamma.txt"):
+        (tmp_path / name).write_text("x", encoding="utf-8")
+    handles = supply_chain._SC11_HANDLES
+    root = handles.open_root(tmp_path)
+    copy = handles.dup(root)
+    try:
+        assert handles.real_name(copy, "ALPHA.TXT") == "alpha.txt"
+        assert handles.real_name(root, "gamma.txt") == "gamma.txt"
+
+        for handle in (root, copy):
+            with handles.scandir(handle) as scanner:
+                assert sorted(entry.name for entry in scanner) == [
+                    "alpha.txt",
+                    "beta.txt",
+                    "gamma.txt",
+                ]
+    finally:
+        handles.close(copy)
+        handles.close(root)

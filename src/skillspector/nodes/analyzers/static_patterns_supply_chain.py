@@ -4366,6 +4366,11 @@ def _sc11_classify_link(
         probe.close()
 
 
+# Lookup errors that mean "no entry of that name": the link is dangling. Any other
+# error leaves the target unknown.
+_SC11_MISSING_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG})
+
+
 def _sc11_resolve(probe: _Sc11Probe, root_text: str, target: str) -> tuple[str, str]:
     pending: list[str] = []
     at_file = False
@@ -4445,8 +4450,13 @@ def _sc11_resolve(probe: _Sc11Probe, root_text: str, target: str) -> tuple[str, 
                     return "truncated", evidence
                 link_text = _sc11_native_target(probe.readlink(part))
                 continue
-        except OSError:
-            return "dangling", sensitive_hop or evidence
+        except OSError as exc:
+            if exc.errno in _SC11_MISSING_ERRNOS:
+                return "dangling", sensitive_hop or evidence
+            # A permission or I/O error does not show that the target is missing. It is
+            # left to the caller, which reports the link as unverified together with
+            # the error class.
+            raise
         if stat.S_ISDIR(mode):
             probe.enter(part)
         else:

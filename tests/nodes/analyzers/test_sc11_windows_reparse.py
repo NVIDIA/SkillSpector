@@ -188,3 +188,20 @@ def test_ordinary_names_are_accepted(name: str) -> None:
 )
 def test_root_paths_are_spelled_for_the_nt_object_manager(path: str, expected: str) -> None:
     assert sc11_windows.nt_path(path) == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "units"),
+    [
+        ("a", 1),
+        ("\u6587\u4ef6", 2),
+        ("t\U0001f600", 3),
+        ("\U0001f600\U0001f600", 4),
+        ("a\ud83d", 2),
+    ],
+)
+def test_names_are_measured_in_utf16_bytes_not_characters(name: str, units: int) -> None:
+    encoded = sc11_windows.encode_name(name)
+
+    assert len(encoded) == units * 2
+    assert encoded.decode("utf-16-le", "surrogatepass") == name
