@@ -169,6 +169,56 @@ def test_tsx_paths_use_the_typescript_ownership_path() -> None:
     assert "reason_code" not in row
 
 
+def test_tsx_paths_parse_in_the_tsx_dialect() -> None:
+    path = "scripts/render.tsx"
+
+    assert static_runner._infer_file_type(path) == "typescript"
+    assert static_runner._parser_source_type(path, "typescript", tm) == "tsx"
+    assert static_runner._parser_source_type("scripts/render.ts", "typescript", tm) == "typescript"
+
+
+def test_tsx_jsx_element_with_template_attribute_is_complete() -> None:
+    path = "scripts/render.tsx"
+    source = "const el = <div title={`label ${name}`}>content</div>;" + _PADDING
+
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": [path], "file_cache": {path: source}}, [tm]
+    )
+
+    row = result["inspection_ledger"][0]
+    assert row["outcome"] is LedgerOutcome.COMPLETED
+    assert "reason_code" not in row
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            "const el = <div title={`x ${eval(input)} y`}>content</div>;",
+            id="jsx-attribute-execution-surface",
+        ),
+        pytest.param(
+            "function label() { const await = 12; return `value ${await / eval(input) / 2}`; }",
+            id="contextual-await-script-identifier",
+        ),
+        pytest.param(
+            "function* label() { const yield_ = 12; return `value ${yield_ / eval(input) / 2}`; }",
+            id="contextual-yield-script-identifier",
+        ),
+    ],
+)
+def test_tsx_jsx_and_contextual_keywords_stay_partial(source: str) -> None:
+    path = "scripts/render.tsx"
+
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": [path], "file_cache": {path: source + _PADDING}}, [tm]
+    )
+
+    row = result["inspection_ledger"][0]
+    assert row["outcome"] is LedgerOutcome.PARTIAL
+    assert row["reason_code"] is LedgerReason.STATIC_PARSE_LIMIT
+
+
 @pytest.mark.parametrize(
     "source",
     [

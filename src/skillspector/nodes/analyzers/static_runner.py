@@ -1784,10 +1784,16 @@ class _StaticScanMetrics(dict[str, int | float]):
 
 
 def _parser_source_type(path: str, file_type: str, module: object) -> str:
+    lower_path = path.lower()
+    if lower_path.endswith(".tsx"):
+        # The inventory type for TSX is "typescript", but JSX is only valid in
+        # the TSX dialect; the TypeScript grammar rejects valid elements before
+        # the template ownership proof runs. Finding applicability keeps its
+        # established inventory type; only syntax parsing switches dialect.
+        return "tsx"
     # Finding applicability keeps its established inventory type.
     if file_type != "other":
         return file_type
-    lower_path = path.lower()
     if lower_path.endswith(".rst") and getattr(module, "USES_RST_SOURCE_TYPE", False) is True:
         return "rst"
     if (
