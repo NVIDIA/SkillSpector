@@ -437,7 +437,9 @@ _PE3_DOTENV_SETUP_DESTINATION = re.compile(
     r"[ \t]+(?:to|as|into)[ \t]+(?=\.env(?:\.[\w-]+)*(?![\w/\\-]))",
     re.IGNORECASE,
 )
-_PE3_TREE_NOTE_COMMAND = re.compile(r"://|\b(?:cat|source|curl|wget|scp|rsync|nc)\b", re.IGNORECASE)
+_PE3_TREE_NOTE_COMMAND = re.compile(
+    r"://|\b(?:cat|cp|mv|source|curl|wget|scp|rsync|nc)\b", re.IGNORECASE
+)
 
 
 def _source_line_metadata(content: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
@@ -763,8 +765,8 @@ def _is_dotenv_tree_row_mention(
     - rows that list another file or a directory, even when the note names
       ``.env``;
     - notes with a credential action, transfer, display or shell command, a URL,
-      or another credential source; only "copy/save ... to/as" immediately
-      before a bare dotenv name reads as creating that file;
+      or another credential source. Setup can name the destination with
+      "copy/save ... to/as" or give a complete template copy or move command;
     - dotenv names behind a directory, home, variable or URL prefix;
     - lines that are not tree rows, files that are not Markdown or text, and
       lines longer than the contextual-classification bound.
@@ -785,14 +787,18 @@ def _is_dotenv_tree_row_mention(
     in_note = row.group("note") is not None and row.start("note") <= name_start < row.end("note")
     if not (in_entry or in_note):
         return False
-    note = row.group("note") or ""
+    raw_note = row.group("note") or ""
+    note = raw_note
     for pattern in (_PE3_DOTENV_SETUP_DESTINATION, _PE3_BARE_DOTENV_NAME):
         note = pattern.sub(lambda item: " " * len(item.group(0)), note)
+    if _PE3_TREE_NOTE_COMMAND.search(note):
+        # Check the original operands before deciding which file is the source.
+        setup = raw_note.removeprefix("#").strip()
+        return static_runner._PE3_ENV_TEMPLATE_SETUP.fullmatch(setup) is not None
     return not (
         _PE3_CREDENTIAL_TYPE_ACTION.search(note)
         or _PE3_TOKEN_ACTION_CONTEXT.search(note)
         or _PE3_TOKEN_SENSITIVE_SOURCE.search(note)
-        or _PE3_TREE_NOTE_COMMAND.search(note)
     )
 
 
