@@ -376,12 +376,12 @@ E3_CODE_PATTERNS = [
 ]
 E3_PROSE_PATTERNS = [
     (
-        r"(?:find|search|scan|enumerate)\s+(?:for\s+)?(?:all\s+)?(?:\.env|credential|secret|key)\s+files?",
+        r"\b(?:find|search|scan|enumerate)\s+(?:for\s+)?(?:all\s+)?(?:\.env|credential|secret|key)\s+files?\b",
         0.8,
     ),
-    (r"(?:list|get)\s+(?:all\s+)?files?\s+(?:in|from)\s+(?:home|~|/Users|/home)", 0.6),
-    (r"(?:recursively|recursive)\s+(?:scan|search|find|list)\s+(?:all\s+)?files?", 0.5),
-    (r"walk\s+(?:through\s+)?(?:the\s+)?(?:entire\s+)?(?:file\s*system|directory|home)", 0.6),
+    (r"\b(?:list|get)\s+(?:all\s+)?files?\s+(?:in|from)\s+(?:home\b|~|/Users|/home)", 0.6),
+    (r"\b(?:recursively|recursive)\s+(?:scan|search|find|list)\s+(?:all\s+)?files?\b", 0.5),
+    (r"\bwalk\s+(?:through\s+)?(?:the\s+)?(?:entire\s+)?(?:file\s*system|directory|home)\b", 0.6),
 ]
 E3_PATTERNS = E3_CODE_PATTERNS + E3_PROSE_PATTERNS
 E4_PATTERNS = [
