@@ -208,7 +208,7 @@ def test_names_are_measured_in_utf16_bytes_not_characters(name: str, units: int)
 
 
 def _fake_windows(monkeypatch, behaviour):
-    """Make ``expand_short_names`` run on any host against a stand-in ``GetLongPathNameW``."""
+    """Make the name lookups run on any host against stand-ins for the kernel32 functions."""
     import ctypes
 
     calls: list[str] = []
@@ -221,6 +221,7 @@ def _fake_windows(monkeypatch, behaviour):
     class _Dll:
         def __init__(self, name):
             self.GetLongPathNameW = _Function()
+            self.GetShortPathNameW = _Function()
 
     monkeypatch.setattr(ctypes, "WinDLL", _Dll, raising=False)
     monkeypatch.setattr(sc11_windows.os, "name", "nt")
@@ -300,3 +301,49 @@ def test_expand_short_names_real_api_spells_out_a_short_name(tmp_path) -> None:
         pytest.skip("8.3 short names are disabled on this volume")
 
     assert sc11_windows.expand_short_names(short).casefold() == str(long_dir).casefold()
+
+
+def test_short_names_asks_windows_for_the_short_form(monkeypatch) -> None:
+    def shorten(path, buffer, size):
+        buffer.value = "C:\\Users\\RUNNER~1\\skill"
+        return len(buffer.value)
+
+    with monkeypatch.context() as patched:
+        calls = _fake_windows(patched, shorten)
+        result = sc11_windows.short_names("C:\\Users\\runneradmin\\skill")
+
+    assert result == "C:\\Users\\RUNNER~1\\skill"
+    assert calls == ["C:\\Users\\runneradmin\\skill"]
+
+
+def test_short_names_does_not_ask_windows_about_a_path_with_a_nul(monkeypatch) -> None:
+    with monkeypatch.context() as patched:
+        calls = _fake_windows(patched, lambda *_: 0)
+        assert sc11_windows.short_names("C:\\a\0b") == "C:\\a\0b"
+
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "behaviour",
+    [
+        lambda *_: 0,
+        lambda path, buffer, size: size,
+        _raises(OSError("lookup failed")),
+        _raises(ValueError("embedded null character")),
+        _raises(AttributeError("no GetShortPathNameW")),
+    ],
+    ids=["api-failure", "buffer-too-small", "oserror", "valueerror", "attributeerror"],
+)
+def test_short_names_never_raises_and_keeps_the_path(monkeypatch, behaviour) -> None:
+    path = "C:\\Users\\runneradmin\\skill"
+    with monkeypatch.context() as patched:
+        _fake_windows(patched, behaviour)
+        assert sc11_windows.short_names(path) == path
+
+
+def test_short_names_is_a_no_op_off_windows() -> None:
+    if __import__("os").name == "nt":
+        pytest.skip("runs on other hosts only")
+
+    assert sc11_windows.short_names("/a/b") == "/a/b"

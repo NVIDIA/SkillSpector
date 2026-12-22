@@ -1499,7 +1499,7 @@ def test_sc11_windows_root_given_as_a_short_path_still_matches_inside_links(
         "sibling-suffix",
     ],
 )
-def test_sc11_root_alias_matches_whole_components_only(
+def test_sc11_root_spellings_match_whole_components_only(
     tmp_path: Path, target: str, expected: str
 ) -> None:
     skill = _skill(tmp_path)
@@ -1509,16 +1509,19 @@ def test_sc11_root_alias_matches_whole_components_only(
     _link(target.format(root=spelled), skill / "entry")
 
     without = supply_chain._sc11_classify_link(skill, "/elsewhere/skill", "entry")
-    with_alias = supply_chain._sc11_classify_link(
-        skill, "/elsewhere/skill", "entry", root_alias=spelled
+    with_spellings = supply_chain._sc11_classify_link(
+        skill,
+        "/elsewhere/skill",
+        "entry",
+        root_spellings=supply_chain._sc11_spellings(spelled),
     )
 
     assert without[0] == "outside"
-    assert with_alias[0] == expected
+    assert with_spellings[0] == expected
 
 
 @needs_pinning
-def test_sc11_scan_passes_the_root_alias_to_the_classifier(
+def test_sc11_scan_passes_the_root_spellings_to_the_classifier(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     skill = _skill(tmp_path)
@@ -1530,6 +1533,145 @@ def test_sc11_scan_passes_the_root_alias_to_the_classifier(
     monkeypatch.setattr(supply_chain, "_sc11_root_texts", lambda _path: ("/elsewhere/skill", None))
     assert next(f for f in _sc11(skill) if f.file == "entry").severity == "HIGH"
     monkeypatch.setattr(
-        supply_chain, "_sc11_root_texts", lambda _path: ("/elsewhere/skill", spelled)
+        supply_chain,
+        "_sc11_root_texts",
+        lambda _path: ("/elsewhere/skill", supply_chain._sc11_spellings(spelled)),
     )
     assert next(f for f in _sc11(skill) if f.file == "entry").severity == "MEDIUM"
+
+
+def test_sc11_spellings_are_per_component_and_ignore_a_different_shape() -> None:
+    spellings = supply_chain._sc11_spellings(
+        "C:/Users/Alexander/Skill", "C:/Users/ALEXAN~1/Skill", "C:/Users/Alexander/SKILL~1/x"
+    )
+
+    # The third text has a different number of components, so it is not used.
+    assert spellings is not None
+    assert len(spellings) == 4
+    assert spellings[2] == frozenset({"alexander", "alexan~1"})
+    assert spellings[3] == frozenset({"skill"})
+    assert supply_chain._sc11_spellings() is None
+    assert supply_chain._sc11_spellings("/") is None
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("C:/Users/Alexander/Skill/doc.txt", ["doc.txt"]),
+        ("C:/Users/ALEXAN~1/Skill/doc.txt", ["doc.txt"]),
+        ("c:/users/alexan~1/SKILL/a/../b", ["a", "..", "b"]),
+        ("C:/Users/ALEXAN~2/Skill/doc.txt", None),
+        ("C:/Users/Alexander/Skill2/doc.txt", None),
+        ("C:/Users/Alexander", None),
+        ("C:/Users/Alexander/Skill", []),
+        ("C:/Users/Other/Skill/doc.txt", None),
+    ],
+    ids=[
+        "long",
+        "short",
+        "mixed-case-and-dotdot",
+        "other-short-name",
+        "sibling-prefix",
+        "shorter-than-root",
+        "root-itself",
+        "other-directory",
+    ],
+)
+def test_sc11_parts_below_root_matches_each_spelling_of_each_component(target, expected) -> None:
+    spellings = supply_chain._sc11_spellings("C:/Users/Alexander/Skill", "C:/Users/ALEXAN~1/Skill")
+
+    assert supply_chain._sc11_parts_below_root(target, "/unused", spellings) == expected
+
+
+@needs_pinning
+@pytest.mark.skipif(os.name != "nt", reason="8.3 short names exist only on Windows")
+def test_sc11_windows_long_root_matches_links_written_in_short_or_mixed_form(
+    tmp_path: Path,
+) -> None:
+    import ctypes
+
+    def short_of(path: Path) -> str:
+        buffer = ctypes.create_unicode_buffer(1024)
+        if not ctypes.windll.kernel32.GetShortPathNameW(str(path), buffer, 1024):  # type: ignore[attr-defined]
+            pytest.skip("8.3 short names are disabled on this volume")
+        return buffer.value
+
+    skill = tmp_path / "a_long_skill_directory_name"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+    (skill / "doc.txt").write_text("x", encoding="utf-8")
+    short_skill_name = Path(short_of(skill)).name
+    short_parent = short_of(tmp_path)
+    if (
+        short_skill_name.lower() == skill.name.lower()
+        or short_parent.lower() == str(tmp_path).lower()
+    ):
+        pytest.skip("8.3 short names are disabled on this volume")
+
+    written = {
+        "all_short": short_of(skill / "doc.txt"),
+        "short_ancestors_long_name": f"{short_parent}\\{skill.name}\\doc.txt",
+        "long_ancestors_short_name": f"{tmp_path}\\{short_skill_name}\\doc.txt",
+        "long": str(skill / "doc.txt"),
+    }
+    for name, target in written.items():
+        _link(target, skill / name)
+    sibling = tmp_path / (skill.name + "2")
+    sibling.mkdir()
+    (sibling / "doc.txt").write_text("x", encoding="utf-8")
+    _link(f"{tmp_path}\\{Path(short_of(sibling)).name}\\doc.txt", skill / "sibling_short")
+    _link(f"{short_parent}\\{sibling.name}\\doc.txt", skill / "sibling_long")
+
+    for root in (skill, Path(short_of(skill))):
+        findings = {f.file: f.severity for f in _sc11(root)}
+
+        assert findings == {
+            "all_short": "MEDIUM",
+            "short_ancestors_long_name": "MEDIUM",
+            "long_ancestors_short_name": "MEDIUM",
+            "long": "MEDIUM",
+            "sibling_short": "HIGH",
+            "sibling_long": "HIGH",
+        }, root
+
+
+def test_sc11_root_texts_keeps_the_given_spelling_when_the_short_lookup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with monkeypatch.context() as patched:
+        patched.setattr(supply_chain.os, "name", "nt")
+        patched.setattr(supply_chain.os.path, "abspath", lambda path: path)
+        patched.setattr(
+            supply_chain.sc11_windows,
+            "expand_short_names",
+            lambda _path: "C:\\Users\\Alexander\\skill",
+        )
+        patched.setattr(supply_chain.sc11_windows, "short_names", lambda path: path)
+        root_text, spellings = supply_chain._sc11_root_texts("C:\\Users\\ALEXAN~1\\skill")
+
+    assert root_text == "C:/Users/Alexander/skill"
+    assert spellings is not None
+    assert spellings[2] == frozenset({"alexander", "alexan~1"})
+    assert supply_chain._sc11_parts_below_root(
+        "C:/Users/ALEXAN~1/skill/doc.txt", root_text, spellings
+    ) == ["doc.txt"]
+
+
+@pytest.mark.parametrize(
+    ("root", "target", "expected"),
+    [
+        ("C:/Users/a/skill", "C:/Users/a/skill/x", ["x"]),
+        ("C:/Users/a/skill", "/Users/a/skill/x", None),
+        ("//srv/share/skill", "/srv/share/skill/x", None),
+        ("//?/C:/skill", "/?/C:/skill/x", None),
+        ("/tmp/skill", "/tmp/skill/x", ["x"]),
+    ],
+    ids=["drive-root", "drive-root-single-slash-target", "unc-root", "extended-root", "posix-root"],
+)
+def test_sc11_parts_below_root_reads_the_target_the_way_windows_does(
+    root, target, expected
+) -> None:
+    spellings = supply_chain._sc11_spellings(root)
+
+    assert supply_chain._sc11_parts_below_root(target, root, spellings) == expected
+    assert supply_chain._sc11_parts_below_root(target, root) == expected

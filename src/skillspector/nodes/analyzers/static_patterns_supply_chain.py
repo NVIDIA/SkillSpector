@@ -4112,13 +4112,42 @@ def _sc11_is_absolute(target: str) -> bool:
     return target.startswith("/") or bool(_SC11_WINDOWS_DRIVE.match(target))
 
 
-def _sc11_parts_below_root(target: str, root_text: str) -> list[str] | None:
+def _sc11_spellings(*texts: str) -> list[frozenset[str]] | None:
+    """The names each component of one directory can be written with, from its spellings.
+
+    The texts are the same absolute path spelled in different ways; only those with the
+    same number of components as the first are used. Names are case-folded, because the
+    result is matched on Windows only.
+    """
+    split = [[part for part in text.split("/") if part not in ("", ".")] for text in texts]
+    if not split or not split[0]:
+        return None
+    same = [parts for parts in split if len(parts) == len(split[0])]
+    return [frozenset(name.casefold() for name in column) for column in zip(*same, strict=True)]
+
+
+def _sc11_parts_below_root(
+    target: str, root_text: str, spellings: list[frozenset[str]] | None = None
+) -> list[str] | None:
     """Split an absolute *target* into its components below the skill root.
 
     The match is lexical and nothing is collapsed: a ``..`` stays in the result so
     that it is applied only after any link in front of it has been expanded.
+    With *spellings*, each component of the root may be written in any of its spellings
+    independently of the others (long, short or as given), but only whole components.
+    A UNC or ``\\\\?\\`` root is never matched by a text in a single-slash form, which
+    Windows resolves on the current drive instead of on the share.
     """
+    if root_text.startswith("//"):
+        return None
     parts = [part for part in target.split("/") if part not in ("", ".")]
+    if spellings is not None:
+        head = parts[: len(spellings)]
+        if len(head) < len(spellings):
+            return None
+        if any(name.casefold() not in names for name, names in zip(head, spellings, strict=True)):
+            return None
+        return parts[len(spellings) :]
     root_parts = [part for part in root_text.split("/") if part not in ("", ".")]
     head = parts[: len(root_parts)]
     if os.name == "nt":
@@ -4331,7 +4360,7 @@ def _sc11_classify_link(
     *,
     pinned: bool | None = None,
     root_fd: int | None = None,
-    root_alias: str | None = None,
+    root_spellings: list[frozenset[str]] | None = None,
 ) -> tuple[str, str, str | None]:
     """Classify a link as ``outside``, ``internal``, ``dangling`` or ``unverified``.
 
@@ -4359,7 +4388,9 @@ def _sc11_classify_link(
     try:
         if target is None:
             target = probe.readlink(posixpath.basename(link_rel))
-        kind, evidence = _sc11_resolve(probe, root_text, _sc11_native_target(target), root_alias)
+        kind, evidence = _sc11_resolve(
+            probe, root_text, _sc11_native_target(target), root_spellings
+        )
         return kind, evidence, target
     except _Sc11UnverifiedError:
         return "unverified", "/".join(probe.walked) or ".", target
@@ -4372,23 +4403,31 @@ def _sc11_classify_link(
 _SC11_MISSING_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG})
 
 
-def _sc11_root_texts(skill_path: str) -> tuple[str, str | None]:
-    """The scan root as text for matching link targets, and the spelling it was given in.
+def _sc11_root_texts(skill_path: str) -> tuple[str, list[frozenset[str]] | None]:
+    """The scan root as text for matching link targets, and the spellings of its components.
 
-    Only Windows has a second spelling: the root with its 8.3 short names spelled out is
-    the main text, because tools write long paths, and the spelling the scan was started
-    with is kept for targets written the same way. Lexical apart from that one lookup.
+    Only Windows has more than one: tools write long paths, a scan may be started from a
+    path with 8.3 short names, and Windows keeps a link target as its creator wrote it.
+    Each component of the root therefore matches in its long form, in the form the scan
+    was started with, and in its own short form, whichever mix a target uses. Only the
+    root's own ancestors are read to learn these; target text is never looked up.
+    A short name is taken to name the root's component only: Windows refuses to create
+    a second directory whose real name equals an existing short name (WinError 183).
     """
     given = os.path.abspath(skill_path)
     if os.name != "nt":
         return given, None
-    given = given.replace("\\", "/")
-    expanded = sc11_windows.expand_short_names(os.path.abspath(skill_path)).replace("\\", "/")
-    return expanded, (given if given != expanded else None)
+    expanded = sc11_windows.expand_short_names(given)
+    short = sc11_windows.short_names(expanded)
+    texts = [text.replace("\\", "/") for text in (expanded, given, short)]
+    return texts[0], _sc11_spellings(*texts)
 
 
 def _sc11_resolve(
-    probe: _Sc11Probe, root_text: str, target: str, root_alias: str | None = None
+    probe: _Sc11Probe,
+    root_text: str,
+    target: str,
+    root_spellings: list[frozenset[str]] | None = None,
 ) -> tuple[str, str]:
     pending: list[str] = []
     at_file = False
@@ -4410,11 +4449,7 @@ def _sc11_resolve(
             if link_text.startswith("//"):
                 return "outside", outward_evidence
             if _sc11_is_absolute(link_text):
-                parts = _sc11_parts_below_root(link_text, root_text)
-                if parts is None and root_alias is not None:
-                    # A target written with the root's own spelling (an 8.3 short path
-                    # the scan was started from) names the same directory.
-                    parts = _sc11_parts_below_root(link_text, root_alias)
+                parts = _sc11_parts_below_root(link_text, root_text, root_spellings)
                 if parts is None:
                     return "outside", outward_evidence
                 probe.reset()
@@ -4676,7 +4711,7 @@ def _scan_shipped_bytecode_walk(
     unpinned_noted = False
     sc11_seconds = 0.0
     sc11_time_hit = False
-    root_text, root_alias = _sc11_root_texts(skill_path)
+    root_text, root_spellings = _sc11_root_texts(skill_path)
 
     def note_unpinned(path: str) -> None:
         """Say once that this platform cannot confine reads to the bundle."""
@@ -4729,7 +4764,7 @@ def _scan_shipped_bytecode_walk(
                 relative_path,
                 pinned=pinned_traversal,
                 root_fd=root_fd,
-                root_alias=root_alias,
+                root_spellings=root_spellings,
             )
         except OSError as exc:
             # The entry is known to be a shipped link even though it could not be read.

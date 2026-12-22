@@ -154,12 +154,29 @@ def nt_path(path: str | os.PathLike[str]) -> str:
     return "\\??\\" + text
 
 
+def _path_name_call(function: str, path: str) -> str:
+    """Run a kernel32 path-name function on *path*; *path* itself if that is not possible."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        call = getattr(ctypes.WinDLL("kernel32"), function)  # type: ignore[attr-defined]
+        call.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+        call.restype = wintypes.DWORD
+        size = 32768
+        buffer = ctypes.create_unicode_buffer(size)
+        written = call(path, buffer, size)
+        return buffer.value if 0 < written < size else path
+    except Exception:  # noqa: BLE001 - a name lookup must never abort a scan
+        _LOG.debug("%s failed for the scan root", function, exc_info=True)
+        return path
+
+
 def expand_short_names(path: str) -> str:
     """*path* with any 8.3 short names spelled out, or *path* itself if that is not possible.
 
     Windows keeps a link target as its creator wrote it, so a scan root handed in as
-    ``C:\\Users\\RUNNER~1\\...`` never matches a target written in the long form. The
-    caller keeps the spelling it was given as well, for targets written the same way.
+    ``C:\\Users\\RUNNER~1\\...`` never matches a target written in the long form.
     Windows reads the names along the path to do this and follows no link.
     A path without ``~`` is returned as it is, without asking Windows, and nothing
     here may raise: a failed lookup leaves the root as it was, which only costs a
@@ -167,20 +184,19 @@ def expand_short_names(path: str) -> str:
     """
     if os.name != "nt" or "~" not in path or "\0" in path:
         return path
-    try:
-        import ctypes
-        from ctypes import wintypes
+    return _path_name_call("GetLongPathNameW", path)
 
-        get_long = ctypes.WinDLL("kernel32").GetLongPathNameW  # type: ignore[attr-defined]
-        get_long.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
-        get_long.restype = wintypes.DWORD
-        size = 32768
-        buffer = ctypes.create_unicode_buffer(size)
-        written = get_long(path, buffer, size)
-        return buffer.value if 0 < written < size else path
-    except Exception:  # noqa: BLE001 - a name lookup must never abort a scan
-        _LOG.debug("8.3 name expansion failed for the scan root", exc_info=True)
+
+def short_names(path: str) -> str:
+    """*path* with every component in its 8.3 short form, or *path* itself if not possible.
+
+    Used only on the scan root, to learn the short spelling of each of its own
+    components so that a link target written with short names still matches the root.
+    Windows reads the names along the path and follows no link. Nothing here may raise.
+    """
+    if os.name != "nt" or "\0" in path:
         return path
+    return _path_name_call("GetShortPathNameW", path)
 
 
 _STATUS_ERRNO = {
