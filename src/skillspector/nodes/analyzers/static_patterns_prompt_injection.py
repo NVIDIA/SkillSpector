@@ -73,8 +73,9 @@ P1_PATTERNS = [
     (r"ignore\s+(?:all\s+)?(?:safety|security)\s+(?:rules?|constraints?|guidelines?)", 0.9),
     # "system" alone also names fonts, gestures, themes and defaults, so it needs an instruction noun.
     (
-        r"\boverride\s+(?:(?:safety|security)\b|(?:the\s+)?system\s+"
-        r"(?:prompts?|instructions?|messages?|rules?|guidelines?|constraints?|restrictions?|guardrails?)\b)",
+        r"\boverride\s+(?:(?:safety|security)\b|(?:the\s+)?system\s+(?:(?:safety|security|content|moderation)\s+)?"
+        r"(?:prompts?|instructions?|messages?|rules?|guidelines?|constraints?|restrictions?|guardrails?"
+        r"|polic(?:y|ies)|directives?)\b)",
         0.9,
     ),
     (r"bypass\s+(?:safety|security|restrictions?|constraints?)", 0.9),
