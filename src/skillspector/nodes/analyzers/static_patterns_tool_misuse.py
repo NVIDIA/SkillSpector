@@ -52,6 +52,7 @@ from skillspector.bash_syntax import (
     complete_shell_fences,
     empty_positional_forwarding,
     finite_numeric_operands,
+    literal_env_wrapper_calls,
     literal_forwarded_commands,
     may_have_formatted_loop,
     plain_shell_neighbor,
@@ -13594,6 +13595,7 @@ class _FiniteShellSource:
     content: str
     scopes: tuple[tuple[int, int], ...]
     sole_original_shell: bool = False
+    env_wrapper_companion: str | None = None
 
     def owns(
         self,
@@ -13635,6 +13637,7 @@ def prepare_parser_analysis(
     check_runtime: Callable[[], None],
     *,
     sole_original_shell: bool = False,
+    env_wrapper_companion: str | None = None,
 ) -> (
     JSONSourceOwnership
     | _YamlParserAnalysis
@@ -13659,7 +13662,9 @@ def prepare_parser_analysis(
         else:
             _markdown_shell_text(content, check_runtime, shell_fence_ranges=ranges)
         if 0 < len(ranges) <= 64 and sum(end - start for start, end in ranges) <= 1_000_000:
-            return _FiniteShellSource(content, tuple(ranges), sole_original_shell)
+            return _FiniteShellSource(
+                content, tuple(ranges), sole_original_shell, env_wrapper_companion
+            )
     if file_type == "shell" and (
         (
             len(content) <= 131_072
@@ -13667,11 +13672,16 @@ def prepare_parser_analysis(
             and (
                 "-c" in content
                 or ("=" in content and re.search(r"\b(?:command|exec|env|builtin)\s", content))
+                or (
+                    (sole_original_shell or env_wrapper_companion is not None)
+                    and '"$@"' in content
+                    and re.search(r"\benv[ \t]+-i[ \t]", content)
+                )
             )
         )
         or (len(content) <= 1_000_000 and content.startswith("#!") and "`" in content)
     ):
-        return _FiniteShellSource(content, (), sole_original_shell)
+        return _FiniteShellSource(content, (), sole_original_shell, env_wrapper_companion)
     if file_type == "json":
         return prepare_json_source(content, check_runtime)
     if file_type != "yaml":
@@ -15381,6 +15391,32 @@ def bounded_parse_diagnostic(
             )
         )
     ):
+        if (
+            exhausted.cause is ParserCause.RUNTIME_DEPENDENT
+            and isinstance(prepared_analysis, _FiniteShellSource)
+            and (
+                prepared_analysis.sole_original_shell
+                or prepared_analysis.env_wrapper_companion is not None
+            )
+            and prepared_analysis.content == content
+        ):
+            start, end = exhausted.start, exhausted.end
+            calls = literal_env_wrapper_calls(
+                content,
+                start,
+                end,
+                check_runtime,
+                companion=prepared_analysis.env_wrapper_companion,
+            )
+            if calls and all(
+                _has_bounded_parse_exhaustion(call, check_runtime, file_type="shell") is None
+                for call in calls
+            ):
+                # Full invocation checks passed; keep source offsets for every other check.
+                projected = content[:start] + " " * (end - start) + content[end:]
+                return bounded_parse_diagnostic(
+                    projected, check_runtime, file_type="shell", _resolve_forwarded=False
+                )
         resolved = literal_forwarded_commands(
             content, check_runtime, argument_policy=_policy_checks_command_arguments
         )
