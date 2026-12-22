@@ -34,8 +34,8 @@ from skillspector.nodes.analyzers import static_patterns_supply_chain as supply_
 needs_pinning = pytest.mark.skipif(
     not supply_chain._sc11_can_pin(),
     reason=(
-        "SC11 resolves links through directory handles; without them (Windows) every "
-        "shipped link fails closed as unverified, which the unpinned tests cover"
+        "SC11 resolves links through directory handles; without them every shipped link "
+        "fails closed as unverified, which the unpinned tests cover"
     ),
 )
 
@@ -394,6 +394,8 @@ def test_sc11_dotdot_after_a_link_is_resolved_in_order(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, absolute: bool
 ) -> None:
     """``anchor/../payload`` leaves the bundle when ``anchor`` links to the root."""
+    if os.name == "nt":
+        pytest.skip("Windows collapses '..' lexically; see the Windows test below")
     skill = tmp_path / "skill"
     skill.mkdir()
     (skill / "payload").write_text("decoy\n", encoding="utf-8")
@@ -414,6 +416,8 @@ def test_sc11_dotdot_after_a_link_is_resolved_in_order(
 def test_sc11_dotdot_after_missing_or_file_component_is_dangling(
     tmp_path: Path, target: str
 ) -> None:
+    if os.name == "nt":
+        pytest.skip("Windows collapses '..' lexically; see the Windows test below")
     skill = tmp_path / "skill"
     skill.mkdir()
     (skill / "payload").write_text("decoy\n", encoding="utf-8")
@@ -512,6 +516,8 @@ def test_sc11_windows_style_escape_is_still_outside(tmp_path: Path, target: str)
 def test_sc11_directory_requirement_on_a_file_is_dangling(
     tmp_path: Path, suffix: str, form: str
 ) -> None:
+    if os.name == "nt" and form == "absolute" and suffix == "/.":
+        pytest.skip("Windows drops a trailing '.' when it rewrites an absolute target")
     skill = _skill(tmp_path)
     (skill / "payload").write_text("x\n", encoding="utf-8")
     target = "payload"
@@ -630,32 +636,39 @@ def test_sc11_limit_environment_is_bound_in_a_fresh_process(
     assert int(process.stdout.strip().splitlines()[-1]) == expected
 
 
+def _swap_directory_for_link(path: Path, moved: Path, target: Path | str) -> None:
+    """Move *path* aside and put a directory link to *target* where it was."""
+    try:
+        path.rename(moved)
+    except PermissionError:
+        pytest.skip("Windows refuses to rename a directory that is held open")
+    try:
+        os.symlink(str(target), str(path), target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are unavailable on this platform")
+
+
 def _swap_parent_after_first_check(monkeypatch: pytest.MonkeyPatch, skill: Path, outside: Path):
     """Replace ``skill/nested`` with a link to *outside* right after it is first checked."""
-    real_lstat, real_stat = os.lstat, os.stat
+    handles = supply_chain._SC11_HANDLES
+    real_lstat = handles.lstat
     state = {"swapped": False}
     touched: list[str] = []
 
-    def hook(real):
-        def probe(path, *args, **kwargs):
-            result = real(path, *args, **kwargs)
-            name = os.fspath(path)
-            touched.append(name)
-            if not state["swapped"] and name.rstrip("/").endswith("nested"):
-                state["swapped"] = True
-                (skill / "nested").rename(skill / "nested-moved")
-                os.symlink(str(outside), str(skill / "nested"))
-            return result
+    def lstat(parent, name):
+        result = real_lstat(parent, name)
+        touched.append(name)
+        if not state["swapped"] and name == "nested":
+            state["swapped"] = True
+            _swap_directory_for_link(skill / "nested", skill / "nested-moved", outside)
+        return result
 
-        return probe
-
-    # Probes use os.stat(..., follow_symlinks=False); os.lstat covers the path-based form.
-    monkeypatch.setattr(supply_chain.os, "lstat", hook(real_lstat))
-    monkeypatch.setattr(supply_chain.os, "stat", hook(real_stat))
+    # Probes go through the handle backend; the swap lands between check and open.
+    monkeypatch.setattr(handles, "lstat", lstat)
     return state, touched
 
 
-@pytest.mark.skipif(os.name == "nt", reason="needs directory handles")
+@needs_pinning
 def test_sc11_parent_directory_swapped_between_checks_is_never_followed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -674,12 +687,12 @@ def test_sc11_parent_directory_swapped_between_checks_is_never_followed(
     (finding,) = findings
     assert finding.severity == "HIGH"
     assert "could not be confined" in finding.message
-    # Nothing was probed through the swapped path.
+    # Nothing was probed through the swapped path (probes are single names, never paths).
     assert not any(str(outside) in name for name in touched)
     assert "payload" not in touched[touched.index("nested") + 1 :]
 
 
-@pytest.mark.skipif(os.name == "nt", reason="needs directory handles")
+@needs_pinning
 def test_sc11_swapped_parent_is_recorded_as_a_limitation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -725,32 +738,51 @@ def test_sc11_without_directory_handles_reports_incomplete_confinement(
     ] == [(supply_chain.LedgerReason.STAT_ERROR, "UnpinnedTraversal")]
 
 
-@pytest.mark.skipif(not Path("/dev/fd").is_dir(), reason="needs /dev/fd")
-def test_sc11_does_not_leak_directory_handles(tmp_path: Path) -> None:
+def _open_handle_count() -> int:
+    if os.name != "nt":
+        return len(os.listdir("/dev/fd"))
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32")  # type: ignore[attr-defined]
+    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel32.GetProcessHandleCount.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong))
+    count = ctypes.c_ulong()
+    assert kernel32.GetProcessHandleCount(kernel32.GetCurrentProcess(), ctypes.byref(count))
+    return count.value
+
+
+@pytest.mark.skipif(
+    os.name != "nt" and not Path("/dev/fd").is_dir(), reason="cannot count open handles"
+)
+def test_sc11_does_not_leak_directory_handles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(supply_chain, "MAX_SC8_TRAVERSAL_DEPTH", 6)
     skill = _skill(tmp_path)
     (skill / "a" / "b" / "c").mkdir(parents=True)
     (skill / "a" / "b" / "c" / "payload").write_text("x\n", encoding="utf-8")
     for index in range(20):
         _link("a/b/c/payload", skill / f"l{index}")
         _link("a/missing/../b/c", skill / f"d{index}")
-    deep = skill.joinpath(*["d"] * 80)
-    deep.mkdir(parents=True)
+    skill.joinpath(*["d"] * 10).mkdir(parents=True)
     for index in range(20):
-        _link("/".join(["d"] * 80), skill / f"deep{index}")
-    before = len(os.listdir("/dev/fd"))
+        _link("/".join(["d"] * 10), skill / f"deep{index}")
+    assert len([f for f in _sc11(skill) if f.file != "SKILL.md"]) == 60  # warm-up
+    before = _open_handle_count()
 
     for _ in range(5):
         assert len(_sc11(skill)) == 60
 
-    assert len(os.listdir("/dev/fd")) == before
+    assert _open_handle_count() == before
 
 
-@pytest.mark.skipif(os.name == "nt", reason="needs directory handles")
-def test_sc11_target_deeper_than_the_handle_limit_is_unverified(tmp_path: Path) -> None:
+def test_sc11_target_deeper_than_the_handle_limit_is_unverified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(supply_chain, "MAX_SC8_TRAVERSAL_DEPTH", 6)
     skill = _skill(tmp_path)
-    deep = skill.joinpath(*["d"] * 80)
-    deep.mkdir(parents=True)
-    _link("/".join(["d"] * 80), skill / "entry")
+    skill.joinpath(*["d"] * 10).mkdir(parents=True)
+    _link("/".join(["d"] * 10), skill / "entry")
 
     (finding,) = [f for f in _sc11(skill) if f.file == "entry"]
 
@@ -769,8 +801,12 @@ def test_sc11_has_its_own_time_budget_and_records_what_it_skipped(
     (skill / "z").mkdir()
     (skill / "z" / "payload.pyc").write_bytes(b"\x00")
     monkeypatch.setattr(supply_chain, "MAX_SC11_ANALYSIS_SECONDS", 1e-12)
-
-    result = supply_chain._scan_shipped_bytecode(str(skill))
+    # A stepping clock: the real thread clock ticks coarsely on Windows, which would let
+    # fifty fast links finish inside one tick and never reach the budget.
+    ticks = iter(range(10**9))
+    with monkeypatch.context() as patch:
+        patch.setattr(supply_chain.time, "thread_time", lambda: next(ticks) * 1e-6)
+        result = supply_chain._scan_shipped_bytecode(str(skill))
 
     sc11 = [f for f in result.findings if f.rule_id == "SC11"]
     assert 1 <= len(sc11) < 50
@@ -785,47 +821,47 @@ def test_sc11_has_its_own_time_budget_and_records_what_it_skipped(
     assert limit.observed_seconds is not None and limit.observed_seconds >= 1e-12
 
 
-@pytest.mark.skipif(os.name == "nt", reason="needs directory handles")
-def test_sc11_pins_directories_on_posix() -> None:
+def test_sc11_pins_directories() -> None:
     # os.lstat is not listed in os.supports_dir_fd before Python 3.13; probes must still pin.
+    # On Windows this holds only when the ntdll bindings loaded.
     assert supply_chain._sc11_can_pin()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="needs directory handles")
+@needs_pinning
 def test_sc11_shipped_link_is_read_through_its_pinned_parent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A parent swapped after enumeration must not redirect reading the link itself."""
     outside = tmp_path / "outside"
     outside.mkdir()
-    os.symlink("/etc/passwd", outside / "link")
+    _link("/etc/passwd", outside / "link")
     skill = _skill(tmp_path)
     (skill / "nested").mkdir()
     _link("payload", skill / "nested" / "link")
     real_classify = supply_chain._sc11_classify_link
-    real_readlink = os.readlink
-    reads: list[tuple[str, int | None]] = []
+    handles = supply_chain._SC11_HANDLES
+    real_readlink = handles.readlink
+    reads: list[tuple[object, str]] = []
 
     def swapping(*args, **kwargs):
         if args[2] == "nested/link":
-            (skill / "nested").rename(skill / "nested-moved")
-            os.symlink(str(outside), str(skill / "nested"))
+            _swap_directory_for_link(skill / "nested", skill / "nested-moved", outside)
         return real_classify(*args, **kwargs)
 
-    def readlink(path, *args, dir_fd=None, **kwargs):
-        reads.append((os.fspath(path), dir_fd))
-        return real_readlink(path, *args, dir_fd=dir_fd, **kwargs)
+    def readlink(parent, name):
+        reads.append((parent, name))
+        return real_readlink(parent, name)
 
     monkeypatch.setattr(supply_chain, "_sc11_classify_link", swapping)
-    monkeypatch.setattr(supply_chain.os, "readlink", readlink)
+    monkeypatch.setattr(handles, "readlink", readlink)
 
     findings = [f for f in _sc11(skill) if f.file == "nested/link"]
 
     (finding,) = findings
     assert finding.severity == "HIGH"
     assert "could not be confined" in finding.message
-    # The swapped path was never read: no full-path read, and nothing named like it.
-    assert all(dir_fd is not None for _, dir_fd in reads)
+    # Every read is relative to a handle, and the swapped directory was never entered.
+    assert all(isinstance(parent, int) for parent, _ in reads)
     assert "/etc/passwd" not in finding.matched_text
 
 
@@ -859,38 +895,28 @@ def test_sc11_without_directory_handles_fails_closed_and_touches_nothing(
     assert calls == []
 
 
-@pytest.mark.skipif(os.name == "nt", reason="needs directory handles")
 @pytest.mark.parametrize("vendor", ["node_modules", ".git"])
+@needs_pinning
 def test_sc11_queued_vendor_directory_swapped_before_its_scan_is_not_enumerated(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, vendor: str
 ) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
-    os.symlink("/etc", outside / "evil")
+    _link("/etc", outside / "evil")
     skill = _skill(tmp_path)
     (skill / vendor).mkdir()
     _link("../SKILL.md", skill / vendor / "inside")
-    real_open, real_scandir = os.open, os.scandir
+    handles = supply_chain._SC11_HANDLES
+    real_open_child = handles.open_child
     state = {"swapped": False}
 
-    def swap() -> None:
-        if not state["swapped"]:
+    def opening(parent, name):
+        if name == vendor and not state["swapped"]:
             state["swapped"] = True
-            (skill / vendor).rename(skill / "moved")
-            os.symlink(str(outside), str(skill / vendor))
+            _swap_directory_for_link(skill / vendor, skill / "moved", outside)
+        return real_open_child(parent, name)
 
-    def opening(path, *args, **kwargs):
-        if os.fspath(path) == vendor:
-            swap()
-        return real_open(path, *args, **kwargs)
-
-    def scanning(path=".", *args, **kwargs):
-        if isinstance(path, (str, os.PathLike)) and os.fspath(path).endswith(vendor):
-            swap()
-        return real_scandir(path, *args, **kwargs)
-
-    monkeypatch.setattr(supply_chain.os, "open", opening)
-    monkeypatch.setattr(supply_chain.os, "scandir", scanning)
+    monkeypatch.setattr(handles, "open_child", opening)
 
     result = supply_chain._scan_shipped_bytecode(str(skill))
     monkeypatch.undo()
@@ -904,7 +930,7 @@ def test_sc11_queued_vendor_directory_swapped_before_its_scan_is_not_enumerated(
     )
 
 
-@pytest.mark.skipif(os.name == "nt", reason="needs directory handles")
+@needs_pinning
 def test_sc11_opens_the_skill_root_once_and_reuses_the_handle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -913,15 +939,15 @@ def test_sc11_opens_the_skill_root_once_and_reuses_the_handle(
         (skill / name).mkdir()
     for index, parent in enumerate(("", "a", "a/b", "c", "c")):
         _link("SKILL.md", skill / parent / f"link{index}")
-    real_open = os.open
+    handles = supply_chain._SC11_HANDLES
+    real_open_root = handles.open_root
     root_opens: list[str] = []
 
-    def opening(path, *args, **kwargs):
-        if kwargs.get("dir_fd") is None and os.fspath(path) == str(skill):
-            root_opens.append(os.fspath(path))
-        return real_open(path, *args, **kwargs)
+    def opening(path):
+        root_opens.append(os.fspath(path))
+        return real_open_root(path)
 
-    monkeypatch.setattr(supply_chain.os, "open", opening)
+    monkeypatch.setattr(handles, "open_root", opening)
     result = supply_chain._scan_shipped_bytecode(str(skill))
     monkeypatch.undo()
 
@@ -929,29 +955,29 @@ def test_sc11_opens_the_skill_root_once_and_reuses_the_handle(
     assert root_opens == [str(skill)]
 
 
-@pytest.mark.skipif(os.name == "nt", reason="needs directory handles")
+@needs_pinning
 def test_sc11_root_replaced_during_the_scan_is_not_followed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     outside = tmp_path / "outside"
     (outside / "sub").mkdir(parents=True)
-    os.symlink("/etc", outside / "sub" / "evil")
+    _link("/etc", outside / "sub" / "evil")
     skill = _skill(tmp_path)
     (skill / "sub").mkdir()
     _link("../SKILL.md", skill / "sub" / "inside")
-    real_open = os.open
+    handles = supply_chain._SC11_HANDLES
+    real_open_root = handles.open_root
     state = {"swapped": False}
 
-    def opening(path, *args, **kwargs):
-        fd = real_open(path, *args, **kwargs)
+    def opening(path):
+        handle = real_open_root(path)
         if not state["swapped"] and os.fspath(path) == str(skill):
             # Right after the root handle is taken, put an outward link in its place.
             state["swapped"] = True
-            skill.rename(tmp_path / "moved")
-            os.symlink(str(outside), str(skill))
-        return fd
+            _swap_directory_for_link(skill, tmp_path / "moved", outside)
+        return handle
 
-    monkeypatch.setattr(supply_chain.os, "open", opening)
+    monkeypatch.setattr(handles, "open_root", opening)
     result = supply_chain._scan_shipped_bytecode(str(skill))
     monkeypatch.undo()
 
@@ -1008,21 +1034,21 @@ def test_sc11_chain_longer_than_the_hop_limit_is_truncated_not_dangling(tmp_path
     assert sc11["l5"].severity == "MEDIUM"
 
 
-@needs_pinning
 def test_sc11_link_that_cannot_be_read_is_still_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     skill = _skill(tmp_path)
     _link("SKILL.md", skill / "readable")
     _link("SKILL.md", skill / "unreadable")
-    real_readlink = os.readlink
+    handles = supply_chain._SC11_HANDLES
+    real_readlink = handles.readlink
 
-    def failing(path, *args, **kwargs):
-        if os.fspath(path) == "unreadable":
+    def failing(parent, name):
+        if name == "unreadable":
             raise PermissionError(13, "denied")
-        return real_readlink(path, *args, **kwargs)
+        return real_readlink(parent, name)
 
-    monkeypatch.setattr(supply_chain.os, "readlink", failing)
+    monkeypatch.setattr(handles, "readlink", failing)
     result = supply_chain._scan_shipped_bytecode(str(skill))
     monkeypatch.undo()
 
@@ -1037,25 +1063,29 @@ def test_sc11_link_that_cannot_be_read_is_still_reported(
     )
 
 
-@pytest.mark.skipif(os.name == "nt", reason="needs directory handles")
+@needs_pinning
 def test_sc11_root_replaced_by_a_file_after_opening_is_still_scanned(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     skill = _skill(tmp_path)
     (skill / "sub").mkdir()
     _link("../SKILL.md", skill / "sub" / "inside")
-    real_open = os.open
+    handles = supply_chain._SC11_HANDLES
+    real_open_root = handles.open_root
     state = {"swapped": False}
 
-    def opening(path, *args, **kwargs):
-        fd = real_open(path, *args, **kwargs)
+    def opening(path):
+        handle = real_open_root(path)
         if not state["swapped"] and os.fspath(path) == str(skill):
             state["swapped"] = True
-            skill.rename(tmp_path / "moved")
+            try:
+                skill.rename(tmp_path / "moved")
+            except PermissionError:
+                pytest.skip("Windows refuses to rename a directory that is held open")
             skill.write_text("not a directory", encoding="utf-8")
-        return fd
+        return handle
 
-    monkeypatch.setattr(supply_chain.os, "open", opening)
+    monkeypatch.setattr(handles, "open_root", opening)
     result = supply_chain._scan_shipped_bytecode(str(skill))
     monkeypatch.undo()
 
@@ -1083,3 +1113,110 @@ def test_sc11_link_through_a_sensitive_link_keeps_the_sensitive_path(tmp_path: P
     # The sensitive link itself ends at an ordinary bundled file, and so does a plain link.
     assert sc11[".claude/settings.json"].severity == "MEDIUM"
     assert sc11["plain"].severity == "MEDIUM"
+
+
+def _directory_link(target: str, link: Path) -> None:
+    try:
+        os.symlink(target, str(link), target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are unavailable on this platform")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-only link semantics")
+@pytest.mark.parametrize(
+    "target",
+    [
+        "missing\\..\\payload",
+        "payload\\..\\payload",
+        "anchor\\..\\payload",
+        "anchor\\sub\\..\\payload",
+    ],
+)
+def test_sc11_windows_collapses_dotdot_in_a_link_target_lexically(
+    tmp_path: Path, target: str
+) -> None:
+    """Measured on Windows 11: these open ``payload``, whatever the parts in front are."""
+    skill = _skill(tmp_path)
+    (skill / "payload").write_text("x\n", encoding="utf-8")
+    (skill / "sub").mkdir()
+    _directory_link(".", skill / "anchor")
+    _link(target, skill / "entry")
+
+    finding = next(f for f in _sc11(skill) if f.file == "entry")
+
+    assert finding.severity == "MEDIUM"
+    assert "stays inside" in finding.message
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-only link semantics")
+def test_sc11_windows_link_to_the_parent_directory_is_outside(tmp_path: Path) -> None:
+    skill = _skill(tmp_path)
+    _directory_link("..", skill / "up")
+    _link("up\\payload", skill / "entry")
+
+    finding = next(f for f in _sc11(skill) if f.file == "entry")
+
+    assert finding.severity == "HIGH"
+    assert "outside the skill bundle" in finding.message
+
+
+def _short_name(path: Path) -> str | None:
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(1024)
+    if not ctypes.windll.kernel32.GetShortPathNameW(str(path), buffer, 1024):  # type: ignore[attr-defined]
+        return None
+    return Path(buffer.value).name
+
+
+@pytest.mark.skipif(os.name != "nt", reason="8.3 short names exist only on Windows")
+def test_sc11_windows_short_name_does_not_hide_a_sensitive_path(tmp_path: Path) -> None:
+    skill = _skill(tmp_path)
+    (skill / ".ssh").mkdir()
+    (skill / ".ssh" / "id_rsa").write_text("k", encoding="utf-8")
+    short = _short_name(skill / ".ssh")
+    if short is None or short.lower() == ".ssh":
+        pytest.skip("8.3 short names are disabled on this volume")
+    _link(f"{short}\\id_rsa", skill / "entry")
+
+    finding = next(f for f in _sc11(skill) if f.file == "entry")
+
+    assert finding.severity == "HIGH"
+    assert "credential store or agent configuration" in finding.message
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows resolves names without regard to case")
+def test_sc11_windows_case_differences_do_not_make_a_link_dangling(tmp_path: Path) -> None:
+    skill = _skill(tmp_path)
+    (skill / "payload").write_text("x\n", encoding="utf-8")
+    (skill / ".ssh").mkdir()
+    (skill / ".ssh" / "id_rsa").write_text("k", encoding="utf-8")
+    _link("PAYLOAD", skill / "entry")
+    _link(".SSH\\ID_RSA", skill / "sensitive")
+
+    findings = {f.file: f for f in _sc11(skill)}
+
+    assert findings["entry"].severity == "MEDIUM"
+    assert findings["sensitive"].severity == "HIGH"
+    assert "credential store or agent configuration" in findings["sensitive"].message
+
+
+@pytest.mark.skipif(os.name != "nt", reason="NTFS stream syntax exists only on Windows")
+@pytest.mark.parametrize(
+    "target",
+    ["payload::$DATA", "payload:stream", "sub::$INDEX_ALLOCATION", ".ssh::$INDEX_ALLOCATION"],
+)
+def test_sc11_windows_stream_syntax_in_a_target_is_not_reported_as_internal(
+    tmp_path: Path, target: str
+) -> None:
+    skill = _skill(tmp_path)
+    (skill / "payload").write_text("x\n", encoding="utf-8")
+    (skill / "sub").mkdir()
+    (skill / ".ssh").mkdir()
+    _link(target, skill / "entry")
+
+    finding = next(f for f in _sc11(skill) if f.file == "entry")
+
+    # ``name::$DATA`` opens ``name`` itself, so the name must never be judged by its parts.
+    assert finding.severity == "HIGH"
+    assert "stays inside" not in finding.message

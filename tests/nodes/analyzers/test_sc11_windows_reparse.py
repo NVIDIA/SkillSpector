@@ -1,0 +1,190 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""SC11 on Windows: reading reparse points without following them.
+
+These tests build reparse buffers by hand, so they run on every platform and CI can
+exercise the parser even though it has no Windows runner.
+"""
+
+from __future__ import annotations
+
+import struct
+
+import pytest
+
+from skillspector.nodes.analyzers import sc11_windows
+from skillspector.nodes.analyzers import static_patterns_supply_chain as supply_chain
+
+SYMLINK = 0xA000000C
+MOUNT_POINT = 0xA0000003
+
+
+def _buffer(
+    tag: int,
+    substitute: str,
+    print_name: str = "",
+    flags: int | None = None,
+    *,
+    sub_offset: int | None = None,
+    data_length: int | None = None,
+) -> bytes:
+    sub = substitute.encode("utf-16-le", "surrogatepass")
+    printed = print_name.encode("utf-16-le", "surrogatepass")
+    path = sub + printed
+    names = struct.pack(
+        "<HHHH",
+        0 if sub_offset is None else sub_offset,
+        len(sub),
+        len(sub),
+        len(printed),
+    )
+    body = names + (struct.pack("<I", flags) if tag == SYMLINK else b"") + path
+    length = len(body) if data_length is None else data_length
+    return struct.pack("<IHH", tag, length, 0) + body
+
+
+def test_relative_symlink_is_read_with_its_relative_flag() -> None:
+    target = sc11_windows.parse_reparse_buffer(
+        _buffer(SYMLINK, "..\\docs\\readme.txt", "..\\docs\\readme.txt", flags=1)
+    )
+    assert target == sc11_windows.ReparseTarget(
+        kind="symlink",
+        substitute="..\\docs\\readme.txt",
+        print_name="..\\docs\\readme.txt",
+        relative=True,
+    )
+
+
+def test_absolute_symlink_keeps_the_nt_prefix() -> None:
+    target = sc11_windows.parse_reparse_buffer(
+        _buffer(SYMLINK, "\\??\\C:\\Windows\\win.ini", "C:\\Windows\\win.ini", flags=0)
+    )
+    assert target is not None
+    assert (target.kind, target.relative) == ("symlink", False)
+    assert target.substitute == "\\??\\C:\\Windows\\win.ini"
+    assert target.print_name == "C:\\Windows\\win.ini"
+
+
+def test_junction_is_always_absolute() -> None:
+    target = sc11_windows.parse_reparse_buffer(
+        _buffer(MOUNT_POINT, "\\??\\C:\\Users\\bened\\secret", "C:\\Users\\bened\\secret")
+    )
+    assert target is not None
+    assert (target.kind, target.relative) == ("junction", False)
+    assert target.substitute == "\\??\\C:\\Users\\bened\\secret"
+
+
+def test_names_may_be_unicode_and_lone_surrogates_survive() -> None:
+    target = sc11_windows.parse_reparse_buffer(
+        _buffer(SYMLINK, "dir\\\u6587\u4ef6\ud800", "", flags=1)
+    )
+    assert target is not None
+    assert target.substitute == "dir\\\u6587\u4ef6\ud800"
+
+
+def test_other_reparse_tags_are_not_links() -> None:
+    # OneDrive placeholders, deduplicated files and the like are not links to follow.
+    assert sc11_windows.parse_reparse_buffer(_buffer(0x9000001A, "x", flags=0)) is None
+
+
+@pytest.mark.parametrize(
+    "buffer",
+    [
+        b"",
+        b"\x0c\x00\x00",
+        _buffer(SYMLINK, "a", flags=1)[:-2],
+        _buffer(SYMLINK, "a", flags=1, data_length=2000),
+        _buffer(SYMLINK, "a", flags=1, sub_offset=4000),
+        _buffer(SYMLINK, "a", flags=1, sub_offset=1),
+        _buffer(MOUNT_POINT, "\\??\\C:\\a\x00b"),
+        _buffer(SYMLINK, "", "", flags=1)[:10],
+    ],
+)
+def test_malformed_buffers_are_rejected(buffer: bytes) -> None:
+    with pytest.raises(ValueError):
+        sc11_windows.parse_reparse_buffer(buffer)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "\\??\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\payload",
+        "\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\payload",
+        "\\??\\GLOBALROOT\\Device\\HarddiskVolume3\\secret",
+        "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\secret",
+    ],
+)
+def test_nt_namespace_targets_never_look_like_relative_paths(target: str) -> None:
+    # Stripping the prefix used to leave "Volume{...}/payload", a plain relative path.
+    assert supply_chain._sc11_normalize_target(target).startswith("//")
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("\\??\\C:\\Windows\\win.ini", "C:/Windows/win.ini"),
+        ("\\\\?\\C:\\Windows", "C:/Windows"),
+        ("\\??\\UNC\\host\\share\\x", "//host/share/x"),
+        ("..\\docs\\a", "../docs/a"),
+    ],
+)
+def test_ordinary_targets_are_still_normalized(target: str, expected: str) -> None:
+    assert supply_chain._sc11_normalize_target(target) == expected
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "",
+        ".",
+        "..",
+        "a/b",
+        "a\\b",
+        "a:b",
+        "a::$DATA",
+        "a::$INDEX_ALLOCATION",
+        "a*",
+        "a?",
+        'a"',
+        "a<",
+        "a>",
+        "a|",
+        "a\x00",
+        "a\n",
+    ],
+)
+def test_names_that_nt_would_parse_are_never_opened(name: str) -> None:
+    with pytest.raises(OSError):
+        sc11_windows.check_component(name)
+
+
+@pytest.mark.parametrize("name", ["a", ".ssh", "SKILL.md", "a b", "\u6587\u4ef6", "a.b", "SSH~1"])
+def test_ordinary_names_are_accepted(name: str) -> None:
+    assert sc11_windows.check_component(name) == name
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("C:\\skill", "\\??\\C:\\skill"),
+        ("C:\\a\\..\\b", "\\??\\C:\\b"),
+        ("\\\\?\\C:\\skill", "\\??\\C:\\skill"),
+        ("\\\\host\\share\\skill", "\\??\\UNC\\host\\share\\skill"),
+        ("\\\\?\\UNC\\host\\share\\skill", "\\??\\UNC\\host\\share\\skill"),
+    ],
+)
+def test_root_paths_are_spelled_for_the_nt_object_manager(path: str, expected: str) -> None:
+    assert sc11_windows.nt_path(path) == expected

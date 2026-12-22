@@ -53,6 +53,7 @@ from collections import ChainMap
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Any, Protocol
 from urllib.parse import urlparse
 
 from packaging.requirements import InvalidRequirement, Requirement
@@ -72,6 +73,7 @@ from skillspector.inspection_ledger import (
 )
 from skillspector.logging_config import get_logger
 from skillspector.models import AnalyzerFinding, Finding, Location, Severity
+from skillspector.nodes.analyzers import sc11_windows
 from skillspector.state import (
     MAX_WORKFLOW_SECONDS,
     AnalyzerNodeResponse,
@@ -4098,6 +4100,10 @@ def _sc11_normalize_target(target: str) -> str:
     for prefix in ("\\\\?\\", "\\??\\"):
         if target.startswith(prefix):
             target = target[len(prefix) :]
+            if not _SC11_DRIVE_COMPONENT.match(target):
+                # Volume{GUID}, GLOBALROOT, Device and the like are other namespaces, not
+                # paths below the root: keep them outside instead of reading them as relative.
+                return "//" + target.replace("\\", "/")
             break
     return target.replace("\\", "/")
 
@@ -4160,6 +4166,52 @@ _SC11_OPEN_ROOT = (
 _SC11_OPEN_CHILD = _SC11_OPEN_ROOT | getattr(os, "O_NOFOLLOW", 0)
 
 
+_SC11_WINDOWS_HANDLES = sc11_windows.load()
+
+
+class _Sc11Stat(Protocol):
+    """What resolution reads from a probe: the file type bits."""
+
+    @property
+    def st_mode(self) -> int: ...
+
+
+class _PosixHandles:
+    """The directory-handle calls SC11 makes, on POSIX: file descriptors and ``dir_fd``."""
+
+    @staticmethod
+    def open_root(path: str | os.PathLike[str]) -> int:
+        return os.open(path, _SC11_OPEN_ROOT)
+
+    @staticmethod
+    def dup(handle: int) -> int:
+        return os.dup(handle)
+
+    @staticmethod
+    def close(handle: int) -> None:
+        os.close(handle)
+
+    @staticmethod
+    def open_child(parent: int, name: str) -> int:
+        return os.open(name, _SC11_OPEN_CHILD, dir_fd=parent)
+
+    @staticmethod
+    def lstat(parent: int, name: str) -> _Sc11Stat:
+        return os.stat(name, dir_fd=parent, follow_symlinks=False)
+
+    @staticmethod
+    def readlink(parent: int, name: str) -> str:
+        return os.readlink(name, dir_fd=parent)
+
+    @staticmethod
+    def real_name(parent: int, name: str) -> str:
+        return name
+
+    @staticmethod
+    def scandir(directory: int) -> Any:
+        return os.scandir(directory)
+
+
 # Decided once at import. Without directory handles, each probe resolves its whole path
 # again, so a parent directory replaced between two probes could redirect the second one
 # outside the skill. ``os.lstat`` is not listed in ``os.supports_dir_fd`` before Python
@@ -4171,7 +4223,10 @@ _SC11_CAN_PIN = (
     and hasattr(os, "O_DIRECTORY")
     and {"stat", "open", "readlink"} <= {f.__name__ for f in os.supports_dir_fd}
     and "stat" in {f.__name__ for f in os.supports_follow_symlinks}
-)
+) or (_SC11_WINDOWS_HANDLES is not None)
+
+
+_SC11_HANDLES = _SC11_WINDOWS_HANDLES or _PosixHandles()
 
 
 def _sc11_can_pin() -> bool:
@@ -4199,18 +4254,22 @@ class _Sc11Probe:
             self.close()
             raise _Sc11UnverifiedError from exc
 
-    def lstat(self, name: str) -> os.stat_result:
-        return os.stat(name, dir_fd=self._fds[-1], follow_symlinks=False)
+    def lstat(self, name: str) -> _Sc11Stat:
+        return _SC11_HANDLES.lstat(self._fds[-1], name)
 
     def readlink(self, name: str) -> str:
-        return os.readlink(name, dir_fd=self._fds[-1])
+        return _SC11_HANDLES.readlink(self._fds[-1], name)
+
+    def canonical(self, name: str) -> str:
+        """The name as stored on disk; only differs where names are matched loosely."""
+        return _SC11_HANDLES.real_name(self._fds[-1], name)
 
     def enter(self, name: str) -> None:
         """Descend into a directory that was just seen to be a real directory."""
         if len(self._fds) >= max(1, MAX_SC8_TRAVERSAL_DEPTH):
             raise _Sc11UnverifiedError
         try:
-            self._fds.append(os.open(name, _SC11_OPEN_CHILD, dir_fd=self._fds[-1]))
+            self._fds.append(_SC11_HANDLES.open_child(self._fds[-1], name))
         except OSError as exc:
             raise _Sc11UnverifiedError from exc
         self.walked.append(name)
@@ -4220,7 +4279,7 @@ class _Sc11Probe:
 
     def leave(self) -> None:
         self.walked.pop()
-        os.close(self._fds.pop())
+        _SC11_HANDLES.close(self._fds.pop())
 
     def reset(self) -> None:
         while self.walked and len(self._fds) > 1:
@@ -4229,7 +4288,7 @@ class _Sc11Probe:
 
     def close(self) -> None:
         while self._fds:
-            os.close(self._fds.pop())
+            _SC11_HANDLES.close(self._fds.pop())
 
 
 def _sc11_root_handle(root: Path, root_fd: int | None) -> int:
@@ -4240,8 +4299,8 @@ def _sc11_root_handle(root: Path, root_fd: int | None) -> int:
     (tests, one-off classification) open it by path.
     """
     if root_fd is not None:
-        return os.dup(root_fd)
-    return os.open(root, _SC11_OPEN_ROOT)
+        return _SC11_HANDLES.dup(root_fd)
+    return _SC11_HANDLES.open_root(root)
 
 
 def _sc11_open_pinned_directory(
@@ -4255,11 +4314,11 @@ def _sc11_open_pinned_directory(
     fd = _sc11_root_handle(root, root_fd)
     try:
         for name in (part for part in relative_directory.split("/") if part):
-            child = os.open(name, _SC11_OPEN_CHILD, dir_fd=fd)
-            os.close(fd)
+            child = _SC11_HANDLES.open_child(fd, name)
+            _SC11_HANDLES.close(fd)
             fd = child
     except BaseException:
-        os.close(fd)
+        _SC11_HANDLES.close(fd)
         raise
     return fd
 
@@ -4342,6 +4401,21 @@ def _sc11_resolve(probe: _Sc11Probe, root_text: str, target: str) -> tuple[str, 
             # ``.`` so that a file in that position is reported as dangling.
             if link_text.endswith(("/", "/.")):
                 parts.append(".")
+            if os.name == "nt":
+                # Windows collapses ``..`` in a link's text lexically before it reads the
+                # disk, even through components that do not exist (measured: a link to
+                # ``missing\..\payload`` opens ``payload``). A link met on the way is
+                # expanded with the same rule, so the path below is free of ``..``.
+                chain = list(probe.walked)
+                for part in parts:
+                    if part == "..":
+                        if not chain:
+                            return "outside", outward_evidence
+                        chain.pop()
+                    else:
+                        chain.append(part)
+                probe.reset()
+                parts = chain
             pending = parts + pending
             link_text = None
         if not pending:
@@ -4358,6 +4432,7 @@ def _sc11_resolve(probe: _Sc11Probe, root_text: str, target: str) -> tuple[str, 
             probe.leave()
             continue
         try:
+            part = probe.canonical(part)
             mode = probe.lstat(part).st_mode
             if stat.S_ISLNK(mode):
                 if sensitive_hop is None:
@@ -4418,7 +4493,7 @@ def _scan_shipped_bytecode(
     root_fd: int | None = None
     if _sc11_can_pin():
         try:
-            root_fd = os.open(skill_path, _SC11_OPEN_ROOT)
+            root_fd = _SC11_HANDLES.open_root(skill_path)
         except OSError:
             root_fd = None
     try:
@@ -4430,7 +4505,7 @@ def _scan_shipped_bytecode(
         )
     finally:
         if root_fd is not None:
-            os.close(root_fd)
+            _SC11_HANDLES.close(root_fd)
 
 
 def _scan_shipped_bytecode_walk(
@@ -4780,7 +4855,10 @@ def _scan_shipped_bytecode_walk(
             )
             continue
         try:
-            with os.scandir(directory if dir_fd is None else dir_fd) as scanner:
+            scanning: Any = (
+                os.scandir(directory) if dir_fd is None else _SC11_HANDLES.scandir(dir_fd)
+            )
+            with scanning as scanner:
                 for entry in scanner:
                     if runtime_exhausted(relative_directory):
                         directory_overflow = True
@@ -4824,7 +4902,7 @@ def _scan_shipped_bytecode_walk(
             continue
         finally:
             if dir_fd is not None:
-                os.close(dir_fd)
+                _SC11_HANDLES.close(dir_fd)
         if directory_overflow:
             if runtime_stop:
                 break
