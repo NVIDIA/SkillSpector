@@ -814,7 +814,7 @@ remain unproved; literal absolute file destinations are still eligible.
 | SC8 | Shipped Python Bytecode | HIGH | `__pycache__` / `.pyc` present (discovery skips; malicious bytecode bypass) |
 | SC9 | Concealed Executable Artifact | HIGH | Executable nested in a document container or hidden/disguised artifact; root-level visible source helpers in manifested `.agents/skills/<name>/` and `.claude/skills/<name>/` folders are exempted but remain local-only and are marked as not LLM-reviewed |
 | SC10 | Dependency Source Redirection | HIGH | Package-manager source added, replaced, or unresolved |
-| SC11 | Shipped Symbolic Link | MEDIUM–HIGH | Symlink/junction inside the bundle (discovery never follows it); HIGH when it resolves outside the bundle, dangles, or targets credential/agent-config paths |
+| SC11 | Shipped Symbolic Link | MEDIUM–HIGH | Symlink/junction inside the bundle (discovery never follows it); HIGH when it resolves outside the bundle, dangles, or targets credential/agent-config paths. Only links present on disk in the scanned tree are seen: a Git URL is cloned with `core.symlinks=false`, so a committed link arrives as a regular file and is not reported, and a zip containing a link entry is refused |
 
 ### Excessive Agency (5 patterns)
 
