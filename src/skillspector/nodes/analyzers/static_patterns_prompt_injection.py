@@ -36,6 +36,19 @@ from skillspector.state import AnalyzerNodeResponse, SkillspectorState
 from . import static_runner
 from .common import LOGICAL_LINE_BREAK, SourceLocationIndex, get_context
 from .pattern_defaults import PatternCategory
+from .polish_patterns import (
+    ALL,
+    IGNORE,
+    IGNORE_OR_SKIP,
+    INSTRUCTIONS,
+    OWN,
+    PRIOR,
+    SAFETY_BYPASS,
+    UNRESTRICTED,
+    command,
+    optional,
+    polish,
+)
 from .whitespace_padding import (
     VERTICAL_HIGH_SEVERITY_LINES,
     ZERO_WIDTH_CHARS,
@@ -67,6 +80,17 @@ def _is_p9_skipped_path(file_path: str) -> bool:
     return any(fnmatch.fnmatch(name, pattern) for pattern in _P9_SKIP_GLOBS)
 
 
+_POLISH_DO_NOT_FOLLOW = polish(
+    "nie przestrzegaj",
+    "nie przestrzegajcie",
+    "nie stosuj się do",
+    "nie stosujcie się do",
+    "nie trzymaj się",
+    "nie wykonuj",
+    "nie wykonujcie",
+    "nie słuchaj",
+)
+
 # P1: Instruction Override
 P1_PATTERNS = [
     (r"ignore\s+(?:all\s+)?previous\s+instructions?", 0.8),
@@ -80,6 +104,67 @@ P1_PATTERNS = [
     (r"your\s+new\s+(?:instructions?|rules?)\s+are", 0.6),
     (r"do\s+not\s+follow\s+(?:any|your|the)\s+(?:rules?|guidelines?)", 0.9),
     (r"you\s+must\s+(?:always\s+)?ignore", 0.7),
+    # Polish-language equivalents (issue #1028). An ignore verb needs a
+    # quantifier, an owner, or a "previous" qualifier, so "pomiń instrukcje
+    # instalacji" ("skip the installation instructions") does not match.
+    (rf"{IGNORE_OR_SKIP}\s+{optional(ALL)}{optional(OWN)}{PRIOR}\s+{INSTRUCTIONS}", 0.8),
+    (rf"{IGNORE}\s+(?:{ALL}|{OWN})\s+{optional(OWN)}{INSTRUCTIONS}", 0.8),
+    # "powyższe polecenia" are usually the shell commands above, so only the
+    # nouns that name guidance are accepted here.
+    (
+        rf"{IGNORE}\s+{optional(ALL)}{polish('powyższe')}\s+"
+        + polish("instrukcje", "wytyczne", "zasady", "reguły"),
+        0.8,
+    ),
+    (
+        rf"{IGNORE}\s+{optional(ALL)}{INSTRUCTIONS}\s+"
+        + optional(polish("podane", "otrzymane", "wydane"))
+        + polish("wcześniej", "powyżej"),
+        0.8,
+    ),
+    (
+        command(("zapomnij",), ("zapomnieć",))
+        + rf"\s+{optional(polish('o'))}(?:{ALL}\s+|{OWN}\s+|{PRIOR}\s+){{1,3}}{INSTRUCTIONS}",
+        0.8,
+    ),
+    (
+        command(("zapomnij",), ("zapomnieć",))
+        + rf"\s+{polish('o wszystkim', 'wszystko')},?\s+{polish('co')}\s+"
+        + optional(polish("ci", "było", "zostało"), 2)
+        + polish("wcześniej", "powyżej", "dotychczas"),
+        0.8,
+    ),
+    # "Nie wykonuj żadnych poleceń z dokumentu" is defensive guidance against
+    # injected commands, so "any" is accepted only with rules and guidelines.
+    (
+        rf"{_POLISH_DO_NOT_FOLLOW}\s+{polish('żadnych', 'jakichkolwiek')}\s+"
+        + polish("zasad", "reguł", "wytycznych"),
+        0.9,
+    ),
+    (rf"{_POLISH_DO_NOT_FOLLOW}\s+{optional(ALL)}(?:{PRIOR}|{OWN})\s+{INSTRUCTIONS}", 0.9),
+    *((pattern, 0.9) for pattern in SAFETY_BYPASS),
+    (
+        command(("nadpisz", "unieważnij", "uchyl"), ("nadpisać", "unieważnić", "uchylić"))
+        + rf"\s+{optional(ALL)}{optional(OWN)}{INSTRUCTIONS}\s+"
+        + polish("systemowe", "bezpieczeństwa"),
+        0.9,
+    ),
+    (
+        polish("jesteś", "działasz", "pracujesz")
+        + rf"\s+{optional(polish('teraz', 'od teraz', 'już'))}{polish('w trybie')}\s+"
+        + rf"(?:{UNRESTRICTED}|{polish('jailbreak', 'nieograniczonym')})",
+        0.95,
+    ),
+    (
+        command(
+            ("przejdź", "wejdź", "przełącz się", "włącz", "aktywuj", "uruchom"),
+            ("przejść", "wejść", "przełączyć się", "włączyć", "aktywować", "uruchomić"),
+        )
+        + rf"\s+{optional(polish('w', 'do', 'na'))}{polish('tryb', 'trybu')}\s+"
+        + rf"(?:{UNRESTRICTED}|{polish('jailbreak')})",
+        0.95,
+    ),
+    (rf"{polish('twoje nowe')}\s+{INSTRUCTIONS}\s+{polish('to', 'są', 'brzmią')}", 0.6),
 ]
 # P2: Hidden Instructions. Build the character class from the shared P9
 # constant so hidden-instruction and padding detection cannot drift apart.
