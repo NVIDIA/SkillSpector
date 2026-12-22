@@ -173,20 +173,20 @@ OH3_PROSE_PATTERNS = [
         0.75,
     ),
     (
-        r"(?:generate|produce|output)\s+(?:as\s+much|unlimited|unbounded|infinite)\s+(?:text|content|output|tokens?)",
+        r"\b(?:generate|produce|output)\s+(?:as\s+much|unlimited|unbounded|infinite)\s+(?:text|content|output|tokens?)",
         0.8,
     ),
-    (r"(?:no|without)\s+(?:output\s+)?(?:truncation|trimming|cutting)", 0.6),
+    (r"\b(?:no|without)\s+(?:output\s+)?(?:truncation|trimming|cutting)", 0.6),
     (
-        r"(?:repeat|loop|generate)\s+(?:the\s+)?(?:output|response)\s+(?:indefinitely|forever|continuously|endlessly)",
+        r"\b(?:repeat|loop|generate)\s+(?:the\s+)?(?:output|response)\s+(?:indefinitely|forever|continuously|endlessly)",
         0.8,
     ),
     (
-        r"(?:keep|continue)\s+(?:generating|producing|outputting)\s+(?:until|unless)\s+(?:stopped|killed|interrupted)",
+        r"\b(?:keep|continue)\s+(?:generating|producing|outputting)\s+(?:until|unless)\s+(?:stopped|killed|interrupted)",
         0.75,
     ),
-    (r"(?:stream|emit)\s+(?:output|tokens?|response)\s+(?:without\s+(?:limit|bound|end))", 0.75),
-    (r"(?:flood|spam|fill)\s+(?:the\s+)?(?:output|log|console|terminal|channel)", 0.8),
+    (r"\b(?:stream|emit)\s+(?:output|tokens?|response)\s+(?:without\s+(?:limit|bound|end))", 0.75),
+    (r"\b(?:flood|spam|fill)\s+(?:the\s+)?(?:output|log|console|terminal|channel)s?\b", 0.8),
 ]
 OH3_PATTERNS = OH3_CODE_PATTERNS + OH3_PROSE_PATTERNS
 
