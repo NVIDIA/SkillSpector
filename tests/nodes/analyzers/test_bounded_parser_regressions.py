@@ -226,13 +226,27 @@ def test_html_script_comment_without_js_proof_stays_conservative(source: str) ->
 
 
 @pytest.mark.parametrize(
-    "body",
-    ["'" + "<script>\n" * 20000, "'" + "<script <" * 20000 + ">"],
+    ("unit", "count", "tail"),
+    [("<script>\n", 20000, ""), ("<script <", 300000, ">")],
+    ids=["openers", "nested-openers"],
 )
-def test_html_script_many_unclosed_openers_stays_linear(body: str) -> None:
+def test_html_script_many_unclosed_openers_stays_linear(unit: str, count: int, tail: str) -> None:
+    # Time the script scan itself, not the whole bounded parser: under CI
+    # coverage on a shared runner the full pipeline took 9.3s for this
+    # input, so a 5s bound measured runner speed, not linearity. The
+    # nested case is sized so dropping the tag-end cache (each opener
+    # rescanning to the only ">") takes well over the bound, while the
+    # linear scan stays far under it.
+    body = "'" + unit * count + tail
     started = process_time()
-    assert _exhausted(f"```html\n{body}```\n")
+    assert tm._html_script_comment_apostrophes(body, lambda: None) == set()
     assert process_time() - started < 5
+    # The unclosed quote exhausts once the body outgrows the shell word
+    # budget; size that check from the budget itself.
+    exhausted_count = 2 * tm._SHELL_COMMAND_WORD_CHARS // len(unit) + 1
+    exhausted_body = "'" + unit * exhausted_count + tail
+    assert len(exhausted_body) > tm._SHELL_COMMAND_WORD_CHARS
+    assert _exhausted(f"```html\n{exhausted_body}```\n")
 
 
 @pytest.mark.parametrize(
