@@ -493,3 +493,117 @@ def test_names_equal_agrees_with_the_filesystem(tmp_path, first, second) -> None
         same_on_disk = False
 
     assert sc11_windows.names_equal("t_" + first, "t_" + second) is same_on_disk
+
+
+def _fake_case_api(monkeypatch, *, handle=1, status=0, flags=1, query_raises=None, drive=3):
+    """Stand-ins for CreateFileW, NtQueryInformationFile and CloseHandle."""
+    import ctypes
+
+    log: dict = {"closed": [], "opened": [], "queries": [], "drives": []}
+
+    class _Create:
+        def __call__(self, path, *arguments):
+            log["opened"].append((path, arguments))
+            return handle
+
+    class _Query:
+        def __call__(self, opened, block, buffer, size, information_class):
+            log["queries"].append((opened, size, information_class))
+            if query_raises is not None:
+                raise query_raises
+            buffer._obj.value = flags
+            return status
+
+    class _Close:
+        def __call__(self, opened):
+            log["closed"].append(opened)
+            return 1
+
+    class _DriveType:
+        def __call__(self, root):
+            log["drives"].append(root)
+            return drive
+
+    class _Dll:
+        def __init__(self, name):
+            self.CreateFileW = _Create()
+            self.CloseHandle = _Close()
+            self.NtQueryInformationFile = _Query()
+            self.GetDriveTypeW = _DriveType()
+
+    monkeypatch.setattr(ctypes, "WinDLL", _Dll, raising=False)
+    monkeypatch.setattr(sc11_windows.os, "name", "nt")
+    return log
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"status": 0, "flags": 1}, True),
+        ({"status": 0, "flags": 0}, False),
+        ({"status": 0, "flags": 0x2}, False),
+        # Anything but a plain answer is treated as case sensitive: exact comparison.
+        ({"status": 0xC0000003}, True),
+        ({"status": -1073741821}, True),  # the same status as a signed int
+        ({"status": 0xC00000BB}, True),
+        ({"status": 0xC0000022}, True),
+        ({"handle": None}, True),
+        ({"handle": 0xFFFFFFFFFFFFFFFF}, True),
+        ({"query_raises": OSError("boom")}, True),
+        ({"query_raises": AttributeError("no such function")}, True),
+        # A network drive: the server may follow other rules, so nothing is asked of it.
+        ({"drive": 4, "status": 0, "flags": 0}, True),
+        ({"drive": 3, "status": 0, "flags": 0}, False),
+        ({"drive": 2, "status": 0, "flags": 0}, False),
+    ],
+)
+def test_case_sensitive_directory_follows_the_flag_and_fails_closed(
+    monkeypatch, kwargs, expected
+) -> None:
+    with monkeypatch.context() as patched:
+        log = _fake_case_api(patched, **kwargs)
+        assert sc11_windows.case_sensitive_directory("C:\\Users\\skill") is expected
+
+    # A handle that was opened is closed exactly once, whatever the answer.
+    opened = kwargs.get("handle", 1)
+    asked = kwargs.get("drive", 3) != 4 and opened not in (None, 0xFFFFFFFFFFFFFFFF)
+    assert log["closed"] == ([opened] if asked else [])
+    assert log["drives"] == ["C:\\"]
+    if asked:
+        # Information class 71, four bytes.
+        assert log["queries"][0][1:] == (4, 71)
+
+
+def test_case_sensitive_directory_opens_a_directory_for_attributes_only(monkeypatch) -> None:
+    with monkeypatch.context() as patched:
+        log = _fake_case_api(patched)
+        sc11_windows.case_sensitive_directory("C:\\Users\\skill")
+
+    path, arguments = log["opened"][0]
+    access, share, _security, disposition, flags, _template = arguments
+    # The extended-length form: no 260 character limit, and the path is read as written.
+    assert path == "\\\\?\\C:\\Users\\skill"
+    assert access == 0x80  # FILE_READ_ATTRIBUTES: nothing is read or written
+    assert share == 0x7
+    assert disposition == 3  # OPEN_EXISTING
+    assert flags == 0x02000000  # BACKUP_SEMANTICS, so a directory opens; links are followed
+
+
+def test_case_sensitive_directory_is_false_off_windows_and_for_a_nul(monkeypatch) -> None:
+    if __import__("os").name != "nt":
+        assert sc11_windows.case_sensitive_directory("/a/b") is False
+    with monkeypatch.context() as patched:
+        log = _fake_case_api(patched)
+        assert sc11_windows.case_sensitive_directory("C:\\a\0b") is False
+
+    assert log["opened"] == []
+
+
+def test_case_sensitive_directory_opens_a_deep_path_without_the_260_limit(monkeypatch) -> None:
+    deep = "C:\\" + "\\".join(["d" * 40] * 8)
+    with monkeypatch.context() as patched:
+        log = _fake_case_api(patched)
+        sc11_windows.case_sensitive_directory(deep)
+
+    assert len(deep) > 260
+    assert log["opened"][0][0] == "\\\\?\\" + deep

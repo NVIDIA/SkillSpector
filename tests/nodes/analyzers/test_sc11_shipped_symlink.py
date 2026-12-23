@@ -30,6 +30,7 @@ from pathlib import Path
 
 import pytest
 
+from skillspector.nodes.analyzers import sc11_windows
 from skillspector.nodes.analyzers import static_patterns_supply_chain as supply_chain
 
 needs_pinning = pytest.mark.skipif(
@@ -820,6 +821,37 @@ def test_sc11_has_its_own_time_budget_and_records_what_it_skipped(
     ]
     assert limit.limit_seconds == 1e-12
     assert limit.observed_seconds is not None and limit.observed_seconds >= 1e-12
+
+
+@needs_pinning
+def test_sc11_time_budget_charges_building_and_converting_findings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The budget SC8 shares must be charged for the whole per-link step, not only the
+    # filesystem reads: here reading costs nothing and converting a finding costs 0.1 s.
+    skill = _skill(tmp_path)
+    (skill / "payload").write_text("x\n", encoding="utf-8")
+    for index in range(10):
+        _link("payload", skill / f"l{index:02d}")
+    now = [0.0]
+    convert = supply_chain.analyzer_finding_to_finding
+
+    def slow_convert(finding: object) -> object:
+        now[0] += 0.1
+        return convert(finding)
+
+    monkeypatch.setattr(supply_chain, "MAX_SC11_ANALYSIS_SECONDS", 0.15)
+    monkeypatch.setattr(supply_chain, "analyzer_finding_to_finding", slow_convert)
+    monkeypatch.setattr(supply_chain.time, "thread_time", lambda: now[0])
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+
+    assert len([f for f in result.findings if f.rule_id == "SC11"]) == 2
+    (limit,) = [
+        item
+        for item in result.limitations
+        if item.reason == supply_chain.LedgerReason.RUNTIME_LIMIT
+    ]
+    assert limit.observed_seconds == pytest.approx(0.2)
 
 
 def test_sc11_pins_directories() -> None:
@@ -1836,3 +1868,138 @@ def test_sc11_parts_below_root_defers_name_equality_to_windows(
             supply_chain._sc11_parts_below_root("C:/Users/STRASSE/skill/x", "C:/x", spellings)
             is None
         )
+
+
+def test_sc11_exact_components_match_exactly_and_the_others_fold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A component in a case sensitive directory is matched exactly, the rest as Windows folds."""
+    spellings = supply_chain._sc11_spellings("C:/Users/Alexander/skill")
+    assert spellings is not None
+    spellings[2] = supply_chain._Sc11ExactNames(spellings[2])
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            supply_chain.sc11_windows, "names_equal", lambda a, b: a.lower() == b.lower()
+        )
+        folded = "c:/USERS/Alexander/skill/x"
+        assert supply_chain._sc11_parts_below_root(folded, "/unused", spellings) == ["x"]
+        other = "C:/Users/ALEXANDER/skill/x"
+        assert supply_chain._sc11_parts_below_root(other, "/unused", spellings) is None
+
+
+def _fake_root_lookups(patched: pytest.MonkeyPatch, case_sensitive: set[str]) -> list[str]:
+    asked: list[str] = []
+
+    def answer(path: str) -> bool:
+        asked.append(path)
+        return path in case_sensitive
+
+    patched.setattr(supply_chain.os, "name", "nt")
+    patched.setattr(supply_chain.os.path, "abspath", lambda path: path)
+    patched.setattr(supply_chain.sc11_windows, "expand_short_names", lambda path: path)
+    patched.setattr(supply_chain.sc11_windows, "short_names", lambda path: path)
+    patched.setattr(supply_chain.sc11_windows, "case_sensitive_directory", answer)
+    return asked
+
+
+def test_sc11_root_texts_ask_only_the_parent_of_each_component(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with monkeypatch.context() as patched:
+        asked = _fake_root_lookups(patched, {"C:\\Users"})
+        _text, spellings = supply_chain._sc11_root_texts("C:\\Users\\Alexander\\skill")
+
+    # The drive letter has no parent and the root's own contents are not looked up.
+    assert asked == ["C:\\", "C:\\Users", "C:\\Users\\Alexander"]
+    assert spellings is not None
+    kinds = [isinstance(names, supply_chain._Sc11ExactNames) for names in spellings]
+    assert kinds == [False, False, True, False]
+    assert supply_chain._sc11_parts_below_root(
+        "C:/Users/Alexander/skill/doc", "unused", spellings
+    ) == ["doc"]
+    assert (
+        supply_chain._sc11_parts_below_root("C:/Users/ALEXANDER/skill/doc", "unused", spellings)
+        is None
+    )
+
+
+def test_sc11_root_texts_do_not_ask_about_network_roots(monkeypatch: pytest.MonkeyPatch) -> None:
+    with monkeypatch.context() as patched:
+        asked = _fake_root_lookups(patched, set())
+        supply_chain._sc11_root_texts("\\\\server\\share\\skill")
+
+    assert asked == []
+
+
+def _enable_case_sensitivity(directory: Path) -> None:
+    """Make *directory* case sensitive; skip where Windows will not let this run."""
+    try:
+        done = subprocess.run(
+            ["fsutil", "file", "setCaseSensitiveInfo", str(directory), "enable"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pytest.skip("fsutil is unavailable")
+    if done.returncode != 0:
+        pytest.skip(f"cannot mark a directory case sensitive here: {done.stdout.strip()}")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="per-directory case sensitivity exists only on Windows")
+def test_sc11_case_sensitive_directory_reads_the_real_flag(tmp_path: Path) -> None:
+    sensitive = tmp_path / "sensitive"
+    sensitive.mkdir()
+    _enable_case_sensitivity(sensitive)
+    child = sensitive / "child"
+    child.mkdir()
+
+    assert sc11_windows.case_sensitive_directory(str(tmp_path)) is False
+    assert sc11_windows.case_sensitive_directory(str(sensitive)) is True
+    assert sc11_windows.case_sensitive_directory(str(child)) is True
+    assert sc11_windows.case_sensitive_directory(str(tmp_path / "missing")) is True
+
+
+@pytest.mark.skipif(os.name != "nt", reason="per-directory case sensitivity exists only on Windows")
+@needs_pinning
+def test_sc11_link_into_a_differently_cased_sibling_is_outside_in_a_case_sensitive_parent(
+    tmp_path: Path,
+) -> None:
+    parent = tmp_path / "cs"
+    parent.mkdir()
+    _enable_case_sensitivity(parent)
+    skill = parent / "skill"
+    other = parent / "SKILL"
+    skill.mkdir()
+    other.mkdir()
+    (skill / "doc").write_text("x\n", encoding="utf-8")
+    (other / "doc").write_text("y\n", encoding="utf-8")
+    _link(other / "doc", skill / "to_other")
+    _link(skill / "doc", skill / "to_self")
+
+    severity = {
+        Path(f.file).name: f.severity
+        for f in supply_chain._analyze_shipped_bytecode(str(skill))
+        if f.rule_id == "SC11"
+    }
+
+    assert severity == {"to_other": "HIGH", "to_self": "MEDIUM"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["//?/Volume{1234}/skill", "C:/a/skill/extra", "/skill"],
+    ids=["not-a-drive", "different-depth", "no-drive"],
+)
+def test_sc11_a_root_that_cannot_be_read_as_a_drive_path_is_compared_exactly(text: str) -> None:
+    spellings = [frozenset({"C:"}), frozenset({"a"}), frozenset({"skill"})]
+    marked = supply_chain._sc11_mark_case_sensitive(text, spellings)
+
+    assert marked is not None
+    assert [isinstance(names, supply_chain._Sc11ExactNames) for names in marked] == [
+        False,
+        True,
+        True,
+    ]
+    assert supply_chain._sc11_mark_case_sensitive(text, None) is None

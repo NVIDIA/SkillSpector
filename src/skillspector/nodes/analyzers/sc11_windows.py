@@ -226,8 +226,9 @@ def names_equal(first: str, second: str) -> bool:
     Windows is asked instead; off Windows, or if the call fails, only identical names are
     equal, which can only cost a false "outside".
 
-    Not detected: a directory marked case sensitive (``fsutil file setCaseSensitiveInfo``)
-    and the rules of a non-Windows file server, which the local table does not describe.
+    This table is right only where names are case insensitive; callers ask
+    ``case_sensitive_directory`` for the directories that are not. Not detected: the
+    rules of a non-Windows file server, which the local table does not describe.
     """
     if first == second:
         return True
@@ -261,6 +262,97 @@ def short_names(path: str) -> str:
     if os.name != "nt" or "\0" in path:
         return path
     return _path_name_call("GetShortPathNameW", path)
+
+
+_FILE_CASE_SENSITIVE_INFORMATION = 71
+_FILE_CS_FLAG_CASE_SENSITIVE_DIR = 0x1
+_DRIVE_REMOTE = 4
+
+
+def case_sensitive_directory(path: str) -> bool:
+    """Whether names inside the directory *path* are compared case sensitively.
+
+    NTFS can mark a single directory case sensitive (``fsutil file
+    setCaseSensitiveInfo``), and then ``skill`` and ``SKILL`` are two directories. The
+    directory is opened for its attributes only; a link on the way is followed, because
+    the directory that holds the names is the one whose setting counts.
+
+    Never raises. ``False`` only when Windows answers that the directory is not marked.
+    Every other outcome is ``True``: the directory cannot be opened, the API cannot be
+    loaded, the file system gives another status (FAT, ReFS, an old Windows build), or the
+    drive is a network drive whose server may follow other rules. Names are then compared
+    exactly, which can only cost a false "outside". Off Windows it is ``False`` because
+    POSIX matching is exact already.
+    """
+    if os.name != "nt" or "\0" in path:
+        return False
+    handle = None
+    close = None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32")  # type: ignore[attr-defined]
+        ntdll = ctypes.WinDLL("ntdll")  # type: ignore[attr-defined]
+        create = kernel32.CreateFileW
+        create.argtypes = (
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        )
+        create.restype = wintypes.HANDLE
+        close = kernel32.CloseHandle
+        close.argtypes = (wintypes.HANDLE,)
+        close.restype = wintypes.BOOL
+        query = ntdll.NtQueryInformationFile
+        query.argtypes = (
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.ULONG,
+            ctypes.c_int,
+        )
+        drive_type = kernel32.GetDriveTypeW
+        drive_type.argtypes = (wintypes.LPCWSTR,)
+        drive_type.restype = wintypes.UINT
+        if drive_type(ntpath.splitdrive(path)[0] + "\\") == _DRIVE_REMOTE:
+            return True
+        # FILE_READ_ATTRIBUTES; share read, write and delete; OPEN_EXISTING;
+        # FILE_FLAG_BACKUP_SEMANTICS, which is what opens a directory. The extended-length
+        # prefix lifts the 260 character limit and makes Windows read the path as written.
+        extended = path if path.startswith("\\\\") else "\\\\?\\" + path
+        handle = create(extended, 0x80, 0x7, None, 3, 0x02000000, None)
+        if handle is None or handle == ctypes.c_void_p(-1).value:
+            handle = None  # nothing was opened, so there is nothing to close
+            return True
+        status_block = (ctypes.c_size_t * 2)()
+        flags = wintypes.ULONG(0)
+        status = (
+            query(
+                handle,
+                status_block,
+                ctypes.byref(flags),
+                4,
+                _FILE_CASE_SENSITIVE_INFORMATION,
+            )
+            & 0xFFFFFFFF
+        )
+        if status != 0:
+            return True
+        return bool(flags.value & _FILE_CS_FLAG_CASE_SENSITIVE_DIR)
+    except Exception:  # noqa: BLE001 - a lookup must never abort a scan
+        _LOG.debug("case sensitivity lookup failed for a scan root ancestor", exc_info=True)
+        return True
+    finally:
+        if handle is not None and close is not None:
+            try:
+                close(handle)
+            except Exception:  # noqa: BLE001
+                _LOG.debug("closing a directory handle failed", exc_info=True)
 
 
 _STATUS_ERRNO = {

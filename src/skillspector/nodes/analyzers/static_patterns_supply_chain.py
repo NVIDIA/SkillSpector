@@ -4112,6 +4112,16 @@ def _sc11_is_absolute(target: str) -> bool:
     return target.startswith("/") or bool(_SC11_WINDOWS_DRIVE.match(target))
 
 
+class _Sc11ExactNames(frozenset[str]):
+    """The names of a root component that sits in a case sensitive directory.
+
+    It is a plain ``frozenset`` that only says how it is to be matched: exactly, not
+    the way Windows folds case, because there ``skill`` and ``SKILL`` are two directories.
+    """
+
+    __slots__ = ()
+
+
 def _sc11_spellings(*texts: str) -> list[frozenset[str]] | None:
     """The names each component of one directory can be written with, from its spellings.
 
@@ -4151,7 +4161,10 @@ def _sc11_parts_below_root(
         if len(head) < len(spellings):
             return None
         for name, names in zip(head, spellings, strict=True):
-            if not any(sc11_windows.names_equal(name, known) for known in names):
+            if isinstance(names, _Sc11ExactNames):
+                if name not in names:
+                    return None
+            elif not any(sc11_windows.names_equal(name, known) for known in names):
                 return None
         return parts[len(spellings) :]
     root_parts = [part for part in root_text.split("/") if part not in ("", ".")]
@@ -4435,7 +4448,33 @@ def _sc11_root_texts(skill_path: str) -> tuple[str, list[frozenset[str]] | None]
         # ``\\?\C:\...`` is the same directory as ``C:\...``, and targets are written
         # without the prefix once Windows has stored them (see _sc11_normalize_target).
         texts = [_sc11_normalize_target(text) for text in (expanded, given, short)]
+        return texts[0], _sc11_mark_case_sensitive(texts[0], _sc11_spellings(*texts))
     return texts[0], _sc11_spellings(*texts)
+
+
+def _sc11_mark_case_sensitive(
+    text: str, spellings: list[frozenset[str]] | None
+) -> list[frozenset[str]] | None:
+    """Mark each component of the root whose parent directory is case sensitive.
+
+    ``text`` is the root as ``C:/dir/skill``. A component is looked up in its parent, so
+    the parent decides how its name is compared; the drive letter has no parent and is
+    always case insensitive. The root's own ancestors are asked, one lookup each, and
+    nothing else. A root that cannot be read that way is compared exactly.
+    """
+    if spellings is None:
+        return None
+    parts = [part for part in text.split("/") if part not in ("", ".")]
+    if len(parts) != len(spellings) or not _SC11_DRIVE_COMPONENT.match(parts[0]):
+        # The root cannot be read as ``C:/dir/skill``, so no parent can be asked about:
+        # every component after the first is compared exactly.
+        return [spellings[0], *(_Sc11ExactNames(names) for names in spellings[1:])]
+    marked = list(spellings)
+    for index in range(1, len(parts)):
+        parent = parts[0] + "\\" + "\\".join(parts[1:index])
+        if sc11_windows.case_sensitive_directory(parent):
+            marked[index] = _Sc11ExactNames(marked[index])
+    return marked
 
 
 def _sc11_resolve(
@@ -4773,6 +4812,15 @@ def _scan_shipped_bytecode_walk(
             return
         link_started_at = time.thread_time()
         try:
+            emit_symlink_finding(relative_path)
+        finally:
+            # Everything per link is charged, not only the filesystem reads: the
+            # finding objects and their conversion also spend the budget SC8 shares.
+            sc11_seconds += max(0.0, time.thread_time() - link_started_at)
+
+    def emit_symlink_finding(relative_path: str) -> None:
+        """Classify one link and record its finding; the caller charges the time."""
+        try:
             kind, evidence, target = _sc11_classify_link(
                 root,
                 root_text,
@@ -4798,7 +4846,6 @@ def _scan_shipped_bytecode_walk(
             read_failed = True
         else:
             read_failed = False
-        sc11_seconds += max(0.0, time.thread_time() - link_started_at)
         if read_failed:
             pass
         elif not pinned_traversal:
