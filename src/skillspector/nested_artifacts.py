@@ -134,18 +134,34 @@ _EXPECTED_SUFFIXES: dict[str, frozenset[str]] = {
     "gzip": frozenset({".gz", ".tgz"}),
 }
 
-_DATA_IMAGE_URI_RE = re.compile(r"data:image/[^;\s\"'<>]+;base64,[A-Za-z0-9+/=_-]*")
+_DATA_IMAGE_URI_RE = re.compile(
+    rf"data:image/(?:(?P<header>[^,\s\"'<>]{{1,256}}),(?P<payload>[A-Za-z0-9._~!*'$&+,;=:@/?%-]{{0,{_MAX_INLINE_IMAGE_BYTES + 1}}})|(?P<overlong_header>[^,\s\"'<>]{{257}}))",
+    re.IGNORECASE | re.ASCII,
+)
 
 
-def _extract_data_image_uris(text: str) -> list[str]:
-    """Extract data:image/ URIs from arbitrary text content.
+def _extract_data_image_uris(text: str) -> tuple[list[str], bool]:
+    """Extract bounded RFC 2397 image URIs from arbitrary text content.
 
-    Returns a list of matching URIs (may contain duplicates if the same URI
-    appears multiple times). The regex is intentionally permissive on the
-    MIME subtype and base64 payload; downstream size/quantity bounds apply
-    when adding to the inventory.
+    The match accepts both base64 and percent-escaped payloads. Its header is
+    capped at 256 characters, its payload at one character over the URI size
+    limit, and the result at one candidate over the per-member quantity
+    limit. An overlong header returns a truncation flag even though its URI is
+    not retained. The caller can therefore report every bound without
+    materializing every URI in the member.
     """
-    return _DATA_IMAGE_URI_RE.findall(text)
+    uris: list[str] = []
+    truncated = False
+    candidates = 0
+    for match in _DATA_IMAGE_URI_RE.finditer(text):
+        candidates += 1
+        if candidates > _MAX_INLINE_IMAGES:
+            return uris, True
+        if match.group("overlong_header") is not None:
+            truncated = True
+            continue
+        uris.append(match.group(0))
+    return uris, truncated
 
 
 _OFFICE_CONTENT_TYPES_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
@@ -1124,11 +1140,12 @@ def _record_member(
     # Inline URIs from text members only; containers and binaries are never
     # folded by the runner. Same 8-per-source / 1 MB caps as the root manifest.
     if virtual_type != "binary" and nested_type is None:
-        uris = _extract_data_image_uris(result.file_cache[virtual_path])
+        uris, header_truncated = _extract_data_image_uris(result.file_cache[virtual_path])
         kept = [uri for uri in uris if len(uri) <= _MAX_INLINE_IMAGE_BYTES][:_MAX_INLINE_IMAGES]
-        if kept:
+        truncated_inline = header_truncated or len(kept) != len(uris)
+        if kept or truncated_inline:
             result.inline_data_images[virtual_path] = kept
-        if len(kept) != len(uris):
+        if truncated_inline:
             result.inline_data_images_truncated.add(virtual_path)
     result.python_source_classifications[virtual_path] = source_classification
     result.artifact_inventory.append(classify_artifact(virtual_path, data))

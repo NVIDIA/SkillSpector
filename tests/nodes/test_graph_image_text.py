@@ -20,9 +20,11 @@ import struct
 import zipfile
 import zlib
 from pathlib import Path
+from urllib.parse import quote_from_bytes
 
 import pytest
 
+import skillspector.nested_artifacts as nested_artifacts_module
 import skillspector.nodes.build_context as build_context_module
 from skillspector.graph import graph
 from skillspector.inspection_ledger import LedgerOutcome
@@ -130,11 +132,50 @@ def test_archive_inline_image_text_scans_member_row(tmp_path: Path) -> None:
     ]
 
 
+def test_archive_percent_encoded_inline_image_text_scans_member_row(tmp_path: Path) -> None:
+    """A nested RFC 2397 percent-encoded image must reach the shared decoder."""
+    png = _png_with_text("Comment", INJECTION)
+    uri = "DATA:IMAGE/PNG," + quote_from_bytes(png, safe="")
+    member = _write_archive_skill(tmp_path, _member_manifest([uri]))
+
+    result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
+
+    assert member in result["image_inline_text_cache"]
+    tagged = [finding for finding in result["findings"] if "image-text-layer" in finding.tags]
+    assert any(finding.file == member for finding in tagged)
+
+
+def test_archive_percent_uri_over_byte_cap_marks_member_partial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A member with only an over-size inline URI still gets a PARTIAL row."""
+    monkeypatch.setattr(nested_artifacts_module, "_MAX_INLINE_IMAGE_BYTES", 32)
+    uri = "data:image/png," + "%41" * 20
+    member = _write_archive_skill(tmp_path, _member_manifest([uri]))
+
+    result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
+
+    assert result["image_inline_text_cache"][member] == ("", True, None)
+    rows = [
+        event
+        for event in result["inspection_ledger"]
+        if event.get("path") == member and event.get("phase") == "static"
+    ]
+    assert any(
+        row["outcome"] is LedgerOutcome.PARTIAL and row["reason_code"] == "size_limit"
+        for row in rows
+    )
+
+
 def test_archive_inline_image_over_cap_records_partial(tmp_path: Path) -> None:
-    """More URIs than the root bound makes the member row PARTIAL, not complete."""
+    """Mixed-encoding URIs above the root bound make the member row PARTIAL."""
     png = _png_with_text("Comment", "benign")
     uri = "data:image/png;base64," + base64.b64encode(png).decode()
-    member = _write_archive_skill(tmp_path, _member_manifest([uri] * 9))
+    percent_uri = "data:image/png," + quote_from_bytes(png, safe="")
+    member = _write_archive_skill(
+        tmp_path,
+        _member_manifest([uri] * 4 + [percent_uri] * 5),
+    )
 
     result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
 
