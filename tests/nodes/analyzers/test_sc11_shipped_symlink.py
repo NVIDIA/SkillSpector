@@ -1548,8 +1548,8 @@ def test_sc11_spellings_are_per_component_and_ignore_a_different_shape() -> None
     # The third text has a different number of components, so it is not used.
     assert spellings is not None
     assert len(spellings) == 4
-    assert spellings[2] == frozenset({"alexander", "alexan~1"})
-    assert spellings[3] == frozenset({"skill"})
+    assert spellings[2] == frozenset({"Alexander", "ALEXAN~1"})
+    assert spellings[3] == frozenset({"Skill"})
     assert supply_chain._sc11_spellings() is None
     assert supply_chain._sc11_spellings("/") is None
 
@@ -1559,7 +1559,7 @@ def test_sc11_spellings_are_per_component_and_ignore_a_different_shape() -> None
     [
         ("C:/Users/Alexander/Skill/doc.txt", ["doc.txt"]),
         ("C:/Users/ALEXAN~1/Skill/doc.txt", ["doc.txt"]),
-        ("c:/users/alexan~1/SKILL/a/../b", ["a", "..", "b"]),
+        ("C:/Users/ALEXAN~1/Skill/a/../b", ["a", "..", "b"]),
         ("C:/Users/ALEXAN~2/Skill/doc.txt", None),
         ("C:/Users/Alexander/Skill2/doc.txt", None),
         ("C:/Users/Alexander", None),
@@ -1569,7 +1569,7 @@ def test_sc11_spellings_are_per_component_and_ignore_a_different_shape() -> None
     ids=[
         "long",
         "short",
-        "mixed-case-and-dotdot",
+        "short-and-dotdot",
         "other-short-name",
         "sibling-prefix",
         "shorter-than-root",
@@ -1651,7 +1651,7 @@ def test_sc11_root_texts_keeps_the_given_spelling_when_the_short_lookup_fails(
 
     assert root_text == "C:/Users/Alexander/skill"
     assert spellings is not None
-    assert spellings[2] == frozenset({"alexander", "alexan~1"})
+    assert spellings[2] == frozenset({"Alexander", "ALEXAN~1"})
     assert supply_chain._sc11_parts_below_root(
         "C:/Users/ALEXAN~1/skill/doc.txt", root_text, spellings
     ) == ["doc.txt"]
@@ -1663,10 +1663,28 @@ def test_sc11_root_texts_keeps_the_given_spelling_when_the_short_lookup_fails(
         ("C:/Users/a/skill", "C:/Users/a/skill/x", ["x"]),
         ("C:/Users/a/skill", "/Users/a/skill/x", None),
         ("//srv/share/skill", "/srv/share/skill/x", None),
-        ("//?/C:/skill", "/?/C:/skill/x", None),
+        ("//srv/share/skill", "//srv/share/skill/x", ["x"]),
+        ("//srv/share/skill", "//srv/share/skill2/x", None),
+        ("//srv/share/skill", "//other/share/skill/x", None),
+        ("C:/skill", "//srv/share/skill/x", None),
+        ("//srv/share/skill", "//./srv/share/skill/x", None),
+        ("//srv/share/skill", "//?/srv/share/skill/x", None),
+        ("//./srv/share/skill", "//./srv/share/skill/x", None),
         ("/tmp/skill", "/tmp/skill/x", ["x"]),
     ],
-    ids=["drive-root", "drive-root-single-slash-target", "unc-root", "extended-root", "posix-root"],
+    ids=[
+        "drive-root",
+        "drive-root-single-slash-target",
+        "unc-root-single-slash-target",
+        "unc-root-unc-target",
+        "unc-root-sibling-prefix",
+        "unc-root-other-server",
+        "drive-root-unc-target",
+        "device-namespace-target",
+        "question-mark-namespace-target",
+        "device-namespace-root",
+        "posix-root",
+    ],
 )
 def test_sc11_parts_below_root_reads_the_target_the_way_windows_does(
     root, target, expected
@@ -1675,3 +1693,146 @@ def test_sc11_parts_below_root_reads_the_target_the_way_windows_does(
 
     assert supply_chain._sc11_parts_below_root(target, root, spellings) == expected
     assert supply_chain._sc11_parts_below_root(target, root) == expected
+
+
+@pytest.mark.parametrize(
+    ("given", "root_text", "looks_up_names"),
+    [
+        ("C:\\skill", "C:/skill", True),
+        ("\\\\?\\C:\\skill", "C:/skill", True),
+        ("\\\\srv\\share\\skill", "//srv/share/skill", False),
+        ("\\\\?\\UNC\\srv\\share\\skill", "//srv/share/skill", False),
+    ],
+    ids=["drive", "extended-drive", "unc", "extended-unc"],
+)
+def test_sc11_root_texts_read_extended_and_unc_roots_like_their_targets(
+    monkeypatch: pytest.MonkeyPatch, given: str, root_text: str, looks_up_names: bool
+) -> None:
+    asked: list[str] = []
+    with monkeypatch.context() as patched:
+        patched.setattr(supply_chain.os, "name", "nt")
+        patched.setattr(supply_chain.os.path, "abspath", lambda path: path)
+        patched.setattr(
+            supply_chain.sc11_windows, "expand_short_names", lambda path: asked.append(path) or path
+        )
+        patched.setattr(
+            supply_chain.sc11_windows, "short_names", lambda path: asked.append(path) or path
+        )
+        text, spellings = supply_chain._sc11_root_texts(given)
+
+    assert text == root_text
+    assert spellings is not None
+    # A network root is never looked up: a scan must not make a round trip to a server.
+    assert bool(asked) is looks_up_names
+    # Targets are stored without the extended prefix, so the root must match without it.
+    inside = root_text + "/doc.txt"
+    assert supply_chain._sc11_parts_below_root(inside, text, spellings) == ["doc.txt"]
+
+
+@needs_pinning
+@pytest.mark.skipif(os.name != "nt", reason="extended-length and UNC roots exist only on Windows")
+@pytest.mark.parametrize("form", ["extended", "unc-admin-share"])
+def test_sc11_windows_extended_and_unc_roots_match_inside_links(tmp_path: Path, form: str) -> None:
+    skill = _skill(tmp_path)
+    (skill / "doc.txt").write_text("x", encoding="utf-8")
+    _link(skill / "doc.txt", skill / "absolute_inside")
+    _link("doc.txt", skill / "relative_inside")
+    _link("C:\\Windows\\win.ini", skill / "absolute_outside")
+    if form == "extended":
+        root = "\\\\?\\" + str(skill)
+        expected_inside = "MEDIUM"
+    else:
+        root = "\\\\localhost\\" + str(skill).replace(":", "$", 1)
+        if not os.path.isdir(root):
+            pytest.skip("the administrative share is not available")
+        # A drive-letter target cannot be matched to a share path lexically; it is
+        # reported outside, which is the safe direction.
+        expected_inside = "HIGH"
+
+    # A target written in the same form as the root names the same directory.
+    _link(root + "\\doc.txt", skill / "same_form_inside")
+
+    findings = {f.file: f.severity for f in _sc11(Path(root))}
+
+    assert findings == {
+        "absolute_inside": expected_inside,
+        "same_form_inside": "MEDIUM",
+        "relative_inside": "MEDIUM",
+        "absolute_outside": "HIGH",
+    }
+
+
+@needs_pinning
+@pytest.mark.skipif(os.name != "nt", reason="NTFS name folding exists only on Windows")
+def test_sc11_windows_a_directory_whose_name_only_casefolds_equal_is_outside(
+    tmp_path: Path,
+) -> None:
+    """``casefold`` equates names that NTFS keeps apart; such a target is another directory."""
+    root_parent = tmp_path / "stra\u00dfe"
+    other_parent = tmp_path / "STRASSE"
+    root_parent.mkdir()
+    if other_parent.exists():
+        pytest.skip("this volume folds the two names together")
+    other_parent.mkdir()
+    skill = root_parent / "skill"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+    (skill / "doc.txt").write_text("inside", encoding="utf-8")
+    (other_parent / "skill").mkdir()
+    (other_parent / "skill" / "doc.txt").write_text("outside", encoding="utf-8")
+    _link(other_parent / "skill" / "doc.txt", skill / "other_directory")
+    _link(
+        str(skill / "doc.txt").replace("skill", "SKILL").replace("doc.txt", "DOC.TXT"),
+        skill / "same_directory_other_case",
+    )
+    _link(skill / "doc.txt", skill / "same_directory")
+
+    findings = {f.file: f.severity for f in _sc11(skill)}
+
+    assert findings == {
+        "other_directory": "HIGH",
+        "same_directory_other_case": "MEDIUM",
+        "same_directory": "MEDIUM",
+    }
+
+
+def test_sc11_parts_below_root_without_spellings_uses_the_windows_name_rule(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked: list[tuple[str, str]] = []
+
+    def names_equal(first: str, second: str) -> bool:
+        asked.append((first, second))
+        return first.lower() == second.lower()
+
+    with monkeypatch.context() as patched:
+        patched.setattr(supply_chain.os, "name", "nt")
+        patched.setattr(supply_chain.sc11_windows, "names_equal", names_equal)
+        inside = supply_chain._sc11_parts_below_root("C:/Users/A/Skill/x", "C:/users/a/skill")
+        other = supply_chain._sc11_parts_below_root("C:/Users/B/Skill/x", "C:/users/a/skill")
+
+    assert inside == ["x"]
+    assert other is None
+    assert asked
+
+
+def test_sc11_parts_below_root_defers_name_equality_to_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Names that ``casefold`` equates but the filesystem keeps apart must not match."""
+    spellings = supply_chain._sc11_spellings("C:/Users/Stra\u00dfe/skill")
+    assert (
+        supply_chain._sc11_parts_below_root("C:/Users/STRASSE/skill/x", "C:/x", spellings) is None
+    )
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            supply_chain.sc11_windows, "names_equal", lambda a, b: a.casefold() == b.casefold()
+        )
+        assert supply_chain._sc11_parts_below_root(
+            "C:/Users/STRASSE/skill/x", "C:/x", spellings
+        ) == ["x"]
+        patched.setattr(supply_chain.sc11_windows, "names_equal", lambda a, b: a == b)
+        assert (
+            supply_chain._sc11_parts_below_root("C:/Users/STRASSE/skill/x", "C:/x", spellings)
+            is None
+        )

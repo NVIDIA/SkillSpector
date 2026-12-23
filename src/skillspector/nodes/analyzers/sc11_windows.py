@@ -187,6 +187,70 @@ def expand_short_names(path: str) -> str:
     return _path_name_call("GetLongPathNameW", path)
 
 
+_COMPARE_STRING_ORDINAL: object = None
+_COMPARE_UNAVAILABLE = False
+
+
+def _utf16_units(text: str) -> int:
+    """The length of *text* in UTF-16 code units, which is what the Windows API counts."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _compare_string_ordinal() -> object:
+    """kernel32's ``CompareStringOrdinal``, loaded once. May raise off Windows."""
+    global _COMPARE_STRING_ORDINAL
+    if _COMPARE_STRING_ORDINAL is None:
+        import ctypes
+        from ctypes import wintypes
+
+        function = ctypes.WinDLL("kernel32").CompareStringOrdinal  # type: ignore[attr-defined]
+        function.argtypes = (
+            wintypes.LPCWSTR,
+            ctypes.c_int,
+            wintypes.LPCWSTR,
+            ctypes.c_int,
+            wintypes.BOOL,
+        )
+        function.restype = ctypes.c_int
+        _COMPARE_STRING_ORDINAL = function
+    return _COMPARE_STRING_ORDINAL
+
+
+def names_equal(first: str, second: str) -> bool:
+    """Whether Windows treats two file names as the same name.
+
+    NTFS folds case with its own upcase table, which is neither ``str.casefold`` nor
+    ``str.upper``. Measured: ``\u00df`` and ``ss``, ``\u00b5`` and ``\u03bc``, ``\u017f`` and ``s``, and
+    letters outside the basic plane are different names on NTFS but equal under
+    ``casefold``, and a match on that basis would take another directory for the root.
+    Windows is asked instead; off Windows, or if the call fails, only identical names are
+    equal, which can only cost a false "outside".
+
+    Not detected: a directory marked case sensitive (``fsutil file setCaseSensitiveInfo``)
+    and the rules of a non-Windows file server, which the local table does not describe.
+    """
+    if first == second:
+        return True
+    global _COMPARE_UNAVAILABLE
+    if os.name != "nt" or _COMPARE_UNAVAILABLE:
+        return False
+    try:
+        function = _compare_string_ordinal()
+    except Exception:  # noqa: BLE001 - a name comparison must never abort a scan
+        _LOG.debug("CompareStringOrdinal is not available", exc_info=True)
+        _COMPARE_UNAVAILABLE = True
+        return False
+    try:
+        # The counts are UTF-16 code units, not characters: a letter outside the basic
+        # plane is two units, and counting characters would drop the end of the name.
+        return bool(
+            function(first, _utf16_units(first), second, _utf16_units(second), True) == 2  # type: ignore[operator]
+        )
+    except Exception:  # noqa: BLE001 - a name comparison must never abort a scan
+        _LOG.debug("name comparison failed", exc_info=True)
+        return False
+
+
 def short_names(path: str) -> str:
     """*path* with every component in its 8.3 short form, or *path* itself if not possible.
 

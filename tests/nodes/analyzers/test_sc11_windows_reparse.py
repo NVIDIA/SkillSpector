@@ -214,14 +214,15 @@ def _fake_windows(monkeypatch, behaviour):
     calls: list[str] = []
 
     class _Function:
-        def __call__(self, path, buffer, size):
+        def __call__(self, path, *arguments):
             calls.append(path)
-            return behaviour(path, buffer, size)
+            return behaviour(path, *arguments)
 
     class _Dll:
         def __init__(self, name):
             self.GetLongPathNameW = _Function()
             self.GetShortPathNameW = _Function()
+            self.CompareStringOrdinal = _Function()
 
     monkeypatch.setattr(ctypes, "WinDLL", _Dll, raising=False)
     monkeypatch.setattr(sc11_windows.os, "name", "nt")
@@ -347,3 +348,148 @@ def test_short_names_is_a_no_op_off_windows() -> None:
         pytest.skip("runs on other hosts only")
 
     assert sc11_windows.short_names("/a/b") == "/a/b"
+
+
+def test_names_equal_does_not_ask_windows_about_identical_names(monkeypatch) -> None:
+    with monkeypatch.context() as patched:
+        calls = _fake_windows(patched, lambda *_: 0)
+        assert sc11_windows.names_equal("Skill", "Skill") is True
+
+    assert calls == []
+
+
+@pytest.mark.parametrize(("answer", "expected"), [(2, True), (1, False), (3, False), (0, False)])
+def test_names_equal_follows_windows_answer(monkeypatch, answer, expected) -> None:
+    sc11_windows._COMPARE_STRING_ORDINAL = None
+    try:
+        with monkeypatch.context() as patched:
+            _fake_windows(patched, lambda *_: answer)
+            assert sc11_windows.names_equal("Skill", "SKILL") is expected
+    finally:
+        sc11_windows._COMPARE_STRING_ORDINAL = None
+
+
+@pytest.mark.parametrize(
+    "behaviour",
+    [
+        _raises(OSError("failed")),
+        _raises(ValueError("embedded null")),
+        _raises(AttributeError("x")),
+    ],
+    ids=["oserror", "valueerror", "attributeerror"],
+)
+def test_names_equal_never_raises_and_says_different(monkeypatch, behaviour) -> None:
+    sc11_windows._COMPARE_STRING_ORDINAL = None
+    try:
+        with monkeypatch.context() as patched:
+            _fake_windows(patched, behaviour)
+            assert sc11_windows.names_equal("Skill", "SKILL") is False
+    finally:
+        sc11_windows._COMPARE_STRING_ORDINAL = None
+
+
+def test_names_equal_counts_utf16_code_units_not_characters(monkeypatch) -> None:
+    seen: list[tuple[int, int]] = []
+
+    def answer(first, count_first, second, count_second, ignore_case):
+        seen.append((count_first, count_second))
+        return 2
+
+    class _Function:
+        def __call__(self, *arguments):
+            return answer(*arguments)
+
+    class _Dll:
+        def __init__(self, name):
+            self.CompareStringOrdinal = _Function()
+
+    import ctypes
+
+    sc11_windows._COMPARE_STRING_ORDINAL = None
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(ctypes, "WinDLL", _Dll, raising=False)
+            patched.setattr(sc11_windows.os, "name", "nt")
+            sc11_windows.names_equal("a\U0001f642", "a\U0001f641")
+            sc11_windows.names_equal("a", "A")
+    finally:
+        sc11_windows._COMPARE_STRING_ORDINAL = None
+
+    # One astral letter is two units; a plain letter is one.
+    assert seen == [(3, 3), (1, 1)]
+
+
+def test_names_equal_gives_up_once_when_the_api_cannot_be_loaded(monkeypatch) -> None:
+    import ctypes
+
+    loads: list[str] = []
+
+    def failing_dll(name):
+        loads.append(name)
+        raise OSError("no kernel32")
+
+    sc11_windows._COMPARE_STRING_ORDINAL = None
+    sc11_windows._COMPARE_UNAVAILABLE = False
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(ctypes, "WinDLL", failing_dll, raising=False)
+            patched.setattr(sc11_windows.os, "name", "nt")
+            assert sc11_windows.names_equal("a", "A") is False
+            assert sc11_windows.names_equal("b", "B") is False
+    finally:
+        sc11_windows._COMPARE_STRING_ORDINAL = None
+        sc11_windows._COMPARE_UNAVAILABLE = False
+
+    assert loads == ["kernel32"]
+
+
+def test_names_equal_off_windows_is_exact() -> None:
+    if __import__("os").name == "nt":
+        pytest.skip("runs on other hosts only")
+
+    assert sc11_windows.names_equal("a", "a") is True
+    assert sc11_windows.names_equal("a", "A") is False
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="asks the real filesystem")
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("skill", "SKILL"),
+        ("\u00e9", "\u00c9"),
+        ("\u00df", "ss"),
+        ("\u00b5", "\u03bc"),
+        ("\u017f", "s"),
+        ("\U00010400", "\U00010428"),
+        ("\u01c5", "\u01c6"),
+        ("\U0001f642", "\U0001f641"),
+        ("\U00010400", "\U00010401"),
+        ("\U00010400x", "\U00010428y"),
+        ("x\ud800", "x\ud801"),
+        ("a\x00b", "a\x00c"),
+    ],
+    ids=[
+        "ascii",
+        "accented",
+        "sharp-s",
+        "micro",
+        "long-s",
+        "astral",
+        "digraph",
+        "emoji-differing-in-low-surrogate",
+        "astral-letters-sharing-a-high-surrogate",
+        "astral-case-pair-then-different-tail",
+        "lone-surrogates",
+        "embedded-nul",
+    ],
+)
+def test_names_equal_agrees_with_the_filesystem(tmp_path, first, second) -> None:
+    try:
+        (tmp_path / ("t_" + first)).write_text("x")
+        same_on_disk = (tmp_path / ("t_" + second)).exists()
+    except (OSError, ValueError, UnicodeEncodeError):
+        # Names Windows cannot create at all (a NUL, a lone surrogate): the name is never
+        # equal to another one, so a match would be wrong.
+        same_on_disk = False
+
+    assert sc11_windows.names_equal("t_" + first, "t_" + second) is same_on_disk

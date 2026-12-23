@@ -4116,14 +4116,14 @@ def _sc11_spellings(*texts: str) -> list[frozenset[str]] | None:
     """The names each component of one directory can be written with, from its spellings.
 
     The texts are the same absolute path spelled in different ways; only those with the
-    same number of components as the first are used. Names are case-folded, because the
-    result is matched on Windows only.
+    same number of components as the first are used. Names are kept as written and are
+    compared with ``sc11_windows.names_equal``, which is how Windows folds case.
     """
     split = [[part for part in text.split("/") if part not in ("", ".")] for text in texts]
     if not split or not split[0]:
         return None
     same = [parts for parts in split if len(parts) == len(split[0])]
-    return [frozenset(name.casefold() for name in column) for column in zip(*same, strict=True)]
+    return [frozenset(column) for column in zip(*same, strict=True)]
 
 
 def _sc11_parts_below_root(
@@ -4135,25 +4135,33 @@ def _sc11_parts_below_root(
     that it is applied only after any link in front of it has been expanded.
     With *spellings*, each component of the root may be written in any of its spellings
     independently of the others (long, short or as given), but only whole components.
-    A UNC or ``\\\\?\\`` root is never matched by a text in a single-slash form, which
-    Windows resolves on the current drive instead of on the share.
+    A UNC root (``//server/share``) is matched only by a UNC target and any other root
+    only by a target that is not one: a single-slash text is resolved by Windows on the
+    current drive, not on the share. Names are compared the way Windows compares them.
     """
-    if root_text.startswith("//"):
+    if root_text.startswith("//") != target.startswith("//"):
+        return None
+    if root_text.startswith(("//./", "//?/")) or target.startswith(("//./", "//?/")):
+        # ``\\.\`` is the device namespace, not a server called ``.``: never a path below
+        # the root. Dropping the ``.`` below would read it as a UNC path.
         return None
     parts = [part for part in target.split("/") if part not in ("", ".")]
     if spellings is not None:
         head = parts[: len(spellings)]
         if len(head) < len(spellings):
             return None
-        if any(name.casefold() not in names for name, names in zip(head, spellings, strict=True)):
-            return None
+        for name, names in zip(head, spellings, strict=True):
+            if not any(sc11_windows.names_equal(name, known) for known in names):
+                return None
         return parts[len(spellings) :]
     root_parts = [part for part in root_text.split("/") if part not in ("", ".")]
     head = parts[: len(root_parts)]
-    if os.name == "nt":
-        head = [part.casefold() for part in head]
-        root_parts = [part.casefold() for part in root_parts]
-    return parts[len(root_parts) :] if head == root_parts else None
+    if len(head) < len(root_parts):
+        return None
+    same = sc11_windows.names_equal if os.name == "nt" else (lambda first, second: first == second)
+    if not all(same(name, known) for name, known in zip(head, root_parts, strict=True)):
+        return None
+    return parts[len(root_parts) :]
 
 
 def _sc11_native_target(target: str) -> str:
@@ -4417,9 +4425,16 @@ def _sc11_root_texts(skill_path: str) -> tuple[str, list[frozenset[str]] | None]
     given = os.path.abspath(skill_path)
     if os.name != "nt":
         return given, None
-    expanded = sc11_windows.expand_short_names(given)
-    short = sc11_windows.short_names(expanded)
-    texts = [text.replace("\\", "/") for text in (expanded, given, short)]
+    if _sc11_normalize_target(given).startswith("//"):
+        # A network (or namespace) root: nothing is looked up, so a scan never makes a
+        # round trip to a server to learn how its own root is spelled.
+        texts = [_sc11_normalize_target(given)]
+    else:
+        expanded = sc11_windows.expand_short_names(given)
+        short = sc11_windows.short_names(expanded)
+        # ``\\?\C:\...`` is the same directory as ``C:\...``, and targets are written
+        # without the prefix once Windows has stored them (see _sc11_normalize_target).
+        texts = [_sc11_normalize_target(text) for text in (expanded, given, short)]
     return texts[0], _sc11_spellings(*texts)
 
 
@@ -4446,7 +4461,7 @@ def _sc11_resolve(
                     windows_text, len(probe.walked), root_text.replace("\\", "/")
                 ):
                     return "outside", posixpath.join(windows_text, *pending)
-            if link_text.startswith("//"):
+            if link_text.startswith("//") and not root_text.startswith("//"):
                 return "outside", outward_evidence
             if _sc11_is_absolute(link_text):
                 parts = _sc11_parts_below_root(link_text, root_text, root_spellings)
