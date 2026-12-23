@@ -1226,6 +1226,9 @@ class InputHandler:
         try:
             process = subprocess.run(
                 [*git_argv, "ls-remote", repository_url],
+                # Never inherit stdin: over stdio MCP it is the client pipe
+                # the server is blocked reading, and git hangs on it (#1529).
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 timeout=timeout,
@@ -1319,6 +1322,7 @@ class InputHandler:
         try:
             process = subprocess.Popen(
                 clone_command,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 shell=False,

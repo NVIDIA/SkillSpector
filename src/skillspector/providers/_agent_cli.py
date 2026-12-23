@@ -902,6 +902,9 @@ def _opencode_auth_check(binary: str) -> tuple[bool, str | None]:
             child_env = _prepare_opencode_env(_scrub_env(), tmp_root, policy_argv)
             version_result = subprocess.run(
                 [binary, "--version"],
+                # Probes never read stdin; do not inherit a stdio MCP
+                # pipe, which can hang the child on Windows (#1529).
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 shell=False,
                 timeout=15,
@@ -918,6 +921,7 @@ def _opencode_auth_check(binary: str) -> tuple[bool, str | None]:
                 )
             result = subprocess.run(
                 [binary, "auth", "list"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 shell=False,
                 timeout=15,
