@@ -49,9 +49,9 @@ _HTML_CONTEXT_START = re.compile(
     re.IGNORECASE,
 )
 _FRONTMATTER_VERSION = re.compile(
-    r"""^[ \t]*(?:version|'version'|"version"):[ \t]*(['"])"""
+    r"""^[ \t]*(['"]?)(?:[A-Za-z][A-Za-z0-9]{0,31}[_-]){0,4}version\1:[ \t]*(['"])"""
     r"(?P<version>v?[0-9]+(?:\.[0-9]+)+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)"
-    r"\1(?=[ \t]*(?:#|\r?$))"
+    r"\2(?=[ \t]*(?:#|\r?$))"
 )
 # Require the complete JSON VERSION field shape. Numeric paths elsewhere
 # retain their normal reference accounting.
