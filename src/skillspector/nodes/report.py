@@ -48,6 +48,7 @@ from skillspector.inspection_ledger import (
     RULE_SET_SCOPE,
     AnalysisCompleteness,
     ParserCause,
+    ParserCheck,
     bounded_inspection_notices,
     finalize_ledger,
     format_recovery_policy_accepted,
@@ -195,7 +196,18 @@ def _inspection_exception_message(row: Mapping[str, object]) -> str:
     ):
         message += " Resource measurements not recorded."
     if diagnostic is not None:
-        message += f" {_PARSER_CAUSE_DESCRIPTIONS[diagnostic['cause']]}"
+        if (
+            diagnostic["cause"] is ParserCause.RUNTIME_DEPENDENT
+            and diagnostic["check"] is ParserCheck.COMMAND_IDENTITY
+        ):
+            message += (
+                " SkillSpector could not tell which command will run."
+                " Check the reported line. If you can write out the command and its arguments,"
+                " make that change and scan again. If they must depend on input,"
+                " review the possible commands by hand."
+            )
+        else:
+            message += f" {_PARSER_CAUSE_DESCRIPTIONS[diagnostic['cause']]}"
         check = diagnostic["check"].replace("_", " ")
         scope = diagnostic["unchecked_scope"].replace("_", " ")
         location = (
