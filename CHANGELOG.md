@@ -1,5 +1,6 @@
 ### 2.12.0 (Unreleased)
 ### Features/Bug Fixes
+* fix(pe3): stop reporting a dotenv file's own directory-tree row in Markdown or text (`└── .env.example  copy to .env and fill in`) as credential access; rows for other files, and notes that read, send, display or source `.env`, name a URL or another credential source, or put a path in front of `.env`, are still reported (#1284)
 * fix(opencode): do not save "always" approvals for report paths, scan targets, binary paths or remote URLs that contain a literal `*` or `?` (or, outside Windows, `\`), so the approval covers only the requested operation instead of a wildcard rule
 * fix(pi): publish `output` reports through the CLI's descriptor-relative writer, bound to the output directory validated before the scan, so a concurrent parent-directory swap cannot redirect the report outside the workspace
 * fix(coverage): report an unreferenced GIF- or PDF-prefixed file or Office printer-settings part whose readable text exceeds the 32,768-character inspection projection as partially inspected (`binary_text_projection_limit`), so a `SAFE` verdict becomes `CAUTION`. Large genuine images and PDFs are included: valid container framing does not cover readable text appended to or embedded in the file
