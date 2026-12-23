@@ -186,6 +186,93 @@ def test_typed_fence_does_not_hide_destructive_content() -> None:
     assert "rm -rf /" in projected
 
 
+@pytest.mark.parametrize("wording", ["do not", "don't"])
+def test_html_script_comment_wording_scans_complete(wording: str) -> None:
+    source = (
+        "---\nname: example\ndescription: A text formatting example.\n---\n\n"
+        "```html\n<script>\n"
+        f"  // Please {wording} call play() manually\n"
+        "</script>\n```\n\n"
+        + "".join(
+            f"Paragraph {index} contains plain text for the example.\n" for index in range(110)
+        )
+    )
+    assert not _exhausted(source)
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "/* The user's setting shouldn't change. */\n",
+        "play(); // don't call it twice\n",
+        "// café: don't call it twice\n",
+    ],
+)
+def test_html_script_comment_apostrophes_are_owned(script: str) -> None:
+    source = f'```html\n<script type="module">\n{script}</script>\n```\n' + "plain text\n" * 500
+    assert not _exhausted(source)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "```html\n<script>\nconst = ; // don't\n</script>\n```\n",
+        '```html\n<script type="text/plain">\n// don\'t\n</script>\n```\n',
+        "```html\n<script>\n// don't\n</script>\n",
+    ],
+)
+def test_html_script_comment_without_js_proof_stays_conservative(source: str) -> None:
+    assert _exhausted(source + "plain text\n" * 500)
+
+
+@pytest.mark.parametrize(
+    ("unit", "count", "tail"),
+    [("<script>\n", 20000, ""), ("<script <", 300000, ">")],
+    ids=["openers", "nested-openers"],
+)
+def test_html_script_many_unclosed_openers_stays_linear(unit: str, count: int, tail: str) -> None:
+    # Time the script scan itself, not the whole bounded parser: under CI
+    # coverage on a shared runner the full pipeline took 9.3s for this
+    # input, so a 5s bound measured runner speed, not linearity. The
+    # nested case is sized so dropping the tag-end cache (each opener
+    # rescanning to the only ">") takes well over the bound, while the
+    # linear scan stays far under it.
+    body = "'" + unit * count + tail
+    started = process_time()
+    assert tm._html_script_comment_apostrophes(body, lambda: None) == set()
+    assert process_time() - started < 5
+    # The unclosed quote exhausts once the body outgrows the shell word
+    # budget; size that check from the budget itself.
+    exhausted_count = 2 * tm._SHELL_COMMAND_WORD_CHARS // len(unit) + 1
+    exhausted_body = "'" + unit * exhausted_count + tail
+    assert len(exhausted_body) > tm._SHELL_COMMAND_WORD_CHARS
+    assert _exhausted(f"```html\n{exhausted_body}```\n")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "```HTML\n<script>\n// don't\n</script>\n```\n",
+    ],
+)
+def test_html_script_uppercase_fence_scans_complete(source: str) -> None:
+    assert not _exhausted(source + "plain text\n" * 500)
+
+
+def test_html_comment_script_gets_no_proof() -> None:
+    source = "```html\n<!-- <script>\n// don't\n</script> -->\n```\n"
+    assert _exhausted(source + "plain text\n" * 500)
+
+
+def test_html_script_comment_does_not_hide_destructive_content() -> None:
+    projected = tm._markdown_shell_text(
+        "```html\n<script>\n// don't run rm -rf /\n</script>\n```\n",
+        lambda: None,
+    )
+    assert "rm -rf /" in projected
+    assert "don t" in projected
+
+
 @pytest.mark.parametrize("language", ["tcl", "verilog", "systemverilog", "sv", "svh"])
 def test_typed_fence_does_not_treat_shell_quote_as_unsized_literal(language: str) -> None:
     _assert_static_parse_limit(
