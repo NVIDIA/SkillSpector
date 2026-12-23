@@ -66,6 +66,7 @@ from .common import (
     get_context,
     get_line_number,
 )
+from .descriptive_cloud_context import is_cloud_description
 from .pattern_defaults import PatternCategory
 from .prohibition_context import PROMPT_REVEAL_TAIL, is_directly_prohibited
 
@@ -1671,14 +1672,16 @@ def _analyze(
             if _is_benign_print_rules_taxonomy(content, match):
                 continue
             line_num = get_line_number(content, match.start())
+            cloud_description = is_cloud_description(content, match, "P6")
             findings.append(
                 AnalyzerFinding(
                     rule_id="P6",
                     message="Direct Prompt Extraction",
-                    severity=Severity.HIGH,
+                    severity=Severity.LOW if cloud_description else Severity.HIGH,
                     location=loc(line_num),
-                    confidence=confidence,
-                    tags=tag,
+                    confidence=0.4 if cloud_description else confidence,
+                    tags=tag
+                    + (["contextual-triage", "likely-benign-context"] if cloud_description else []),
                     context=ctx(match.start()),
                     matched_text=match.group(0)[:200],
                     complete_match=match.group(0),
