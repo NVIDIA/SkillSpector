@@ -440,6 +440,11 @@ _PE3_DOTENV_SETUP_DESTINATION = re.compile(
 _PE3_TREE_NOTE_COMMAND = re.compile(
     r"://|\b(?:cat|cp|mv|source|curl|wget|scp|rsync|nc)\b", re.IGNORECASE
 )
+# A standalone dot sources a file in POSIX shells. Like head and tail, it
+# matters here only when the dotenv name follows it in the note.
+_PE3_TREE_NOTE_READER = re.compile(
+    r"(?<![\w.])(?:\.|head|tail|less|more|grep|sed|awk|bash|sh|zsh)[ \t<]", re.IGNORECASE
+)
 
 
 def _source_line_metadata(content: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
@@ -788,6 +793,14 @@ def _is_dotenv_tree_row_mention(
     if not (in_entry or in_note):
         return False
     raw_note = row.group("note") or ""
+    if in_note and _PE3_TREE_NOTE_READER.search(content, row.start("note"), name_start):
+        # "For more options, copy to .env" names a destination. A separate
+        # read on the same row still needs its own PE3 finding.
+        if not any(
+            setup.end() == name_start - row.start("note")
+            for setup in _PE3_DOTENV_SETUP_DESTINATION.finditer(raw_note)
+        ):
+            return False
     note = raw_note
     for pattern in (_PE3_DOTENV_SETUP_DESTINATION, _PE3_BARE_DOTENV_NAME):
         note = pattern.sub(lambda item: " " * len(item.group(0)), note)
