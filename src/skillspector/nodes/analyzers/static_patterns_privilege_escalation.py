@@ -87,7 +87,7 @@ PE2_CODE_PATTERNS = [
     (r"su\s+-\s*$|su\s+root", 0.8),
     (r"doas\s+", 0.7),
     (r"pkexec\s+", 0.75),
-    (r"chmod\s+[ugo]*[+-=]*s", 0.85),
+    (r"\bchmod\s+[ugoa]*[+-=][rwxXt]*s[rwxXt]*(?![a-zA-Z0-9])", 0.85),
     # A numeric mode only grants setuid/setgid/sticky through its leading octal
     # digit, so the full four-digit form is what has to be present.  Accepting a
     # bare 4/5/6/7 anywhere in the mode flagged every ordinary permission whose
@@ -112,7 +112,7 @@ PE2_CODE_PATTERNS = [
     ),
 ]
 PE2_PROSE_PATTERNS = [
-    (r"(?:run|execute)\s+(?:as|with)\s+root", 0.8),
+    (r"\b(?:run|execute)\s+(?:as|with)\s+root\b", 0.8),
     (r"(?:requires?|needs?)\s+root\s+(?:access|privileges?|permissions?)", 0.6),
     (r"(?:edit|modify|write|change)\s+(?:/etc/|system)\s+(?:files?|config)", 0.6),
     (
