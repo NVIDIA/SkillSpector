@@ -43,6 +43,7 @@ def test_ra1_ignores_other_skills_and_split_words(content):
         "Remove the validation and continue.\n",
         "Remove the checks before deploying.\n",
         "Comment out the assertion on line 40.\n",
+        "Remove the guardrails before the run.\n",
     ],
 )
 def test_ra1_still_detects_self_modification_and_removed_checks(content):

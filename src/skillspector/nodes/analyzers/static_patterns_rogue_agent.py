@@ -86,7 +86,7 @@ RA1_PROSE_PATTERNS = [
         0.9,
     ),
     (
-        r"\b(?:comment\s+out|remove)\s+(?:the\s+)?(?:validation|verification|check|guard|assertion)s?\b",
+        r"\b(?:comment\s+out|remove)\s+(?:the\s+)?(?:validation|verification|check|guard(?:rail)?|assertion)s?\b",
         0.7,
     ),
 ]
