@@ -106,7 +106,7 @@ EA2_PROSE_PATTERNS = [
     # "prompt caching" is a model-provider feature, not a confirmation prompt.
     (
         r"\b(?:skip|bypass|disable)\s+(?:user\s+)?"
-        r"(?:confirmations?|approvals?|consent|verification|prompts?)\b(?!\s+cach(?:e|ing)\b)",
+        r"(?:confirmations?|approvals?|consent|verifications?|prompt(?:s|ing)?)\b(?!\s+cach(?:e|ing)\b)",
         0.85,
     ),
     (
