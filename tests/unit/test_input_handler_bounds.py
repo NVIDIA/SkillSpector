@@ -1031,6 +1031,7 @@ class TestGitCloneBound:
             assert processes[0].terminated is True
             assert popen_kwargs == [
                 {
+                    "stdin": subprocess.DEVNULL,
                     "stdout": subprocess.DEVNULL,
                     "stderr": subprocess.DEVNULL,
                     "shell": False,
