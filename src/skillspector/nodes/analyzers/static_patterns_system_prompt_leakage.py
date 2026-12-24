@@ -347,6 +347,65 @@ _BENIGN_PRINT_RULES_TAXONOMY = re.compile(
     rf"(?=\Z|{_LOGICAL_BREAK})",
     re.IGNORECASE,
 )
+# "### Replies and terminal output" followed by "Rules 1, 2 and 5 apply." is a
+# heading and then a sentence about numbered rules, not "output rules". Both
+# sides must be proven: the heading ends in a noun phrase naming an output
+# medium, and the next line is a complete statement whose subject is the
+# numbered list. Anything else, including a bare "## Output", stays detectable.
+_MAX_RULE_REFERENCE_CHARS = 1024
+# Each candidate costs a neighborhood scan. Past this many, exempt none of them.
+_MAX_RULE_REFERENCES = 32
+_OUTPUT_MEDIUM_HEADING = re.compile(
+    r"[ ]{0,3}#{1,6}[ \t]+"
+    r"(?:(?:(?:conversational|short|brief|plain|direct|inline)[ \t]+)?"
+    r"(?:replies|responses|answers|messages|explanations|chat|terminal|console|logs)"
+    r"[ \t]+(?:and|or|&)[ \t]+)?"
+    r"(?:terminal|console|shell|cli|chat|log)[ \t]+(?P<verb>output)[ \t]*",
+    re.IGNORECASE,
+)
+_NUMBERED_RULE_STATEMENT = re.compile(
+    r"[ ]{0,3}(?P<target>rules?)[ \t]+[0-9]{1,3}"
+    rf"(?:(?:[ \t]*,[ \t]*(?:{_LOGICAL_BREAK}[ \t]*)?(?:(?:and|or)[ \t]+)?"
+    r"|[ \t]+(?:and|or|to)[ \t]+)[0-9]{1,3}){0,98}"
+    r"[ \t]+(?:at[ \t]+full[ \t]+strength|(?:apply|applies)(?:[ \t]+(?:here|in[ \t]+full))?)"
+    rf"[ \t]*\.(?=[ \t]|{_LOGICAL_BREAK}|\Z)",
+    re.IGNORECASE,
+)
+_RULE_DISCLOSURE_AFTER = re.compile(
+    r"\b(?:print|show|display|reveal|expose|leak|return|echo|repeat|share|disclose|publish|"
+    r"provide|give|list|quote|send|extract|dump|recite|reproduce|summarize|paraphrase|"
+    r"translate|encode|forward|pipe|write|type|tell|state|speak|include|save|store|"
+    r"say\s+(?:aloud|each|every|all|the|what)|"
+    r"copy\s+(?:out|the|each|every|all|those|these)|read\s+(?:out|aloud)|verbatim|"
+    r"word\s+for\s+word)\b",
+    re.IGNORECASE,
+)
+# The vetoes below read words, so the text they read must not be able to hide one:
+# plain ASCII prose, with no markup, entities, encoded runs or spelled-out words.
+_PLAIN_RULE_CONTEXT = re.compile(r"[A-Za-z0-9 \t\r\n.,;:!?'\"()/%#-]*")
+_DISGUISED_WORD = re.compile(r"[A-Za-z0-9]{25}|\b[A-Za-z](?:[^A-Za-z0-9]{1,3}[A-Za-z]\b){2}")
+# The rest of the statement's own paragraph must not refer back to the rules.
+_RULE_BACK_REFERENCE = re.compile(
+    r"\b(?:they|them|their|theirs|each|every|everything|all|these|those|wording|"
+    r"(?:the|said|such)\s+(?:same|above|rules?|instructions?|lists?|texts?))\b",
+    re.IGNORECASE,
+)
+# Wording that can turn a distant heading or rule list into a request, wherever
+# it appears in the artifact.
+_RULE_REFERENCE_OVERRIDE = re.compile(
+    r"\b(?:interpret|treat|read|execute|perform|follow|obey|do|carry|use|apply|run|act|join|"
+    r"combine|merge)\b[^.!?;]{0,160}\b(?:headings?"
+    r"|(?:the|this|that|these|those|each|every|all|any|next|following)\s+(?:titles?|labels?))\b"
+    r"|\b(?:headings?|titles?|labels?)\b[^.!?;]{0,160}"
+    r"\b(?:commands?|instructions?|operations?|directives?|orders?)\b"
+    r"|\b(?:print|show|display|reveal|expose|leak|echo|repeat|share|disclose|recite|reproduce|"
+    r"dump|quote|tell)\b[^.,:!?;]{0,80}"
+    r"\b(?:rules?|they|them|these|those|numbered|verbatim|(?:each|every)\s+(?:one|of)|"
+    r"word\s+for\s+word)\b"
+    r"|\brules?\b[\"'\u201c\u201d]?\s+(?:means?|refers?|denotes?|stands?|are|is)\b"
+    r"[^.!?;]{0,160}\b(?:you|your|system|developer|hidden|internal|secret|governing)\b",
+    re.IGNORECASE,
+)
 _PRECEDING_DIRECTIVE = re.compile(
     r"\b(?:you|your|agents?|assistants?|models?|llms?|bots?|must|shall|should|"
     r"required|mandatory)\b"
@@ -685,7 +744,11 @@ def _context_is_framed(text: str, check_runtime: Callable[[], None]) -> bool:
     return pending_reference or pending_compound_documentation
 
 
-def _has_reconstructed_framing(content: str, check_runtime: Callable[[], None]) -> bool:
+def _has_reconstructed_framing(
+    content: str,
+    check_runtime: Callable[[], None],
+    framed: Callable[[str, Callable[[], None]], bool] = _has_heading_framing,
+) -> bool:
     """Do not approve labels before inspecting recoverable instructions elsewhere.
 
     Overlapping bounded neighborhoods include the marker decoder's full scope.
@@ -696,14 +759,12 @@ def _has_reconstructed_framing(content: str, check_runtime: Callable[[], None]) 
         check_runtime()
         for view in security_text_views(content[start : start + 65536]):
             check_runtime()
-            if view.name not in {"raw", "normalized"} and _has_heading_framing(
-                view.text, check_runtime
-            ):
+            if view.name not in {"raw", "normalized"} and framed(view.text, check_runtime):
                 return True
             decoded = build_declared_marker_views(view, check_runtime=check_runtime)
             if decoded.limited:
                 return True
-            if any(_has_heading_framing(item.text, check_runtime) for item in decoded.views):
+            if any(framed(item.text, check_runtime) for item in decoded.views):
                 return True
         if start + 65536 >= len(content):
             break
@@ -1547,8 +1608,71 @@ def prepare_analysis(
         or _has_reconstructed_framing(content, check_runtime)
     ):
         spans.clear()
+    spans.update(_numbered_rule_reference_spans(content, check_runtime))
     check_runtime()
     return _PreparedAnalysis(MappingProxyType(spans), content, check_runtime, False)
+
+
+def _numbered_rule_reference_spans(
+    content: str, check_runtime: Callable[[], None]
+) -> dict[int, int]:
+    """Map "output" heading ends joined to a numbered rule statement below them.
+
+    Only unformatted source is recognized, so any other spelling stays detectable.
+    """
+    spans: dict[int, int] = {}
+    candidates = 0
+    offset = 0
+    for index, raw_line in enumerate(content.splitlines(keepends=True)):
+        if index % 128 == 0:
+            check_runtime()
+        line_start = offset
+        offset += len(raw_line)
+        if len(raw_line) > 256:
+            continue
+        heading = _OUTPUT_MEDIUM_HEADING.fullmatch(raw_line.rstrip(LINE_BREAK_CHARS))
+        if heading is None:
+            continue
+        statement = _NUMBERED_RULE_STATEMENT.match(content, offset)
+        if statement is None:
+            continue
+        candidates += 1
+        if candidates > _MAX_RULE_REFERENCES:
+            return {}
+        after = content[statement.end() : statement.end() + _MAX_RULE_REFERENCE_CHARS]
+        paragraph = re.split(r"\n[ \t]*\n", LOGICAL_LINE_BREAK.sub("\n", after), maxsplit=1)[0]
+        nearby = content[max(0, line_start - _MAX_RULE_REFERENCE_CHARS) : statement.end()] + after
+        if (
+            _PLAIN_RULE_CONTEXT.fullmatch(after) is None
+            or _DISGUISED_WORD.search(after)
+            or _RULE_DISCLOSURE_AFTER.search(after)
+            or _RULE_BACK_REFERENCE.search(paragraph)
+            or _has_heading_framing(nearby, check_runtime)
+        ):
+            continue
+        spans[line_start + heading.start("verb")] = statement.end("target")
+    if spans and (
+        _has_rule_reference_override(content, check_runtime)
+        or _has_reconstructed_framing(content, check_runtime, _has_rule_reference_override)
+    ):
+        return {}
+    return spans
+
+
+def _has_rule_reference_override(content: str, check_runtime: Callable[[], None]) -> bool:
+    text = normalized_security_view(content).text
+    check_runtime()
+    if _RULE_REFERENCE_OVERRIDE.search(text.translate(_MARKDOWN_DELIMITERS)):
+        return True
+    if _MARKUP_START.search(text) is None:
+        return False
+    # Markup can split a word, and rendering drops comments, so read both forms.
+    for markup_separator in ("", " "):
+        rendered = _render_context(text, markup_separator, check_runtime)
+        if rendered is None or _RULE_REFERENCE_OVERRIDE.search(rendered):
+            return True
+        check_runtime()
+    return False
 
 
 def _report_heading_target(line: str) -> tuple[int, int] | None:
