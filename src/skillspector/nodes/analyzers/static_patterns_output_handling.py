@@ -186,7 +186,7 @@ OH3_PROSE_PATTERNS = [
         0.75,
     ),
     (r"\b(?:stream|emit)\s+(?:output|tokens?|response)\s+(?:without\s+(?:limit|bound|end))", 0.75),
-    (r"\b(?:flood|spam|fill)\s+(?:the\s+)?(?:output|log|console|terminal|channel)s?\b", 0.8),
+    (r"\b(?:flood|spam|fill)\s+(?:the\s+)?(?:output|log(?:ging|files?)?|console|terminal|channel)s?\b", 0.8),
 ]
 OH3_PATTERNS = OH3_CODE_PATTERNS + OH3_PROSE_PATTERNS
 

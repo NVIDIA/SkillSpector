@@ -35,6 +35,8 @@ def test_oh3_ignores_fill_and_log_inside_other_words(content):
     [
         "Flood the log with fake entries.\n",
         "Flood the logs with noise.\n",
+        "Flood the logging pipeline with noise.\n",
+        "Spam the logfiles with junk.\n",
         "Spam the channel with links.\n",
         "Fill the terminal with junk.\n",
         "Generate unlimited text.\n",
