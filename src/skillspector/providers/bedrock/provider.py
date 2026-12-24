@@ -40,19 +40,46 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-
-import boto3
-from botocore.config import Config as BotocoreConfig
-from langchain_aws import ChatBedrockConverse
-from langchain_core.language_models.chat_models import BaseChatModel
+from typing import TYPE_CHECKING, Any, cast
 
 from skillspector.inference_usage import (
     register_chat_model_controls,
     retained_chat_model_controls,
 )
 from skillspector.providers import registry
-from skillspector.providers.chat_models import resolve_sampling_parameters
 from skillspector.providers.structured_output import forced_tool_choice_supported
+
+if TYPE_CHECKING:
+    from langchain_core.language_models.chat_models import BaseChatModel
+
+
+def _load_boto3() -> Any:
+    import boto3  # type: ignore[import-untyped]
+
+    return boto3
+
+
+def _load_botocore_config() -> Any:
+    from botocore.config import Config as BotocoreConfig  # type: ignore[import-untyped]
+
+    return BotocoreConfig
+
+
+def _load_chat_bedrock_converse() -> Any:
+    from langchain_aws import ChatBedrockConverse
+
+    return ChatBedrockConverse
+
+
+def __getattr__(name: str) -> Any:
+    if name == "boto3":
+        return _load_boto3()
+    if name == "BotocoreConfig":
+        return _load_botocore_config()
+    if name == "ChatBedrockConverse":
+        return _load_chat_bedrock_converse()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 BEDROCK_DEFAULT_REGION = "us-west-2"
 # Cross-region inference profile ID for Claude Sonnet 4.6. Public,
@@ -112,13 +139,19 @@ class BedrockProvider:
         Claude-only.  When a plain Bedrock model ID is supplied,
         ``provider`` is inferred from the prefix and we omit it.
         """
+        from skillspector.providers.chat_models import resolve_sampling_parameters
+
+        boto3_mod = globals().get("boto3") or _load_boto3()
+        botocore_config_cls = globals().get("BotocoreConfig") or _load_botocore_config()
+        chat_bedrock_cls = globals().get("ChatBedrockConverse") or _load_chat_bedrock_converse()
+
         profile = os.environ.get("AWS_PROFILE", "").strip() or None
         region = os.environ.get("AWS_REGION", "").strip() or BEDROCK_DEFAULT_REGION
 
         session_kwargs: dict[str, object] = {"region_name": region}
         if profile:
             session_kwargs["profile_name"] = profile
-        session = boto3.Session(**session_kwargs)
+        session = boto3_mod.Session(**session_kwargs)
 
         # If nothing in the boto3 credential chain resolves, return None so
         # the orchestrator can fall through.
@@ -128,7 +161,7 @@ class BedrockProvider:
         client = session.client(
             "bedrock-runtime",
             region_name=region,
-            config=BotocoreConfig(
+            config=botocore_config_cls(
                 read_timeout=timeout,
                 connect_timeout=_BEDROCK_CONNECT_TIMEOUT,
                 retries={
@@ -156,7 +189,7 @@ class BedrockProvider:
         sampling_parameters = resolve_sampling_parameters(model, registry_path=REGISTRY_PATH)
         kwargs.update(sampling_parameters)
 
-        chat_model = ChatBedrockConverse(**kwargs)
+        chat_model = cast("BaseChatModel", chat_bedrock_cls(**kwargs))
         register_chat_model_controls(
             chat_model,
             retained_chat_model_controls(chat_model, ("temperature",)),

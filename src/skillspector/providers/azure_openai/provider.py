@@ -31,8 +31,8 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
-from langchain_core.language_models.chat_models import BaseChatModel
 from pydantic import SecretStr
 
 from skillspector.inference_usage import (
@@ -40,13 +40,23 @@ from skillspector.inference_usage import (
     retained_chat_model_controls,
 )
 from skillspector.providers import registry
-from skillspector.providers.chat_models import (
-    AzureChatOpenAI,
-    prepare_openai_chat_model_imports,
-    resolve_sampling_parameters,
-)
+
+if TYPE_CHECKING:
+    from langchain_core.language_models.chat_models import BaseChatModel
 
 REGISTRY_PATH = str(Path(__file__).with_name("model_registry.yaml"))
+
+
+def _load_azure_chat_openai() -> Any:
+    from skillspector.providers.chat_models import AzureChatOpenAI
+
+    return AzureChatOpenAI
+
+
+def __getattr__(name: str) -> Any:
+    if name == "AzureChatOpenAI":
+        return _load_azure_chat_openai()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class AzureOpenAIProvider:
@@ -57,6 +67,8 @@ class AzureOpenAIProvider:
 
     def prepare_chat_model_imports(self) -> None:
         """Prepare the OpenAI transport without resolving or creating a client."""
+        from skillspector.providers.chat_models import prepare_openai_chat_model_imports
+
         prepare_openai_chat_model_imports()
 
     def resolve_credentials(self) -> tuple[str, str | None] | None:
@@ -91,9 +103,12 @@ class AzureOpenAIProvider:
             "max_tokens": max_tokens,
             "timeout": timeout,
         }
+        from skillspector.providers.chat_models import resolve_sampling_parameters
+
         sampling_parameters = resolve_sampling_parameters(model, include_seed=True)
         kwargs.update(sampling_parameters)
-        chat_model = AzureChatOpenAI(**kwargs)
+        azure_chat_cls = globals().get("AzureChatOpenAI") or _load_azure_chat_openai()
+        chat_model = cast("BaseChatModel", azure_chat_cls(**kwargs))
         register_chat_model_controls(
             chat_model,
             retained_chat_model_controls(chat_model, ("temperature", "seed")),

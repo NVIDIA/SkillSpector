@@ -40,10 +40,8 @@ from email.utils import parsedate_to_datetime
 from random import uniform
 from typing import Any, Literal, cast, get_args
 
-import tiktoken
 from langchain_core.messages import BaseMessage
 from pydantic import BaseModel, Field, ValidationError, field_validator
-from tiktoken import registry as tiktoken_registry
 
 from skillspector.inference_usage import (
     InferenceUsageRecord,
@@ -235,6 +233,9 @@ def _input_token_counter(chat_model: object) -> tuple[Callable[[str], int], str]
         # Name lookup is a pure table lookup. Never initialize a codec here:
         # get_encoding/encoding_for_model can download its vocabulary without a
         # timeout, outside the shared scan deadline. Use only an existing codec.
+        import tiktoken
+        from tiktoken import registry as tiktoken_registry
+
         encoding_name = tiktoken.encoding_name_for_model(label)
         encoding = tiktoken_registry.ENCODINGS.get(encoding_name)
     except Exception:
