@@ -3910,11 +3910,11 @@ def test_report_does_not_allow_meta_selection_to_remove_deterministic_finding() 
 
 
 def _assert_opaque_archive_member(
-    result: dict, path: str, *, parent_disposition: str = "partial"
+    result: dict, path: str, *, parent_disposition: str = "partial", reason: str = "opaque_content"
 ) -> None:
     inventory = {row["path"]: row for row in result["artifact_inventory"]}
     assert inventory[path]["disposition"] == "partial"
-    assert inventory[path]["reason"] == "opaque_content"
+    assert inventory[path]["reason"] == reason
     assert inventory[path.rsplit("!/", 1)[0]]["disposition"] == parent_disposition
     assert result["analysis_completeness"]["is_complete"] is False
     assert result["risk_recommendation"] == "CAUTION"
@@ -4230,7 +4230,11 @@ def test_real_binary_structure_is_not_instruction_noise(
             for event in result["inspection_ledger"]
         )
     elif container:
-        _assert_opaque_archive_member(result, target)
+        _assert_opaque_archive_member(
+            result,
+            target,
+            reason="binary_text_projection_limit",
+        )
     else:
         # Valid framing does not cover printable text past the projection limit.
         assert result["risk_recommendation"] == "CAUTION"
