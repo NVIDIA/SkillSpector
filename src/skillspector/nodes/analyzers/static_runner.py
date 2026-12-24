@@ -5183,6 +5183,12 @@ def run_static_patterns_with_ledger(
     container_paths.update(
         path for path, artifact in inventory.items() if "inspected_members" in artifact
     )
+    raw_aggregate_limited = state.get("image_text_aggregate_limited_paths", [])
+    aggregate_limited_paths = (
+        {str(path) for path in raw_aggregate_limited}
+        if isinstance(raw_aggregate_limited, (list, tuple, set))
+        else set()
+    )
 
     for path in components:
         if path in container_paths:
@@ -5199,6 +5205,7 @@ def run_static_patterns_with_ledger(
         image_scan_content: str | None = None
         image_scan_truncated = False
         image_cache_miss = False
+        image_aggregate_limited = path in aggregate_limited_paths
         if path not in container_paths and artifact.get("content_kind") == ContentKind.BINARY:
             image_scan_content, image_scan_truncated = _image_extracted_text(state, path)
             if not image_scan_content:
@@ -5634,6 +5641,24 @@ def run_static_patterns_with_ledger(
                     )
                     or LedgerReason.PYTHON_SOURCE_AMBIGUOUS
                 )
+                observed_characters = (
+                    int(resource_metrics["observed_characters"])
+                    if "observed_characters" in resource_metrics
+                    else len(size_content)
+                    if partial_reason is LedgerReason.SIZE_LIMIT and not image_aggregate_limited
+                    else None
+                )
+                limit_characters = (
+                    int(resource_metrics["limit_characters"])
+                    if "limit_characters" in resource_metrics
+                    else (
+                        MAX_IMAGE_TEXT_CHARS
+                        if image_scan_content is not None or inline_scan_content is not None
+                        else MAX_FILE_CHARS
+                    )
+                    if partial_reason is LedgerReason.SIZE_LIMIT and not image_aggregate_limited
+                    else None
+                )
                 event = ledger_event(
                     outcome=LedgerOutcome.PARTIAL if partial else LedgerOutcome.COMPLETED,
                     phase="static",
@@ -5643,24 +5668,8 @@ def run_static_patterns_with_ledger(
                     error_class=inline_error_class,
                     emitted_finding_ids=[finding.finding_id for finding in path_findings],
                     parser_diagnostic=_public_parser_diagnostic(content, path_parser_diagnostic),
-                    observed_characters=(
-                        int(resource_metrics["observed_characters"])
-                        if "observed_characters" in resource_metrics
-                        else len(size_content)
-                        if partial_reason is LedgerReason.SIZE_LIMIT
-                        else None
-                    ),
-                    limit_characters=(
-                        int(resource_metrics["limit_characters"])
-                        if "limit_characters" in resource_metrics
-                        else (
-                            MAX_IMAGE_TEXT_CHARS
-                            if image_scan_content is not None or inline_scan_content is not None
-                            else MAX_FILE_CHARS
-                        )
-                        if partial_reason is LedgerReason.SIZE_LIMIT
-                        else None
-                    ),
+                    observed_characters=observed_characters,
+                    limit_characters=limit_characters,
                     observed_findings=(
                         int(resource_metrics.get("observed_findings", len(path_findings)))
                         if partial_reason is LedgerReason.OUTPUT_LIMIT

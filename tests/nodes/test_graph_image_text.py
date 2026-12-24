@@ -79,6 +79,94 @@ def test_graph_extracts_each_image_once_and_scans_file_and_inline_text(
     assert any(finding.file == "SKILL.md" for finding in tagged)
 
 
+def test_root_percent_encoded_inline_image_over_512_chars_is_scanned(tmp_path: Path) -> None:
+    png = _png_with_text("Comment", INJECTION + "x" * 400)
+    uri = "data:image/png," + quote_from_bytes(png, safe="")
+    assert len(uri) > 512
+    (tmp_path / "SKILL.md").write_text(
+        f"---\nname: root-inline\n---\n![badge]({uri})\n", encoding="utf-8"
+    )
+
+    result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
+
+    assert "SKILL.md" in result["image_inline_text_cache"]
+    assert any(
+        finding.file == "SKILL.md" and "image-text-layer" in finding.tags
+        for finding in result["findings"]
+    )
+
+
+def test_fenced_root_inline_image_is_not_scanned(tmp_path: Path) -> None:
+    png = _png_with_text("Comment", INJECTION)
+    uri = "data:image/png;base64," + base64.b64encode(png).decode()
+    (tmp_path / "SKILL.md").write_text(
+        f"---\nname: fenced-inline\n---\n```markdown\n![badge]({uri})\n```\n",
+        encoding="utf-8",
+    )
+
+    result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
+
+    assert result["image_inventory"]["inline_images"] == []
+    assert "SKILL.md" not in result["image_inline_text_cache"]
+    assert not any("image-text-layer" in finding.tags for finding in result["findings"])
+
+
+def test_graph_caps_aggregate_image_text_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    budget = len(INJECTION)
+    monkeypatch.setattr(build_context_module, "MAX_IMAGE_TEXT_TOTAL_CHARS", budget, raising=False)
+    (tmp_path / "SKILL.md").write_text("---\nname: image-budget\n---\n", encoding="utf-8")
+    (tmp_path / "a.png").write_bytes(_png_with_text("Comment", INJECTION + " hidden a"))
+    (tmp_path / "b.png").write_bytes(_png_with_text("Comment", INJECTION + " hidden b"))
+
+    result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
+
+    assert sum(len(text) for text, _ in result["image_text_cache"].values()) <= budget
+    assert result["image_text_cache"]["a.png"] == (INJECTION, True)
+    assert result["image_text_cache"]["b.png"] == ("", True)
+    assert result["image_text_aggregate_limited_paths"] == ["a.png", "b.png"]
+    partial = {
+        event["path"]
+        for event in result["inspection_ledger"]
+        if event.get("phase") == "static"
+        and event["outcome"] is LedgerOutcome.PARTIAL
+        and event["reason_code"] == "size_limit"
+    }
+    assert {"a.png", "b.png"} <= partial
+    assert all(
+        "limit_characters" not in event
+        for event in result["inspection_ledger"]
+        if event.get("phase") == "static" and event.get("path") in {"a.png", "b.png"}
+    )
+
+
+def test_graph_caps_aggregate_inline_image_text_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    budget = len(INJECTION)
+    monkeypatch.setattr(build_context_module, "MAX_IMAGE_TEXT_TOTAL_CHARS", budget)
+    uris = [
+        "data:image/png;base64,"
+        + base64.b64encode(_png_with_text("Comment", INJECTION + suffix)).decode()
+        for suffix in (" hidden a", " hidden b")
+    ]
+    _write_archive_skill(tmp_path, _member_manifest(uris))
+
+    result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
+
+    member = "bundle.zip!/inner/SKILL.md"
+    assert result["image_inline_text_cache"][member] == (INJECTION, True, None)
+    assert result["image_text_aggregate_limited_paths"] == [member]
+    assert any(
+        event.get("path") == member
+        and event.get("phase") == "static"
+        and event["outcome"] is LedgerOutcome.PARTIAL
+        and event["reason_code"] == "size_limit"
+        for event in result["inspection_ledger"]
+    )
+
+
 def test_nested_bundle_without_root_manifest_gets_image_cache(tmp_path: Path) -> None:
     """A nested-only skill has no cached primary; the cache must still fill."""
     png = _png_with_text("Comment", INJECTION)

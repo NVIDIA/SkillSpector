@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -1400,7 +1401,18 @@ def image_inventory_public_view(raw_inventory: Mapping[str, object]) -> dict[str
         for item in inline:
             uri = str(item)
             head, _, data = uri.partition(",")
-            view["inline_images"].append(f"{head[:128]}({len(data)} bytes)")
+            parameters = head.split(";")[1:]
+            media_type = head.split(";", 1)[0]
+            if re.fullmatch(r"data:image/[A-Za-z0-9.+-]+", media_type, re.IGNORECASE) is None:
+                media_type = "data:image/unknown"
+            base64_marker = (
+                ";base64"
+                if any(parameter.strip().lower() == "base64" for parameter in parameters)
+                else ""
+            )
+            view["inline_images"].append(
+                f"{media_type.lower()}{base64_marker}({len(data)} encoded characters)"
+            )
     return view
 
 

@@ -60,7 +60,11 @@ from skillspector.constants import (
     MODEL_CONFIG,
     build_model_config,
 )
-from skillspector.image_text import extract_image_text_detailed, has_image_magic
+from skillspector.image_text import (
+    MAX_IMAGE_TEXT_TOTAL_CHARS,
+    extract_image_text_detailed,
+    has_image_magic,
+)
 from skillspector.input_handler import (
     _FileOpenError,
     _open_regular_file_no_follow,
@@ -2822,17 +2826,29 @@ def _unsupported_primary_bytes(
     )
 
 
-def _extract_inline_image_text(uris: list[str], *, deadline: float) -> tuple[str, bool, str | None]:
+def _extract_inline_image_text(
+    uris: list[str], *, deadline: float, max_text_chars: int = MAX_IMAGE_TEXT_TOTAL_CHARS
+) -> tuple[str, bool, str | None, bool]:
     """Decode and extract metadata text from inline ``data:`` URIs, bounded.
 
-    Returns ``(text, truncated, reason)``. Truncation covers both a capped
-    text layer and an expired deadline; a decode failure yields the
-    ``inline_image_decode_error`` reason with no text.
+    Returns ``(text, truncated, reason, aggregate_limited)``. Truncation
+    covers a capped text layer, aggregate cache pressure, or an expired
+    deadline; a decode failure yields the ``inline_image_decode_error``
+    reason with no text.
     """
     parts: list[str] = []
+    total_chars = 0
     truncated = False
     reason: str | None = None
+    text_limit = max(0, max_text_chars)
+    if uris and text_limit == 0:
+        return "", True, None, True
+    aggregate_limited = False
     for uri in uris:
+        if total_chars >= text_limit:
+            truncated = True
+            aggregate_limited = True
+            break
         if monotonic() >= deadline:
             truncated = True
             break
@@ -2849,8 +2865,20 @@ def _extract_inline_image_text(uris: list[str], *, deadline: float) -> tuple[str
         text, capped = extract_image_text_detailed(inline_raw)
         truncated = truncated or capped
         if text:
-            parts.append(text)
-    return "\n".join(parts), truncated, reason
+            separator_chars = int(bool(parts))
+            available_chars = text_limit - total_chars - separator_chars
+            if available_chars <= 0:
+                truncated = True
+                aggregate_limited = True
+                break
+            kept_text = text[:available_chars]
+            parts.append(kept_text)
+            total_chars += separator_chars + len(kept_text)
+            if len(kept_text) < len(text):
+                truncated = True
+                aggregate_limited = True
+                break
+    return "\n".join(parts), truncated, reason, aggregate_limited
 
 
 def build_context(state: SkillspectorState) -> dict[str, object]:
@@ -3213,6 +3241,23 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
     image_inventory_events: list[InspectionLedgerEvent] = []
     image_text_cache: dict[str, tuple[str, bool]] = {}
     image_inline_text_cache: dict[str, tuple[str, bool, str | None]] = {}
+    image_text_chars_remaining = MAX_IMAGE_TEXT_TOTAL_CHARS
+    image_text_aggregate_limited_paths: set[str] = set()
+
+    def _cache_image_text(path: str, raw: bytes) -> None:
+        nonlocal image_text_chars_remaining
+        if image_text_chars_remaining <= 0:
+            image_text_cache[path] = ("", True)
+            image_text_aggregate_limited_paths.add(path)
+            return
+        text, truncated = extract_image_text_detailed(raw)
+        if len(text) > image_text_chars_remaining:
+            text = text[:image_text_chars_remaining]
+            truncated = True
+            image_text_aggregate_limited_paths.add(path)
+        image_text_cache[path] = (text, truncated)
+        image_text_chars_remaining -= len(text)
+
     # Whether the image inventory could be built: it needs the primary text.
     # Container scans and nested manifests have no cached primary file, but
     # the extraction caches below still publish, so the runner can treat a
@@ -3264,7 +3309,7 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
                 break
             raw = raw_file_cache.get(image_path)
             if isinstance(raw, bytes) and raw:
-                image_text_cache[image_path] = extract_image_text_detailed(raw)
+                _cache_image_text(image_path, raw)
         for path, raw in raw_file_cache.items():
             if monotonic() >= processing_deadline:
                 if isinstance(raw, bytes) and has_image_magic(raw):
@@ -3276,10 +3321,17 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
                 and raw
                 and has_image_magic(raw)
             ):
-                image_text_cache[path] = extract_image_text_detailed(raw)
-        inline_text, inline_truncated, inline_reason = _extract_inline_image_text(
-            image_inventory["inline_images"], deadline=processing_deadline
+                _cache_image_text(path, raw)
+        inline_text, inline_truncated, inline_reason, inline_aggregate_limited = (
+            _extract_inline_image_text(
+                image_inventory["inline_images"],
+                deadline=processing_deadline,
+                max_text_chars=image_text_chars_remaining,
+            )
         )
+        if inline_aggregate_limited and primary_path is not None:
+            image_text_aggregate_limited_paths.add(primary_path)
+        image_text_chars_remaining -= len(inline_text)
         if primary_path is not None and (inline_text or inline_truncated or inline_reason):
             image_inline_text_cache[primary_path] = (
                 inline_text,
@@ -3622,13 +3674,20 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
             if monotonic() >= processing_deadline:
                 _image_runtime_limit_row(path)
                 break
-            image_text_cache[path] = extract_image_text_detailed(raw)
+            _cache_image_text(path, raw)
     # Inline URIs found inside archive members fold into that member's own
     # static row, exactly like the root manifest's inline text.
     for member_path, uris in nested.inline_data_images.items():
         if member_path not in ordinary_nested_components:
             continue
-        text, truncated, reason = _extract_inline_image_text(uris, deadline=processing_deadline)
+        text, truncated, reason, aggregate_limited = _extract_inline_image_text(
+            uris,
+            deadline=processing_deadline,
+            max_text_chars=image_text_chars_remaining,
+        )
+        if aggregate_limited:
+            image_text_aggregate_limited_paths.add(member_path)
+        image_text_chars_remaining -= len(text)
         truncated = truncated or member_path in nested.inline_data_images_truncated
         if text or truncated or reason:
             image_inline_text_cache[member_path] = (text, truncated, reason)
@@ -4236,6 +4295,7 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
     }
     result["image_text_cache"] = image_text_cache
     result["image_inline_text_cache"] = image_inline_text_cache
+    result["image_text_aggregate_limited_paths"] = sorted(image_text_aggregate_limited_paths)
 
     if structured.context is not None:
         result["structured_skill_context"] = structured.context

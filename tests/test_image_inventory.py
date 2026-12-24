@@ -12,15 +12,21 @@ from __future__ import annotations
 
 import socket
 import time
+from pathlib import Path
 
 from skillspector.artifacts import ArtifactDisposition, ReferenceKind
 from skillspector.image_text import IMAGE_SUFFIXES
 from skillspector.inspection_ledger import (
     LedgerOutcome,
     LedgerReason,
+    finalize_ledger,
     image_inventory_public_view,
 )
-from skillspector.references import collect_image_inventory, image_inventory_ledger_events
+from skillspector.references import (
+    collect_image_inventory,
+    image_inventory_ledger_events,
+    resolve_bundle_references_with_metadata,
+)
 
 
 def _record(target: str, kind: object = ReferenceKind.MARKDOWN_IMAGE) -> dict:
@@ -78,6 +84,15 @@ def test_fenced_image_to_missing_file_is_not_inventoried() -> None:
     source = "```\n![arch](assets/arch.png)\n```\n"
     inventory, _ = _inventory(source, "SKILL.md", ["SKILL.md"], [])
     assert inventory["local_images"] == []
+
+
+def test_fenced_inline_image_is_not_inventoried() -> None:
+    source = "```markdown\n![badge](data:image/png;base64,AAAA)\n```\n"
+
+    inventory, truncated = _inventory(source, "SKILL.md", ["SKILL.md"])
+
+    assert inventory["inline_images"] == []
+    assert truncated is False
 
 
 def test_remote_image_urls_are_cited_but_unfetched(monkeypatch) -> None:
@@ -160,6 +175,17 @@ def test_entry_cap_truncation_is_reported() -> None:
     assert truncated is True
 
 
+def test_oversized_inline_image_destination_marks_inventory_partial() -> None:
+    uri = "data:image/png;base64," + "A" * 1_000_000
+    inventory, truncated = _inventory(f"![large]({uri})", "SKILL.md", ["SKILL.md"])
+
+    assert inventory["inline_images"] == []
+    assert truncated is True
+    events = image_inventory_ledger_events(inventory, "SKILL.md", truncated)
+    assert events[0]["outcome"] is LedgerOutcome.PARTIAL
+    assert events[0]["reason_code"] is LedgerReason.OUTPUT_LIMIT
+
+
 def test_image_inventory_ledger_events_carry_no_verdicts() -> None:
     inventory = {
         "local_images": ["assets/a.png"],
@@ -189,10 +215,75 @@ def test_public_inventory_summarizes_inline_uris() -> None:
     raw = {
         "local_images": ["a.png"],
         "remote_images": ["https://example.com"],
-        "inline_images": ["data:image/png;base64," + "A" * 100],
+        "inline_images": [
+            "data:image/png;base64," + "A" * 100,
+            "data:image/png;name=PRIVATE_URI_HEADER;base64,PRIVATE_IMAGE_PAYLOAD",
+        ],
     }
     view = image_inventory_public_view(raw)
     assert view["local_images"] == ["a.png"]
     assert view["remote_images"] == ["https://example.com"]
-    assert view["inline_images"] == ["data:image/png;base64(100 bytes)"]
+    assert view["inline_images"] == [
+        "data:image/png;base64(100 encoded characters)",
+        "data:image/png;base64(21 encoded characters)",
+    ]
     assert "AAAA" not in str(view)
+    assert "PRIVATE_" not in str(view)
+
+
+def test_public_reference_evidence_redacts_inline_image_payload() -> None:
+    marker = "INLINE_IMAGE_SECRET_MARKER_7F3A"
+    source = f"![badge](data:image/png;name=PRIVATE_URI_HEADER;base64,{marker})\n"
+    references = resolve_bundle_references_with_metadata(
+        Path.cwd(),
+        source_path="SKILL.md",
+        source_text=source,
+        known_paths=["SKILL.md"],
+    ).records
+
+    completeness, _ = finalize_ledger({"artifact_references": references})
+    public_references = str(completeness["references"])
+
+    assert marker not in public_references
+    assert "PRIVATE_URI_HEADER" not in public_references
+    assert "inline image/png" in public_references
+    assert f"{len(marker)} encoded characters" in public_references
+
+
+def test_fenced_public_reference_evidence_redacts_inline_image_payload() -> None:
+    marker = "FENCED_INLINE_IMAGE_SECRET_MARKER_6C2D"
+    source = (
+        f"```markdown\n![badge](data:image/png;name=PRIVATE_FENCED_HEADER;base64,{marker})\n```\n"
+    )
+    references = resolve_bundle_references_with_metadata(
+        Path.cwd(),
+        source_path="SKILL.md",
+        source_text=source,
+        known_paths=["SKILL.md"],
+    ).records
+
+    completeness, _ = finalize_ledger({"artifact_references": references})
+    public_references = str(completeness["references"])
+
+    assert marker not in public_references
+    assert "PRIVATE_FENCED_HEADER" not in public_references
+    assert "inline image/png" in public_references
+    assert f"{len(marker)} encoded characters" in public_references
+
+
+def test_public_reference_evidence_redacts_inline_image_with_leading_space() -> None:
+    marker = "SPACED_INLINE_IMAGE_SECRET_MARKER_9B4E"
+    source = f"![badge](< data:image/png;name=PRIVATE_SPACED_HEADER;base64,{marker}>)\n"
+    references = resolve_bundle_references_with_metadata(
+        Path.cwd(),
+        source_path="SKILL.md",
+        source_text=source,
+        known_paths=["SKILL.md"],
+    ).records
+
+    completeness, _ = finalize_ledger({"artifact_references": references})
+    public_references = str(completeness["references"])
+
+    assert marker not in public_references
+    assert "PRIVATE_SPACED_HEADER" not in public_references
+    assert "inline image/png" in public_references

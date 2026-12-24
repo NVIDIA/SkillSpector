@@ -40,6 +40,10 @@ IMAGE_MAGIC_PREFIXES: Final[tuple[bytes, ...]] = (
 )
 
 MAX_IMAGE_TEXT_CHARS: Final = 256_000
+# Bound aggregate expanded metadata cached and scanned by one graph run.
+# The 4,000,000-character ceiling is at most 16 MiB of text payload even
+# when every Python character uses four bytes.
+MAX_IMAGE_TEXT_TOTAL_CHARS: Final = 4_000_000
 _MAX_CHUNK_BYTES: Final = 1_000_000
 # Sub-block walks are byte-wise Python: 16 MiB of 1-byte blocks costs
 # ~2 s. A 1 MiB comment needs ~4,120 full-size blocks, so 16,384 blocks
@@ -69,12 +73,13 @@ def _decode(payload: bytes) -> str:
 def _decompress(payload: bytes) -> tuple[bytes, bool]:
     """Bounded zlib inflate returning ``(prefix, truncated)``.
 
-    Oversized output yields its bounded prefix with ``truncated`` set;
-    corrupt input yields nothing (still flagged, since a payload may
-    have been skipped sight-unseen).
+    Oversized output yields its bounded prefix with ``truncated`` set.
+    Incomplete streams and trailing bytes are flagged even when zlib
+    returns a readable prefix, since compressed input may have been lost
+    or ignored.
     """
     if not payload:
-        return b"", False
+        return b"", True
     if len(payload) > _MAX_CHUNK_BYTES:
         payload = payload[: _MAX_CHUNK_BYTES + 1]
         skipped_input = True
@@ -85,7 +90,7 @@ def _decompress(payload: bytes) -> tuple[bytes, bool]:
         result = decoder.decompress(payload, MAX_IMAGE_TEXT_CHARS + 1)
         if len(result) > MAX_IMAGE_TEXT_CHARS or decoder.unconsumed_tail:
             return result[:MAX_IMAGE_TEXT_CHARS], True
-        return result, skipped_input
+        return result, skipped_input or not decoder.eof or bool(decoder.unused_data)
     except zlib.error:
         return b"", True
 

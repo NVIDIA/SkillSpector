@@ -313,6 +313,48 @@ def _png_with_big_real_exif_comment(text: str) -> bytes:
 class TestImageTextAdversarial:
     """Untrusted-input cases: hidden, oversized, truncated, or endian payloads."""
 
+    def test_empty_compressed_text_stream_marks_partial(self) -> None:
+        png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + _chunk(b"zTXt", b"Comment\x00\x00")
+            + _chunk(b"IEND", b"")
+        )
+
+        extracted, truncated = extract_image_text_detailed(png)
+
+        assert extracted == ""
+        assert truncated is True
+
+    def test_truncated_compressed_text_returns_prefix_and_marks_partial(self) -> None:
+        text = (INJECTION + " ") * 100
+        compressed = zlib.compress(text.encode())[:-8]
+        png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + _chunk(b"zTXt", b"Comment\x00\x00" + compressed)
+            + _chunk(b"IEND", b"")
+        )
+
+        extracted, truncated = extract_image_text_detailed(png)
+
+        assert INJECTION in extracted
+        assert truncated is True
+
+    def test_compressed_text_with_trailing_bytes_marks_partial(self) -> None:
+        compressed = zlib.compress(INJECTION.encode()) + b"trailing"
+        png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + _chunk(b"zTXt", b"Comment\x00\x00" + compressed)
+            + _chunk(b"IEND", b"")
+        )
+
+        extracted, truncated = extract_image_text_detailed(png)
+
+        assert INJECTION in extracted
+        assert truncated is True
+
     def test_oversized_inflate_returns_bounded_prefix_truncated(self) -> None:
         text = INJECTION + "\n" + "x" * MAX_IMAGE_TEXT_CHARS
         payload = b"Comment\x00\x00" + zlib.compress(text.encode())

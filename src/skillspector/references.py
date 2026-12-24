@@ -34,6 +34,8 @@ MAX_RAW_REFERENCE_CANDIDATES = 4096
 MAX_ACCEPTED_REFERENCES = 256
 MAX_REFERENCE_RECORDS = 1024
 MAX_REFERENCE_RUNTIME_SECONDS = 2.0
+_MAX_INLINE_IMAGES = 8
+_MAX_INLINE_IMAGE_BYTES = 1_000_000
 _MAX_VERSION_FRONTMATTER_CHARS = 64 * 1024
 _MAX_EVIDENCE = 160
 _MAX_MARKDOWN_DESTINATION_CHARS = 512
@@ -175,6 +177,17 @@ def _evidence(cleaned_line: str, column: int) -> str:
     return cleaned_line[start : start + _MAX_EVIDENCE]
 
 
+def _inline_image_reference_evidence(raw: str) -> str:
+    """Summarize an inline image reference without publishing its payload."""
+    raw = raw.strip()
+    header, separator, payload = raw.partition(",")
+    media_type = header[5:].split(";", 1)[0]
+    if re.fullmatch(r"image/[A-Za-z0-9.+-]+", media_type, re.IGNORECASE) is None:
+        media_type = "image/unknown"
+    payload_chars = len(payload) if separator else 0
+    return f"inline {media_type.lower()} ({payload_chars} encoded characters)"
+
+
 @dataclass(frozen=True)
 class _ReferenceCandidate:
     raw: str
@@ -205,7 +218,15 @@ def _markdown_candidates(
             start += 1
         if start >= len(line):
             continue
-        limit = min(len(line), start + _MAX_MARKDOWN_DESTINATION_CHARS + 2)
+        destination_start = start + int(line.startswith("<", start))
+        inline_image_destination = (
+            opening.group().startswith("![")
+            and line[destination_start : destination_start + 11].lower() == "data:image/"
+        )
+        destination_limit = (
+            _MAX_INLINE_IMAGE_BYTES if inline_image_destination else _MAX_MARKDOWN_DESTINATION_CHARS
+        )
+        limit = min(len(line), start + destination_limit + 2)
         end = start
         if line[start] == "<":
             start += 1
@@ -214,8 +235,10 @@ def _markdown_candidates(
                 if line[end] == "\\" and end + 1 < limit:
                     end += 1
                 end += 1
-            if end - start > _MAX_MARKDOWN_DESTINATION_CHARS:
+            if end - start > destination_limit:
                 limitations.add("markdown_destination")
+                if inline_image_destination:
+                    limitations.add("inline_image_size")
                 continue
             if end >= limit or line[end] != ">":
                 continue
@@ -237,8 +260,10 @@ def _markdown_candidates(
                 elif char in "<>":
                     break
                 end += 1
-            if end - start > _MAX_MARKDOWN_DESTINATION_CHARS:
+            if end - start > destination_limit:
                 limitations.add("markdown_destination")
+                if inline_image_destination:
+                    limitations.add("inline_image_size")
                 continue
             if depth or end == start:
                 continue
@@ -251,6 +276,8 @@ def _markdown_candidates(
             if ending is None:
                 if len(line) - destination_end > 512:
                     limitations.add("markdown_title")
+                    if inline_image_destination:
+                        limitations.add("inline_image_markdown")
                 continue
         else:
             if len(line) - destination_end > 512:
@@ -824,7 +851,11 @@ def resolve_bundle_references_with_metadata(
                 "source_path": source_path,
                 "line": line,
                 "column": column,
-                "evidence": evidence,
+                "evidence": (
+                    _inline_image_reference_evidence(raw)
+                    if raw.strip().lower().startswith("data:image/")
+                    else evidence
+                ),
                 "target_path": resolved_target,
                 "status": status,
                 "disposition": disposition,
@@ -878,8 +909,6 @@ def resolve_bundle_references(
 
 _MAX_IMAGE_INVENTORY_LINES = 4096
 _MAX_IMAGE_INVENTORY_ENTRIES = 1024
-_MAX_INLINE_IMAGES = 8
-_MAX_INLINE_IMAGE_BYTES = 1_000_000
 
 
 def _remote_scheme_host(raw: str) -> str | None:
@@ -919,13 +948,12 @@ def collect_image_inventory(
     Remote ``http(s)`` targets are cited as scheme-plus-host and never
     retrieved; ``data:`` image URIs are kept inline for bounded decoding
     downstream (at most 8 per skill, 1 MB each; anything beyond reports
-    truncation). Inline detection only sees markdown destinations of at
-    most 512 characters: the reference extractor drops longer ones
-    (``markdown_destination`` limitation), so those never reach this
-    inventory and the size caps are rarely the binding bound. Shares the
-    caller's deadline: an expired budget stops parsing and reports
-    truncation instead of blocking the scan. Returns ``(inventory,
-    truncated)``.
+    truncation). Ordinary Markdown destinations stay capped at 512
+    characters; data:image destinations use the 1 MB inline URI cap and
+    report longer candidates as a ``markdown_destination`` limitation.
+    Shares the caller's deadline: an expired budget stops parsing and
+    reports truncation instead of blocking the scan. Returns
+    ``(inventory, truncated)``.
     """
     known = set(known_paths)
     local: set[str] = set()
@@ -950,39 +978,44 @@ def collect_image_inventory(
         if len(local) + len(remote) + len(inline) >= _MAX_IMAGE_INVENTORY_ENTRIES:
             truncated = True
             break
-    lines_scanned = 0
-    for line in StringIO(source_text):
-        if lines_scanned >= _MAX_IMAGE_INVENTORY_LINES or clock() >= deadline:
+    bounded_lines: list[str] = []
+    for line_number, line in enumerate(StringIO(source_text)):
+        if line_number >= _MAX_IMAGE_INVENTORY_LINES or clock() >= deadline:
             truncated = True
             break
-        lines_scanned += 1
-        candidates = _markdown_candidates(
-            line,
-            deadline=deadline,
-            clock=clock,
-            limitations=set(),
-        )
-        for candidate in candidates:
-            if candidate.kind is not ReferenceKind.MARKDOWN_IMAGE:
-                continue
-            raw = candidate.raw.strip()
-            if not raw or len(local) + len(remote) + len(inline) >= _MAX_IMAGE_INVENTORY_ENTRIES:
-                truncated = truncated or bool(raw)
-                continue
-            if raw.strip().lower().startswith("data:"):
-                if (
-                    raw.lower().startswith("data:image/")
-                    and "," in raw
-                    and len(raw) <= _MAX_INLINE_IMAGE_BYTES
-                    and len(inline) < _MAX_INLINE_IMAGES
-                ):
-                    inline.append(raw)
-                else:
-                    truncated = True
-                continue
-            origin = _remote_scheme_host(raw)
-            if origin is not None:
-                remote.add(origin)
+        bounded_lines.append(line)
+    candidates, candidate_limitations = _candidate_strings(
+        "".join(bounded_lines), deadline=deadline, clock=clock
+    )
+    if set(candidate_limitations) & {
+        "inline_image_size",
+        "inline_image_markdown",
+        "input_bytes",
+        "raw_candidates",
+        "runtime",
+    }:
+        truncated = True
+    for raw, _line, _column, _evidence, kind, _is_data_field in candidates:
+        if kind is not ReferenceKind.MARKDOWN_IMAGE:
+            continue
+        raw = raw.strip()
+        if not raw or len(local) + len(remote) + len(inline) >= _MAX_IMAGE_INVENTORY_ENTRIES:
+            truncated = truncated or bool(raw)
+            continue
+        if raw.lower().startswith("data:"):
+            if (
+                raw.lower().startswith("data:image/")
+                and "," in raw
+                and len(raw) <= _MAX_INLINE_IMAGE_BYTES
+                and len(inline) < _MAX_INLINE_IMAGES
+            ):
+                inline.append(raw)
+            else:
+                truncated = True
+            continue
+        origin = _remote_scheme_host(raw)
+        if origin is not None:
+            remote.add(origin)
     return (
         {
             "local_images": sorted(local),
