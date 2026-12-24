@@ -21,14 +21,20 @@ import pytest
 _BLOCKED_CLIENTS = (
     "langchain_openai",
     "langchain_anthropic",
+    "langchain_aws",
     "openai",
     "anthropic",
+    "boto3",
+    "botocore",
+    "tiktoken",
+    "tiktoken_ext",
 )
 
 
 def _run_static_scan(
     skill: Path,
     *,
+    provider: str = "invalid-provider",
     temperature: str | None = None,
     reasoning_effort: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
@@ -61,7 +67,7 @@ app(prog_name="skillspector")
         LANGSMITH_TRACING="false",
         LANGCHAIN_TRACING_V2="false",
         AWS_EC2_METADATA_DISABLED="true",
-        SKILLSPECTOR_PROVIDER="invalid-provider",
+        SKILLSPECTOR_PROVIDER=provider,
     )
     if temperature is not None:
         env["SKILLSPECTOR_TEMPERATURE"] = temperature
@@ -161,3 +167,29 @@ def test_static_scan_still_reports_findings_without_chat_clients() -> None:
     assert report["metadata"]["llm_requested"] is False
     assert report["analysis_completeness"]["is_complete"] is True
     assert report["issues"], "static analyzers must still report findings"
+
+
+@pytest.mark.parametrize(
+    "provider",
+    [
+        "nv_build",
+        "openai",
+        "anthropic",
+        "anthropic_proxy",
+        "bedrock",
+        "gemini",
+        "azure_openai",
+        "openai_compatible",
+        "ollama",
+        "minimax",
+    ],
+)
+def test_static_scan_defers_provider_sdks_for_configured_providers(provider: str) -> None:
+    """Configuring a hosted provider must not load its SDK during ``--no-llm`` scans."""
+    skill = Path(__file__).resolve().parents[1] / "fixtures" / "safe_skill"
+    result = _run_static_scan(skill, provider=provider)
+
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["metadata"]["llm_requested"] is False
+    assert report["analysis_completeness"]["is_complete"] is True
