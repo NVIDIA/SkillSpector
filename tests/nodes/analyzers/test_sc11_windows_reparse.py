@@ -495,115 +495,296 @@ def test_names_equal_agrees_with_the_filesystem(tmp_path, first, second) -> None
     assert sc11_windows.names_equal("t_" + first, "t_" + second) is same_on_disk
 
 
-def _fake_case_api(monkeypatch, *, handle=1, status=0, flags=1, query_raises=None, drive=3):
-    """Stand-ins for CreateFileW, NtQueryInformationFile and CloseHandle."""
-    import ctypes
+class _FakeHandles(sc11_windows.WindowsHandles):
+    """Directory handles that only record what the ancestor walk asks of them."""
 
-    log: dict = {"closed": [], "opened": [], "queries": [], "drives": []}
+    def __init__(
+        self,
+        flags,
+        *,
+        remote=False,
+        refuse=(),
+        fail_root=False,
+        fail_close=False,
+        same=True,
+    ):
+        self.flags = flags
+        self.remote = remote
+        self.refuse = set(refuse)
+        self.fail_root = fail_root
+        self.fail_close = fail_close
+        self.same = same
+        self.opened: list[tuple] = []
+        self.closed: list[int] = []
+        self.compared: list[tuple[int, int]] = []
+        self._next = 100
 
-    class _Create:
-        def __call__(self, path, *arguments):
-            log["opened"].append((path, arguments))
-            return handle
+    def drive_is_remote(self, drive):
+        return self.remote
 
-    class _Query:
-        def __call__(self, opened, block, buffer, size, information_class):
-            log["queries"].append((opened, size, information_class))
-            if query_raises is not None:
-                raise query_raises
-            buffer._obj.value = flags
-            return status
+    def open_drive_root(self, drive):
+        if self.fail_root:
+            raise OSError("no root")
+        self.opened.append(("root", drive))
+        return self._take()
 
-    class _Close:
-        def __call__(self, opened):
-            log["closed"].append(opened)
-            return 1
+    def _take(self):
+        handle = self._next
+        self._next += 1
+        return handle
 
-    class _DriveType:
-        def __call__(self, root):
-            log["drives"].append(root)
-            return drive
+    def open_child(self, parent, name, *, access=None, any_reparse=False):
+        if name in self.refuse:
+            raise OSError(40, "directory is a link", name)
+        self.opened.append((name, parent, access, any_reparse))
+        return self._take()
 
-    class _Dll:
-        def __init__(self, name):
-            self.CreateFileW = _Create()
-            self.CloseHandle = _Close()
-            self.NtQueryInformationFile = _Query()
-            self.GetDriveTypeW = _DriveType()
+    def case_flag(self, handle):
+        answer = self.flags[handle]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
-    monkeypatch.setattr(ctypes, "WinDLL", _Dll, raising=False)
-    monkeypatch.setattr(sc11_windows.os, "name", "nt")
-    return log
+    def same_directory(self, first, second):
+        self.compared.append((first, second))
+        return self.same
+
+    def close(self, handle):
+        self.closed.append(handle)
+        if self.fail_close:
+            raise OSError("close failed")
+
+
+PARTS = ["C:", "Users", "Alexander", "skill"]
+TRAVERSE = sc11_windows._FILE_TRAVERSE
+
+
+def test_ancestors_are_read_through_the_handle_of_the_directory_above() -> None:
+    handles = _FakeHandles({100: False, 101: True, 102: False})
+
+    assert handles.case_sensitive_ancestors(PARTS) == [False, True, False]
+    # The drive root is opened once and every directory below it relative to the one
+    # above, with the least access that lets it be passed and refusing any reparse point.
+    assert handles.opened == [
+        ("root", "C:"),
+        ("Users", 100, TRAVERSE, True),
+        ("Alexander", 101, TRAVERSE, True),
+        ("skill", 102, TRAVERSE, True),
+    ]
+    assert sorted(handles.closed) == [100, 101, 102, 103]
+
+
+def test_the_walk_must_end_at_the_pinned_root() -> None:
+    handles = _FakeHandles({100: False, 101: True, 102: False})
+
+    assert handles.case_sensitive_ancestors(PARTS, 7) == [False, True, False]
+    # The directory the walk ended in (the last one opened) against the pinned root.
+    assert handles.compared == [(103, 7)]
+
+
+def test_a_walk_that_ends_somewhere_else_counts_for_nothing() -> None:
+    handles = _FakeHandles({100: False, 101: False, 102: False}, same=False)
+
+    # Every answer is "exact": these directories are not the root's ancestors.
+    assert handles.case_sensitive_ancestors(PARTS, 7) == [True, True, True]
+    assert sorted(handles.closed) == [100, 101, 102, 103]
+
+
+def test_without_a_pinned_root_nothing_is_compared() -> None:
+    handles = _FakeHandles({100: False, 101: False, 102: False}, same=False)
+
+    assert handles.case_sensitive_ancestors(PARTS) == [False, False, False]
+    assert handles.compared == []
+
+
+@pytest.mark.parametrize("pinned", [None, 7], ids=["unpinned", "pinned"])
+def test_ancestors_below_a_reparse_point_are_case_sensitive(pinned) -> None:
+    handles = _FakeHandles({100: False, 101: False}, refuse={"Alexander"})
+
+    # ``Alexander`` is refused: what it points at is not read, and the answers from it
+    # down are "exact". With a pinned root the chain was never proven, so all are.
+    expected = [True, True, True] if pinned else [False, False, True]
+    assert handles.case_sensitive_ancestors(PARTS, pinned) == expected
+    assert sorted(handles.closed) == [100, 101]
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "expected"),
+    "build",
     [
-        ({"status": 0, "flags": 1}, True),
-        ({"status": 0, "flags": 0}, False),
-        ({"status": 0, "flags": 0x2}, False),
-        # Anything but a plain answer is treated as case sensitive: exact comparison.
-        ({"status": 0xC0000003}, True),
-        ({"status": -1073741821}, True),  # the same status as a signed int
-        ({"status": 0xC00000BB}, True),
-        ({"status": 0xC0000022}, True),
-        ({"handle": None}, True),
-        ({"handle": 0xFFFFFFFFFFFFFFFF}, True),
-        ({"query_raises": OSError("boom")}, True),
-        ({"query_raises": AttributeError("no such function")}, True),
-        # A network drive: the server may follow other rules, so nothing is asked of it.
-        ({"drive": 4, "status": 0, "flags": 0}, True),
-        ({"drive": 3, "status": 0, "flags": 0}, False),
-        ({"drive": 2, "status": 0, "flags": 0}, False),
+        lambda: _FakeHandles({}, remote=True),
+        lambda: _FakeHandles({}, fail_root=True),
+        lambda: _FakeHandles({100: OSError("denied")}),
+        lambda: _FakeHandles({100: ValueError("odd")}),
     ],
+    ids=["network-drive", "root-will-not-open", "query-fails", "query-raises-other"],
 )
-def test_case_sensitive_directory_follows_the_flag_and_fails_closed(
-    monkeypatch, kwargs, expected
+def test_ancestors_are_case_sensitive_when_nothing_can_be_learned(build) -> None:
+    handles = build()
+
+    assert handles.case_sensitive_ancestors(PARTS) == [True, True, True]
+    if handles.remote:
+        assert handles.opened == []
+
+
+def test_ancestors_never_raise_and_still_close_what_they_opened() -> None:
+    handles = _FakeHandles({100: False, 101: False, 102: False}, fail_close=True)
+
+    assert handles.case_sensitive_ancestors(PARTS) == [False, False, False]
+    assert sorted(handles.closed) == [100, 101, 102, 103]
+
+
+def test_ancestors_of_a_path_without_directories_above_it_are_empty() -> None:
+    assert _FakeHandles({}).case_sensitive_ancestors(["C:"]) == []
+    assert _FakeHandles({}).case_sensitive_ancestors([]) == []
+
+
+def test_case_sensitive_ancestors_are_not_marked_off_windows() -> None:
+    if __import__("os").name == "nt":
+        pytest.skip("runs on other hosts only")
+
+    assert sc11_windows.case_sensitive_ancestors(PARTS) == [False, False, False]
+
+
+def test_case_sensitive_ancestors_are_exact_where_the_handle_backend_is_missing(
+    monkeypatch,
 ) -> None:
     with monkeypatch.context() as patched:
-        log = _fake_case_api(patched, **kwargs)
-        assert sc11_windows.case_sensitive_directory("C:\\Users\\skill") is expected
-
-    # A handle that was opened is closed exactly once, whatever the answer.
-    opened = kwargs.get("handle", 1)
-    asked = kwargs.get("drive", 3) != 4 and opened not in (None, 0xFFFFFFFFFFFFFFFF)
-    assert log["closed"] == ([opened] if asked else [])
-    assert log["drives"] == ["C:\\"]
-    if asked:
-        # Information class 71, four bytes.
-        assert log["queries"][0][1:] == (4, 71)
+        patched.setattr(sc11_windows.os, "name", "nt")
+        patched.setattr(sc11_windows, "load", lambda: None)
+        assert sc11_windows.case_sensitive_ancestors(PARTS) == [True, True, True]
 
 
-def test_case_sensitive_directory_opens_a_directory_for_attributes_only(monkeypatch) -> None:
+def test_case_sensitive_ancestors_use_the_handle_backend(monkeypatch) -> None:
+    handles = _FakeHandles({100: False, 101: True, 102: False})
     with monkeypatch.context() as patched:
-        log = _fake_case_api(patched)
-        sc11_windows.case_sensitive_directory("C:\\Users\\skill")
+        patched.setattr(sc11_windows.os, "name", "nt")
+        patched.setattr(sc11_windows, "load", lambda: handles)
+        assert sc11_windows.case_sensitive_ancestors(PARTS, 9) == [False, True, False]
 
-    path, arguments = log["opened"][0]
-    access, share, _security, disposition, flags, _template = arguments
-    # The extended-length form: no 260 character limit, and the path is read as written.
-    assert path == "\\\\?\\C:\\Users\\skill"
-    assert access == 0x80  # FILE_READ_ATTRIBUTES: nothing is read or written
-    assert share == 0x7
-    assert disposition == 3  # OPEN_EXISTING
-    assert flags == 0x02000000  # BACKUP_SEMANTICS, so a directory opens; links are followed
+    assert handles.compared == [(103, 9)]
 
 
-def test_case_sensitive_directory_is_false_off_windows_and_for_a_nul(monkeypatch) -> None:
-    if __import__("os").name != "nt":
-        assert sc11_windows.case_sensitive_directory("/a/b") is False
-    with monkeypatch.context() as patched:
-        log = _fake_case_api(patched)
-        assert sc11_windows.case_sensitive_directory("C:\\a\0b") is False
+def _bindings_answering(status, flag_bytes):
+    """Just enough of the NT bindings for ``case_flag``: the call fills a 4 byte buffer."""
+    import ctypes
+    from types import SimpleNamespace
 
-    assert log["opened"] == []
+    calls: list[tuple] = []
+
+    class _Block(ctypes.Structure):
+        _fields_ = (("Status", ctypes.c_void_p), ("Information", ctypes.c_void_p))
+
+    class _Ntdll:
+        @staticmethod
+        def NtQueryInformationFile(  # noqa: N802
+            handle, block, buffer, size, information_class
+        ):
+            calls.append((handle, size, information_class))
+            for index, value in enumerate(flag_bytes):
+                buffer[index] = value
+            return status
+
+    handles = sc11_windows.WindowsHandles.__new__(sc11_windows.WindowsHandles)
+    handles._b = SimpleNamespace(ctypes=ctypes, IoStatusBlock=_Block, ntdll=_Ntdll)
+    return handles, calls
 
 
-def test_case_sensitive_directory_opens_a_deep_path_without_the_260_limit(monkeypatch) -> None:
-    deep = "C:\\" + "\\".join(["d" * 40] * 8)
-    with monkeypatch.context() as patched:
-        log = _fake_case_api(patched)
-        sc11_windows.case_sensitive_directory(deep)
+@pytest.mark.parametrize(
+    ("status", "flag_bytes", "expected"),
+    [
+        (0, (1, 0, 0, 0), True),
+        (0, (0, 0, 0, 0), False),
+        (0, (2, 0, 0, 0), True),
+        (0, (3, 0, 0, 0), True),
+        # A call that reports success but writes nothing leaves the buffer as it was.
+        (0, (), True),
+        # No plain answer: a failure, a warning, or the same failure as a signed int.
+        (0xC0000022, (0, 0, 0, 0), True),
+        (-1073741790, (0, 0, 0, 0), True),
+        (0xC0000003, (0, 0, 0, 0), True),
+        (0x80000005, (0, 0, 0, 0), True),
+    ],
+)
+def test_case_flag_reads_the_flag_and_treats_every_other_status_as_exact(
+    status, flag_bytes, expected
+) -> None:
+    handles, calls = _bindings_answering(status, flag_bytes)
 
-    assert len(deep) > 260
-    assert log["opened"][0][0] == "\\\\?\\" + deep
+    assert handles.case_flag(77) is expected
+    # FileCaseSensitiveInformation is information class 71 and four bytes long.
+    assert calls == [(77, 4, 71)]
+
+
+@pytest.mark.parametrize(
+    ("status", "first", "second", "expected"),
+    [
+        (0, b"\x01" * 24, b"\x01" * 24, True),
+        (0, b"\x00" * 24, b"\x00" * 24, False),
+        (0, b"\x01" * 8 + b"\x00" * 16, b"\x01" * 8 + b"\x00" * 16, False),
+        (0, b"\x00" * 8 + b"\x01" * 16, b"\x00" * 8 + b"\x01" * 16, False),
+        (0, b"\xff" * 24, b"\xff" * 24, False),
+        (0, b"\x01" * 24, b"\x02" * 24, False),
+        (0xC0000003, b"\x01" * 24, b"\x01" * 24, False),
+        (-1073741821, b"\x01" * 24, b"\x01" * 24, False),
+    ],
+)
+def test_same_directory_compares_volume_and_file_id(status, first, second, expected) -> None:
+    import ctypes
+    from types import SimpleNamespace
+
+    answers = {1: first, 2: second}
+    calls: list[tuple] = []
+
+    class _Block(ctypes.Structure):
+        _fields_ = (("Status", ctypes.c_void_p), ("Information", ctypes.c_void_p))
+
+    class _Ntdll:
+        @staticmethod
+        def NtQueryInformationFile(  # noqa: N802
+            handle, block, buffer, size, information_class
+        ):
+            calls.append((handle, size, information_class))
+            for index, value in enumerate(answers[handle]):
+                buffer[index] = value
+            return status
+
+    handles = sc11_windows.WindowsHandles.__new__(sc11_windows.WindowsHandles)
+    handles._b = SimpleNamespace(ctypes=ctypes, IoStatusBlock=_Block, ntdll=_Ntdll)
+
+    assert handles.same_directory(1, 2) is expected
+    # FileIdInformation is information class 59 and 24 bytes: volume serial plus a 128 bit id.
+    assert calls[0] == (1, 24, 59)
+
+
+@pytest.mark.parametrize(
+    ("tag", "any_reparse", "refused"),
+    [
+        (sc11_windows.IO_REPARSE_TAG_SYMLINK, False, True),
+        (sc11_windows.IO_REPARSE_TAG_MOUNT_POINT, False, True),
+        (0x9000001A, False, False),
+        (0x9000001A, True, True),
+    ],
+    ids=["symlink", "junction", "other-kind-allowed", "other-kind-refused"],
+)
+def test_open_child_refuses_other_reparse_points_only_when_asked(tag, any_reparse, refused) -> None:
+    handles = sc11_windows.WindowsHandles.__new__(sc11_windows.WindowsHandles)
+    closed: list[int] = []
+    handles._open = lambda *_args, **_kwargs: 5  # type: ignore[method-assign]
+    handles._attribute_tag = lambda _h: (sc11_windows.ATTR_REPARSE_POINT, tag)  # type: ignore[method-assign]
+    handles.close = closed.append  # type: ignore[method-assign]
+
+    if refused:
+        with pytest.raises(OSError):
+            handles.open_child(1, "Users", any_reparse=any_reparse)
+        assert closed == [5]
+    else:
+        assert handles.open_child(1, "Users", any_reparse=any_reparse) == 5
+        assert closed == []
+
+
+@pytest.mark.parametrize("drive", ["", "skill", "/", "1:", "CC:"])
+def test_ancestors_of_a_path_not_starting_at_a_drive_letter_are_exact(drive) -> None:
+    handles = _FakeHandles({})
+
+    assert handles.case_sensitive_ancestors([drive, "Users", "skill"]) == [True, True]
+    assert handles.opened == []

@@ -1562,12 +1562,14 @@ def test_sc11_scan_passes_the_root_spellings_to_the_classifier(
     spelled = str(skill).replace("\\", "/")
 
     assert next(f for f in _sc11(skill) if f.file == "entry").severity == "MEDIUM"
-    monkeypatch.setattr(supply_chain, "_sc11_root_texts", lambda _path: ("/elsewhere/skill", None))
+    monkeypatch.setattr(
+        supply_chain, "_sc11_root_texts", lambda _path, _fd=None: ("/elsewhere/skill", None)
+    )
     assert next(f for f in _sc11(skill) if f.file == "entry").severity == "HIGH"
     monkeypatch.setattr(
         supply_chain,
         "_sc11_root_texts",
-        lambda _path: ("/elsewhere/skill", supply_chain._sc11_spellings(spelled)),
+        lambda _path, _fd=None: ("/elsewhere/skill", supply_chain._sc11_spellings(spelled)),
     )
     assert next(f for f in _sc11(skill) if f.file == "entry").severity == "MEDIUM"
 
@@ -1887,18 +1889,19 @@ def test_sc11_exact_components_match_exactly_and_the_others_fold(
         assert supply_chain._sc11_parts_below_root(other, "/unused", spellings) is None
 
 
-def _fake_root_lookups(patched: pytest.MonkeyPatch, case_sensitive: set[str]) -> list[str]:
-    asked: list[str] = []
+def _fake_root_lookups(patched: pytest.MonkeyPatch, sensitive: set[int]) -> list[list[str]]:
+    """Fake the root lookups; *sensitive* are the indexes of the case sensitive ancestors."""
+    asked: list[list[str]] = []
 
-    def answer(path: str) -> bool:
-        asked.append(path)
-        return path in case_sensitive
+    def answer(parts: list[str], pinned_root: int | None = None) -> list[bool]:
+        asked.append([*parts, pinned_root])
+        return [index in sensitive for index in range(len(parts) - 1)]
 
     patched.setattr(supply_chain.os, "name", "nt")
     patched.setattr(supply_chain.os.path, "abspath", lambda path: path)
     patched.setattr(supply_chain.sc11_windows, "expand_short_names", lambda path: path)
     patched.setattr(supply_chain.sc11_windows, "short_names", lambda path: path)
-    patched.setattr(supply_chain.sc11_windows, "case_sensitive_directory", answer)
+    patched.setattr(supply_chain.sc11_windows, "case_sensitive_ancestors", answer)
     return asked
 
 
@@ -1906,11 +1909,14 @@ def test_sc11_root_texts_ask_only_the_parent_of_each_component(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     with monkeypatch.context() as patched:
-        asked = _fake_root_lookups(patched, {"C:\\Users"})
-        _text, spellings = supply_chain._sc11_root_texts("C:\\Users\\Alexander\\skill")
+        asked = _fake_root_lookups(patched, {1})
+        _text, spellings = supply_chain._sc11_root_texts("C:\\Users\\Alexander\\skill", 42)
 
-    # The drive letter has no parent and the root's own contents are not looked up.
-    assert asked == ["C:\\", "C:\\Users", "C:\\Users\\Alexander"]
+    # One question for the whole root: the directory ``C:\Users`` (index 1) is the case
+    # sensitive one, so ``Alexander``, which lives in it, is matched exactly. The drive
+    # letter has no parent and the root's own contents are not asked about.
+    # and the walk is checked against the pinned root handle (42 here).
+    assert asked == [["C:", "Users", "Alexander", "skill", 42]]
     assert spellings is not None
     kinds = [isinstance(names, supply_chain._Sc11ExactNames) for names in spellings]
     assert kinds == [False, False, True, False]
@@ -1947,18 +1953,69 @@ def _enable_case_sensitivity(directory: Path) -> None:
         pytest.skip(f"cannot mark a directory case sensitive here: {done.stdout.strip()}")
 
 
+def _drive_and_names(path: Path) -> list[str]:
+    drive, rest = os.path.splitdrive(str(path))
+    return [drive, *[part for part in rest.split(os.sep) if part]]
+
+
 @pytest.mark.skipif(os.name != "nt", reason="per-directory case sensitivity exists only on Windows")
-def test_sc11_case_sensitive_directory_reads_the_real_flag(tmp_path: Path) -> None:
+def test_sc11_case_sensitive_ancestors_read_the_real_flag(tmp_path: Path) -> None:
     sensitive = tmp_path / "sensitive"
     sensitive.mkdir()
     _enable_case_sensitivity(sensitive)
-    child = sensitive / "child"
-    child.mkdir()
+    (sensitive / "child").mkdir()
+    above = _drive_and_names(tmp_path)
 
-    assert sc11_windows.case_sensitive_directory(str(tmp_path)) is False
-    assert sc11_windows.case_sensitive_directory(str(sensitive)) is True
-    assert sc11_windows.case_sensitive_directory(str(child)) is True
-    assert sc11_windows.case_sensitive_directory(str(tmp_path / "missing")) is True
+    flags = sc11_windows.case_sensitive_ancestors([*above, "sensitive", "child", "leaf"])
+
+    n = len(above)
+    # Everything down to and including tmp_path is an ordinary directory; the marked
+    # directory and the one it contains are case sensitive.
+    assert flags[:n] == [False] * n
+    assert flags[n:] == [True, True]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="handles exist only on Windows")
+def test_sc11_case_sensitive_ancestors_must_end_at_the_pinned_root(tmp_path: Path) -> None:
+    root = tmp_path / "a" / "skill"
+    other = tmp_path / "b" / "skill"
+    root.mkdir(parents=True)
+    other.mkdir(parents=True)
+    handles = sc11_windows.load()
+    assert handles is not None
+    pinned = handles.open_root(str(root))
+    wrong = handles.open_root(str(other))
+    try:
+        parts = _drive_and_names(root)
+        ancestors = len(parts) - 1
+
+        assert sc11_windows.case_sensitive_ancestors(parts, pinned) == [False] * ancestors
+        # The names lead to ``a\skill``; the pinned directory is ``b\skill``.
+        assert sc11_windows.case_sensitive_ancestors(parts, wrong) == [True] * ancestors
+    finally:
+        handles.close(pinned)
+        handles.close(wrong)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="NTFS junctions exist only on Windows")
+def test_sc11_case_sensitive_ancestors_are_not_read_through_a_junction(tmp_path: Path) -> None:
+    plain = tmp_path / "plain"
+    (plain / "inner").mkdir(parents=True)
+    junction = tmp_path / "jn"
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(junction), str(plain)],
+        check=True,
+        capture_output=True,
+    )
+    above = _drive_and_names(tmp_path)
+
+    flags = sc11_windows.case_sensitive_ancestors([*above, "jn", "inner", "leaf"])
+
+    n = len(above)
+    # The directories above the junction are read; the junction is refused, not followed
+    # to ``plain`` (which would have answered "not marked"), and so is everything below.
+    assert flags[:n] == [False] * n
+    assert flags[n:] == [True, True]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="per-directory case sensitivity exists only on Windows")
@@ -2003,3 +2060,49 @@ def test_sc11_a_root_that_cannot_be_read_as_a_drive_path_is_compared_exactly(tex
         True,
     ]
     assert supply_chain._sc11_mark_case_sensitive(text, None) is None
+
+
+@pytest.mark.parametrize("answer", [[], [False], [False] * 4], ids=["none", "short", "long"])
+def test_sc11_an_answer_of_the_wrong_length_is_compared_exactly(
+    monkeypatch: pytest.MonkeyPatch, answer: list[bool]
+) -> None:
+    spellings = [frozenset({"C:"}), frozenset({"Users"}), frozenset({"skill"})]
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            supply_chain.sc11_windows, "case_sensitive_ancestors", lambda _p, _r=None: answer
+        )
+        marked = supply_chain._sc11_mark_case_sensitive("C:/Users/skill", spellings)
+
+    assert marked is not None
+    assert [isinstance(names, supply_chain._Sc11ExactNames) for names in marked] == [
+        False,
+        True,
+        True,
+    ]
+
+
+def test_sc11_walk_reads_the_root_spelling_through_the_pinned_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "skill").mkdir()
+    seen: list[int | None] = []
+
+    def fake_root_texts(skill_path: str, root_fd: int | None = None):
+        seen.append(root_fd)
+        return skill_path, None
+
+    monkeypatch.setattr(supply_chain, "_sc11_root_texts", fake_root_texts)
+    handles = sc11_windows.load() if os.name == "nt" else None
+    if handles is not None:
+        root_fd = handles.open_root(str(tmp_path / "skill"))
+    else:
+        root_fd = os.open(tmp_path / "skill", os.O_RDONLY)
+    try:
+        supply_chain._scan_shipped_bytecode_walk(str(tmp_path / "skill"), root_fd=root_fd)
+    finally:
+        if handles is not None:
+            handles.close(root_fd)
+        else:
+            os.close(root_fd)
+
+    assert seen == [root_fd]

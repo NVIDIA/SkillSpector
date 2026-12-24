@@ -31,7 +31,7 @@ import ntpath
 import os
 import stat
 import struct
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 
 _LOG = logging.getLogger(__name__)
@@ -177,7 +177,11 @@ def expand_short_names(path: str) -> str:
 
     Windows keeps a link target as its creator wrote it, so a scan root handed in as
     ``C:\\Users\\RUNNER~1\\...`` never matches a target written in the long form.
-    Windows reads the names along the path to do this and follows no link.
+    Windows reads the names along the path to do this. It takes the path by name, so
+    a link among the root's own ancestors is traversed, as for any path. Only names are
+    used, but a swapped ancestor can add a spelling taken from another directory or hide
+    one. This is a known limit; the lookup that decides how names are folded does not
+    work this way (see ``case_sensitive_ancestors``).
     A path without ``~`` is returned as it is, without asking Windows, and nothing
     here may raise: a failed lookup leaves the root as it was, which only costs a
     false "outside" report.
@@ -227,7 +231,7 @@ def names_equal(first: str, second: str) -> bool:
     equal, which can only cost a false "outside".
 
     This table is right only where names are case insensitive; callers ask
-    ``case_sensitive_directory`` for the directories that are not. Not detected: the
+    ``case_sensitive_ancestors`` for the directories that are not. Not detected: the
     rules of a non-Windows file server, which the local table does not describe.
     """
     if first == second:
@@ -257,7 +261,8 @@ def short_names(path: str) -> str:
 
     Used only on the scan root, to learn the short spelling of each of its own
     components so that a link target written with short names still matches the root.
-    Windows reads the names along the path and follows no link. Nothing here may raise.
+    Like ``expand_short_names`` it takes the path by name, so it has the same limit.
+    Nothing here may raise.
     """
     if os.name != "nt" or "\0" in path:
         return path
@@ -269,90 +274,36 @@ _FILE_CS_FLAG_CASE_SENSITIVE_DIR = 0x1
 _DRIVE_REMOTE = 4
 
 
-def case_sensitive_directory(path: str) -> bool:
-    """Whether names inside the directory *path* are compared case sensitively.
+def case_sensitive_ancestors(parts: Sequence[str], pinned_root: int | None = None) -> list[bool]:
+    """Whether each ancestor directory of a path is case sensitive, read through handles.
+
+    *parts* are the components of an absolute path, drive first (``["C:", "Users",
+    "skill"]``). The result has one entry per directory above the last component, in
+    order: ``["C:\\", "C:\\Users"]`` here. Entry ``i`` says how names inside
+    ``parts[: i + 1]`` are compared, so it decides how component ``i + 1`` is matched.
 
     NTFS can mark a single directory case sensitive (``fsutil file
-    setCaseSensitiveInfo``), and then ``skill`` and ``SKILL`` are two directories. The
-    directory is opened for its attributes only; a link on the way is followed, because
-    the directory that holds the names is the one whose setting counts.
+    setCaseSensitiveInfo``), and there ``skill`` and ``SKILL`` are two directories.
 
-    Never raises. ``False`` only when Windows answers that the directory is not marked.
-    Every other outcome is ``True``: the directory cannot be opened, the API cannot be
-    loaded, the file system gives another status (FAT, ReFS, an old Windows build), or the
-    drive is a network drive whose server may follow other rules. Names are then compared
-    exactly, which can only cost a false "outside". Off Windows it is ``False`` because
-    POSIX matching is exact already.
+    With *pinned_root*, the handle of the scan root, the walk must end at that very
+    directory (same volume and file id); otherwise it read some other directory that the
+    names happen to lead to, and nothing it learned counts.
+
+    ``False`` means Windows answered that the directory is not marked. ``True`` is every
+    other outcome: the answer says it is marked, or it could not be learned (a directory
+    that cannot be opened, an API that does not load, another status such as FAT or an
+    old build, a network drive whose server may follow other rules, a reparse point in
+    the way, a walk that does not end at the pinned root). Names are then compared
+    exactly, which can only cost a false "outside".
+    Off Windows nothing is marked, because POSIX matching is exact already. Never raises.
     """
-    if os.name != "nt" or "\0" in path:
-        return False
-    handle = None
-    close = None
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        kernel32 = ctypes.WinDLL("kernel32")  # type: ignore[attr-defined]
-        ntdll = ctypes.WinDLL("ntdll")  # type: ignore[attr-defined]
-        create = kernel32.CreateFileW
-        create.argtypes = (
-            wintypes.LPCWSTR,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            wintypes.LPVOID,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            wintypes.HANDLE,
-        )
-        create.restype = wintypes.HANDLE
-        close = kernel32.CloseHandle
-        close.argtypes = (wintypes.HANDLE,)
-        close.restype = wintypes.BOOL
-        query = ntdll.NtQueryInformationFile
-        query.argtypes = (
-            wintypes.HANDLE,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            wintypes.ULONG,
-            ctypes.c_int,
-        )
-        drive_type = kernel32.GetDriveTypeW
-        drive_type.argtypes = (wintypes.LPCWSTR,)
-        drive_type.restype = wintypes.UINT
-        if drive_type(ntpath.splitdrive(path)[0] + "\\") == _DRIVE_REMOTE:
-            return True
-        # FILE_READ_ATTRIBUTES; share read, write and delete; OPEN_EXISTING;
-        # FILE_FLAG_BACKUP_SEMANTICS, which is what opens a directory. The extended-length
-        # prefix lifts the 260 character limit and makes Windows read the path as written.
-        extended = path if path.startswith("\\\\") else "\\\\?\\" + path
-        handle = create(extended, 0x80, 0x7, None, 3, 0x02000000, None)
-        if handle is None or handle == ctypes.c_void_p(-1).value:
-            handle = None  # nothing was opened, so there is nothing to close
-            return True
-        status_block = (ctypes.c_size_t * 2)()
-        flags = wintypes.ULONG(0)
-        status = (
-            query(
-                handle,
-                status_block,
-                ctypes.byref(flags),
-                4,
-                _FILE_CASE_SENSITIVE_INFORMATION,
-            )
-            & 0xFFFFFFFF
-        )
-        if status != 0:
-            return True
-        return bool(flags.value & _FILE_CS_FLAG_CASE_SENSITIVE_DIR)
-    except Exception:  # noqa: BLE001 - a lookup must never abort a scan
-        _LOG.debug("case sensitivity lookup failed for a scan root ancestor", exc_info=True)
-        return True
-    finally:
-        if handle is not None and close is not None:
-            try:
-                close(handle)
-            except Exception:  # noqa: BLE001
-                _LOG.debug("closing a directory handle failed", exc_info=True)
+    count = max(0, len(parts) - 1)
+    if os.name != "nt":
+        return [False] * count
+    handles = load()
+    if handles is None:
+        return [True] * count
+    return handles.case_sensitive_ancestors(parts, pinned_root)
 
 
 _STATUS_ERRNO = {
@@ -386,6 +337,7 @@ _FILE_OPEN_REPARSE_POINT = 0x200000
 _OBJ_CASE_INSENSITIVE = 0x40
 _FSCTL_GET_REPARSE_POINT = 0x900A8
 _FILE_ATTRIBUTE_TAG_INFORMATION = 35
+_FILE_ID_INFORMATION = 59
 _FILE_FULL_DIRECTORY_INFORMATION = 2
 _STATUS_NO_MORE_FILES = 0x80000006
 _STATUS_NO_SUCH_FILE = 0xC000000F
@@ -478,6 +430,8 @@ class _Bindings:
         kernel32.CloseHandle.argtypes = (void_p,)
         kernel32.CloseHandle.restype = wintypes.BOOL
         kernel32.GetCurrentProcess.restype = void_p
+        kernel32.GetDriveTypeW.argtypes = (wintypes.LPCWSTR,)
+        kernel32.GetDriveTypeW.restype = wintypes.UINT
         kernel32.DuplicateHandle.argtypes = (
             void_p,
             void_p,
@@ -594,22 +548,143 @@ class WindowsHandles:
             follow=True,
         )
 
-    def open_child(self, parent: int, name: str) -> int:
-        """Open directory *name* below *parent*; a link or non-directory is refused."""
+    def open_child(
+        self,
+        parent: int,
+        name: str,
+        *,
+        access: int = _FILE_LIST_DIRECTORY | _FILE_TRAVERSE,
+        any_reparse: bool = False,
+    ) -> int:
+        """Open directory *name* below *parent*; a link or non-directory is refused.
+
+        With *any_reparse* every reparse point is refused, not only symbolic links and
+        junctions: another kind (a name surrogate from a filter driver) can also send a
+        path somewhere else.
+        """
         handle = self._open(
             check_component(name),
             parent,
-            access=_FILE_LIST_DIRECTORY | _FILE_TRAVERSE,
+            access=access,
             options=_FILE_DIRECTORY_FILE,
         )
         try:
             attributes, tag = self._attribute_tag(handle)
-            if attributes & ATTR_REPARSE_POINT and tag in LINK_TAGS:
+            if attributes & ATTR_REPARSE_POINT and (any_reparse or tag in LINK_TAGS):
                 raise OSError(errno.ELOOP, "directory is a link", name)
         except BaseException:
             self.close(handle)
             raise
         return handle
+
+    def open_drive_root(self, drive: str) -> int:
+        """Open the root directory of a drive such as ``C:``."""
+        return self._open(
+            nt_path(drive + "\\"),
+            None,
+            access=_FILE_TRAVERSE,
+            options=_FILE_DIRECTORY_FILE,
+            follow=True,
+        )
+
+    def drive_is_remote(self, drive: str) -> bool:
+        """Whether the drive is a network drive."""
+        function = self._b.kernel32.GetDriveTypeW
+        return bool(function(drive + "\\") == _DRIVE_REMOTE)
+
+    def case_flag(self, handle: int) -> bool:
+        """Whether names inside the open directory are compared case sensitively.
+
+        The buffer starts as all ones, so a call that reports success without filling it
+        reads as "case sensitive". Only an answer of exactly zero means "not marked".
+        ``True`` also when Windows gives no plain answer, so that unknown means exact.
+        """
+        b = self._b
+        ctypes = b.ctypes
+        buffer = (ctypes.c_ubyte * 4)(0xFF, 0xFF, 0xFF, 0xFF)
+        status_block = b.IoStatusBlock()
+        status = b.ntdll.NtQueryInformationFile(
+            handle,
+            ctypes.byref(status_block),
+            buffer,
+            4,
+            _FILE_CASE_SENSITIVE_INFORMATION,
+        )
+        if status != 0:
+            return True
+        (flags,) = struct.unpack("<I", bytes(buffer))
+        return bool(flags != 0)
+
+    def file_id(self, handle: int) -> bytes | None:
+        """Volume serial number and 128 bit file id of an open file; ``None`` if unknown."""
+        b = self._b
+        ctypes = b.ctypes
+        buffer = (ctypes.c_ubyte * 24)()
+        status_block = b.IoStatusBlock()
+        status = b.ntdll.NtQueryInformationFile(
+            handle, ctypes.byref(status_block), buffer, 24, _FILE_ID_INFORMATION
+        )
+        identity = bytes(buffer)
+        # A success that wrote nothing leaves zeros, and two such answers would compare
+        # equal; a volume serial or file id of all zeros or all ones is not an identity.
+        if status != 0 or not any(identity[:8]) or not any(identity[8:]):
+            return None
+        if identity[:8] == b"\xff" * 8 or identity[8:] == b"\xff" * 16:
+            return None
+        return identity
+
+    def same_directory(self, first: int, second: int) -> bool:
+        """Whether two open handles are the same file on the same volume."""
+        identity = self.file_id(first)
+        return bool(identity is not None and identity == self.file_id(second))
+
+    def case_sensitive_ancestors(
+        self, parts: Sequence[str], pinned_root: int | None = None
+    ) -> list[bool]:
+        """See the module function. Every directory is opened relative to the one above.
+
+        Nothing is reopened by pathname, and any reparse point on the way is refused
+        instead of followed, so a directory swapped for a link cannot send the lookup
+        to another place. The walk ends by opening the scan root itself the same way
+        and, when *pinned_root* is given, comparing it with that handle: a directory
+        swapped for a plain directory is not the root's ancestor either.
+        """
+        count = max(0, len(parts) - 1)
+        unknown = [True] * count
+        if count == 0:
+            return unknown
+        if not (len(parts[0]) == 2 and parts[0][0].isalpha() and parts[0][1] == ":"):
+            return unknown  # not a drive letter: the walk would start from the wrong place
+        flags = list(unknown)
+        handle: int | None = None
+        verified = pinned_root is None
+        try:
+            if self.drive_is_remote(parts[0]):
+                return unknown
+            handle = self.open_drive_root(parts[0])
+            for index in range(count):
+                flags[index] = self.case_flag(handle)
+                child = self.open_child(
+                    handle, parts[index + 1], access=_FILE_TRAVERSE, any_reparse=True
+                )
+                previous, handle = handle, child
+                try:
+                    self.close(previous)
+                except Exception:  # noqa: BLE001
+                    _LOG.debug("closing a directory handle failed", exc_info=True)
+            # ``handle`` is now the scan root itself, opened through its ancestors.
+            if pinned_root is not None:
+                verified = self.same_directory(handle, pinned_root)
+        except Exception:  # noqa: BLE001 - a lookup must never abort a scan
+            _LOG.debug("case sensitivity lookup stopped at an ancestor", exc_info=True)
+            verified = pinned_root is None
+        finally:
+            if handle is not None:
+                try:
+                    self.close(handle)
+                except Exception:  # noqa: BLE001
+                    _LOG.debug("closing a directory handle failed", exc_info=True)
+        return flags if verified else unknown
 
     def dup(self, handle: int) -> int:
         b = self._b

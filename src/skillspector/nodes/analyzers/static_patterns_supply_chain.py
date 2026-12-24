@@ -4424,7 +4424,9 @@ def _sc11_classify_link(
 _SC11_MISSING_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG})
 
 
-def _sc11_root_texts(skill_path: str) -> tuple[str, list[frozenset[str]] | None]:
+def _sc11_root_texts(
+    skill_path: str, root_fd: int | None = None
+) -> tuple[str, list[frozenset[str]] | None]:
     """The scan root as text for matching link targets, and the spellings of its components.
 
     Only Windows has more than one: tools write long paths, a scan may be started from a
@@ -4448,19 +4450,20 @@ def _sc11_root_texts(skill_path: str) -> tuple[str, list[frozenset[str]] | None]
         # ``\\?\C:\...`` is the same directory as ``C:\...``, and targets are written
         # without the prefix once Windows has stored them (see _sc11_normalize_target).
         texts = [_sc11_normalize_target(text) for text in (expanded, given, short)]
-        return texts[0], _sc11_mark_case_sensitive(texts[0], _sc11_spellings(*texts))
+        return texts[0], _sc11_mark_case_sensitive(texts[0], _sc11_spellings(*texts), root_fd)
     return texts[0], _sc11_spellings(*texts)
 
 
 def _sc11_mark_case_sensitive(
-    text: str, spellings: list[frozenset[str]] | None
+    text: str, spellings: list[frozenset[str]] | None, root_fd: int | None = None
 ) -> list[frozenset[str]] | None:
     """Mark each component of the root whose parent directory is case sensitive.
 
     ``text`` is the root as ``C:/dir/skill``. A component is looked up in its parent, so
     the parent decides how its name is compared; the drive letter has no parent and is
-    always case insensitive. The root's own ancestors are asked, one lookup each, and
-    nothing else. A root that cannot be read that way is compared exactly.
+    always case insensitive. The root's own ancestors are asked through handles, each
+    opened relative to the one above and checked to end at the pinned root, and nothing
+    else. A root that cannot be read that way is compared exactly.
     """
     if spellings is None:
         return None
@@ -4469,10 +4472,12 @@ def _sc11_mark_case_sensitive(
         # The root cannot be read as ``C:/dir/skill``, so no parent can be asked about:
         # every component after the first is compared exactly.
         return [spellings[0], *(_Sc11ExactNames(names) for names in spellings[1:])]
+    flags = sc11_windows.case_sensitive_ancestors(parts, root_fd)
+    if len(flags) != len(parts) - 1:
+        flags = [True] * (len(parts) - 1)
     marked = list(spellings)
     for index in range(1, len(parts)):
-        parent = parts[0] + "\\" + "\\".join(parts[1:index])
-        if sc11_windows.case_sensitive_directory(parent):
+        if flags[index - 1]:
             marked[index] = _Sc11ExactNames(marked[index])
     return marked
 
@@ -4765,7 +4770,7 @@ def _scan_shipped_bytecode_walk(
     unpinned_noted = False
     sc11_seconds = 0.0
     sc11_time_hit = False
-    root_text, root_spellings = _sc11_root_texts(skill_path)
+    root_text, root_spellings = _sc11_root_texts(skill_path, root_fd)
 
     def note_unpinned(path: str) -> None:
         """Say once that this platform cannot confine reads to the bundle."""
