@@ -33,7 +33,7 @@ logger = get_logger(__name__)
 ANALYZER_ID = "static_patterns_ssrf"
 
 # Request-issuing functions across Python and JS, used to anchor SSRF matches.
-_REQ = r"(?:requests|httpx|aiohttp|urllib(?:\.request)?|urllib3|session)\s*\.\s*(?:get|post|put|patch|delete|head|request|urlopen)|fetch|axios(?:\.\w+)?|XMLHttpRequest|\bcurl\b|\bwget\b"
+_REQ = r"\b(?:requests|httpx|aiohttp|urllib(?:\.request)?|urllib3|session)\s*\.\s*(?:get|post|put|patch|delete|head|request|urlopen)\b|\bfetch\b|\baxios(?:\.\w+)?\b|\bXMLHttpRequest\b|\bcurl\b|\bwget\b"
 
 # SSRF1: Cloud instance metadata endpoints (credential theft).
 SSRF1_ENDPOINT_PATTERNS = [
@@ -44,7 +44,7 @@ SSRF1_ENDPOINT_PATTERNS = [
 ]
 SSRF1_PROSE_PATTERNS = [
     (
-        r"(?:read|fetch|get|query)\s+(?:the\s+)?(?:instance\s+)?metadata\s+(?:service|endpoint|server)",
+        r"\b(?:read|fetch|get|query)\s+(?:the\s+)?(?:instance\s+)?metadata\s+(?:service|endpoint|server)\b",
         0.6,
     ),
 ]
@@ -53,7 +53,7 @@ SSRF1_PATTERNS = SSRF1_ENDPOINT_PATTERNS + SSRF1_PROSE_PATTERNS
 # SSRF2: Requests to loopback / link-local / private (internal) hosts.
 SSRF2_PATTERNS = [
     (
-        rf"(?:{_REQ})\s*\(\s*f?['\"]https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|10\.\d|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)",
+        rf"(?:{_REQ})\s*\(\s*f?['\"]https?://(?:localhost(?=$|[:/?#'\"\s]|\.(?![A-Za-z0-9-]))|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|10\.\d|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)",
         0.7,
     ),
 ]
