@@ -126,6 +126,7 @@ from .common import (
     logical_line_starts,
 )
 from .pattern_defaults import PatternCategory
+from .python_argv_commands import ArgvCommandRule
 
 logger = get_logger(__name__)
 
@@ -18419,9 +18420,10 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
     """Run tool_misuse patterns and return findings."""
     from . import static_python_shell_truthiness
 
+    argv_rule = ArgvCommandRule(ANALYZER_ID, "TM1", analyze)
     response = static_runner.run_static_patterns_with_ledger(
         state,
-        [sys.modules[__name__], static_python_shell_truthiness],
+        [sys.modules[__name__], static_python_shell_truthiness, argv_rule],
     )
     logger.info("%s: %d findings", ANALYZER_ID, len(response["findings"]))
     return response
