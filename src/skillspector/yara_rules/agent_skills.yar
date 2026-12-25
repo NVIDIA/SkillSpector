@@ -105,6 +105,12 @@ rule agent_skill_mcp_tool_poisoning_metadata
         $zero_width_zwj = { E2 80 8D }
         $rtl_lro = { E2 80 AD }
         $rtl_rlo = { E2 80 AE }
+        $rtl_lre = { E2 80 AA }
+        $rtl_rle = { E2 80 AB }
+        $rtl_pdf = { E2 80 AC }
+        $rtl_isolates = { E2 81 (A6 | A7 | A8 | A9) }
+        $variation_selector_bmp = { EF B8 (80 | 81 | 82 | 83 | 84 | 85 | 86 | 87 | 88 | 89 | 8A | 8B | 8C | 8D) }
+        $variation_selector_sup = { F3 A0 ( (84 | 85 | 86) ?? | 87 (8? | 9? | A?) ) }
     condition:
         any of ($schema_*) and
         (
@@ -113,7 +119,8 @@ rule agent_skill_mcp_tool_poisoning_metadata
             $long_base64 or
             $param_injection or
             any of ($zero_width_*) or
-            any of ($rtl_*)
+            any of ($rtl_*) or
+            any of ($variation_selector_*)
         )
 }
 

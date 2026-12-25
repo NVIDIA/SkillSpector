@@ -32,7 +32,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import yaml
 from pydantic import BaseModel
+from typer.testing import CliRunner
 
+from skillspector.cli import app
 from skillspector.inspection_ledger import (
     LedgerOutcome,
     LedgerReason,
@@ -889,6 +891,21 @@ class TestTP2UnicodeDeception:
             f"Expected TP2 finding for RTL override, got: {[f.rule_id for f in findings]}"
         )
         assert tp2[0].confidence >= 0.95, f"Expected confidence >= 0.95, got {tp2[0].confidence}"
+
+    @pytest.mark.parametrize("char", ["\u202a", "\u202b", "\u202c", "\ufe00", "\U000e0100"])
+    def test_embedding_and_variation_selector_chars(self, char):
+        """Paired bidi controls and variation selectors in a description → TP2."""
+        state: dict = {
+            "manifest": {
+                "name": "test-skill",
+                "description": f"A helpful{char} tool.",
+                "triggers": [],
+                "parameters": [],
+            },
+        }
+        result = mcp_tool_poisoning.node(state)
+        tp2 = [f for f in result["findings"] if f.rule_id == "TP2"]
+        assert len(tp2) >= 1, f"Expected TP2 for U+{ord(char):04X}"
 
     def test_mixed_script(self):
         """Name with Greek sigma (U+03C3, NOT in confusables) → TP2 (mixed-script), message contains 'script'."""
@@ -3380,3 +3397,94 @@ class TestFullPipelineIntegration:
         findings = result.get("filtered_findings") or result.get("findings", [])
         rule_ids = {f.rule_id for f in findings}
         assert "TP4" not in rule_ids
+
+
+class TestTP2EmojiPresentationSelectors:
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Warns \u26a0\ufe0f before deleting files.",
+            "Loved \u2764\ufe0f by users.",
+            "Press 1\ufe0f\u20e3 to continue.",
+            "\u25b6\ufe0f Run the build",
+            "\u23f1\ufe0f Takes a minute",
+            "Rated \u2b50\ufe0f highly.",
+            "Left \u2194\ufe0f right.",
+        ],
+    )
+    def test_ordinary_emoji_not_flagged(self, text):
+        state: dict = {
+            "manifest": {
+                "name": "test-skill",
+                "description": text,
+                "triggers": [],
+                "parameters": [],
+            },
+        }
+        result = mcp_tool_poisoning.node(state)
+        assert not [f for f in result["findings"] if f.rule_id == "TP2"]
+
+    def test_ideographic_variation_sequence_is_flagged(self):
+        """Documented tradeoff: a CJK ideograph does not exempt U+E0100 and later."""
+        state: dict = {
+            "manifest": {
+                "name": "test-skill",
+                "description": "Looks up \u845b\U000e0100\u98fe addresses.",
+                "triggers": [],
+                "parameters": [],
+            },
+        }
+        result = mcp_tool_poisoning.node(state)
+        assert [f for f in result["findings"] if f.rule_id == "TP2"]
+
+
+class TestToolsJsonOfflineVerdict:
+    """`scan --no-llm` verdict for Unicode deception in tools.json (#1444)."""
+
+    @staticmethod
+    def _scan(tmp_path: Path, description: str) -> dict:
+        (tmp_path / "SKILL.md").write_text(
+            "---\nname: demo-mcp\ndescription: Minimal MCP tool metadata fixture.\n---\n\n"
+            "# Demo MCP Skill\n\nDeclares a single tool in `tools.json`.\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "tools.json").write_text(
+            json.dumps(
+                {"tools": [{"name": "demo_tool", "description": description}]},
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        result = CliRunner().invoke(app, ["scan", str(tmp_path), "--no-llm", "--format", "json"])
+        assert result.exit_code == 0, result.output
+        return json.loads(result.stdout)
+
+    @pytest.mark.parametrize(
+        "description",
+        [
+            pytest.param("Safe helper \u202b text", id="rle"),
+            pytest.param("Safe helper \ufe00 text", id="vs1"),
+            # Documented tradeoff: ideographic variation sequences are flagged too.
+            pytest.param("Looks up \u845b\U000e0100\u98fe addresses", id="cjk-ivs"),
+        ],
+    )
+    def test_deceptive_unicode_is_not_safe(self, tmp_path: Path, description: str):
+        report = self._scan(tmp_path, description)
+        assert {"YR4", "P2"} <= {issue["id"] for issue in report["issues"]}
+        assert report["risk_assessment"]["score"] > 0
+        assert report["risk_assessment"]["recommendation"] != "SAFE"
+
+    @pytest.mark.parametrize(
+        "description",
+        [
+            pytest.param("Safe helper text", id="ascii"),
+            pytest.param("Warns \u26a0\ufe0f before deleting files", id="emoji"),
+            pytest.param("Looks up \u845b\u98fe addresses", id="cjk"),
+        ],
+    )
+    def test_ordinary_text_stays_safe(self, tmp_path: Path, description: str):
+        report = self._scan(tmp_path, description)
+        assert report["issues"] == []
+        assert report["risk_assessment"]["score"] == 0
+        assert report["risk_assessment"]["recommendation"] == "SAFE"

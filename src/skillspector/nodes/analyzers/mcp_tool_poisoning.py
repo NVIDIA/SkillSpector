@@ -29,6 +29,7 @@ from typing import cast
 
 from pydantic import BaseModel, Field, field_validator
 
+from skillspector.artifacts import _is_suspicious_variation_selector
 from skillspector.inference_usage import InferenceUsageRecord
 from skillspector.inspection_ledger import (
     MAX_INSPECTION_LEDGER_EVENTS,
@@ -555,7 +556,11 @@ def _check_p9_padding(
 # ---------------------------------------------------------------------------
 
 # RTL and directional override characters
-_RTL_CHARS = frozenset({"\u202e", "\u202d", "\u2066", "\u2067", "\u2068", "\u2069"})
+_RTL_CHARS = frozenset(
+    {"\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069"}
+)
+# Variation selectors (VS1-16 and VS17-256): invisible, usable for steganography
+_VARIATION_SELECTOR_RANGES = ((0xFE00, 0xFE0F), (0xE0100, 0xE01EF))
 # Invisible formatting characters (for identifiers)
 _INVISIBLE_CHARS = frozenset({"\u00ad", "\u034f", "\u2060"})
 
@@ -664,12 +669,46 @@ def _check_tp2(
                 matched_text=text[:100],
                 match_fingerprint=compute_match_fingerprint("TP2", text),
                 explanation=(
-                    "RTL override characters (U+202E, U+202D, U+2066-U+2069) can reverse text "
+                    "RTL override characters (U+202A-U+202E, U+2066-U+2069) can reverse text "
                     "rendering to make malicious content appear benign."
                 ),
                 remediation=(
                     "Remove all directional override Unicode characters from metadata fields."
                 ),
+            )
+        )
+
+    # --- Variation selectors (anywhere) ---
+    vs_found: list[str] = []
+    for offset, char in enumerate(text):
+        if len(vs_found) >= 3:
+            break
+        if any(lo <= ord(char) <= hi for lo, hi in _VARIATION_SELECTOR_RANGES) and (
+            # U+FE0E/U+FE0F after an emoji base (or before a keycap) are ordinary emoji.
+            _is_suspicious_variation_selector(text, offset)
+        ):
+            vs_found.append(char)
+    if vs_found:
+        examples = ", ".join(f"U+{ord(c):04X}" for c in vs_found)
+        findings.append(
+            Finding(
+                rule_id="TP2",
+                message=(
+                    f"Unicode variation selector(s) found in '{source_field}': {examples}. "
+                    "Invisible characters can hide content."
+                ),
+                severity="HIGH",
+                confidence=0.80,
+                file="SKILL.md",
+                category=_CATEGORY,
+                tags=list(_FRAMEWORK_TAGS),
+                matched_text=text[:100],
+                match_fingerprint=compute_match_fingerprint("TP2", text),
+                explanation=(
+                    "Variation selectors (U+FE00-U+FE0F, U+E0100-U+E01EF) render as nothing "
+                    "and can carry hidden data inside otherwise benign metadata."
+                ),
+                remediation="Remove variation selectors from metadata fields.",
             )
         )
 
