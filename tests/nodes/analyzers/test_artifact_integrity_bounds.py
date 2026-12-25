@@ -108,13 +108,9 @@ def test_finding_cap_stops_construction_and_marks_affected_suffix_partial(
         "scripts/big.bash",
         "scripts/big.zsh",
         "scripts/big.ps1",
-        "config.json",
-        "config.yaml",
-        "config.yml",
-        "config.toml",
     ],
 )
-def test_ae5_flags_oversized_script_and_config_artifacts(monkeypatch, path: str) -> None:
+def test_ae5_flags_oversized_instruction_and_script_artifacts(monkeypatch, path: str) -> None:
     monkeypatch.setattr(artifact_integrity, "MAX_PYTHON_AST_SOURCE_CHARS", 100)
     result = artifact_integrity.node(
         {
@@ -128,6 +124,56 @@ def test_ae5_flags_oversized_script_and_config_artifacts(monkeypatch, path: str)
     assert len(ae5) == 1
     assert ae5[0].severity == "HIGH"
     assert ae5[0].file == path
+
+
+@pytest.mark.parametrize(
+    ("path", "content"),
+    [
+        ("config.json", '{"scripts": {"start": "node index.js"}}' + " " * 200),
+        ("config.yaml", "hooks:\n  - command: bash -c 'x'" + " " * 200),
+        ("config.yml", "mcpServers:\n  demo:\n    command: npx demo" + " " * 200),
+        ("config.toml", 'command = ["bash", "-c", "x"]' + " " * 200),
+    ],
+)
+def test_ae5_flags_oversized_command_bearing_config_artifacts(
+    monkeypatch, path: str, content: str
+) -> None:
+    monkeypatch.setattr(artifact_integrity, "MAX_PYTHON_AST_SOURCE_CHARS", 100)
+    result = artifact_integrity.node(
+        {
+            "components": [path],
+            "local_file_cache": {path: content},
+            "artifact_inventory": [{"path": path}],
+        }
+    )
+
+    ae5 = [finding for finding in result["findings"] if finding.rule_id == "AE5"]
+    assert len(ae5) == 1
+    assert ae5[0].severity == "HIGH"
+    assert ae5[0].file == path
+
+
+@pytest.mark.parametrize(
+    ("path", "content"),
+    [
+        ("data.json", '{"values": ["ordinary-data"]}' + " " * 200),
+        ("config.json", '{"values": ["ordinary-data"]}' + " " * 200),
+        ("config.yaml", "values:\n  - ordinary-data\n" + " " * 200),
+    ],
+)
+def test_ae5_ignores_oversized_plain_data_config(
+    monkeypatch, path: str, content: str
+) -> None:
+    monkeypatch.setattr(artifact_integrity, "MAX_PYTHON_AST_SOURCE_CHARS", 100)
+    result = artifact_integrity.node(
+        {
+            "components": [path],
+            "local_file_cache": {path: content},
+            "artifact_inventory": [{"path": path}],
+        }
+    )
+
+    assert not any(finding.rule_id == "AE5" for finding in result["findings"])
 
 
 def test_ae5_ignores_oversized_binary_and_small_script(monkeypatch) -> None:
