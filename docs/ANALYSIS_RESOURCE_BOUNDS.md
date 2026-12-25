@@ -40,6 +40,7 @@ Retained inspection-work capacities can be adjusted before starting the scanner:
 | `SKILLSPECTOR_TP4_MAX_FILE_CODE_BYTES` | 1 MiB | 16 MiB | UTF-8 bytes in one TP4 source |
 | `SKILLSPECTOR_TP4_MAX_TOTAL_CODE_BYTES` | 4 MiB | 64 MiB | UTF-8 source bytes admitted to TP4 |
 | `SKILLSPECTOR_TP4_MAX_TOTAL_INPUT_BYTES` | 4 MiB | 64 MiB | All serialized TP4 prompt bytes |
+| `SKILLSPECTOR_SC11_MAX_FINDINGS` | 500 | 5,000 | Shipped symbolic links reported by SC11 |
 
 Values must be positive decimal integers; byte settings use bytes rather than MiB suffixes.
 Unset or blank values retain the default. Invalid or out-of-range values warn without logging
@@ -50,6 +51,13 @@ deadline, remaining artifact/byte allowance, Python AST cache budget, per-reques
 TP4 batch limit, archive expansion ratio, depth and inspection time. Raising a capacity does not
 guarantee completion; omitted work remains explicitly incomplete. Larger Python AST settings can
 increase peak memory even though cached source characters remain bounded.
+
+The SC11 limit has its own budget, so links never displace SC8 bytecode findings. Links beyond the
+limit are not read and the omission is recorded as a limitation; links are read in directory order,
+not by severity, so a lower limit weakens coverage. SC11 also has a fixed 1-second CPU budget
+(measured on a Mac: 5,000 links of 40-component targets took 2.9 s unbudgeted, so the link limit alone
+does not bound the time), which always leaves SC8 at least 4 of its shared 5 seconds. Links past the
+time budget are not read, and the omission is recorded the same way.
 
 The 64 MiB ceiling accounts for the canonical raw bytes retained for analysis. Local decoded text
 and LLM-safe text are derived only from those bounded bytes; they do not authorize another source
