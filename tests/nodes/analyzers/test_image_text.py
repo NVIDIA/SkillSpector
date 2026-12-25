@@ -58,6 +58,17 @@ def _jpeg_with_comment(text: str) -> bytes:
     return b"\xff\xd8" + b"\xff\xfe" + struct.pack(">H", len(payload) + 2) + payload + b"\xff\xd9"
 
 
+def _jpeg_with_comments(text: str) -> bytes:
+    payload = text.encode()
+    segments = b"".join(
+        b"\xff\xfe" + struct.pack(">H", len(piece) + 2) + piece
+        for piece in (
+            payload[offset : offset + 60_000] for offset in range(0, len(payload), 60_000)
+        )
+    )
+    return b"\xff\xd8" + segments + b"\xff\xd9"
+
+
 def _gif_with_comment(text: str) -> bytes:
     payload = text.encode()
     blocks = b"".join(
@@ -118,6 +129,119 @@ def test_png_exif_user_comment_extraction_feeds_prompt_injection() -> None:
 
 def test_gif_comment_extraction() -> None:
     assert INJECTION in extract_image_text(_gif_with_comment(INJECTION))
+
+
+@pytest.mark.parametrize("extra_chars, expected_truncated", [(0, False), (1, True)])
+def test_exact_image_text_limit_distinguishes_complete_and_overflow(
+    extra_chars: int, expected_truncated: bool
+) -> None:
+    text = "x" * (MAX_IMAGE_TEXT_CHARS + extra_chars)
+    jpeg_text = "x" * (MAX_IMAGE_TEXT_CHARS - 4 + extra_chars)
+    jpeg_parts = [
+        jpeg_text[offset : offset + 60_000] for offset in range(0, len(jpeg_text), 60_000)
+    ]
+    images = (
+        ("PNG", _png_with_text("Comment", text), text[:MAX_IMAGE_TEXT_CHARS]),
+        (
+            "JPEG",
+            _jpeg_with_comments(jpeg_text),
+            "\n".join(jpeg_parts)[:MAX_IMAGE_TEXT_CHARS],
+        ),
+        ("GIF", _gif_with_comment(text), text[:MAX_IMAGE_TEXT_CHARS]),
+    )
+
+    for format_name, image, expected_text in images:
+        assert extract_image_text_detailed(image) == (expected_text, expected_truncated), (
+            format_name
+        )
+
+
+def test_gif_missing_subblock_terminator_or_trailer_marks_partial() -> None:
+    header = b"GIF89a" + struct.pack("<HHBBB", 1, 1, 0, 0, 0)
+    unterminated_comment = header + b"\x21\xfe" + bytes((len(INJECTION),)) + INJECTION.encode()
+    unterminated_pixels = header + b"\x2c" + b"\x00" * 9 + b"\x02\x01x"
+    missing_trailer = header + b"\x21\xfe\x00"
+
+    assert extract_image_text_detailed(unterminated_comment) == (INJECTION, True)
+    assert extract_image_text_detailed(unterminated_pixels) == ("", True)
+    assert extract_image_text_detailed(missing_trailer) == ("", True)
+    assert extract_image_text_detailed(b"GIF89a") == ("", True)
+
+
+def test_png_nontext_container_eof_does_not_mark_text_scan_partial() -> None:
+    ihdr = _chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+    idat = _chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
+    signature = b"\x89PNG\r\n\x1a\n"
+
+    idat_overrun = signature + ihdr + struct.pack(">I", 100) + b"IDAT" + b"\x00"
+    assert extract_image_text_detailed(signature + ihdr + idat) == ("", False)
+    assert extract_image_text_detailed(signature + ihdr + b"\x00\x00") == ("", False)
+    assert extract_image_text_detailed(signature + ihdr + _chunk(b"IEND", b"x")) == ("", False)
+    assert extract_image_text_detailed(idat_overrun) == ("", False)
+
+
+@pytest.mark.parametrize(
+    ("chunk_type", "payload", "expected_text"),
+    [
+        (b"tEXt", b"Comment", ""),
+        (b"zTXt", b"Comment", ""),
+        (b"zTXt", b"Comment\x00", ""),
+        (b"zTXt", b"Comment\x00\x01" + zlib.compress(b"hidden text"), ""),
+        (b"iTXt", b"Comment", ""),
+        (b"iTXt", b"Comment\x00\x01", ""),
+        (b"iTXt", b"Comment\x00\x01\x01\x00\x00" + zlib.compress(b"hidden text"), ""),
+        (b"iTXt", b"Comment\x00\x02\x00\x00\x00" + zlib.compress(b"visible text"), "visible text"),
+    ],
+    ids=[
+        "text-keyword-separator",
+        "ztxt-keyword-separator",
+        "ztxt-compression-method-missing",
+        "ztxt-unsupported-compression-method",
+        "itxt-keyword-separator",
+        "itxt-fields-missing",
+        "itxt-unsupported-compression-method",
+        "itxt-unsupported-compression-flag",
+    ],
+)
+def test_malformed_png_text_chunk_is_partial(
+    chunk_type: bytes, payload: bytes, expected_text: str
+) -> None:
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+        + _chunk(chunk_type, payload)
+        + _chunk(b"IEND", b"")
+    )
+
+    assert extract_image_text_detailed(png) == (expected_text, True)
+
+
+@pytest.mark.parametrize(
+    "tiff",
+    [
+        b"",
+        b"II*\x00",
+        b"ZZ*\x00" + struct.pack("<I", 8),
+        b"II+\x00" + struct.pack("<I", 8),
+    ],
+    ids=["empty", "short", "byte-order", "magic"],
+)
+@pytest.mark.parametrize("container", ["png", "jpeg"])
+def test_malformed_exif_header_is_partial(tiff: bytes, container: str) -> None:
+    if container == "png":
+        image = (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + _chunk(b"eXIf", tiff)
+            + _chunk(b"IEND", b"")
+        )
+    else:
+        payload = b"Exif\x00\x00" + tiff
+        image = (
+            b"\xff\xd8" + b"\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload + b"\xff\xd9"
+        )
+
+    assert extract_image_text_detailed(image) == ("", True)
 
 
 def test_plain_image_bytes_yield_no_text() -> None:
@@ -415,7 +539,7 @@ class TestImageTextAdversarial:
         )
         assert extract_image_text_detailed(png) == ("", True)
 
-    def test_out_of_range_ifd_offset_yields_no_text(self) -> None:
+    def test_out_of_range_ifd_offset_yields_partial_without_text(self) -> None:
         tiff = b"II*\x00" + struct.pack("<I", 9999)
         png = (
             b"\x89PNG\r\n\x1a\n"
@@ -423,7 +547,7 @@ class TestImageTextAdversarial:
             + _chunk(b"eXIf", tiff)
             + _chunk(b"IEND", b"")
         )
-        assert extract_image_text_detailed(png) == ("", False)
+        assert extract_image_text_detailed(png) == ("", True)
 
     def test_oversized_exif_field_is_refused_truncated(self) -> None:
         # A 2 MB UserComment is refused without reading (memory-DoS

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import heapq
+import html
 import posixpath
 import re
 import stat
@@ -188,6 +189,46 @@ def _inline_image_reference_evidence(raw: str) -> str:
     return f"inline {media_type.lower()} ({payload_chars} encoded characters)"
 
 
+def _reference_evidence(raw: str, evidence: str, kind: ReferenceKind) -> str:
+    """Keep image-reference evidence useful without exposing embedded secrets."""
+    stripped = _normalize_markdown_destination(raw)
+    if stripped.lower().startswith("data:image/"):
+        return _inline_image_reference_evidence(stripped)
+    if _looks_remote(stripped):
+        origin = _remote_origin(stripped)
+        if origin is None:
+            return "remote destination (invalid URL)"
+        label = "remote image" if kind is ReferenceKind.MARKDOWN_IMAGE else "remote reference"
+        return f"{label} {origin}"
+    return evidence
+
+
+_REMOTE_DESTINATION_PREFIX = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]*:|//)", re.IGNORECASE)
+_REMOTE_IMAGE_PREFIX = re.compile(r"^(?:https?://|//)", re.IGNORECASE)
+_MARKDOWN_ESCAPABLE_PUNCTUATION = frozenset(r"""!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~""")
+
+
+def _normalize_markdown_destination(raw: str) -> str:
+    """Decode Markdown punctuation escapes and character references."""
+    normalized: list[str] = []
+    index = 0
+    while index < len(raw):
+        if (
+            raw[index] == "\\"
+            and index + 1 < len(raw)
+            and raw[index + 1] in _MARKDOWN_ESCAPABLE_PUNCTUATION
+        ):
+            index += 1
+        normalized.append(raw[index])
+        index += 1
+    return html.unescape("".join(normalized)).strip()
+
+
+def _looks_remote(raw: str) -> bool:
+    """Identify remote-looking destinations even when URL parsing fails."""
+    return _REMOTE_DESTINATION_PREFIX.match(_normalize_markdown_destination(raw)) is not None
+
+
 @dataclass(frozen=True)
 class _ReferenceCandidate:
     raw: str
@@ -219,10 +260,13 @@ def _markdown_candidates(
         if start >= len(line):
             continue
         destination_start = start + int(line.startswith("<", start))
-        inline_image_destination = (
-            opening.group().startswith("![")
-            and line[destination_start : destination_start + 11].lower() == "data:image/"
+        reference_definition = opening.group().startswith("[") and "]:" in opening.group()
+        destination_prefix = _normalize_markdown_destination(
+            line[destination_start : destination_start + 64]
         )
+        inline_image_destination = (
+            opening.group().startswith("![") or reference_definition
+        ) and destination_prefix.lower().startswith("data:image/")
         destination_limit = (
             _MAX_INLINE_IMAGE_BYTES if inline_image_destination else _MAX_MARKDOWN_DESTINATION_CHARS
         )
@@ -289,6 +333,10 @@ def _markdown_candidates(
                 continue
         consumed_until = ending.end()
         is_image = opening.group().startswith("![")
+        normalized_destination = _normalize_markdown_destination(raw)
+        is_data_image_destination = normalized_destination.lower().startswith("data:image/")
+        is_inline_image_definition = reference_definition and is_data_image_destination
+        is_remote_image_destination = is_image and _looks_remote(normalized_destination)
         label = line[opening.start() + 2 : opening.end() - 2] if is_image else ""
         # Retain main's conservative passive-image grammar even when the
         # destination parser can recover a more complex literal filename.
@@ -301,9 +349,11 @@ def _markdown_candidates(
             _MARKDOWN_STRUCTURAL_ESCAPE.sub(r"\1", raw),
             start,
             consumed_until,
-            ReferenceKind.MARKDOWN_IMAGE if is_image else ReferenceKind.MARKDOWN_LINK,
+            ReferenceKind.MARKDOWN_IMAGE
+            if is_image or is_inline_image_definition
+            else ReferenceKind.MARKDOWN_LINK,
             opening.start(),
-            passive_image,
+            passive_image or is_data_image_destination or is_remote_image_destination,
         )
 
 
@@ -702,7 +752,7 @@ def documentation_image_provenance(
     non_passive_targets: set[str] = set()
     non_passive_basenames: set[str] = set()
     for raw, line, column, _evidence_text, kind, _is_data_field in candidates:
-        target = _normalize_candidate(raw, source_path)
+        target = _normalize_candidate(_normalize_markdown_destination(raw), source_path)
         if kind in {ReferenceKind.DOCUMENTATION_IMAGE, ReferenceKind.MARKDOWN_IMAGE}:
             if target is not None:
                 identities.add((line, column, target, str(kind)))
@@ -795,7 +845,7 @@ def resolve_bundle_references_with_metadata(
         if clock() > effective_deadline:
             limitations.append("runtime")
             break
-        target = _normalize_candidate(raw, source_path)
+        target = _normalize_candidate(_normalize_markdown_destination(raw), source_path)
         status = "rejected"
         disposition = ArtifactDisposition.OUT_OF_SCOPE
         resolved_target: str | None = None
@@ -851,11 +901,7 @@ def resolve_bundle_references_with_metadata(
                 "source_path": source_path,
                 "line": line,
                 "column": column,
-                "evidence": (
-                    _inline_image_reference_evidence(raw)
-                    if raw.strip().lower().startswith("data:image/")
-                    else evidence
-                ),
+                "evidence": _reference_evidence(raw, evidence, reference_kind),
                 "target_path": resolved_target,
                 "status": status,
                 "disposition": disposition,
@@ -911,20 +957,33 @@ _MAX_IMAGE_INVENTORY_LINES = 4096
 _MAX_IMAGE_INVENTORY_ENTRIES = 1024
 
 
-def _remote_scheme_host(raw: str) -> str | None:
-    """Return the ``scheme://host`` of a remote image target, or None.
+def _remote_origin(raw: str) -> str | None:
+    """Return a safe absolute or protocol-relative origin, or None.
 
     Paths, queries, fragments, and userinfo never reach ledger or
-    report output: signed URLs and ``user:token@host`` forms reduce to
-    their origin. Malformed URLs (bad port, broken IPv6) yield None
-    instead of raising on hostile markdown.
+    report output. Invalid ports are omitted while the validated host is
+    retained; malformed authorities return None instead of raising.
     """
     try:
-        split = urlsplit(raw.strip())
-        if split.scheme not in ("http", "https") or not split.hostname:
+        stripped = _normalize_markdown_destination(raw)
+        split = urlsplit(stripped)
+        if split.scheme and split.netloc:
+            prefix = f"{split.scheme.lower()}://"
+        elif stripped.startswith("//") and split.netloc:
+            prefix = "//"
+        else:
             return None
-        port = f":{split.port}" if split.port else ""
-        return f"{split.scheme}://{split.hostname}{port}"
+        hostname = split.hostname
+        if not hostname:
+            return None
+        hostname = hostname.lower()
+        display_host = f"[{hostname}]" if ":" in hostname else hostname
+        try:
+            parsed_port = split.port
+        except ValueError:
+            parsed_port = None
+        port = f":{parsed_port}" if parsed_port is not None else ""
+        return f"{prefix}{display_host}{port}"
     except ValueError:
         return None
 
@@ -945,8 +1004,8 @@ def collect_image_inventory(
     known paths, plus loose image files anywhere in the skill tree.
     The known-membership check is what excludes phantom entries for
     missing files; the records add citation provenance on top.
-    Remote ``http(s)`` targets are cited as scheme-plus-host and never
-    retrieved; ``data:`` image URIs are kept inline for bounded decoding
+    Remote HTTP(S) and protocol-relative targets are cited as origins and
+    never retrieved; ``data:`` image URIs are kept inline for bounded decoding
     downstream (at most 8 per skill, 1 MB each; anything beyond reports
     truncation). Ordinary Markdown destinations stay capped at 512
     characters; data:image destinations use the 1 MB inline URI cap and
@@ -973,11 +1032,12 @@ def collect_image_inventory(
         ):
             local.add(target)
     for path in known_paths:
-        if PurePosixPath(path).suffix.lower() in IMAGE_SUFFIXES:
-            local.add(path)
+        if PurePosixPath(path).suffix.lower() not in IMAGE_SUFFIXES or path in local:
+            continue
         if len(local) + len(remote) + len(inline) >= _MAX_IMAGE_INVENTORY_ENTRIES:
             truncated = True
             break
+        local.add(path)
     bounded_lines: list[str] = []
     for line_number, line in enumerate(StringIO(source_text)):
         if line_number >= _MAX_IMAGE_INVENTORY_LINES or clock() >= deadline:
@@ -998,9 +1058,8 @@ def collect_image_inventory(
     for raw, _line, _column, _evidence, kind, _is_data_field in candidates:
         if kind is not ReferenceKind.MARKDOWN_IMAGE:
             continue
-        raw = raw.strip()
-        if not raw or len(local) + len(remote) + len(inline) >= _MAX_IMAGE_INVENTORY_ENTRIES:
-            truncated = truncated or bool(raw)
+        raw = _normalize_markdown_destination(raw)
+        if not raw:
             continue
         if raw.lower().startswith("data:"):
             if (
@@ -1009,12 +1068,20 @@ def collect_image_inventory(
                 and len(raw) <= _MAX_INLINE_IMAGE_BYTES
                 and len(inline) < _MAX_INLINE_IMAGES
             ):
-                inline.append(raw)
+                if len(local) + len(remote) + len(inline) >= _MAX_IMAGE_INVENTORY_ENTRIES:
+                    truncated = True
+                else:
+                    inline.append(raw)
             else:
                 truncated = True
             continue
-        origin = _remote_scheme_host(raw)
-        if origin is not None:
+        if _REMOTE_IMAGE_PREFIX.match(raw) is None:
+            continue
+        origin = _remote_origin(raw)
+        if origin is not None and origin not in remote:
+            if len(local) + len(remote) + len(inline) >= _MAX_IMAGE_INVENTORY_ENTRIES:
+                truncated = True
+                continue
             remote.add(origin)
     return (
         {

@@ -9,14 +9,16 @@ Extracts human/tool-readable text layers without decoding pixels: PNG
 extensions. No OCR engine, no third-party decoder, no Pillow, no
 network. Never raises: unparseable input yields ``""``.
 
-Bounds are truncation-honest, never silent: every cap reports whether
-text may have been lost, so callers record ``PARTIAL`` instead of
-claiming ``COMPLETED``. Text caps apply to text bytes (per-chunk and
-global), GIF walks to a sub-block budget, so padding cannot hide a
-later payload. Oversized text yields its bounded prefix. A PNG chunk
-length that overruns the file (with a valid chunk type) now sets
-``truncated = True`` and callers report ``PARTIAL``; a garbage chunk
-header ends the walk silently. Nested-manifest inline
+Every cap that may hide text and detected malformed text/EXIF fields report
+``truncated = True``, so callers mark the metadata scan ``PARTIAL``. Text
+chunk bytes and extracted characters are bounded, and GIF walks have a
+sub-block budget, so padding cannot hide a later payload. Oversized text
+yields its bounded prefix. An overrun in a PNG text or EXIF chunk, missing
+required PNG text separators, unsupported text compression flags/methods,
+or a malformed EXIF TIFF header/IFD offset reports truncation. EOF inside
+non-text PNG structure alone does not make the metadata scan incomplete;
+trailing bytes after IEND do, because the walk stops at that marker.
+Nested-manifest inline
 ``data:`` URIs are routed through the shared bounded decode/extract/scan
 flow in ``build_context`` and ``nested_artifacts``.
 """
@@ -96,11 +98,19 @@ def _decompress(payload: bytes) -> tuple[bytes, bool]:
 
 
 def _collect(parts: list[str], total: int, text: str) -> tuple[int, bool]:
-    """Append *text* within the global budget, reporting lost characters."""
-    if text and total < MAX_IMAGE_TEXT_CHARS:
-        piece = text[: MAX_IMAGE_TEXT_CHARS - total]
+    """Append *text* within the global budget, reporting lost characters.
+
+    The returned total includes separators because the caller joins parts
+    with newlines. Callers continue to the container terminator after an
+    exact fit so they can distinguish a complete boundary-sized layer from
+    text actually omitted by the cap.
+    """
+    separator_chars = int(bool(parts))
+    available = MAX_IMAGE_TEXT_CHARS - total - separator_chars
+    if text and available > 0:
+        piece = text[:available]
         parts.append(piece)
-        return total + len(piece), len(piece) < len(text)
+        return total + separator_chars + len(piece), len(piece) < len(text)
     return total, bool(text)
 
 
@@ -111,32 +121,35 @@ def _png_text_chunk(chunk_type: bytes, payload: bytes) -> tuple[str, bool]:
             _, separator, text = payload[: _MAX_CHUNK_BYTES + 1].partition(b"\x00")
             return (_decode(text) if separator else ""), True
         _, separator, text = payload.partition(b"\x00")
-        return (_decode(text) if separator else ""), False
+        return (_decode(text) if separator else ""), not separator
     if chunk_type == b"zTXt":
         keyword, separator, rest = payload.partition(b"\x00")
         if not separator or len(rest) < 1 or rest[0] != 0:
-            return "", False
+            return "", True
         decompressed, truncated = _decompress(rest[1:])
         return (_decode(decompressed) if decompressed else ""), truncated
     if chunk_type == b"iTXt":
         keyword, separator, rest = payload.partition(b"\x00")
         if not separator or len(rest) < 2:
-            return "", False
+            return "", True
         compressed, method, rest = rest[0], rest[1], rest[2:]
         _, separator, rest = rest.partition(b"\x00")
         if not separator:
-            return "", False
+            return "", True
         _, separator, text = rest.partition(b"\x00")
         if not separator:
-            return "", False
+            return "", True
+        invalid_compression_flag = compressed not in (0, 1)
         if compressed:
             if method != 0:
-                return "", False
+                return "", True
             decompressed, truncated = _decompress(text)
-            return (_decode(decompressed) if decompressed else ""), truncated
+            return (
+                _decode(decompressed) if decompressed else ""
+            ), truncated or invalid_compression_flag
         if len(text) > _MAX_CHUNK_BYTES:
             return _decode(text[: _MAX_CHUNK_BYTES + 1]), True
-        return _decode(text), False
+        return _decode(text), invalid_compression_flag
     return "", False
 
 
@@ -148,17 +161,13 @@ def _png_text(data: bytes) -> tuple[str, bool]:
     while True:
         if offset + 8 > len(data):
             break
-        if total >= MAX_IMAGE_TEXT_CHARS:
-            truncated = True
-            break
         length = int.from_bytes(data[offset : offset + 4], "big")
         chunk_type = data[offset + 4 : offset + 8]
         end = offset + 12 + length
         if end > len(data):
-            # Declared length overruns the file: a valid chunk header is
-            # truncated (truncated = True); a garbage chunk header is not
-            # a chunk, so the walk ends silently.
-            if chunk_type.isalpha():
+            # Only a text-bearing chunk can hide image text. Truncated pixel
+            # or container structure alone does not affect metadata coverage.
+            if chunk_type in (b"tEXt", b"zTXt", b"iTXt", b"eXIf"):
                 truncated = True
             break
         payload = data[offset + 8 : offset + 8 + length]
@@ -166,7 +175,7 @@ def _png_text(data: bytes) -> tuple[str, bool]:
             text, capped = _png_text_chunk(chunk_type, payload)
             total, lost = _collect(parts, total, text)
             truncated = truncated or capped or lost
-        elif chunk_type == b"eXIf" and payload:
+        elif chunk_type == b"eXIf":
             # Unlike JPEG, the eXIf payload is a bare TIFF header.
             text, capped = _exif_user_comment(payload)
             total, lost = _collect(parts, total, text)
@@ -174,6 +183,8 @@ def _png_text(data: bytes) -> tuple[str, bool]:
         # Non-text chunks of any in-bounds size are skipped, never breaking:
         # text after a large IDAT is valid (optimizers emit single large IDATs).
         if chunk_type == b"IEND":
+            if end != len(data):
+                truncated = True
             break
         offset = end
     return "\n".join(part for part in parts if part), truncated
@@ -187,7 +198,7 @@ def _ifd_field(data: bytes, order: str, ifd_offset: int, tag: int) -> tuple[byte
     reported, so a large EXIF payload cannot silently vanish.
     """
     if ifd_offset < 0 or ifd_offset + 2 > len(data):
-        return None, False
+        return None, True
     count = struct.unpack(order + "H", data[ifd_offset : ifd_offset + 2])[0]
     if count > 256:
         return None, True
@@ -249,15 +260,15 @@ def _exif_text_field(tiff: bytes, order: str, exif_offset: int, tag: int) -> tup
 def _exif_user_comment(tiff: bytes) -> tuple[str, bool]:
     """Return ``(text, truncated)`` for EXIF display-text fields."""
     if len(tiff) < 8:
-        return "", False
+        return "", True
     if tiff[:2] == b"II":
         order = "<"
     elif tiff[:2] == b"MM":
         order = ">"
     else:
-        return "", False
+        return "", True
     if struct.unpack(order + "H", tiff[2:4])[0] != 42:
-        return "", False
+        return "", True
     ifd_offset = struct.unpack(order + "I", tiff[4:8])[0]
     pointer, truncated = _ifd_field(tiff, order, ifd_offset, 0x8769)
     parts: list[str] = []
@@ -285,9 +296,6 @@ def _jpeg_text(data: bytes) -> tuple[str, bool]:
     truncated = False
     offset = 2
     while True:
-        if total >= MAX_IMAGE_TEXT_CHARS:
-            truncated = True
-            break
         if offset + 2 > len(data):
             # Truncated tail: bytes remain but no marker fits.
             truncated = truncated or offset < len(data)
@@ -335,7 +343,7 @@ def _jpeg_text(data: bytes) -> tuple[str, bool]:
         if marker == 0xFE:
             total, lost = _collect(parts, total, _decode(payload).strip("\x00").strip())
             truncated = truncated or lost
-        elif marker == 0xE1 and payload.startswith(b"Exif\x00\x00") and len(payload) > 6:
+        elif marker == 0xE1 and payload.startswith(b"Exif\x00\x00"):
             text, capped = _exif_user_comment(payload[6:])
             total, lost = _collect(parts, total, text)
             truncated = truncated or capped or lost
@@ -348,10 +356,12 @@ def _read_sub_blocks(data: bytes, offset: int) -> tuple[bytes, int, bool]:
     collected = bytearray()
     capped = False
     blocks = 0
+    terminated = False
     while offset < len(data):
         size = data[offset]
         offset += 1
         if size == 0:
+            terminated = True
             break
         blocks += 1
         if offset + size > len(data):
@@ -363,6 +373,8 @@ def _read_sub_blocks(data: bytes, offset: int) -> tuple[bytes, int, bool]:
             break
         collected += data[offset : offset + size]
         offset += size
+    if not terminated:
+        capped = True
     return bytes(collected), offset, capped
 
 
@@ -376,6 +388,7 @@ def _skip_sub_blocks(data: bytes, offset: int, budget: int) -> tuple[int, bool, 
     budget left for the rest of the walk.
     """
     capped = False
+    terminated = False
     while offset < len(data):
         if budget <= 0:
             capped = True
@@ -384,11 +397,14 @@ def _skip_sub_blocks(data: bytes, offset: int, budget: int) -> tuple[int, bool, 
         offset += 1
         budget -= 1
         if size == 0:
+            terminated = True
             break
         if offset + size > len(data):
             capped = True
             break
         offset += size
+    if not terminated:
+        capped = True
     return offset, capped, budget
 
 
@@ -398,19 +414,19 @@ def _gif_text(data: bytes) -> tuple[str, bool]:
     truncated = False
     offset = 13
     if offset > len(data):
-        return "", False
+        return "", True
     packed = data[10]
     if packed & 0x80:
         offset += 3 * (2 ** ((packed & 0x07) + 1))
     budget = _MAX_GIF_SUB_BLOCKS
+    saw_trailer = False
     while True:
         if offset >= len(data):
-            break
-        if total >= MAX_IMAGE_TEXT_CHARS:
             truncated = True
             break
         separator = data[offset]
         if separator == 0x3B:
+            saw_trailer = True
             break
         if separator == 0x21:
             if offset + 2 > len(data):
@@ -445,6 +461,8 @@ def _gif_text(data: bytes) -> tuple[str, bool]:
             # container is unread, so say so rather than reporting clean.
             truncated = True
             break
+    if not saw_trailer:
+        truncated = True
     return "\n".join(part for part in parts if part), truncated
 
 
@@ -453,8 +471,9 @@ def extract_image_text_detailed(data: bytes) -> tuple[str, bool]:
 
     Only metadata text chunks are read; pixels are never decoded (no
     OCR). BMP/WebP carry no stdlib-readable text layer and yield
-    ``("", False)``. ``truncated`` reports caps with data remaining, so
-    callers record ``PARTIAL``; corrupt input recovers what parses.
+    ``("", False)``. ``truncated`` reports bounded loss or malformed
+    container structure, so callers record ``PARTIAL``; corrupt input
+    recovers what parses.
     """
     try:
         if data.startswith(_PNG_SIGNATURE):

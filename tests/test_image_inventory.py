@@ -4,8 +4,8 @@
 """Per-skill local image inventory.
 
 Local markdown image targets (derived from resolved reference records)
-plus loose image files are inventoried; remote URLs are cited as
-scheme-plus-host and never fetched over the network.
+plus loose image files are inventoried; remote URLs are cited by origin
+and never fetched over the network.
 """
 
 from __future__ import annotations
@@ -13,6 +13,8 @@ from __future__ import annotations
 import socket
 import time
 from pathlib import Path
+
+import pytest
 
 from skillspector.artifacts import ArtifactDisposition, ReferenceKind
 from skillspector.image_text import IMAGE_SUFFIXES
@@ -113,7 +115,23 @@ def test_malformed_remote_url_never_raises() -> None:
         "SKILL.md",
         ["SKILL.md"],
     )
-    assert inventory["remote_images"] == ["https://example.com"]
+    assert inventory["remote_images"] == ["http://h", "https://example.com"]
+    assert truncated is False
+
+
+def test_protocol_relative_remote_image_is_inventoried_without_credentials() -> None:
+    source = (
+        "![x](//user:token@images.example/private/a.png?sig=SECRET)\n"
+        "![escaped](https\\://user:token@images.example/private/b.png?sig=SECRET)\n"
+        "![entity](https&#58;//user:token@images.example/private/c.png?sig=SECRET)\n"
+    )
+    inventory, truncated = _inventory(
+        source,
+        "SKILL.md",
+        ["SKILL.md"],
+    )
+
+    assert inventory["remote_images"] == ["//images.example", "https://images.example"]
     assert truncated is False
 
 
@@ -173,6 +191,19 @@ def test_entry_cap_truncation_is_reported() -> None:
     inventory, truncated = _inventory("No references.", "SKILL.md", known)
     assert len(inventory["local_images"]) == 1024
     assert truncated is True
+
+
+def test_exact_entry_cap_with_duplicate_reference_is_complete() -> None:
+    known = ["SKILL.md", *(f"img/a{i}.png" for i in range(1024))]
+    inventory, truncated = _inventory(
+        "![first](img/a0.png)",
+        "SKILL.md",
+        known,
+        [_record("img/a0.png")],
+    )
+
+    assert len(inventory["local_images"]) == 1024
+    assert truncated is False
 
 
 def test_oversized_inline_image_destination_marks_inventory_partial() -> None:
@@ -287,3 +318,82 @@ def test_public_reference_evidence_redacts_inline_image_with_leading_space() -> 
     assert marker not in public_references
     assert "PRIVATE_SPACED_HEADER" not in public_references
     assert "inline image/png" in public_references
+
+
+def test_public_reference_evidence_redacts_remote_image_credentials() -> None:
+    marker = "REMOTE_IMAGE_SECRET_MARKER_5E2A"
+    source = f"![remote](https://user:token@images.example/private/{marker}.png?sig={marker})\n"
+    references = resolve_bundle_references_with_metadata(
+        Path.cwd(),
+        source_path="SKILL.md",
+        source_text=source,
+        known_paths=["SKILL.md"],
+    ).records
+
+    completeness, _ = finalize_ledger({"artifact_references": references})
+    public_references = str(completeness["references"])
+
+    assert marker not in public_references
+    assert "user:token" not in public_references
+    assert "/private/" not in public_references
+    assert "remote image https://images.example" in public_references
+
+
+@pytest.mark.parametrize(
+    ("source", "safe_summary"),
+    [
+        (
+            "![remote](//user:token@images.example/private/REMOTE_SECRET.png?sig=REMOTE_SECRET)\n",
+            "remote image //images.example",
+        ),
+        (
+            "![remote](https://user:token@images.example:99999/private/REMOTE_SECRET.png?sig=REMOTE_SECRET)\n",
+            "remote image https://images.example",
+        ),
+        (
+            "![remote](ftp://user:token@images.example/private/REMOTE_SECRET.png?sig=REMOTE_SECRET)\n",
+            "remote image ftp://images.example",
+        ),
+        (
+            "[asset]: https://user:token@images.example/private/REMOTE_SECRET.png?sig=REMOTE_SECRET\n",
+            "remote reference https://images.example",
+        ),
+        (
+            "![remote](https://[broken/REMOTE_SECRET.png?sig=REMOTE_SECRET)\n",
+            "remote destination (invalid URL)",
+        ),
+        (
+            "![remote](https:/user:token@images.example/private/REMOTE_SECRET.png?sig=REMOTE_SECRET)\n",
+            "remote destination (invalid URL)",
+        ),
+        (
+            "![remote](https\\://user:token@images.example/private/REMOTE_SECRET.png?sig=REMOTE_SECRET)\n",
+            "remote image https://images.example",
+        ),
+        (
+            "![remote](&Tab;https://user:token@images.example/private/REMOTE_SECRET.png?sig=REMOTE_SECRET)\n",
+            "remote image https://images.example",
+        ),
+        (
+            "[asset]: https&#58;//user:token@images.example/private/REMOTE_SECRET.png?sig=REMOTE_SECRET\n",
+            "remote reference https://images.example",
+        ),
+    ],
+)
+def test_public_reference_evidence_redacts_remote_url_variants(
+    source: str, safe_summary: str
+) -> None:
+    references = resolve_bundle_references_with_metadata(
+        Path.cwd(),
+        source_path="SKILL.md",
+        source_text=source,
+        known_paths=["SKILL.md"],
+    ).records
+
+    completeness, _ = finalize_ledger({"artifact_references": references})
+    public_references = str(completeness["references"])
+
+    assert safe_summary in public_references
+    assert references and all(reference["status"] == "rejected" for reference in references)
+    for secret in ("user:token", "/private/", "REMOTE_SECRET", "sig="):
+        assert secret not in public_references

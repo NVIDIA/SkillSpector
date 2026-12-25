@@ -54,7 +54,11 @@ from skillspector.python_ast import (
     PythonSourceClassification,
     classify_python_source,
 )
-from skillspector.references import _MAX_INLINE_IMAGE_BYTES, _MAX_INLINE_IMAGES
+from skillspector.references import (
+    _MAX_INLINE_IMAGE_BYTES,
+    _MAX_INLINE_IMAGES,
+    _normalize_markdown_destination,
+)
 from skillspector.resource_limits import bounded_capacity
 
 ARCHIVE_MAX_DEPTH = 3
@@ -71,6 +75,7 @@ ARCHIVE_MAX_COMPRESSION_RATIO = 100
 ARCHIVE_MAX_SECONDS = 5.0
 ARCHIVE_MAX_METADATA_DEPTH = 32
 ARCHIVE_MAX_VIRTUAL_PATH_BYTES = 65535
+_MAX_INLINE_IMAGE_CANDIDATE_MATCHES = 1024
 
 PYTHON_ZIPAPP_SUFFIXES = frozenset({".pyz", ".pyzw"})
 _ZIP_SIGNATURES = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
@@ -134,8 +139,25 @@ _EXPECTED_SUFFIXES: dict[str, frozenset[str]] = {
     "gzip": frozenset({".gz", ".tgz"}),
 }
 
+
+def _ascii_character_reference_pattern(char: str) -> str:
+    """Return a bounded literal-or-numeric-entity pattern for one ASCII char."""
+    codes = sorted({ord(char), ord(char.upper())})
+    entities = [
+        *(f"&#0*{code};?" for code in codes),
+        *(f"&#x0*{code:x};?" for code in codes),
+    ]
+    return f"(?:{re.escape(char)}|{'|'.join(entities)})"
+
+
+_DATA_IMAGE_SCHEME_PREFIX = (
+    "".join(_ascii_character_reference_pattern(char) for char in "data")
+    + r"(?::|\\:|&colon;|&#0*58;?|&#x0*3a;?)"
+    + "".join(_ascii_character_reference_pattern(char) for char in "image")
+    + r"(?:/|\\/|&sol;|&#0*47;?|&#x0*2f;?)"
+)
 _DATA_IMAGE_URI_RE = re.compile(
-    rf"data:image/(?:(?P<header>[^,\s\"'<>]{{1,256}}),(?P<payload>[A-Za-z0-9._~!*'$&+,;=:@/?%-]{{0,{_MAX_INLINE_IMAGE_BYTES + 1}}})|(?P<overlong_header>[^,\s\"'<>]{{257}}))",
+    rf"(?P<scheme>{_DATA_IMAGE_SCHEME_PREFIX})(?:(?P<header>[^,\s\"'<>]{{1,256}}),(?P<payload>[A-Za-z0-9._~!*'$&+,;=:@/?%-]{{0,{_MAX_INLINE_IMAGE_BYTES + 1}}})|(?P<overlong_header>[^,\s\"'<>]{{257}}))",
     re.IGNORECASE | re.ASCII,
 )
 
@@ -145,22 +167,31 @@ def _extract_data_image_uris(text: str) -> tuple[list[str], bool]:
 
     The match accepts both base64 and percent-escaped payloads. Its header is
     capped at 256 characters, its payload at one character over the URI size
-    limit, and the result at one candidate over the per-member quantity
-    limit. An overlong header returns a truncation flag even though its URI is
-    not retained. The caller can therefore report every bound without
-    materializing every URI in the member.
+    limit, raw regex matches at 1,024, and validated URI candidates at one
+    beyond the per-member quantity limit. An overlong header returns a
+    truncation flag even though its URI is not retained. The caller can
+    therefore report every bound without materializing every URI in the
+    member.
     """
     uris: list[str] = []
     truncated = False
+    raw_matches = 0
     candidates = 0
     for match in _DATA_IMAGE_URI_RE.finditer(text):
+        raw_matches += 1
+        if raw_matches > _MAX_INLINE_IMAGE_CANDIDATE_MATCHES:
+            return uris, True
+        scheme = _normalize_markdown_destination(match.group("scheme"))
+        if not scheme.lower().startswith("data:image/"):
+            continue
         candidates += 1
         if candidates > _MAX_INLINE_IMAGES:
             return uris, True
         if match.group("overlong_header") is not None:
             truncated = True
             continue
-        uris.append(match.group(0))
+        uri = _normalize_markdown_destination(match.group(0))
+        uris.append(uri)
     return uris, truncated
 
 

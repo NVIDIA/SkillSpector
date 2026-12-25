@@ -122,6 +122,7 @@ from skillspector.state import (
 from skillspector.structured_skill import extract_structured_skill_context_from_cache
 
 logger = get_logger(__name__)
+_SUPPORTED_INLINE_TEXT_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/jpg", "image/gif"})
 
 # Directories to skip when walking
 _SKIP_DIRS = frozenset({"__pycache__", "node_modules", ".venv", "venv", ".tox", ".pytest_cache"})
@@ -2851,6 +2852,7 @@ def _extract_inline_image_text(
             break
         if monotonic() >= deadline:
             truncated = True
+            reason = LedgerReason.RUNTIME_LIMIT.value
             break
         header, _, data = uri.partition(",")
         try:
@@ -2858,12 +2860,20 @@ def _extract_inline_image_text(
                 inline_raw = base64.b64decode(data, validate=True)
             else:
                 # RFC 2397 default encoding: percent-escaped bytes.
+                if re.search(r"%(?![0-9a-fA-F]{2})", data):
+                    raise ValueError("malformed percent escape")
                 inline_raw = unquote_to_bytes(data)
+            media_type = header[5:].split(";", 1)[0].strip().lower()
+            if media_type in _SUPPORTED_INLINE_TEXT_MIME_TYPES and not has_image_magic(inline_raw):
+                raise ValueError("payload does not match a supported image format")
         except ValueError:
             reason = LedgerReason.INLINE_IMAGE_DECODE_ERROR.value
             continue
         text, capped = extract_image_text_detailed(inline_raw)
-        truncated = truncated or capped
+        deadline_expired = monotonic() >= deadline
+        truncated = truncated or capped or deadline_expired
+        if deadline_expired:
+            reason = LedgerReason.RUNTIME_LIMIT.value
         if text:
             separator_chars = int(bool(parts))
             available_chars = text_limit - total_chars - separator_chars
@@ -3284,7 +3294,12 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
     # sub-block walks), so no per-image timer is needed. Runs for every
     # input shape: gating it on the inventory would leave container and
     # nested-manifest images uncached, and analyzers re-extracting them.
+    image_runtime_limited_paths: set[str] = set()
+
     def _image_runtime_limit_row(path: str) -> None:
+        if path in image_runtime_limited_paths:
+            return
+        image_runtime_limited_paths.add(path)
         image_inventory_events.append(
             ledger_event(
                 outcome=LedgerOutcome.PARTIAL,
@@ -3302,6 +3317,13 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
     if monotonic() >= processing_deadline:
         for image_path in sorted(image_inventory["local_images"]):
             _image_runtime_limit_row(image_path)
+        if primary_path is not None and image_inventory["inline_images"]:
+            image_inline_text_cache[primary_path] = (
+                "",
+                True,
+                LedgerReason.RUNTIME_LIMIT.value,
+            )
+            _image_runtime_limit_row(primary_path)
     else:
         for image_path in sorted(image_inventory["local_images"]):
             if monotonic() >= processing_deadline:
