@@ -115,13 +115,14 @@ should contain plain, visible text only.
 | **Confidence** | 0.80 -- 0.95 (varies by technique)                     |
 | **Tags**       | ASI02, AML.T0110                                       |
 
-**What it detects:** Four categories of Unicode-based attacks on identifiers
+**What it detects:** Five categories of Unicode-based attacks on identifiers
 and metadata:
 
 | Technique               | Applies to    | Confidence | Description                        |
 |-------------------------|---------------|------------|------------------------------------|
 | Homoglyph substitution  | Identifiers   | 0.90       | Cyrillic/Greek chars that look like Latin |
-| RTL/directional override| All fields    | 0.95       | U+202E, U+202D, U+2066-U+2069     |
+| RTL/directional override| All fields    | 0.95       | U+202A-U+202E, U+2066-U+2069      |
+| Variation selectors     | All fields    | 0.80       | U+FE00-U+FE0F, U+E0100-U+E01EF, except ordinary emoji |
 | Invisible formatting    | Identifiers   | 0.80       | Soft hyphen, CGJ, word joiner      |
 | Mixed script            | Identifiers   | 0.85       | Multiple Unicode scripts in one name |
 
@@ -318,6 +319,10 @@ The TP rule family maps to established security frameworks:
   common Cyrillic and Greek lookalikes. Lookalikes from other scripts (e.g.,
   Armenian, Cherokee) are caught by the mixed-script check but not by the
   specific homoglyph detector.
+- **Ideographic variation sequences are flagged:** A CJK ideograph followed by
+  U+E0100 or later is a legitimate way to pick a glyph variant (for example in
+  some Japanese names), but TP2 reports it because the same selectors can carry
+  hidden data. An ideograph without a selector does not trigger this check.
 - **TP4 depends on LLM availability:** When `--no-llm` is used (or no API key
   is configured), TP4 is skipped entirely. The static rules (TP1-TP3) still
   provide baseline coverage.
