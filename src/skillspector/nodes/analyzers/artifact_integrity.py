@@ -51,11 +51,46 @@ from .static_patterns_prompt_injection import (
 from .static_runner import MAX_FINDINGS_PER_ANALYZER, MAX_FINDINGS_PER_ARTIFACT
 
 ANALYZER_ID = "artifact_integrity"
-_INSTRUCTION_SUFFIXES = (
+# AE5 covers every artifact type whose whole-file semantic analysis is
+# capped at MAX_PYTHON_AST_SOURCE_CHARS: instruction files and executable
+# scripts always qualify; config files only when they can carry commands or
+# instructions, so plain data bundles (for example data.json) stay unflagged.
+_AE5_TEXT_SUFFIXES = (
     ".md",
     ".markdown",
     ".txt",
 )
+_AE5_SCRIPT_SUFFIXES = (
+    ".py",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".ts",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".ps1",
+)
+_AE5_CONFIG_SUFFIXES = (".json", ".yaml", ".yml", ".toml")
+_AE5_CONFIG_SEMANTIC_KEY = re.compile(
+    r"""(?im)(?:
+        ["'](?:command|commands|args|argv|script|scripts|hooks|mcpServers|mcp_servers|
+        executable|shell|program|entrypoint|preinstall|postinstall|prestart|
+        instructions|prompt|prompts|systemPrompt|system_prompt)["']\s*[:=]
+        |
+        (?<![\w-])(?:command|commands|args|argv|script|scripts|hooks|mcpServers|mcp_servers|
+        executable|shell|program|entrypoint|preinstall|postinstall|prestart|
+        instructions|prompt|prompts|systemPrompt|system_prompt)\s*[:=]
+    )""",
+    re.VERBOSE,
+)
+
+
+def _is_ae5_config_artifact(normalized_path: str, content: str) -> bool:
+    """Return True only for oversized config that can carry commands/instructions."""
+    if not normalized_path.endswith(_AE5_CONFIG_SUFFIXES):
+        return False
+    return _AE5_CONFIG_SEMANTIC_KEY.search(content) is not None
 _RUNTIME_CHECK_INTERVAL_CHARS = 4096
 _ALLOWED_FORMAT_CHARACTERS = frozenset({"\n", "\r", "\t"})
 _LETTER_SPACING_SECURITY_TERMS = (
@@ -1082,8 +1117,10 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
             if content is not None:
                 normalized_path = path.lower()
                 if len(content) > MAX_PYTHON_AST_SOURCE_CHARS and (
-                    normalized_path.endswith(_INSTRUCTION_SUFFIXES)
+                    normalized_path.endswith(_AE5_TEXT_SUFFIXES)
+                    or normalized_path.endswith(_AE5_SCRIPT_SUFFIXES)
                     or normalized_path.endswith("skill.md")
+                    or _is_ae5_config_artifact(normalized_path, content)
                 ):
                     budget.emit(
                         _finding(
