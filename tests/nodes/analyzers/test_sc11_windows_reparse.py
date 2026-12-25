@@ -788,3 +788,184 @@ def test_ancestors_of_a_path_not_starting_at_a_drive_letter_are_exact(drive) -> 
 
     assert handles.case_sensitive_ancestors([drive, "Users", "skill"]) == [True, True]
     assert handles.opened == []
+
+
+# --- the directory buffer decoder, driven by crafted NtQueryDirectoryFile answers ---------
+
+_DIRECTORY = sc11_windows.ATTR_DIRECTORY
+_REPARSE = sc11_windows.ATTR_REPARSE_POINT
+_NO_MORE_FILES = 0x80000006
+_NO_SUCH_FILE = 0xC000000F
+_ACCESS_DENIED = 0xC0000022
+
+
+def _signed(status: int) -> int:
+    """NTSTATUS comes back from ctypes as a signed 32 bit integer."""
+    return status - (1 << 32) if status & 0x80000000 else status
+
+
+def _record(name: str, attributes: int = 0, tag: int = 0, *, last: bool = True) -> bytes:
+    """One FILE_FULL_DIR_INFORMATION record: attributes at 56, name length at 60, the reparse
+    tag in the EaSize field at 64 and the UTF-16 name at 68. Records are 8 byte aligned."""
+    encoded = name.encode("utf-16-le", "surrogatepass")
+    body = bytearray(68 + len(encoded))
+    struct.pack_into("<III", body, 56, attributes, len(encoded), tag)
+    body[68:] = encoded
+    padded = bytes(body) + b"\0" * (-len(body) % 8)
+    following = 0 if last else len(padded)
+    return struct.pack("<I", following) + padded[4:]
+
+
+def _batch(*records: tuple) -> bytes:
+    """Chain records the way Windows does: each one says how far the next one is."""
+    return b"".join(
+        _record(*record[:3], last=index == len(records) - 1) for index, record in enumerate(records)
+    )
+
+
+def _handles_listing(answers):
+    """Backend whose directory query returns *answers*, one (status, buffer bytes) per call."""
+    import ctypes
+    from types import SimpleNamespace
+
+    calls: list[dict] = []
+
+    class _Block(ctypes.Structure):
+        _fields_ = (("Status", ctypes.c_void_p), ("Information", ctypes.c_void_p))
+
+    class _Text(ctypes.Structure):
+        _fields_ = (
+            ("Length", ctypes.c_ushort),
+            ("MaximumLength", ctypes.c_ushort),
+            ("Buffer", ctypes.c_void_p),
+        )
+
+    class _Ntdll:
+        @staticmethod
+        def NtQueryDirectoryFile(  # noqa: N802
+            directory,
+            event,
+            routine,
+            context,
+            block,
+            buffer,
+            length,
+            information_class,
+            single,
+            pattern,
+            restart,
+        ):
+            calls.append(
+                {
+                    "directory": directory,
+                    "length": length,
+                    "class": information_class,
+                    "single": single,
+                    "restart": restart,
+                    "pattern": pattern is not None,
+                }
+            )
+            status, content = answers[len(calls) - 1]
+            ctypes.memset(buffer, 0, length)
+            ctypes.memmove(buffer, content, len(content))
+            return _signed(status)
+
+    handles = sc11_windows.WindowsHandles.__new__(sc11_windows.WindowsHandles)
+    handles._b = SimpleNamespace(
+        ctypes=ctypes, IoStatusBlock=_Block, UnicodeString=_Text, ntdll=_Ntdll
+    )
+    return handles, calls
+
+
+def _listing(handles, **kwargs):
+    return [(e.name, e.attributes, e.tag) for e in handles._query(7, **kwargs)]
+
+
+def test_directory_buffer_chained_records_are_all_decoded() -> None:
+    link = sc11_windows.IO_REPARSE_TAG_SYMLINK
+    handles, calls = _handles_listing(
+        [
+            (0, _batch((".", _DIRECTORY), ("..", _DIRECTORY), ("a", 0), ("b.txt", 0, 0))),
+            (0, _batch(("link", _REPARSE, link))),
+            (_NO_MORE_FILES, b""),
+        ]
+    )
+
+    assert _listing(handles) == [("a", 0, 0), ("b.txt", 0, 0), ("link", _REPARSE, link)]
+    # The first call restarts the scan and later ones continue it, in the full directory
+    # information class, with the 64 KiB buffer, until Windows says there is nothing more.
+    assert [call["restart"] for call in calls] == [1, 0, 0]
+    assert {call["class"] for call in calls} == {2}
+    assert {call["length"] for call in calls} == {64 * 1024}
+    assert {call["pattern"] for call in calls} == {False}
+
+
+def test_directory_buffer_reparse_tags_tell_links_from_other_entries() -> None:
+    symlink = sc11_windows.IO_REPARSE_TAG_SYMLINK
+    junction = sc11_windows.IO_REPARSE_TAG_MOUNT_POINT
+    handles, _calls = _handles_listing(
+        [
+            (
+                0,
+                _batch(
+                    ("sym", _REPARSE | _DIRECTORY, symlink),
+                    ("junc", _REPARSE | _DIRECTORY, junction),
+                    ("cloud", _REPARSE | _DIRECTORY, 0x9000001A),
+                    ("tag-without-flag", _DIRECTORY, symlink),
+                    ("plain", _DIRECTORY, 0),
+                ),
+            ),
+            (_NO_MORE_FILES, b""),
+        ]
+    )
+
+    verdicts = {
+        name: sc11_windows._Entry(name, attributes, tag).is_symlink()
+        for name, attributes, tag in _listing(handles)
+    }
+    assert verdicts == {
+        "sym": True,
+        "junc": True,
+        "cloud": False,
+        "tag-without-flag": False,
+        "plain": False,
+    }
+
+
+def test_directory_buffer_names_are_read_by_length_not_by_terminator() -> None:
+    names = ["Δ", "😀.txt", "a b", "\ud800", "x" * 300]
+    handles, _calls = _handles_listing(
+        [(0, _batch(*[(name, 0, 0) for name in names])), (_NO_MORE_FILES, b"")]
+    )
+
+    # Non-BMP names are surrogate pairs, an unpaired surrogate survives (Windows allows
+    # it), and a record is cut by its own length, not by the end of the buffer.
+    assert [name for name, _a, _t in _listing(handles)] == names
+
+
+@pytest.mark.parametrize("status", [_NO_MORE_FILES, _NO_SUCH_FILE], ids=["no-more", "no-such"])
+def test_directory_buffer_end_statuses_end_the_listing(status) -> None:
+    handles, calls = _handles_listing([(status, b"")])
+
+    assert _listing(handles) == []
+    assert len(calls) == 1
+
+
+def test_directory_buffer_other_failures_raise() -> None:
+    handles, _calls = _handles_listing([(0, _batch(("a", 0, 0))), (_ACCESS_DENIED, b"")])
+    entries = handles._query(7)
+
+    assert next(entries).name == "a"
+    with pytest.raises(OSError) as raised:
+        next(entries)
+    assert raised.value.errno == sc11_windows._STATUS_ERRNO[_ACCESS_DENIED]
+
+
+def test_directory_buffer_a_name_lookup_asks_once_with_its_pattern() -> None:
+    handles, calls = _handles_listing([(0, _batch(("Alpha.txt", 0, 0)))])
+
+    assert _listing(handles, pattern="ALPHA.TXT") == [("Alpha.txt", 0, 0)]
+    # One answer is enough for a single name: no second call, and the pattern is passed.
+    assert len(calls) == 1
+    assert calls[0]["pattern"] is True
+    assert calls[0]["restart"] == 1
