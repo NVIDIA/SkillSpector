@@ -3590,3 +3590,71 @@ def test_office_spreadsheet_proof_keeps_archive_deadline(
         for event in result.ledger_events
     )
     assert all(not item.get("office_printer_settings") for item in result.metadata)
+
+
+def test_oversized_nested_inline_uri_keeps_truncation_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(nested_artifacts, "ARCHIVE_MAX_MEMBER_BYTES", 2_000_000)
+    uri = "data:image/png," + "%41" * 350_000
+    member_text = f"---\nname: inner\ndescription: d\n---\n![badge]({uri})\n"
+    _write_archive(tmp_path / "bundle.zip", {"inner/SKILL.md": member_text.encode()})
+
+    result = inspect_nested_artifacts(tmp_path, ["bundle.zip"])
+
+    member = "bundle.zip!/inner/SKILL.md"
+    assert result.inline_data_images[member] == []
+    assert member in result.inline_data_images_truncated
+
+
+def test_overlong_nested_inline_uri_header_keeps_truncation_marker(tmp_path: Path) -> None:
+    uri = "data:image/" + "a" * 257 + ",AAAA"
+    member_text = f"---\nname: inner\ndescription: d\n---\n![badge]({uri})\n"
+    _write_archive(tmp_path / "bundle.zip", {"inner/SKILL.md": member_text.encode()})
+
+    result = inspect_nested_artifacts(tmp_path, ["bundle.zip"])
+
+    member = "bundle.zip!/inner/SKILL.md"
+    assert result.inline_data_images[member] == []
+    assert member in result.inline_data_images_truncated
+
+
+def test_nested_inline_uri_normalizes_only_bounded_match_portions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[int] = []
+    normalize = nested_artifacts._normalize_markdown_destination
+
+    def record_normalized_candidate(raw: str) -> str:
+        seen.append(len(raw))
+        return normalize(raw)
+
+    monkeypatch.setattr(
+        nested_artifacts, "_normalize_markdown_destination", record_normalized_candidate
+    )
+    candidate = r"data\:image/png;base64,AAAA"
+    uris, truncated = nested_artifacts._extract_data_image_uris("x" * 100_000 + candidate)
+
+    assert uris == ["data:image/png;base64,AAAA"]
+    assert truncated is False
+    assert seen == [len(r"data\:image/"), len(candidate)]
+
+
+def test_nested_inline_uri_rejects_nonterminating_hex_reference() -> None:
+    invalid = "&#x64ata:image/png;base64,AAAA"
+    valid = "data:image/png;base64,AAAA"
+    uris, truncated = nested_artifacts._extract_data_image_uris("\n".join([invalid] * 9 + [valid]))
+
+    assert uris == [valid]
+    assert truncated is False
+
+
+def test_nested_inline_uri_caps_raw_candidate_matches() -> None:
+    invalid = "&#x64ata:image/png;base64,AAAA"
+    valid = "data:image/png;base64,AAAA"
+    uris, truncated = nested_artifacts._extract_data_image_uris(
+        "\n".join([invalid] * (nested_artifacts._MAX_INLINE_IMAGE_CANDIDATE_MATCHES + 1) + [valid])
+    )
+
+    assert uris == []
+    assert truncated is True

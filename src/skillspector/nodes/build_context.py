@@ -17,6 +17,11 @@
 
 Builds flat ScanContext fields (components, file_cache, manifest, etc.)
 from a local skill directory.
+
+Nested-manifest inline ``data:`` image URIs are now extracted from text
+members, inventoried in ``inline_data_images`` keyed by member virtual
+path, and routed through the same bounded decode/extract/scan flow as
+root manifest inline images (via ``_extract_inline_image_text``).
 """
 
 from __future__ import annotations
@@ -34,6 +39,7 @@ from pathlib import Path, PurePosixPath
 from stat import S_ISREG
 from time import monotonic
 from typing import cast
+from urllib.parse import unquote_to_bytes
 
 import yaml
 
@@ -53,6 +59,11 @@ from skillspector.constants import (
     MAX_LLM_TRUNCATED_FILE_CHARS,
     MODEL_CONFIG,
     build_model_config,
+)
+from skillspector.image_text import (
+    MAX_IMAGE_TEXT_TOTAL_CHARS,
+    extract_image_text_detailed,
+    has_image_magic,
 )
 from skillspector.input_handler import (
     _FileOpenError,
@@ -93,6 +104,8 @@ from skillspector.references import (
     MAX_REFERENCE_RECORDS,
     MAX_REFERENCE_SOURCE_BYTES,
     ReferenceResolutionResult,
+    collect_image_inventory,
+    image_inventory_ledger_events,
     resolve_bundle_references_with_metadata,
 )
 from skillspector.state import (
@@ -109,6 +122,7 @@ from skillspector.state import (
 from skillspector.structured_skill import extract_structured_skill_context_from_cache
 
 logger = get_logger(__name__)
+_SUPPORTED_INLINE_TEXT_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/jpg", "image/gif"})
 
 # Directories to skip when walking
 _SKIP_DIRS = frozenset({"__pycache__", "node_modules", ".venv", "venv", ".tox", ".pytest_cache"})
@@ -2813,6 +2827,70 @@ def _unsupported_primary_bytes(
     )
 
 
+def _extract_inline_image_text(
+    uris: list[str], *, deadline: float, max_text_chars: int = MAX_IMAGE_TEXT_TOTAL_CHARS
+) -> tuple[str, bool, str | None, bool]:
+    """Decode and extract metadata text from inline ``data:`` URIs, bounded.
+
+    Returns ``(text, truncated, reason, aggregate_limited)``. Truncation
+    covers a capped text layer, aggregate cache pressure, or an expired
+    deadline; a decode failure yields the ``inline_image_decode_error``
+    reason with no text.
+    """
+    parts: list[str] = []
+    total_chars = 0
+    truncated = False
+    reason: str | None = None
+    text_limit = max(0, max_text_chars)
+    if uris and text_limit == 0:
+        return "", True, None, True
+    aggregate_limited = False
+    for uri in uris:
+        if total_chars >= text_limit:
+            truncated = True
+            aggregate_limited = True
+            break
+        if monotonic() >= deadline:
+            truncated = True
+            reason = LedgerReason.RUNTIME_LIMIT.value
+            break
+        header, _, data = uri.partition(",")
+        try:
+            if header.rstrip().lower().endswith(";base64"):
+                inline_raw = base64.b64decode(data, validate=True)
+            else:
+                # RFC 2397 default encoding: percent-escaped bytes.
+                if re.search(r"%(?![0-9a-fA-F]{2})", data):
+                    raise ValueError("malformed percent escape")
+                inline_raw = unquote_to_bytes(data)
+            media_type = header[5:].split(";", 1)[0].strip().lower()
+            if media_type in _SUPPORTED_INLINE_TEXT_MIME_TYPES and not has_image_magic(inline_raw):
+                raise ValueError("payload does not match a supported image format")
+        except ValueError:
+            reason = LedgerReason.INLINE_IMAGE_DECODE_ERROR.value
+            continue
+        text, capped = extract_image_text_detailed(inline_raw)
+        deadline_expired = monotonic() >= deadline
+        truncated = truncated or capped or deadline_expired
+        if deadline_expired:
+            reason = LedgerReason.RUNTIME_LIMIT.value
+        if text:
+            separator_chars = int(bool(parts))
+            available_chars = text_limit - total_chars - separator_chars
+            if available_chars <= 0:
+                truncated = True
+                aggregate_limited = True
+                break
+            kept_text = text[:available_chars]
+            parts.append(kept_text)
+            total_chars += separator_chars + len(kept_text)
+            if len(kept_text) < len(text):
+                truncated = True
+                aggregate_limited = True
+                break
+    return "\n".join(parts), truncated, reason, aggregate_limited
+
+
 def build_context(state: SkillspectorState) -> dict[str, object]:
     """Build flat ScanContext fields from state skill_path (local directory).
 
@@ -2999,6 +3077,7 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
     reference_events: list[InspectionLedgerEvent] = []
     reference_resolution: dict[str, object] = {}
     inventory_by_path = {item["path"]: item for item in artifact_inventory}
+    primary_text = ""
     if primary_path is not None and primary_path in raw_file_cache:
         primary_raw = raw_file_cache[primary_path]
         reference_started = monotonic()
@@ -3159,6 +3238,128 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
             excluded_component_metadata,
         )
     )
+    # Per-skill local image inventory: resolved markdown-image records plus
+    # loose image files, with remote URLs cited-but-unfetched. The primary
+    # file matches reference resolution scope; loose files cover the rest
+    # of the skill tree. Ledger rows are COMPLETED: no verdicts. A
+    # truncated inventory appends a PARTIAL row (never silent success).
+    image_inventory: dict[str, list[str]] = {
+        "local_images": [],
+        "remote_images": [],
+        "inline_images": [],
+    }
+    image_inventory_events: list[InspectionLedgerEvent] = []
+    image_text_cache: dict[str, tuple[str, bool]] = {}
+    image_inline_text_cache: dict[str, tuple[str, bool, str | None]] = {}
+    image_text_chars_remaining = MAX_IMAGE_TEXT_TOTAL_CHARS
+    image_text_aggregate_limited_paths: set[str] = set()
+
+    def _cache_image_text(path: str, raw: bytes) -> None:
+        nonlocal image_text_chars_remaining
+        if image_text_chars_remaining <= 0:
+            image_text_cache[path] = ("", True)
+            image_text_aggregate_limited_paths.add(path)
+            return
+        text, truncated = extract_image_text_detailed(raw)
+        if len(text) > image_text_chars_remaining:
+            text = text[:image_text_chars_remaining]
+            truncated = True
+            image_text_aggregate_limited_paths.add(path)
+        image_text_cache[path] = (text, truncated)
+        image_text_chars_remaining -= len(text)
+
+    # Whether the image inventory could be built: it needs the primary text.
+    # Container scans and nested manifests have no cached primary file, but
+    # the extraction caches below still publish, so the runner can treat a
+    # present cache with a missing entry as a deadline skip (PARTIAL) and
+    # never re-extracts raw bytes.
+    if primary_path is not None and primary_path in raw_file_cache:
+        image_inventory, inventory_truncated = collect_image_inventory(
+            primary_text,
+            primary_path,
+            sorted(dict.fromkeys([*inventoried_components, *excluded_artifacts])),
+            references,
+            clock=monotonic,
+            deadline=processing_deadline,
+        )
+        image_inventory_events = image_inventory_ledger_events(
+            image_inventory, primary_path, inventory_truncated
+        )
+
+    # Extract-once image text: one bounded pass per image here, so the
+    # static analyzers share the cache instead of each re-parsing (and
+    # re-paying a crafted sub-block walk). Identified by magic bytes, so a
+    # renamed image is still covered. The shared deadline gates the loop;
+    # each extraction is structurally bounded (text-byte caps, capped
+    # sub-block walks), so no per-image timer is needed. Runs for every
+    # input shape: gating it on the inventory would leave container and
+    # nested-manifest images uncached, and analyzers re-extracting them.
+    image_runtime_limited_paths: set[str] = set()
+
+    def _image_runtime_limit_row(path: str) -> None:
+        if path in image_runtime_limited_paths:
+            return
+        image_runtime_limited_paths.add(path)
+        image_inventory_events.append(
+            ledger_event(
+                outcome=LedgerOutcome.PARTIAL,
+                record_type=LedgerRecordType.SYSTEM,
+                # Own phase, not image_inventory: the inventory rows
+                # already claim these work ids as COMPLETED.
+                phase="image_text",
+                path=path,
+                reason=LedgerReason.RUNTIME_LIMIT,
+                observed_seconds=max(0.0, monotonic() - processing_started),
+                limit_seconds=processing_runtime_limit,
+            )
+        )
+
+    if monotonic() >= processing_deadline:
+        for image_path in sorted(image_inventory["local_images"]):
+            _image_runtime_limit_row(image_path)
+        if primary_path is not None and image_inventory["inline_images"]:
+            image_inline_text_cache[primary_path] = (
+                "",
+                True,
+                LedgerReason.RUNTIME_LIMIT.value,
+            )
+            _image_runtime_limit_row(primary_path)
+    else:
+        for image_path in sorted(image_inventory["local_images"]):
+            if monotonic() >= processing_deadline:
+                _image_runtime_limit_row(image_path)
+                break
+            raw = raw_file_cache.get(image_path)
+            if isinstance(raw, bytes) and raw:
+                _cache_image_text(image_path, raw)
+        for path, raw in raw_file_cache.items():
+            if monotonic() >= processing_deadline:
+                if isinstance(raw, bytes) and has_image_magic(raw):
+                    _image_runtime_limit_row(path)
+                break
+            if (
+                path not in image_text_cache
+                and isinstance(raw, bytes)
+                and raw
+                and has_image_magic(raw)
+            ):
+                _cache_image_text(path, raw)
+        inline_text, inline_truncated, inline_reason, inline_aggregate_limited = (
+            _extract_inline_image_text(
+                image_inventory["inline_images"],
+                deadline=processing_deadline,
+                max_text_chars=image_text_chars_remaining,
+            )
+        )
+        if inline_aggregate_limited and primary_path is not None:
+            image_text_aggregate_limited_paths.add(primary_path)
+        image_text_chars_remaining -= len(inline_text)
+        if primary_path is not None and (inline_text or inline_truncated or inline_reason):
+            image_inline_text_cache[primary_path] = (
+                inline_text,
+                inline_truncated,
+                inline_reason,
+            )
 
     # Omitted paths remain represented in artifact_inventory, but are not fed
     # to analyzers without content. Genuine read failures remain analyzer work
@@ -3489,6 +3690,29 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
             if path not in blocked_nested_paths
         }
     )
+    # Container members merge after the fill above; index them too.
+    for path, raw in raw_file_cache.items():
+        if path not in image_text_cache and isinstance(raw, bytes) and raw and has_image_magic(raw):
+            if monotonic() >= processing_deadline:
+                _image_runtime_limit_row(path)
+                break
+            _cache_image_text(path, raw)
+    # Inline URIs found inside archive members fold into that member's own
+    # static row, exactly like the root manifest's inline text.
+    for member_path, uris in nested.inline_data_images.items():
+        if member_path not in ordinary_nested_components:
+            continue
+        text, truncated, reason, aggregate_limited = _extract_inline_image_text(
+            uris,
+            deadline=processing_deadline,
+            max_text_chars=image_text_chars_remaining,
+        )
+        if aggregate_limited:
+            image_text_aggregate_limited_paths.add(member_path)
+        image_text_chars_remaining -= len(text)
+        truncated = truncated or member_path in nested.inline_data_images_truncated
+        if text or truncated or reason:
+            image_inline_text_cache[member_path] = (text, truncated, reason)
     artifact_inventory.extend(
         item for item in nested.artifact_inventory if item["path"] not in reserved_paths
     )
@@ -4056,6 +4280,7 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
         "artifact_inventory": artifact_inventory,
         "artifact_references": references,
         "reference_resolution": reference_resolution,
+        "image_inventory": image_inventory,
         "inspection_ledger": _bounded_ledger_output(
             [
                 *discovery_events,
@@ -4075,6 +4300,7 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
                 *postprocessing_events,
                 *coverage_policy_events,
                 *hidden_skill_llm_events,
+                *image_inventory_events,
             ]
         ),
         "ast_cache": {},
@@ -4089,6 +4315,9 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
         "has_executable_scripts": has_executable_scripts,
         "workflow_resource_budget": workflow_budget,
     }
+    result["image_text_cache"] = image_text_cache
+    result["image_inline_text_cache"] = image_inline_text_cache
+    result["image_text_aggregate_limited_paths"] = sorted(image_text_aggregate_limited_paths)
 
     if structured.context is not None:
         result["structured_skill_context"] = structured.context

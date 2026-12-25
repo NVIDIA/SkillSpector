@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import io
 import posixpath
+import re
 import stat
 import struct
 import tarfile
@@ -53,6 +54,11 @@ from skillspector.python_ast import (
     PythonSourceClassification,
     classify_python_source,
 )
+from skillspector.references import (
+    _MAX_INLINE_IMAGE_BYTES,
+    _MAX_INLINE_IMAGES,
+    _normalize_markdown_destination,
+)
 from skillspector.resource_limits import bounded_capacity
 
 ARCHIVE_MAX_DEPTH = 3
@@ -69,6 +75,7 @@ ARCHIVE_MAX_COMPRESSION_RATIO = 100
 ARCHIVE_MAX_SECONDS = 5.0
 ARCHIVE_MAX_METADATA_DEPTH = 32
 ARCHIVE_MAX_VIRTUAL_PATH_BYTES = 65535
+_MAX_INLINE_IMAGE_CANDIDATE_MATCHES = 1024
 
 PYTHON_ZIPAPP_SUFFIXES = frozenset({".pyz", ".pyzw"})
 _ZIP_SIGNATURES = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
@@ -133,6 +140,61 @@ _EXPECTED_SUFFIXES: dict[str, frozenset[str]] = {
 }
 
 
+def _ascii_character_reference_pattern(char: str) -> str:
+    """Return a bounded literal-or-numeric-entity pattern for one ASCII char."""
+    codes = sorted({ord(char), ord(char.upper())})
+    entities = [
+        *(f"&#0*{code};?" for code in codes),
+        *(f"&#x0*{code:x};?" for code in codes),
+    ]
+    return f"(?:{re.escape(char)}|{'|'.join(entities)})"
+
+
+_DATA_IMAGE_SCHEME_PREFIX = (
+    "".join(_ascii_character_reference_pattern(char) for char in "data")
+    + r"(?::|\\:|&colon;|&#0*58;?|&#x0*3a;?)"
+    + "".join(_ascii_character_reference_pattern(char) for char in "image")
+    + r"(?:/|\\/|&sol;|&#0*47;?|&#x0*2f;?)"
+)
+_DATA_IMAGE_URI_RE = re.compile(
+    rf"(?P<scheme>{_DATA_IMAGE_SCHEME_PREFIX})(?:(?P<header>[^,\s\"'<>]{{1,256}}),(?P<payload>[A-Za-z0-9._~!*'$&+,;=:@/?%-]{{0,{_MAX_INLINE_IMAGE_BYTES + 1}}})|(?P<overlong_header>[^,\s\"'<>]{{257}}))",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _extract_data_image_uris(text: str) -> tuple[list[str], bool]:
+    """Extract bounded RFC 2397 image URIs from arbitrary text content.
+
+    The match accepts both base64 and percent-escaped payloads. Its header is
+    capped at 256 characters, its payload at one character over the URI size
+    limit, raw regex matches at 1,024, and validated URI candidates at one
+    beyond the per-member quantity limit. An overlong header returns a
+    truncation flag even though its URI is not retained. The caller can
+    therefore report every bound without materializing every URI in the
+    member.
+    """
+    uris: list[str] = []
+    truncated = False
+    raw_matches = 0
+    candidates = 0
+    for match in _DATA_IMAGE_URI_RE.finditer(text):
+        raw_matches += 1
+        if raw_matches > _MAX_INLINE_IMAGE_CANDIDATE_MATCHES:
+            return uris, True
+        scheme = _normalize_markdown_destination(match.group("scheme"))
+        if not scheme.lower().startswith("data:image/"):
+            continue
+        candidates += 1
+        if candidates > _MAX_INLINE_IMAGES:
+            return uris, True
+        if match.group("overlong_header") is not None:
+            truncated = True
+            continue
+        uri = _normalize_markdown_destination(match.group(0))
+        uris.append(uri)
+    return uris, truncated
+
+
 _OFFICE_CONTENT_TYPES_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
 _OFFICE_RELATIONSHIPS_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 _OFFICE_RELATIONSHIP_PREFIXES = (
@@ -186,6 +248,10 @@ class NestedInspectionResult:
     disk_container_events: list[InspectionLedgerEvent] = field(default_factory=list)
     _active_disk_path: str | None = None
     uncompressed_bytes: int = 0
+    # Inline data:image/ URIs keyed by the member virtual path that carries
+    # them (provenance), plus members whose URI list hit the root's bounds.
+    inline_data_images: dict[str, list[str]] = field(default_factory=dict)
+    inline_data_images_truncated: set[str] = field(default_factory=set)
     # Exceptions can target a top-level container before a virtual artifact row
     # exists. Preserve their canonical disposition so build_context can apply
     # the same accounting to the outer bundle inventory.
@@ -1102,6 +1168,16 @@ def _record_member(
     result.components.append(virtual_path)
     result.file_cache[virtual_path] = data.decode("utf-8", errors="replace")
     result.raw_file_cache[virtual_path] = data
+    # Inline URIs from text members only; containers and binaries are never
+    # folded by the runner. Same 8-per-source / 1 MB caps as the root manifest.
+    if virtual_type != "binary" and nested_type is None:
+        uris, header_truncated = _extract_data_image_uris(result.file_cache[virtual_path])
+        kept = [uri for uri in uris if len(uri) <= _MAX_INLINE_IMAGE_BYTES][:_MAX_INLINE_IMAGES]
+        truncated_inline = header_truncated or len(kept) != len(uris)
+        if kept or truncated_inline:
+            result.inline_data_images[virtual_path] = kept
+        if truncated_inline:
+            result.inline_data_images_truncated.add(virtual_path)
     result.python_source_classifications[virtual_path] = source_classification
     result.artifact_inventory.append(classify_artifact(virtual_path, data))
     if not complete_content:

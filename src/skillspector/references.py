@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import hashlib
 import heapq
+import html
 import posixpath
 import re
 import stat
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path, PurePosixPath
@@ -20,12 +21,22 @@ from urllib.parse import unquote, urlsplit
 import yaml
 
 from skillspector.artifacts import ArtifactDisposition, BundleReference, ReferenceKind
+from skillspector.image_text import IMAGE_SUFFIXES
+from skillspector.inspection_ledger import (
+    InspectionLedgerEvent,
+    LedgerOutcome,
+    LedgerReason,
+    LedgerRecordType,
+    ledger_event,
+)
 
 MAX_REFERENCE_SOURCE_BYTES = 1_000_000
 MAX_RAW_REFERENCE_CANDIDATES = 4096
 MAX_ACCEPTED_REFERENCES = 256
 MAX_REFERENCE_RECORDS = 1024
 MAX_REFERENCE_RUNTIME_SECONDS = 2.0
+_MAX_INLINE_IMAGES = 8
+_MAX_INLINE_IMAGE_BYTES = 1_000_000
 _MAX_VERSION_FRONTMATTER_CHARS = 64 * 1024
 _MAX_EVIDENCE = 160
 _MAX_MARKDOWN_DESTINATION_CHARS = 512
@@ -167,6 +178,57 @@ def _evidence(cleaned_line: str, column: int) -> str:
     return cleaned_line[start : start + _MAX_EVIDENCE]
 
 
+def _inline_image_reference_evidence(raw: str) -> str:
+    """Summarize an inline image reference without publishing its payload."""
+    raw = raw.strip()
+    header, separator, payload = raw.partition(",")
+    media_type = header[5:].split(";", 1)[0]
+    if re.fullmatch(r"image/[A-Za-z0-9.+-]+", media_type, re.IGNORECASE) is None:
+        media_type = "image/unknown"
+    payload_chars = len(payload) if separator else 0
+    return f"inline {media_type.lower()} ({payload_chars} encoded characters)"
+
+
+def _reference_evidence(raw: str, evidence: str, kind: ReferenceKind) -> str:
+    """Keep image-reference evidence useful without exposing embedded secrets."""
+    stripped = _normalize_markdown_destination(raw)
+    if stripped.lower().startswith("data:image/"):
+        return _inline_image_reference_evidence(stripped)
+    if _looks_remote(stripped):
+        origin = _remote_origin(stripped)
+        if origin is None:
+            return "remote destination (invalid URL)"
+        label = "remote image" if kind is ReferenceKind.MARKDOWN_IMAGE else "remote reference"
+        return f"{label} {origin}"
+    return evidence
+
+
+_REMOTE_DESTINATION_PREFIX = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]*:|//)", re.IGNORECASE)
+_REMOTE_IMAGE_PREFIX = re.compile(r"^(?:https?://|//)", re.IGNORECASE)
+_MARKDOWN_ESCAPABLE_PUNCTUATION = frozenset(r"""!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~""")
+
+
+def _normalize_markdown_destination(raw: str) -> str:
+    """Decode Markdown punctuation escapes and character references."""
+    normalized: list[str] = []
+    index = 0
+    while index < len(raw):
+        if (
+            raw[index] == "\\"
+            and index + 1 < len(raw)
+            and raw[index + 1] in _MARKDOWN_ESCAPABLE_PUNCTUATION
+        ):
+            index += 1
+        normalized.append(raw[index])
+        index += 1
+    return html.unescape("".join(normalized)).strip()
+
+
+def _looks_remote(raw: str) -> bool:
+    """Identify remote-looking destinations even when URL parsing fails."""
+    return _REMOTE_DESTINATION_PREFIX.match(_normalize_markdown_destination(raw)) is not None
+
+
 @dataclass(frozen=True)
 class _ReferenceCandidate:
     raw: str
@@ -197,7 +259,18 @@ def _markdown_candidates(
             start += 1
         if start >= len(line):
             continue
-        limit = min(len(line), start + _MAX_MARKDOWN_DESTINATION_CHARS + 2)
+        destination_start = start + int(line.startswith("<", start))
+        reference_definition = opening.group().startswith("[") and "]:" in opening.group()
+        destination_prefix = _normalize_markdown_destination(
+            line[destination_start : destination_start + 64]
+        )
+        inline_image_destination = (
+            opening.group().startswith("![") or reference_definition
+        ) and destination_prefix.lower().startswith("data:image/")
+        destination_limit = (
+            _MAX_INLINE_IMAGE_BYTES if inline_image_destination else _MAX_MARKDOWN_DESTINATION_CHARS
+        )
+        limit = min(len(line), start + destination_limit + 2)
         end = start
         if line[start] == "<":
             start += 1
@@ -206,8 +279,10 @@ def _markdown_candidates(
                 if line[end] == "\\" and end + 1 < limit:
                     end += 1
                 end += 1
-            if end - start > _MAX_MARKDOWN_DESTINATION_CHARS:
+            if end - start > destination_limit:
                 limitations.add("markdown_destination")
+                if inline_image_destination:
+                    limitations.add("inline_image_size")
                 continue
             if end >= limit or line[end] != ">":
                 continue
@@ -229,8 +304,10 @@ def _markdown_candidates(
                 elif char in "<>":
                     break
                 end += 1
-            if end - start > _MAX_MARKDOWN_DESTINATION_CHARS:
+            if end - start > destination_limit:
                 limitations.add("markdown_destination")
+                if inline_image_destination:
+                    limitations.add("inline_image_size")
                 continue
             if depth or end == start:
                 continue
@@ -243,6 +320,8 @@ def _markdown_candidates(
             if ending is None:
                 if len(line) - destination_end > 512:
                     limitations.add("markdown_title")
+                    if inline_image_destination:
+                        limitations.add("inline_image_markdown")
                 continue
         else:
             if len(line) - destination_end > 512:
@@ -254,6 +333,10 @@ def _markdown_candidates(
                 continue
         consumed_until = ending.end()
         is_image = opening.group().startswith("![")
+        normalized_destination = _normalize_markdown_destination(raw)
+        is_data_image_destination = normalized_destination.lower().startswith("data:image/")
+        is_inline_image_definition = reference_definition and is_data_image_destination
+        is_remote_image_destination = is_image and _looks_remote(normalized_destination)
         label = line[opening.start() + 2 : opening.end() - 2] if is_image else ""
         # Retain main's conservative passive-image grammar even when the
         # destination parser can recover a more complex literal filename.
@@ -266,9 +349,11 @@ def _markdown_candidates(
             _MARKDOWN_STRUCTURAL_ESCAPE.sub(r"\1", raw),
             start,
             consumed_until,
-            ReferenceKind.MARKDOWN_IMAGE if is_image else ReferenceKind.MARKDOWN_LINK,
+            ReferenceKind.MARKDOWN_IMAGE
+            if is_image or is_inline_image_definition
+            else ReferenceKind.MARKDOWN_LINK,
             opening.start(),
-            passive_image,
+            passive_image or is_data_image_destination or is_remote_image_destination,
         )
 
 
@@ -667,7 +752,7 @@ def documentation_image_provenance(
     non_passive_targets: set[str] = set()
     non_passive_basenames: set[str] = set()
     for raw, line, column, _evidence_text, kind, _is_data_field in candidates:
-        target = _normalize_candidate(raw, source_path)
+        target = _normalize_candidate(_normalize_markdown_destination(raw), source_path)
         if kind in {ReferenceKind.DOCUMENTATION_IMAGE, ReferenceKind.MARKDOWN_IMAGE}:
             if target is not None:
                 identities.add((line, column, target, str(kind)))
@@ -760,7 +845,7 @@ def resolve_bundle_references_with_metadata(
         if clock() > effective_deadline:
             limitations.append("runtime")
             break
-        target = _normalize_candidate(raw, source_path)
+        target = _normalize_candidate(_normalize_markdown_destination(raw), source_path)
         status = "rejected"
         disposition = ArtifactDisposition.OUT_OF_SCOPE
         resolved_target: str | None = None
@@ -816,7 +901,7 @@ def resolve_bundle_references_with_metadata(
                 "source_path": source_path,
                 "line": line,
                 "column": column,
-                "evidence": evidence,
+                "evidence": _reference_evidence(raw, evidence, reference_kind),
                 "target_path": resolved_target,
                 "status": status,
                 "disposition": disposition,
@@ -866,3 +951,194 @@ def resolve_bundle_references(
         clock=clock,
         deadline=deadline,
     ).records
+
+
+_MAX_IMAGE_INVENTORY_LINES = 4096
+_MAX_IMAGE_INVENTORY_ENTRIES = 1024
+
+
+def _remote_origin(raw: str) -> str | None:
+    """Return a safe absolute or protocol-relative origin, or None.
+
+    Paths, queries, fragments, and userinfo never reach ledger or
+    report output. Invalid ports are omitted while the validated host is
+    retained; malformed authorities return None instead of raising.
+    """
+    try:
+        stripped = _normalize_markdown_destination(raw)
+        split = urlsplit(stripped)
+        if split.scheme and split.netloc:
+            prefix = f"{split.scheme.lower()}://"
+        elif stripped.startswith("//") and split.netloc:
+            prefix = "//"
+        else:
+            return None
+        hostname = split.hostname
+        if not hostname:
+            return None
+        hostname = hostname.lower()
+        display_host = f"[{hostname}]" if ":" in hostname else hostname
+        try:
+            parsed_port = split.port
+        except ValueError:
+            parsed_port = None
+        port = f":{parsed_port}" if parsed_port is not None else ""
+        return f"{prefix}{display_host}{port}"
+    except ValueError:
+        return None
+
+
+def collect_image_inventory(
+    source_text: str,
+    source_path: str,
+    known_paths: list[str],
+    records: Sequence[BundleReference],
+    *,
+    clock: Callable[[], float],
+    deadline: float,
+) -> tuple[dict[str, list[str]], bool]:
+    """Inventory per-skill image references, reporting truncation.
+
+    Local images come from resolved ``markdown_image`` reference records
+    (which already apply fence, code, and HTML state) intersected with
+    known paths, plus loose image files anywhere in the skill tree.
+    The known-membership check is what excludes phantom entries for
+    missing files; the records add citation provenance on top.
+    Remote HTTP(S) and protocol-relative targets are cited as origins and
+    never retrieved; ``data:`` image URIs are kept inline for bounded decoding
+    downstream (at most 8 per skill, 1 MB each; anything beyond reports
+    truncation). Ordinary Markdown destinations stay capped at 512
+    characters; data:image destinations use the 1 MB inline URI cap and
+    report longer candidates as a ``markdown_destination`` limitation.
+    Shares the caller's deadline: an expired budget stops parsing and
+    reports truncation instead of blocking the scan. Returns
+    ``(inventory, truncated)``.
+    """
+    known = set(known_paths)
+    local: set[str] = set()
+    remote: set[str] = set()
+    inline: list[str] = []
+    truncated = False
+    for record in records:
+        if record.get("reference_kind") != ReferenceKind.MARKDOWN_IMAGE:
+            continue
+        if record.get("status") != "resolved":
+            continue
+        target = record.get("target_path")
+        if (
+            isinstance(target, str)
+            and target in known
+            and PurePosixPath(target).suffix.lower() in IMAGE_SUFFIXES
+        ):
+            local.add(target)
+    for path in known_paths:
+        if PurePosixPath(path).suffix.lower() not in IMAGE_SUFFIXES or path in local:
+            continue
+        if len(local) + len(remote) + len(inline) >= _MAX_IMAGE_INVENTORY_ENTRIES:
+            truncated = True
+            break
+        local.add(path)
+    bounded_lines: list[str] = []
+    for line_number, line in enumerate(StringIO(source_text)):
+        if line_number >= _MAX_IMAGE_INVENTORY_LINES or clock() >= deadline:
+            truncated = True
+            break
+        bounded_lines.append(line)
+    candidates, candidate_limitations = _candidate_strings(
+        "".join(bounded_lines), deadline=deadline, clock=clock
+    )
+    if set(candidate_limitations) & {
+        "inline_image_size",
+        "inline_image_markdown",
+        "input_bytes",
+        "raw_candidates",
+        "runtime",
+    }:
+        truncated = True
+    for raw, _line, _column, _evidence, kind, _is_data_field in candidates:
+        if kind is not ReferenceKind.MARKDOWN_IMAGE:
+            continue
+        raw = _normalize_markdown_destination(raw)
+        if not raw:
+            continue
+        if raw.lower().startswith("data:"):
+            if (
+                raw.lower().startswith("data:image/")
+                and "," in raw
+                and len(raw) <= _MAX_INLINE_IMAGE_BYTES
+                and len(inline) < _MAX_INLINE_IMAGES
+            ):
+                if len(local) + len(remote) + len(inline) >= _MAX_IMAGE_INVENTORY_ENTRIES:
+                    truncated = True
+                else:
+                    inline.append(raw)
+            else:
+                truncated = True
+            continue
+        if _REMOTE_IMAGE_PREFIX.match(raw) is None:
+            continue
+        origin = _remote_origin(raw)
+        if origin is not None and origin not in remote:
+            if len(local) + len(remote) + len(inline) >= _MAX_IMAGE_INVENTORY_ENTRIES:
+                truncated = True
+                continue
+            remote.add(origin)
+    return (
+        {
+            "local_images": sorted(local),
+            "remote_images": sorted(remote),
+            "inline_images": inline,
+        },
+        truncated,
+    )
+
+
+def image_inventory_ledger_events(
+    image_inventory: Mapping[str, list[str]],
+    source_path: str,
+    truncated: bool = False,
+) -> list[InspectionLedgerEvent]:
+    """Surface image presence in the ledger with COMPLETED rows and no verdicts.
+
+    One row per local image; a remote-only inventory leaves a single row on
+    the citing source so the citation itself remains accounted for. A
+    truncated inventory appends a PARTIAL row naming the entry limit, so a
+    bound reads as incomplete analysis, never silent success.
+    """
+    local_images = [str(path) for path in image_inventory.get("local_images", [])]
+    remote_images = [str(path) for path in image_inventory.get("remote_images", [])]
+    events: list[InspectionLedgerEvent] = []
+    for path in sorted(set(local_images)):
+        try:
+            events.append(
+                ledger_event(
+                    outcome=LedgerOutcome.COMPLETED,
+                    record_type=LedgerRecordType.SYSTEM,
+                    phase="image_inventory",
+                    path=path,
+                )
+            )
+        except ValueError:
+            continue
+    if not events and remote_images:
+        events.append(
+            ledger_event(
+                outcome=LedgerOutcome.COMPLETED,
+                record_type=LedgerRecordType.SYSTEM,
+                phase="image_inventory",
+                path=source_path,
+            )
+        )
+    if truncated:
+        events.append(
+            ledger_event(
+                outcome=LedgerOutcome.PARTIAL,
+                record_type=LedgerRecordType.SYSTEM,
+                phase="image_inventory",
+                path=source_path,
+                reason=LedgerReason.OUTPUT_LIMIT,
+                observed_records=len(local_images) + len(remote_images),
+                limit_records=_MAX_IMAGE_INVENTORY_ENTRIES,
+            )
+        )
+    return events
