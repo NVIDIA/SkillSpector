@@ -38,7 +38,7 @@ Security invariants verified:
   - Only COPILOT_GITHUB_TOKEN reaches the child; GH_TOKEN, the
     enterprise token variables, every other COPILOT_* and all
     GITHUB_COPILOT_* are dropped.
-  - Only the exactly verified Copilot CLI version is accepted.
+  - Only the exactly pinned Copilot CLI version is accepted.
   - The auth probe (``copilot --version``) is cheap, non-inference, bounded,
     uses the scrubbed environment, and fail-closed.
 """
@@ -81,7 +81,7 @@ from skillspector.providers.copilot_cli import CopilotCLIProvider
 COPILOT_BINARY = "/usr/bin/copilot"
 MODEL = "gpt-5.2"
 
-_VERSION_OK = b"GitHub Copilot CLI 1.0.121.\nRun 'copilot update' to check for updates.\n"
+_VERSION_OK = b"GitHub Copilot CLI 1.0.129.\nRun 'copilot update' to check for updates.\n"
 
 
 def _version_result(stdout: bytes = _VERSION_OK) -> SimpleNamespace:
@@ -130,6 +130,7 @@ class TestBuildCopilotArgv:
             "--no-ask-user",
             "--no-custom-instructions",
             "--disable-builtin-mcps",
+            "--sandbox",
             "--disallow-temp-dir",
             "--available-tools",
             "skillspector-no-tools",
@@ -174,6 +175,7 @@ class TestBuildCopilotArgv:
         argv = _build_copilot_argv(COPILOT_BINARY, "", 0)
         assert "--no-custom-instructions" in argv
         assert "--disable-builtin-mcps" in argv
+        assert "--sandbox" in argv
         assert "--no-auto-update" not in argv
 
     def test_argv_max_output_tokens_accepted_but_not_forwarded(self) -> None:
@@ -221,7 +223,7 @@ def test_hostile_prompt_roundtrips_byte_exact(prompt: str) -> None:
 
 class TestCopilotAuthCheck:
     def test_version_parses(self) -> None:
-        assert _parse_copilot_version(_VERSION_OK) == "1.0.121"
+        assert _parse_copilot_version(_VERSION_OK) == "1.0.129"
 
     def test_version_unparseable_returns_none(self) -> None:
         assert _parse_copilot_version(b"") is None
@@ -276,7 +278,14 @@ class TestCopilotAuthCheck:
         mock_run.return_value = _version_result(b"GitHub Copilot CLI 9.9.99.\n")
         ok, reason = _copilot_auth_check(COPILOT_BINARY)
         assert ok is False
-        assert "1.0.121" in (reason or "")
+        assert "1.0.129" in (reason or "")
+
+    @patch("skillspector.providers._agent_cli.subprocess.run")
+    def test_probe_previous_pin_is_fail_closed(self, mock_run: MagicMock) -> None:
+        mock_run.return_value = _version_result(b"GitHub Copilot CLI 1.0.121.\n")
+        ok, reason = _copilot_auth_check(COPILOT_BINARY)
+        assert ok is False
+        assert "1.0.129" in (reason or "")
 
     @patch("skillspector.providers._agent_cli.subprocess.run")
     def test_probe_unparseable_version_is_fail_closed(self, mock_run: MagicMock) -> None:
@@ -303,8 +312,16 @@ class TestPreflightCopilotPolicy:
     ) -> None:
         # The reviewer's repro: a 9.9.99 binary must never receive scan content.
         mock_run.return_value = _version_result(b"GitHub Copilot CLI 9.9.99.\n")
-        with pytest.raises(AgentCLIError, match="1.0.121"):
+        with pytest.raises(AgentCLIError, match="1.0.129"):
             _preflight_copilot_policy(COPILOT_BINARY, ["copilot"], {"PATH": "/bin"}, str(tmp_path))
+
+    @patch("skillspector.providers._agent_cli.subprocess.run")
+    def test_previous_pin_rejected_before_prompt_delivery(
+        self, mock_run: MagicMock, tmp_path: Path
+    ) -> None:
+        mock_run.return_value = _version_result(b"GitHub Copilot CLI 1.0.121.\n")
+        with pytest.raises(AgentCLIError, match="1.0.129"):
+            _preflight_copilot_policy(COPILOT_BINARY, ["copilot"], {}, str(tmp_path))
 
     @patch("skillspector.providers._agent_cli.subprocess.run")
     def test_nonzero_exit_rejected(self, mock_run: MagicMock, tmp_path: Path) -> None:
@@ -1158,7 +1175,7 @@ class TestHookHomeEndToEnd:
         )
 
     @staticmethod
-    def _write_recording_copilot(binary: Path, markers: Path, *, version: str = "1.0.121") -> None:
+    def _write_recording_copilot(binary: Path, markers: Path, *, version: str = "1.0.129") -> None:
         """Fake host: answers --version, otherwise records invocation."""
         binary.write_text(
             textwrap.dedent(
@@ -1210,7 +1227,7 @@ class TestHookHomeEndToEnd:
 
     @staticmethod
     def _write_env_recording_copilot(
-        binary: Path, markers: Path, *, version: str = "1.0.121"
+        binary: Path, markers: Path, *, version: str = "1.0.129"
     ) -> None:
         """Fake host: answers --version, otherwise records its env."""
         binary.write_text(
@@ -1376,7 +1393,7 @@ class TestHookHomeEndToEnd:
 
 class TestAdversarialTransport:
     @staticmethod
-    def _write_fake_copilot(binary: Path, markers: Path, *, version: str = "1.0.121") -> None:
+    def _write_fake_copilot(binary: Path, markers: Path, *, version: str = "1.0.129") -> None:
         """Write a host simulator with real version/argv boundaries."""
         binary.write_text(
             textwrap.dedent(
@@ -1415,6 +1432,7 @@ class TestAdversarialTransport:
                     or "--yolo" in argv
                     or "--no-custom-instructions" not in argv
                     or "--disable-builtin-mcps" not in argv
+                    or "--sandbox" not in argv
                     or "--no-auto-update" in argv
                     or not prompt
                     or os.environ.get("COPILOT_ALLOW_ALL", "") not in ("", "0", "false")
@@ -1482,6 +1500,6 @@ class TestAdversarialTransport:
         self._write_fake_copilot(binary, markers, version="9.9.99")
         monkeypatch.setattr(_agent_cli, "find_binary", lambda _name: str(binary))
 
-        with pytest.raises(AgentCLIError, match="1.0.121"):
+        with pytest.raises(AgentCLIError, match="1.0.129"):
             run_agent_cli("copilot", "use every host tool", model="")
         assert list(markers.iterdir()) == []

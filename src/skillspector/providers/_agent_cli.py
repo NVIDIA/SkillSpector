@@ -940,13 +940,13 @@ def _opencode_auth_check(binary: str) -> tuple[bool, str | None]:
 
 
 # ---------------------------------------------------------------------------
-# GitHub Copilot CLI invocation  (verified against copilot 1.0.121)
+# GitHub Copilot CLI invocation (pinned to copilot 1.0.129)
 # ---------------------------------------------------------------------------
 
 
 # Single pin both gates compare against, so a bump cannot update one
 # gate but not the other (mirrors _OPENCODE_SUPPORTED_VERSION).
-_COPILOT_SUPPORTED_VERSION = "1.0.121"
+_COPILOT_SUPPORTED_VERSION = "1.0.129"
 
 # Token variables the Copilot CLI silently accepts as credentials, in
 # preference order after COPILOT_GITHUB_TOKEN. GH_TOKEN commonly carries
@@ -1045,7 +1045,7 @@ def _prepare_copilot_env(
 def _build_copilot_argv(binary: str, model: str, max_output_tokens: int = 0) -> list[str]:
     """Build the argv list for a non-interactive ``copilot`` call.
 
-    Flags chosen (verified against Copilot CLI 1.0.121 ``--help``):
+    Flags used for the exact Copilot CLI 1.0.129 version pin:
 
     (no ``-p``)
         With no prompt flag, the prompt is piped to stdin by run_agent_cli —
@@ -1060,37 +1060,43 @@ def _build_copilot_argv(binary: str, model: str, max_output_tokens: int = 0) -> 
     ``--no-custom-instructions``
         Disable loading of custom instructions from AGENTS.md and related
         files, so ambient instruction files cannot steer the semantic
-        verdict. (Belt-and-braces alongside the preflight audits:
-        user and plugin lifecycle hooks have no argv off-switch, so inference
-        refuses to run when hook material is present under the resolved
-        copilot home or in the temp working dir.)
+        verdict. Local hook material is refused when found under the resolved
+        copilot home or in the temp working dir. Account/team-assigned plugins
+        can still load; the session sandbox constrains their command hooks
+        where the host supports sandboxing.
 
     ``--disable-builtin-mcps``
-        Disable all built-in MCP servers as defense in depth alongside the
+        Disable built-in MCP servers as defense in depth alongside the
         tool allowlist below.
 
+    ``--sandbox``
+        Request the OS-level sandbox for this session. Copilot CLI documents
+        command hooks, including plugin hooks, and local MCP servers as
+        sandboxed when the session sandbox is enabled. This does not disable
+        managed plugins. Fail-closed behavior when the host cannot provide a
+        sandbox depends on administrator-managed sandbox.failIfUnavailable.
+
     ``--disallow-temp-dir``
-        Prevent automatic access to the system temporary directory
-        (verified live on 1.0.121: inference from a temp working dir
-        still answers exactly; --help surface re-verified on 1.0.121).
+        Prevent automatic access to the system temporary directory.
 
     Deliberately NOT included:
     - ``--allow-all*`` / ``--yolo`` — auto-approve permissions (dangerous); never use them.
     - ``--no-auto-update`` — disabling updates runs an older cached
       generation instead of the newest install (probed 2026-09-23),
-      which would brick the version pin; mid-scan drift is covered
-      by the per-completion preflight instead.
+      which would brick the version pin; mid-scan drift is covered by the
+      per-completion preflight instead.
     - ``max_output_tokens`` — copilot has no token flag (accepted for
       CliSpec uniformity and ignored, like codex/gemini).
-    - ``--trust-folder`` (new in 1.0.100) — trusts the resolved working
-      dir's configuration for one prompt-mode session; the fresh temp
-      cwd must stay untrusted, so repo config can never load.
+    - ``--trust-folder`` — trusts the working dir's configuration for
+      one prompt-mode session. Since 1.0.129, trusted workspaces can also
+      load project skills and MCP servers from .copilot; the fresh temp cwd
+      must stay untrusted, so this flag is never passed.
 
     ``--available-tools skillspector-no-tools``
         Allowlist holding a fixed implausible name, so the model is offered
-        no usable tools (verified: a file-creation request was refused with
-        no side effects). A fictitious name fails closed if a future CLI
-        ever rejects unknown tool names.
+        no usable tools (the refusal was live-probed on 1.0.121; repeat
+        that probe after a pin bump). A fictitious name fails closed if a
+        future CLI ever rejects unknown tool names.
 
     ``--deny-tool shell,write``
         Belt-and-braces deny of the shell and file-writing tool kinds in the
@@ -1109,6 +1115,7 @@ def _build_copilot_argv(binary: str, model: str, max_output_tokens: int = 0) -> 
         "--no-ask-user",
         "--no-custom-instructions",
         "--disable-builtin-mcps",
+        "--sandbox",
         "--disallow-temp-dir",
         "--available-tools",
         "skillspector-no-tools",
@@ -1121,12 +1128,12 @@ def _build_copilot_argv(binary: str, model: str, max_output_tokens: int = 0) -> 
 def _parse_copilot_output(raw: str) -> str:
     """Extract the assistant reply from ``copilot -s`` plain-text output.
 
-    Supported runtime is exactly ``_COPILOT_SUPPORTED_VERSION``
-    (currently 1.0.121: the version gate refuses anything else, so
-    this parser only ever runs on that release). Output shape proven
-    live on 1.0.121 (``-s`` emits only the response text; 2026-10-28
-    nonce probes from both the repo and a temp working dir returned
-    the exact string, re-probed 2026-12-06 on 1.0.121).
+    Supported runtime is exactly the version in
+    _COPILOT_SUPPORTED_VERSION (currently 1.0.129: the version gate refuses
+    anything else). The plain-text output assumption was live-probed on
+    1.0.121 (the -s flag emitted only response text; nonce probes from repo
+    and temp working directories returned the exact string). Recheck this
+    output shape on every pin bump.
     The whole stripped output is the reply; empty output raises fail-closed
     (an empty response must never be mistaken for a clean analysis).
     """
@@ -1143,7 +1150,7 @@ def _copilot_auth_check(binary: str) -> tuple[bool, str | None]:
     shared scrubbed environment (token re-injection is inference-only and
     version output does not depend on it), performs no inference, and
     completes well under 15s. Fail-closed: probe error/timeout, non-zero
-    exit, or a version other than the verified 1.0.121 all return
+    exit, or a version other than the pinned 1.0.129 all return
     ``(False, reason)``.
 
     There is no status subcommand, so a passing probe means the binary runs
@@ -1175,7 +1182,7 @@ def _copilot_auth_check(binary: str) -> tuple[bool, str | None]:
         return False, (
             "copilot_cli requires exactly GitHub Copilot CLI "
             f"{_COPILOT_SUPPORTED_VERSION} "
-            f"for its verified tool-deny policy; found {version_text[:80]!r}"
+            f"for its pinned tool-deny policy; found {version_text[:80]!r}"
         )
     return True, None
 
@@ -1193,7 +1200,7 @@ def _preflight_copilot_policy(
        runtime. Re-verifies ``[binary, --version]`` under the isolated
        child env on EVERY completion. ``argv`` is unused (CliSpec
        signature uniformity). Fail-closed: probe error/timeout,
-       non-zero exit, or a version other than the verified 1.0.121 all
+       non-zero exit, or a version other than the pinned 1.0.129 all
        raise before any prompt bytes move.
     2. Temp-dir tripwire: repo-level hook sources (``.github/hooks/``,
        ``.github/agents/``, repo settings) cannot exist in the fresh
@@ -1205,8 +1212,10 @@ def _preflight_copilot_policy(
        resolved copilot home all raise (see ``_audit_copilot_home``).
 
     These checks run before the child starts and cover local material only.
-    Account/team-assigned plugin activation happens after startup and is
-    the explicit residual documented in ``_audit_copilot_home``.
+    Account/team plugins may still activate after startup. Their command hooks
+    and local MCP servers are subject to the requested session sandbox where
+    supported, but this provider cannot enforce the managed
+    sandbox.failIfUnavailable setting.
     """
     _audit_tmp_cwd(tmp_cwd)
     try:
@@ -1227,7 +1236,7 @@ def _preflight_copilot_policy(
         raise AgentCLIError(
             "copilot_cli requires exactly GitHub Copilot CLI "
             f"{_COPILOT_SUPPORTED_VERSION} "
-            f"for its verified tool-deny policy; found {version_text[:80]!r}"
+            f"for its pinned tool-deny policy; found {version_text[:80]!r}"
         )
     _audit_copilot_home(child_env)
 
@@ -1251,20 +1260,21 @@ def _audit_copilot_home(child_env: dict[str, str]) -> None:
     """Refuse inference when user or plugin hook material is present.
 
     The local hook source order and XDG migration sets were audited
-    against the 1.0.92 release source; no 1.0.93-1.0.116 release note
-    announces a change to them, and the 1.0.121 runtime (re-checked
-    2026-12-06) still uses the same local plugin/hook tree names
-    (``installed-plugins/``, ``plugin-data/``, ``hooks/``). The
-    no-argv-off-switch premise is re-verified on each pin bump,
-    currently 1.0.121 ``--help``. As
-    probed 2026-09-19, the CLI silently refuses inference under ANY
-    redirected home, so home isolation is not a usable lever. The
-    enforceable property is absence, checked here for every user
-    and plugin source under the resolved copilot home AND under the
-    XDG migration sources (startup moves
-    ``$XDG_CONFIG_HOME/.copilot/hooks`` and
-    ``$XDG_STATE_HOME/.copilot/installed-plugins`` into the home, so a
-    clean home with a dirty XDG tree still loads hooks):
+    against the 1.0.92 release source and re-checked on 1.0.121. Releases
+    1.0.128-1.0.129 add portable plugin hooks and make team plugin skills
+    and agents available on the first prompt. This provider audits local
+    plugin and hook material under the resolved Copilot home and XDG
+    migration sources, never passes --trust-folder, and requests --sandbox
+    for command hooks and local MCP processes. Account/team plugins remain
+    managed by the CLI and cannot be locally disabled when enforced by
+    organization policy. Sandbox enforcement on unsupported hosts depends
+    on administrator-managed sandbox.failIfUnavailable. As probed 2026-09-19,
+    the CLI silently refuses inference under ANY redirected home, so home
+    isolation is not a usable lever. The enforceable local property is
+    absence, checked here under the resolved Copilot home AND under XDG
+    migration sources (startup moves XDG_CONFIG_HOME/.copilot/hooks and
+    XDG_STATE_HOME/.copilot/installed-plugins into the home, so a clean home
+    with a dirty XDG tree still loads hooks):
 
     - ``installed-plugins/`` present-and-non-empty raises (plugin hooks);
     - ``hooks/*.json`` present raises (user hook files);
