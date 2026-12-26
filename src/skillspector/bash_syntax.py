@@ -6,11 +6,12 @@
 from __future__ import annotations
 
 import re
+import shlex
 import time
 from array import array
 from bisect import bisect_left
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field
 
 import tree_sitter_bash
 from tree_sitter import Language, Node, Parser, Tree
@@ -583,6 +584,556 @@ def _single_argv_slot(word: Node) -> bool:
             continue
         return False
     return True
+
+
+@dataclass(frozen=True, slots=True)
+class ForwardedCommand:
+    start: int
+    end: int
+    command_end: int
+    value: str
+
+
+_FORWARDED_VAR = re.compile(
+    rb'(?P<quote>"?)(?:\$(?P<short>[A-Za-z_][A-Za-z_0-9]*)|'
+    rb"\$\{(?P<long>[A-Za-z_][A-Za-z_0-9]*)(?P<array>\[@\])?\})(?P=quote)"
+)
+
+_FORWARD_PREFIX = re.compile(
+    rb"(?:command(?:[ \t]+-p)?(?:[ \t]+--)?|exec(?:[ \t]+--)?|env(?:[ \t]+--)?|"
+    rb"builtin[ \t]+command(?:[ \t]+-p)?(?:[ \t]+--)?)"
+    rb"[ \t]+"
+)
+_ARGV_CONSUMERS = frozenset(
+    "sh bash ash dash zsh ksh yash eval env exec command builtin sudo xargs find "
+    "python python3 perl ruby node pwsh powershell ssh scp rsync openssl".split()
+)
+
+
+_BINDING_NEUTRAL_COMMANDS = frozenset(": true false echo pwd basename dirname grep sed rm".split())
+_READONLY_COMMANDS = _BINDING_NEUTRAL_COMMANDS | {"shift", "exit"}
+_BINDING_GRAMMAR = frozenset(
+    "comment case_statement case_item while_statement if_statement else_clause do_group "
+    "redirected_statement pipeline command_substitution array unary_expression test_command "
+    "variable_name command_name word number string string_content raw_string simple_expansion "
+    "special_variable_name extglob_pattern".split()
+)
+
+
+def _child_shell_statement(node: Node) -> bool:
+    """A parenthesized command or an entire asynchronous list has its own bindings."""
+    if node.type == "subshell":
+        return True
+    if node.type == "redirected_statement":
+        body = node.child_by_field_name("body")
+        if body is not None and body.type == "subshell":
+            # Redirections attached to ( ... ) are expanded in its child shell.
+            return True
+    following = node.next_sibling
+    return (
+        following is not None
+        and following.type == "&"
+        and node.parent is not None
+        and node.parent.type
+        in {
+            "program",
+            "compound_statement",
+            "do_group",
+            "if_statement",
+            "elif_clause",
+            "else_clause",
+            "while_statement",
+            "case_item",
+        }
+    )
+
+
+def _saved_job_pid(node: Node) -> bytes | None:
+    if node.type != "variable_assignment" or _child_shell_statement(node):
+        return None
+    name = node.child_by_field_name("name")
+    if (
+        name is not None
+        and name.type == "variable_name"
+        and node.text
+        in {
+            name.text + b"=$!",
+            name.text + b'="$!"',
+        }
+    ):
+        return name.text
+    return None
+
+
+def _readonly_wait(node: Node, job_pids: set[bytes] | None) -> bool:
+    """Exclude wait -p, including an option supplied through an unknown expansion."""
+    if node.type != "command" or not 1 <= node.named_child_count <= 256:
+        return False
+    words = node.named_children
+    if words[0].type != "command_name":
+        return False
+    if words[0].text in {b"builtin", b"command"}:
+        words = words[1:]
+    if not words or words[0].text != b"wait":
+        return False
+    options_done = False
+    for arg in words[1:]:
+        if arg.text == b"--":
+            options_done = True
+        elif re.fullmatch(rb'-[fn]+|[0-9]+|%[-+%A-Za-z0-9_./]+|\$!|"\$!"', arg.text):
+            continue
+        elif match := _FORWARDED_VAR.fullmatch(arg.text):
+            # Before --, an arbitrary PID variable could actually contain "-pVAR".
+            # A live scalar binding captured from $! cannot supply such an option.
+            if not options_done and (
+                match["array"]
+                or job_pids is None
+                or (match["short"] or match["long"]) not in job_pids
+            ):
+                return False
+        else:
+            return False
+    return True
+
+
+@dataclass
+class _ForwardingHistory:
+    helpers: set[str] = field(default_factory=set)
+    first_array_write: dict[bytes, int] = field(default_factory=dict)
+    job_pids: set[bytes] = field(default_factory=set)
+    readonly_waits: set[int] = field(default_factory=set)
+
+
+def _preserves_binding_rules(
+    statement: Node,
+    history: _ForwardingHistory,
+    check_runtime: Callable[[], None],
+) -> bool:
+    """Admit only prelude syntax whose execution cannot change how variables or commands resolve."""
+    pending = [statement]
+    while pending:
+        check_runtime()
+        node = pending.pop()
+        if _child_shell_statement(node):
+            continue
+        if node.type == "command":
+            if _readonly_wait(node, history.job_pids if node == statement else None):
+                history.readonly_waits.add(node.start_byte)
+                continue
+            name = node.child_by_field_name("name")
+            command = _literal_argument(name) if name is not None else None
+            if command == "set":
+                if re.fullmatch(rb"set[ \t]+-[eu]+(?:o[ \t]+pipefail)?", node.text) is None:
+                    return False
+            elif command in history.helpers:
+                # A helper can reassign a captured PID, including conditionally.
+                history.job_pids.clear()
+            elif command not in _READONLY_COMMANDS:
+                return False
+        elif node.type == "function_definition":
+            name = node.child_by_field_name("name")
+            helper = _literal_argument(name) if name is not None else None
+            if (
+                not helper
+                or helper in _READONLY_COMMANDS
+                or helper
+                in {
+                    "set",
+                    "command",
+                    "exec",
+                    "env",
+                    "builtin",
+                    "wait",
+                }
+            ):
+                return False
+            # Also inspect the entire definition before granting trust to any call.
+            history.helpers.add(helper)
+        elif node.type in {"variable_assignment", "for_statement"}:
+            field = "name" if node.type == "variable_assignment" else "variable"
+            target = node.child_by_field_name(field)
+            if (
+                target is None
+                or target.type != "variable_name"
+                or is_managed_shell_variable(target.text.decode())
+            ):
+                return False
+            history.job_pids.discard(target.text)
+            value = node.child_by_field_name("value")
+            if node.type == "variable_assignment" and value is not None and value.type == "array":
+                # Nested or conditional writes can also leave indexed elements.
+                history.first_array_write.setdefault(target.text, statement.start_byte)
+        elif node.type == "array":
+            # An explicitly indexed element can evaluate an arithmetic index.
+            if any(element.text.startswith(b"[") for element in node.named_children):
+                return False
+        elif node.type == "subscript":
+            index = node.child_by_field_name("index")
+            if index is None or index.text not in {b"@", b"*"}:
+                return False
+        elif node.type == "expansion":
+            # Assignment, indirection, substring arithmetic and recursive index
+            # evaluations can write to the parent even within a quoted value.
+            if any(
+                c.type not in {"${", "}", "variable_name", "subscript", "+", ":?", "string"}
+                for c in node.children
+            ):
+                return False
+        elif node.type == "test_operator":
+            if node.text in {b"-eq", b"-ne", b"-lt", b"-le", b"-gt", b"-ge"}:
+                parent = node.parent
+                if (
+                    parent is None
+                    or parent.type != "binary_expression"
+                    or any(
+                        v.type != "number" and v.text != b"$#"
+                        for v in parent.named_children
+                        if v != node
+                    )
+                ):
+                    return False
+            elif node.text not in {b"-n", b"-z", b"-f", b"-d", b"-e", b"-r", b"-x"}:
+                return False
+        elif node.type == "binary_expression":
+            if not any(c.type in {"test_operator", "&&", "||", "==", "!="} for c in node.children):
+                return False
+        elif node.type == "compound_statement":
+            if not node.children or node.children[0].type != "{":
+                return False
+        elif node.type == "file_redirect":
+            if re.fullmatch(rb"(?:[12])?>&[12]", node.text) is None:
+                return False
+        elif node.type not in _BINDING_GRAMMAR:
+            return False
+        pending.extend(node.named_children)
+    if pid := _saved_job_pid(statement):
+        history.job_pids.add(pid)
+    return True
+
+
+def _may_append(
+    node: Node, variable: bytes, readonly_waits: set[int], check_runtime: Callable[[], None]
+) -> bool | None:
+    """Return whether a parent append is possible, or None for an unproved effect."""
+    appends = False
+    pending = [node]
+    while pending:
+        check_runtime()
+        child = pending.pop()
+        if _child_shell_statement(child) or (
+            child.type == "command" and child.start_byte in readonly_waits
+        ):
+            continue
+        if child.type == "variable_assignment":
+            pid_name = _saved_job_pid(child)
+            if pid_name is not None and pid_name != variable:
+                continue
+            name = child.child_by_field_name("name")
+            value = child.child_by_field_name("value")
+            if (
+                name is None
+                or name.text != variable
+                or value is None
+                or value.type != "array"
+                or child.children[1].type != "+="
+            ):
+                return None
+            appends = True
+        elif child.type == "for_statement":
+            loopvar = child.child_by_field_name("variable")
+            if loopvar is None or loopvar.text == variable:
+                return None
+        elif child.type == "array":
+            if re.search(rb"(?:^|[ (\t\n])\[[^\n]{0,128}\]\+?=", child.text):
+                return None
+        elif child.type == "expansion":
+            if any(
+                c.type not in {"${", "}", "variable_name", "subscript", "+", "string"}
+                for c in child.children
+            ):
+                return None
+        elif child.type == "subscript":
+            index = child.child_by_field_name("index")
+            if index is None or index.text not in {b"@", b"*"}:
+                return None
+        elif child.type == "command":
+            name = child.child_by_field_name("name")
+            if name is None or _literal_argument(name) not in _BINDING_NEUTRAL_COMMANDS:
+                return None
+        elif child.type not in {
+            "comment",
+            "if_statement",
+            "elif_clause",
+            "else_clause",
+            "compound_statement",
+            "do_group",
+            "test_command",
+            "unary_expression",
+            "test_operator",
+            "variable_name",
+            "array",
+            "word",
+            "string",
+            "string_content",
+            "raw_string",
+            "simple_expansion",
+            "special_variable_name",
+            "command_name",
+            "number",
+        }:
+            return None
+        if child.type != "comment":
+            pending.extend(child.named_children)
+    return appends
+
+
+def literal_forwarded_commands(
+    content: str,
+    check_runtime: Callable[[], None],
+    *,
+    argument_policy: Callable[[str, Callable[[], None]], bool],
+) -> list[ForwardedCommand]:
+    """Trace top-level wrapper operands back to ordinary unconditional assignments."""
+    if (
+        len(content) > 131_072
+        or "\0" in content
+        or (content.startswith("#!") and not _SHEBANG.match(content))
+        or "=" not in content
+        or "$" not in content
+        or not re.search(r"\b(?:command|exec|env|builtin)\s", content)
+    ):
+        return []
+    check_runtime()
+    deadline = time.monotonic() + 0.35
+    try:
+        raw = content.encode()
+        tree = _tree(raw, deadline)
+    except (UnicodeError, ValueError, TypeError, OverflowError):
+        return []
+    if tree is None or tree.root_node.has_error or tree.root_node.descendant_count > 20_000:
+        return []
+    nodes = tree.root_node.named_children
+    results = []
+    work = 0
+    history = _ForwardingHistory()
+    for position, cmd in enumerate(nodes):
+        check_runtime()
+        if position and not _preserves_binding_rules(nodes[position - 1], history, check_runtime):
+            break
+        if cmd.type != "command" or not 2 <= cmd.named_child_count <= 256:
+            continue
+        prefix = _FORWARD_PREFIX.match(raw, cmd.start_byte, cmd.end_byte)
+        if prefix is None:
+            continue
+        operand = next(
+            (
+                arg
+                for arg in cmd.children_by_field_name("argument")
+                if arg.start_byte == prefix.end()
+            ),
+            None,
+        )
+        if operand is None or not (match := _FORWARDED_VAR.fullmatch(operand.text)):
+            continue
+        name = match["short"] or match["long"]
+        is_array = bool(match["array"])
+        if (is_array and not match["quote"]) or is_managed_shell_variable(name.decode()):
+            continue
+        appended_args = []
+        optional_tail = False
+        for i in range(position - 1, -1, -1):
+            check_runtime()
+            statement = nodes[i]
+            work += 1 + statement.descendant_count
+            if work > 40_000 or time.monotonic() >= deadline:
+                return results
+            if statement.type == "comment" or _child_shell_statement(statement):
+                continue
+            identifier = statement.child_by_field_name("name")
+            if (
+                statement.type == "variable_assignment"
+                and identifier is not None
+                and identifier.text == name
+                and statement.children[1].type == "="
+            ):
+                value = statement.child_by_field_name("value")
+                if value is None:
+                    break
+                if value.type == "array":
+                    if _may_append(value, name, history.readonly_waits, check_runtime) is None:
+                        break
+                    args = value.named_children
+                    if not is_array:
+                        # "$var" selects index zero even when var is an array.
+                        args = args[:1]
+                else:
+                    # Assigning a scalar replaces index zero, but need not clear
+                    # older indices. Without their history, do not project all argv.
+                    if (
+                        is_array
+                        and history.first_array_write.get(name, statement.start_byte)
+                        < statement.start_byte
+                    ):
+                        break
+                    args = [value]
+                if (
+                    not args
+                    or (executable := _literal_argument(args[0])) is None
+                    or not re.fullmatch(r"[A-Za-z0-9_./+-]+", executable)
+                    or executable.startswith("-")
+                    or executable in history.helpers
+                ):
+                    break
+                # Unknown optional tails can introduce an interpreter payload or a
+                # destructive option. Keep those consumers partial until argv is known.
+                uncertain_options = optional_tail or (
+                    is_array
+                    and (
+                        any(_literal_argument(arg) is None for arg in args[1:])
+                        or any(re.search(r"[$*?\[\x60]", arg) for arg in appended_args)
+                    )
+                )
+                basename = executable.rsplit("/", 1)[-1]
+                if uncertain_options and (
+                    basename in _ARGV_CONSUMERS
+                    or argument_policy(basename, check_runtime)
+                    or re.fullmatch(r"(?:python|perl|ruby)[0-9.]+", basename)
+                ):
+                    break
+                resolved = executable
+                if len(args) > 1:
+                    resolved += " " + raw[args[1].start_byte : args[-1].end_byte].decode()
+                for args_source in reversed(appended_args):
+                    resolved += " " + args_source
+                if optional_tail:
+                    resolved += ' "$@"'
+                if len(resolved) > 4096:
+                    break
+                results.append(
+                    ForwardedCommand(
+                        len(raw[: operand.start_byte].decode()),
+                        len(raw[: operand.end_byte].decode()),
+                        len(raw[: cmd.end_byte].decode()),
+                        resolved,
+                    )
+                )
+                break
+            appends = _may_append(statement, name, history.readonly_waits, check_runtime)
+            if appends is None:
+                break
+            if not appends or not is_array:
+                # Non-indexed +=(...) preserves the existing element zero.
+                # Its new elements are passed only by the whole-array operand.
+                continue
+            if statement.type == "variable_assignment":
+                value = statement.child_by_field_name("value")
+                if value is None or value.type != "array":
+                    break
+                if value.named_child_count:
+                    first = value.named_children[0]
+                    last = value.named_children[-1]
+                    if len(appended_args) >= 64 or last.end_byte - first.start_byte > 4096:
+                        break
+                    appended_args.append(raw[first.start_byte : last.end_byte].decode())
+            else:
+                optional_tail = True
+    return results
+
+
+def empty_positional_forwarding(
+    content: str, body_start: int, body_end: int, check_runtime: Callable[[], None]
+) -> str | None:
+    """Project a literal child's empty "$@" only at a proven command operand."""
+    if len(content) > 16_384 or not 1 <= body_start < body_end < len(content) or body_start > 512:
+        return None
+    check_runtime()
+    deadline = time.monotonic() + 0.25
+    try:
+        encoded = content.encode()
+        outer = _tree(encoded, deadline)
+    except (UnicodeError, TypeError, ValueError, OverflowError):
+        return None
+    if outer is None or outer.root_node.has_error:
+        return None
+    start = len(content[:body_start].encode())
+    end = len(content[:body_end].encode())
+    body = outer.root_node.named_descendant_for_byte_range(start - 1, end + 1)
+    command = body.parent
+    if body.type != "raw_string" or command is None or command.type != "command":
+        return None
+    args = command.children_by_field_name("argument")
+    name = command.child_by_field_name("name")
+    if (
+        command.parent != outer.root_node
+        or command != next((n for n in outer.root_node.named_children if n.type != "comment"), None)
+        or name is None
+        or name.text not in {b"bash", b"sh", b"/bin/bash", b"/bin/sh"}
+        or len(args) not in {2, 3}
+        or args[0].text != b"-c"
+        or args[1] != body
+        or (len(args) == 3 and not _single_argv_slot(args[2]))
+    ):
+        return None
+    raw = body.text[1:-1]
+    try:
+        tree = _tree(raw, deadline)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if tree is None or tree.root_node.has_error or tree.root_node.descendant_count > 2048:
+        return None
+    # Only simple guards and output/return builtins can precede this forwarding.
+    # Source, eval, functions, substitutions, assignments and loops can change argv.
+    pending = [tree.root_node]
+    spans = []
+    while pending:
+        check_runtime()
+        node = pending.pop()
+        if node.type == "command":
+            name = node.child_by_field_name("name")
+            args = node.children_by_field_name("argument")
+            if name is None:
+                return None
+            if name.text == b"command" and len(args) == 1 and args[0].text == b'"$@"':
+                spans.append((args[0].start_byte, args[0].end_byte))
+            elif not (
+                (name.text == b"return" and all(a.type == "number" for a in args))
+                or (
+                    name.text == b"printf"
+                    and args
+                    and args[0].text.strip(b"'\x22").startswith(b"%s")
+                    and b"%n" not in args[0].text
+                )
+            ):
+                return None
+        elif node.type == "simple_expansion":
+            # Bash's grammar includes a preceding gap for adjacent expansions
+            # in one double-quoted word, as in "$1 $2".
+            if not re.fullmatch(rb"[ \t]*\$(?:[0-9]|[@*])", node.text):
+                return None
+        elif node.type not in {
+            "program",
+            "comment",
+            "if_statement",
+            "test_command",
+            "binary_expression",
+            "word",
+            "string",
+            "string_content",
+            "command_name",
+            "number",
+            "special_variable_name",
+            "variable_name",
+            "extglob_pattern",
+            "raw_string",
+        }:
+            return None
+        pending.extend(node.named_children)
+    if not spans:
+        return None
+    result = bytearray(raw)
+    for lo, hi in spans:
+        result[lo:hi] = b" " * (hi - lo)
+    return result.decode()
 
 
 def _forwarding_parameters(command: Node) -> tuple[Node, int, int, str] | None:
@@ -1163,3 +1714,428 @@ def sourced_eval_argument(
         # An intervening function may change the current shell's bindings.
         return None
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class _DockerShellWord:
+    start: int
+    end: int
+    literal: str | None
+    single_slot: bool
+
+
+def _docker_shell_words(raw: bytes, nodes: list[Node]) -> Iterator[_DockerShellWord]:
+    """Join AST atoms only when the shell removes the complete gap between them."""
+    index = 0
+    while index < len(nodes):
+        atom = nodes[index]
+        start, end = atom.start_byte, atom.end_byte
+        literal = _shell_command_word(atom)
+        single_slot = literal is not None or _single_argv_slot(atom)
+        index += 1
+        while index < len(nodes):
+            atom = nodes[index]
+            if not re.fullmatch(rb"(?:\\\n)+", raw[end : atom.start_byte]):
+                break
+            end = atom.end_byte
+            part = _shell_command_word(atom)
+            single_slot &= part is not None or _single_argv_slot(atom)
+            literal = (
+                literal + part
+                if literal is not None and part is not None and end - start <= 2048
+                else None
+            )
+            index += 1
+        yield _DockerShellWord(start, end, literal, single_slot)
+
+
+def _docker_wrapper_target(
+    wrapper: str, args: Iterator[_DockerShellWord], shell: str
+) -> _DockerShellWord | None:
+    """Consume known wrapper options, leaving the iterator at the target's arguments."""
+    for operand in args:
+        value = operand.literal
+        if value is None:
+            raise ValueError("Unresolved shell wrapper operand.")
+        if wrapper == "exec" and value.startswith("-") and value != "-" and shell != "bash":
+            if shell == "dash":
+                return None  # dash selects this literal as the executable, even for "--".
+            raise ValueError("Shell-specific exec option in an unresolved dialect.")
+        if value == "--":
+            operand = next(args, None)
+            if operand is None:
+                return None
+            value = operand.literal
+            if value is None:
+                raise ValueError("Unresolved shell wrapper command.")
+        elif value.startswith("-") and value != "-":
+            if value == "--help":
+                return None
+            flags = value[1:]
+            if wrapper == "command" and re.fullmatch(r"[pvV]+", flags):
+                if "v" in flags or "V" in flags:
+                    return None  # These modes report the command's identity.
+                continue
+            if wrapper == "exec":
+                match = re.fullmatch(r"[cl]*(?:a(.*))?", flags, re.DOTALL)
+                if match:
+                    if match[1] == "":
+                        label = next(args, None)
+                        if label is None:
+                            return None
+                        if not label.single_slot:
+                            raise ValueError("Unresolved exec argument boundary.")
+                    continue
+            raise ValueError("Unrecognized shell wrapper option.")
+        if wrapper == "command" and value in {"command", "exec"}:
+            wrapper = value
+            continue
+        return operand
+    return None
+
+
+def docker_shell_commands(content: str, deadline: float, shell: str) -> Iterator[tuple[str, str]]:
+    """Locate Docker command references, including pipelines and conditional shell branches."""
+    raw = content.encode("utf-8")
+    tree = _tree(raw, deadline)
+    if tree is None:
+        raise TimeoutError("Docker command inspection reached its shell parser deadline.")
+    root = tree.root_node
+    if root.has_error or root.end_byte != len(raw) or root.descendant_count > 65_536:
+        raise ValueError("Incomplete Docker shell command syntax.")
+    pending = [root]
+    first = len(raw) - len(raw.lstrip())
+    unresolved = False
+    while pending:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Docker command inspection reached its shell parser deadline.")
+        node = pending.pop()
+        if node.type == "list" and node.child_count == 3:
+            left, operator, _ = node.children
+            # A literal initial builtin has no preceding shell definition that
+            # could change its status. Unknown guards retain both possible paths.
+            if left.start_byte == first and left.end_byte - first <= 5:
+                if (left.text, operator.type) in {(b"false", "&&"), (b"true", "||"), (b":", "||")}:
+                    pending.append(left)
+                    continue
+        pending.extend(reversed(node.named_children))
+        if node.type != "command":
+            continue
+        name = node.child_by_field_name("name")
+        if name is None:
+            continue
+        words = _docker_shell_words(raw, [name, *node.children_by_field_name("argument")])
+        command = next(words)
+        if command.literal in {"command", "exec"}:
+            try:
+                command = _docker_wrapper_target(command.literal, words, shell)
+            except ValueError:
+                command = None
+            else:
+                if command is None:
+                    continue  # A query or a wrapper without an executable.
+        if command is None or command.literal is None:
+            # Keep independent findings while recording ambiguous Docker-shaped argv.
+            unresolved |= b"docker" in node.text or any(
+                word.literal in {"run", "pull", "create"} for word in words
+            )
+            continue
+        executable = command.literal
+        if executable == "docker" or executable.startswith("/") and executable.endswith("/docker"):
+            verb = next(words, None)
+            if verb is None:
+                continue
+            if verb.literal is None:
+                unresolved = True
+            elif verb.literal in {"run", "pull", "create"}:
+                original = raw[command.start : verb.end].decode()
+                yield "docker " + verb.literal + raw[verb.end : node.end_byte].decode(), original
+    if unresolved:
+        raise ValueError("Incomplete Docker shell wrapper inspection.")
+
+
+_SHELL_BARRIERS = {b"eval", b"source", b".", b"exit", b"return", b"exec"}
+
+
+def _literal_guard(node: Node, bindings: set[str], functions: dict[bytes, Node]) -> bool | None:
+    """Only a bare, unshadowed builtin establishes a constant short circuit."""
+    if node.type != "command" or node.named_child_count != 1:
+        return None
+    word = node.text
+    if word not in {b"false", b"true", b":"} or word in functions:
+        return None
+    if "aliases-disabled" not in bindings and "alias:" + word.decode() in bindings:
+        return None
+    return word != b"false"
+
+
+def _shell_command_word(node: Node) -> str | None:
+    """Decode a bounded literal command name without expanding shell variables."""
+    word = node.named_children[0] if node.type == "command_name" else node
+    literal = _literal_argument(word)
+    if literal is not None:
+        return literal
+    raw = node.text
+    if len(raw) > 256 or not re.fullmatch(rb"""[a-zA-Z0-9./:_'"\\\n-]+""", raw):
+        return None
+    decoded = bytearray()
+    quote = 0
+    chars = iter(raw)
+    for char in chars:
+        if char == ord("\\") and quote != ord("'"):
+            escaped = next(chars, None)
+            if escaped is None:
+                return None
+            if escaped == ord("\n"):
+                continue
+            if quote == ord('"') and escaped not in b'"\\':
+                decoded.append(char)
+            decoded.append(escaped)
+        elif char == quote:
+            quote = 0
+        elif not quote and char in (ord("'"), ord('"')):
+            quote = char
+        elif not quote and char == ord("\n"):
+            return None
+        else:
+            decoded.append(char)
+    return None if quote else decoded.decode()
+
+
+def _shell_builtin_target(wrapper: str, args: Iterator[_DockerShellWord]) -> tuple[str | None, int]:
+    """Resolve command/builtin dispatch. An empty target has no shell effect."""
+    options = True
+    for index, arg in enumerate(args):
+        if index >= 256:
+            return None, arg.end
+        value = arg.literal
+        if value is None:
+            return None, arg.end
+        if options and value == "--":
+            options = False
+            continue
+        if options and value.startswith("-") and value != "-":
+            if wrapper == "command" and re.fullmatch(r"-p+", value):
+                continue
+            # -v/-V only query command names; an invalid literal option also
+            # fails without running its operands. No remaining argv is needed.
+            return "", arg.end
+        if value not in {"command", "builtin"}:
+            return value, arg.end
+        wrapper, options = value, True
+    return "", 0
+
+
+def _update_docker_bindings(
+    statement: Node, raw: bytes, bindings: set[str], functions: dict[bytes, Node], deadline: float
+) -> None:
+    """Track local definitions that can shadow bare docker before the next statement."""
+    pending: list[tuple[Node, bool, tuple[bytes, ...]]] = [(statement, True, ())]
+    while pending:
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        node, certain, calls = pending.pop()
+        if node.next_sibling is not None and node.next_sibling.type == "&":
+            continue  # An asynchronous command cannot terminate or mutate its parent shell.
+        if node.type == "function_definition":
+            name = node.child_by_field_name("name")
+            body = node.child_by_field_name("body")
+            if name is not None and body is not None:
+                if name.text == b"docker":
+                    bindings.add("function")
+                else:
+                    functions[name.text] = body
+                    marker = "maybe-function:" + name.text.decode()
+                    if certain:
+                        bindings.discard(marker)
+                    else:
+                        bindings.add(marker)
+            continue  # A definition alone does not execute its body.
+        if node.type == "subshell":
+            continue
+        if node.type == "list" and node.child_count == 3:
+            left, operator, right = node.children
+            status = _literal_guard(left, bindings, functions)
+            if (status, operator.type) not in {(False, "&&"), (True, "||")}:
+                pending.append((right, certain and status is not None, calls))
+            pending.append((left, certain, calls))
+            continue
+        if node.type == "if_statement":
+            conditions = [n for n in node.children_by_field_name("condition") if n.is_named]
+            if len(conditions) == 1:
+                status = _literal_guard(conditions[0], bindings, functions)
+                if status is not None:
+                    for child in reversed(node.named_children):
+                        alternative = child.type in {"elif_clause", "else_clause"}
+                        if child != conditions[0] and alternative != status:
+                            pending.append((child, certain, calls))
+                    continue
+        if node.type not in {"command", "unset_command"}:
+            if node.type in {
+                "compound_statement",
+                "redirected_statement",
+                "if_statement",
+                "list",
+                "while_statement",
+                "for_statement",
+                "case_statement",
+                "case_item",
+                "elif_clause",
+                "else_clause",
+            }:
+                certain = certain and node.type in {"compound_statement", "redirected_statement"}
+                pending.extend((n, certain, calls) for n in reversed(node.named_children))
+            continue
+        name = (
+            node.children[0] if node.type == "unset_command" else node.child_by_field_name("name")
+        )
+        if name is None:
+            continue
+        args = [n for n in node.named_children if n.start_byte >= name.end_byte]
+        words = _docker_shell_words(raw, [name, *args])
+        command = next(words)
+        literal = "unset" if node.type == "unset_command" else command.literal
+        if literal is None:
+            continue
+        head = literal.encode()
+        if command.end != name.end_byte:
+            args = [arg for arg in args if arg.start_byte >= command.end]
+        if (
+            raw[command.start : command.end].replace(b"\\\n", b"") == head
+            and "aliases-disabled" not in bindings
+            and "alias:" + literal in bindings
+        ):
+            # An invoked local alias may expand to a shell control command.
+            bindings.add("uncertain-shell")
+            return
+        if head in functions:
+            if "maybe-function:" + literal in bindings or head in calls or len(calls) >= 32:
+                bindings.add("uncertain-shell")
+                return
+            pending.append((functions[head], certain, (*calls, head)))
+            continue
+        if head in {b"command", b"builtin"}:
+            target, target_end = _shell_builtin_target(literal, words)
+            if target is None:
+                bindings.add("uncertain-shell")
+                return
+            head = target.encode()
+            args = [arg for arg in args if arg.start_byte >= target_end]
+        # Sourced or evaluated code may change the next command's identity or
+        # stop the shell. A conditional barrier is sufficient to lose proof.
+        if head in _SHELL_BARRIERS:
+            if head == b"return" and calls:
+                # After a possible return, later statements in this invocation
+                # can no longer prove that a previous binding was cleared.
+                remaining = []
+                for child, definite, frame in pending:
+                    if frame[: len(calls)] != calls:
+                        remaining.append((child, definite, frame))
+                    elif not certain:
+                        remaining.append((child, False, frame))
+                pending = remaining
+            elif args or head in {b"exit", b"return"}:
+                bindings.add("uncertain-shell")
+                return
+            continue
+        if head not in {b"alias", b"unalias", b"unset", b"shopt"}:
+            continue
+        if head == b"alias":
+            for arg in args:
+                # shlex only removes shell quoting. A dynamic assignment name
+                # could name docker; a literal unrelated alias value cannot.
+                if arg.end_byte - arg.start_byte > 2048:
+                    bindings.add("alias:docker")
+                    continue
+                try:
+                    words = shlex.split(arg.text.decode())
+                except ValueError:
+                    bindings.add("alias:docker")
+                    continue
+                for word in words:
+                    key, sep, _ = word.partition("=")
+                    if sep and re.fullmatch(r"[A-Za-z_][\w-]*|:", key):
+                        bindings.add("alias:" + key)
+                    elif "$" in key or "`" in key:
+                        bindings.add("alias:docker")
+        else:
+            words = [
+                arg.text.decode() if arg.type == "variable_name" else _literal_argument(arg)
+                for arg in args
+            ]
+            if head == b"shopt" and words == ["-s", "expand_aliases"]:
+                bindings.discard("aliases-disabled")
+            if not certain:
+                if head == b"unset" and words[:1] == ["-f"]:
+                    bindings.update("maybe-function:" + symbol for symbol in words[1:] if symbol)
+                continue
+            if head == b"shopt" and words == ["-u", "expand_aliases"]:
+                bindings.add("aliases-disabled")
+            elif head == b"unalias":
+                for word in words:
+                    if word == "-a":
+                        bindings.difference_update({b for b in bindings if b.startswith("alias:")})
+                    elif word:
+                        bindings.discard("alias:" + word)
+            elif head == b"unset" and words[:1] == ["-f"]:
+                for symbol in words[1:]:
+                    if symbol == "docker":
+                        bindings.discard("function")
+                    elif symbol:
+                        functions.pop(symbol.encode(), None)
+                        bindings.discard("maybe-function:" + symbol)
+
+
+def top_level_docker_runs(
+    content: str, deadline: float | None = None
+) -> list[tuple[int, int, str]]:
+    """Return literal top-level Docker run statements from a complete shell source."""
+    raw = content.encode("utf-8")
+    deadline = deadline if deadline is not None else time.monotonic() + 2.0
+    tree = _tree(raw, deadline)
+    if tree is None:
+        raise TimeoutError("Docker command proof exhausted its shell parser budget.")
+    if tree.root_node.has_error or tree.root_node.end_byte != len(raw):
+        return []
+    runs = []
+    bindings: set[str] = set()
+    functions: dict[bytes, Node] = {}
+    for statement in tree.root_node.named_children:
+        if "uncertain-shell" in bindings:
+            break  # Earlier commands keep their witnesses.
+        shadowed = "function" in bindings or (
+            "alias:docker" in bindings and "aliases-disabled" not in bindings
+        )
+        _update_docker_bindings(statement, raw, bindings, functions, deadline)
+        if shadowed:
+            continue
+        # Only the leftmost command in a top-level &&/|| chain always runs.
+        # A command after an unresolved guard must not supply this proof.
+        while statement.type == "list" and statement.named_children:
+            statement = statement.named_children[0]
+        command = (
+            statement.child_by_field_name("body")
+            if statement.type == "redirected_statement"
+            else statement
+        )
+        if command is None or command.type != "command":
+            continue
+        name = command.child_by_field_name("name")
+        if name is None or name.start_byte != command.start_byte or name.text != b"docker":
+            continue
+        # Include redirections when they precede the image; the Docker reader
+        # must own their targets before it can certify the option boundary.
+        if statement.start_byte != command.start_byte:
+            continue
+        runs.append(
+            (
+                command.start_point.row,
+                len(
+                    raw[
+                        statement.start_byte - command.start_point.column : statement.start_byte
+                    ].decode()
+                ),
+                raw[statement.start_byte : statement.end_byte].decode(),
+            )
+        )
+    return runs

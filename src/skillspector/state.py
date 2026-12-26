@@ -47,6 +47,17 @@ logger = get_logger(__name__)
 DEFAULT_MAX_WORKFLOW_SECONDS = 1080.0
 
 
+@dataclass(frozen=True)
+class PreparedReport:
+    """Immutable, serialized presentation snapshot, never live workflow state.
+
+    Renderers decode their own copies, so neither a renderer nor a consumer of
+    its output can change the assessment used by subsequent formats.
+    """
+
+    payload: bytes
+
+
 def _workflow_max_seconds_from_environment(value: str | None) -> float:
     """Return a positive finite workflow deadline or the safe default."""
     if value is None:
@@ -200,32 +211,28 @@ def merge_inspection_ledger(
         except (TypeError, ValueError):
             prior_observed = len(existing)
         observed = max(len(existing), prior_observed) + len(updates)
-        return [
-            *existing[:-1][: limit - 1],
-            ledger_event(
-                outcome=LedgerOutcome.PARTIAL,
-                record_type=LedgerRecordType.SYSTEM,
-                phase="ledger_output",
-                path=str(prior.get("path", "SKILL.md")),
-                reason=LedgerReason.OUTPUT_LIMIT,
-                observed_records=observed,
-                limit_records=limit,
-            ),
-        ]
+        retained = existing[:-1][: limit - 1]
+        omitted = [*existing[len(retained) :], *updates]
+        path = str(prior.get("path", "SKILL.md"))
+    else:
+        combined = [*existing, *updates]
+        if len(combined) <= limit:
+            return combined
+        retained = combined[: limit - 1]
+        omitted = combined[limit - 1 :]
+        observed = len(combined)
+        path = str(omitted[0].get("path", "SKILL.md"))
 
-    combined = [*existing, *updates]
-    if len(combined) <= limit:
-        return combined
-    overflow = combined[limit - 1]
+    failed = any(event.get("outcome") == LedgerOutcome.FAILED for event in omitted)
     return [
-        *combined[: limit - 1],
+        *retained,
         ledger_event(
-            outcome=LedgerOutcome.PARTIAL,
+            outcome=LedgerOutcome.FAILED if failed else LedgerOutcome.PARTIAL,
             record_type=LedgerRecordType.SYSTEM,
             phase="ledger_output",
-            path=str(overflow.get("path", "SKILL.md")),
+            path=path,
             reason=LedgerReason.OUTPUT_LIMIT,
-            observed_records=len(combined),
+            observed_records=observed,
             limit_records=limit,
         ),
     ]
@@ -297,6 +304,7 @@ class SkillspectorState(TypedDict, total=False):
     # outside state because they are not checkpoint-serializable.
     python_ast_cache_key: str | None
     manifest: dict[str, object]
+    manifest_path: str | None
     manifest_version_source: ManifestVersionSource | None
     previous_manifest: dict[str, object] | None
 
@@ -368,6 +376,7 @@ class SkillspectorState(TypedDict, total=False):
     # Output: report node writes formatted string here
     output_format: str
     report_body: str
+    prepared_report: PreparedReport
 
     # LLM: when False, LLM-based nodes (meta_analyzer, mcp_tool_poisoning's TP4,
     # and the semantic_* analyzers) return immediately without calling the LLM.

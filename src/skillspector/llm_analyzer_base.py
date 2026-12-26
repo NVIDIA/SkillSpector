@@ -92,6 +92,7 @@ from skillspector.structured_response import (
     completed_response_text,
     validate_payload,
 )
+from skillspector.terminal_text import visible_terminal_text
 
 logger = get_logger(__name__)
 
@@ -969,6 +970,11 @@ class Batch:
                 f"–{self.source_end_column} of {self.source_line_length} characters)"
             )
         return label
+
+    @property
+    def log_label(self) -> str:
+        """Escape path controls for a single terminal log record."""
+        return visible_terminal_text(self.file_label)
 
 
 @dataclass(frozen=True)
@@ -1852,7 +1858,7 @@ class LLMAnalyzerBase:
                         logger.warning(
                             "LLM prompt for %s exceeds the provider input limit "
                             "(%d > %d bytes); the batch will fail closed",
-                            batch.file_label,
+                            batch.log_label,
                             size,
                             max_input_bytes,
                         )
@@ -2043,7 +2049,7 @@ class LLMAnalyzerBase:
         """Invoke and parse one batch synchronously."""
         logger.debug(
             "LLM call for %s (tokens~%d, findings=%d)",
-            batch.file_label,
+            batch.log_label,
             estimate_tokens(prompt),
             len(batch.findings),
         )
@@ -2086,7 +2092,7 @@ class LLMAnalyzerBase:
                     raise
                 logger.warning(
                     "LLM structured output rejected for %s; retrying with tool calling",
-                    batch.file_label,
+                    batch.log_label,
                 )
                 try:
                     response = self._invoke_with_failure_diagnostic(fallback, prompt)
@@ -2109,7 +2115,7 @@ class LLMAnalyzerBase:
                     raise
         else:
             response = _raw_response_text(self._invoke_with_failure_diagnostic(llm, prompt))
-        logger.debug("LLM response for %s", batch.file_label)
+        logger.debug("LLM response for %s", batch.log_label)
         return batch, self.parse_response(response, batch)
 
     def _formatting_call(self, source: str) -> tuple[object, str]:
@@ -2583,7 +2589,7 @@ class LLMAnalyzerBase:
                 structured_retries += 1
                 logger.warning(
                     "LLM structured response validation failed for %s; retrying in %.2fs (%d/%d)",
-                    batch.file_label,
+                    batch.log_label,
                     delay,
                     structured_retries,
                     STRUCTURED_RESPONSE_MAX_RETRIES,
@@ -2621,7 +2627,7 @@ class LLMAnalyzerBase:
                 connection_retries += 1
                 logger.warning(
                     "Transient LLM provider failure for %s; retrying in %.2fs (%d/%d)",
-                    batch.file_label,
+                    batch.log_label,
                     delay,
                     connection_retries,
                     API_CONNECTION_MAX_RETRIES,
@@ -2634,7 +2640,7 @@ class LLMAnalyzerBase:
         """Invoke and parse one batch asynchronously."""
         logger.debug(
             "LLM call for %s (tokens~%d, findings=%d)",
-            batch.file_label,
+            batch.log_label,
             estimate_tokens(prompt),
             len(batch.findings),
         )
@@ -2677,7 +2683,7 @@ class LLMAnalyzerBase:
                     raise
                 logger.warning(
                     "LLM structured output rejected for %s; retrying with tool calling",
-                    batch.file_label,
+                    batch.log_label,
                 )
                 try:
                     response = await self._ainvoke_with_failure_diagnostic(fallback, prompt)
@@ -2700,7 +2706,7 @@ class LLMAnalyzerBase:
                     raise
         else:
             response = _raw_response_text(await self._ainvoke_with_failure_diagnostic(llm, prompt))
-        logger.debug("LLM response for %s", batch.file_label)
+        logger.debug("LLM response for %s", batch.log_label)
         return batch, self.parse_response(response, batch)
 
     async def _ainvoke_batch_with_retries(
@@ -2764,7 +2770,7 @@ class LLMAnalyzerBase:
                 structured_retries += 1
                 logger.warning(
                     "LLM structured response validation failed for %s; retrying in %.2fs (%d/%d)",
-                    batch.file_label,
+                    batch.log_label,
                     delay,
                     structured_retries,
                     STRUCTURED_RESPONSE_MAX_RETRIES,
@@ -2802,7 +2808,7 @@ class LLMAnalyzerBase:
                 connection_retries += 1
                 logger.warning(
                     "Transient LLM provider failure for %s; retrying in %.2fs (%d/%d)",
-                    batch.file_label,
+                    batch.log_label,
                     delay,
                     connection_retries,
                     API_CONNECTION_MAX_RETRIES,
@@ -2845,7 +2851,7 @@ class LLMAnalyzerBase:
             except _StructuredResponseValidationError as exc:
                 logger.warning(
                     "LLM response validation failed for %s (%s)",
-                    batch.file_label,
+                    batch.log_label,
                     exc.reason,
                 )
                 outcome.failures.append(
@@ -2866,7 +2872,7 @@ class LLMAnalyzerBase:
             except (ValueError, NotImplementedError):
                 raise
             except Exception as exc:
-                logger.warning("LLM batch failed for %s (%s)", batch.file_label, type(exc).__name__)
+                logger.warning("LLM batch failed for %s (%s)", batch.log_label, type(exc).__name__)
                 outcome.failures.append(
                     BatchFailure(
                         batch=batch,
@@ -2995,7 +3001,7 @@ class LLMAnalyzerBase:
             if isinstance(result, _StructuredResponseValidationError):
                 logger.warning(
                     "LLM response validation failed for %s (%s)",
-                    batch.file_label,
+                    batch.log_label,
                     result.reason,
                 )
                 outcome.failures.append(
@@ -3019,7 +3025,7 @@ class LLMAnalyzerBase:
                 raise result
             if isinstance(result, BaseException):
                 logger.warning(
-                    "LLM batch failed for %s (%s)", batch.file_label, type(result).__name__
+                    "LLM batch failed for %s (%s)", batch.log_label, type(result).__name__
                 )
                 outcome.failures.append(
                     BatchFailure(

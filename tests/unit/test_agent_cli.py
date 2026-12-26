@@ -36,6 +36,7 @@ import io
 import json
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -371,6 +372,11 @@ class TestScrubEnv:
                 [CLAUDE_BINARY, "auth", "status"], 0, b'{"loggedIn": true}'
             )
             assert _agent_cli._claude_auth_check(CLAUDE_BINARY) == (True, None)
+        assert run.call_args.args[0] == [CLAUDE_BINARY, "--setting-sources=", "auth", "status"]
+        probe_directory = Path(run.call_args.kwargs["cwd"])
+        assert probe_directory != Path.cwd()
+        assert not probe_directory.exists()
+        assert run.call_args.kwargs["stdin"] == subprocess.DEVNULL
         assert run.call_args.kwargs["env"] == runtime
         assert run.call_args.kwargs["shell"] is False
         assert run.call_args.kwargs["timeout"] == 15

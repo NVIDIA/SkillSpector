@@ -14,7 +14,9 @@ This guide helps developers understand, run, test, and extend the LangGraph-base
 - **LangGraph dev server** — run `make langgraph-dev` to start the dev server and open **LangGraph Studio** in your browser. In Studio you can view the graph and run it with custom inputs (e.g. `skill_path`, `output_format`, `use_llm`).
 - **Programmatic** — `from skillspector import graph` and call `graph.invoke(...)` or `graph.stream(...)`.
 
-**Data flow (one sentence):** `resolve_input` (input_path or skill_path → `skill_path`, optional `temp_dir_for_cleanup`) → build context → parallel analyzers → meta_analyzer (LLM filter/enrich when `use_llm` is True) → report (SARIF + risk score + `report_body` from `output_format`). Caller cleans up `temp_dir_for_cleanup` after invoke when set.
+The workflow runs `resolve_input` → `build_context` → `inspect_dependencies` →
+parallel analyzers → `meta_analyzer` → `finalize_inspection_ledger` → `report`.
+The caller cleans up `temp_dir_for_cleanup` after invocation when set.
 
 ---
 
@@ -34,7 +36,7 @@ records setup and check results separately from full PR validation.
   - **`SKILLSPECTOR_PROVIDER`**: Selects the active LLM provider — `openai`, `anthropic`, `anthropic_proxy`, `bedrock`, `nv_build`, `ollama`, `azure_openai`, `openai_compatible`, `claude_cli`, `copilot_cli`, `gemini_cli`, or `opencode_cli`. Defaults to `nv_build` when unset.
   - **Provider credential**: depends on the active provider. Hosted providers use the matching variables in [.env.example](../.env.example); Ollama and CLI providers do not require an API key. See [providers/](../src/skillspector/providers/).
   - **`OPENAI_BASE_URL`**: Override the OpenAI endpoint (e.g. point at Ollama).
-  - **`SKILLSPECTOR_MODEL`**: Override default model; see [constants.py](../src/skillspector/constants.py). OpenAI retains `gpt-5.4`; Anthropic retains `claude-opus-4-6` with `claude-sonnet-4-6` for `meta_analyzer`. Sol and Claude 5.5 remain opt-in pending the [live scanner acceptance described in the README](../README.md#llm-analysis).
+  - **`SKILLSPECTOR_MODEL`** overrides the defaults in [constants.py](../src/skillspector/constants.py). OpenAI defaults to `gpt-6.1-sol`. Anthropic defaults to `claude-opus-5-5` with `claude-sonnet-5-5` for `meta_analyzer`. See the [provider settings](../README.md#llm-analysis) for sampling controls.
   - **`SKILLSPECTOR_TEMPERATURE`**: Optional hosted-provider sampling temperature from `0` to `1`. `gpt-6.1-sol` rejects every explicit value. Claude Opus 4.7 and later, Sonnet 5, Fable 5, Mythos 5 and Haiku 5 models (for example `claude-opus-5-5`, `claude-fable-5-1`, `claude-haiku-5-5`) accept only `1.0` on the native Anthropic endpoint; other routes reject every explicit value. Unsupported settings on active LLM slots stop the scan before analysis. Static scans skip provider initialization and control validation.
   - **`SKILLSPECTOR_SEED`**: Optional integer seed for OpenAI-compatible and Azure OpenAI providers.
 
@@ -57,7 +59,7 @@ All targets assume the virtual environment is **already created and activated**.
 | `make langgraph-dev` | Run LangGraph dev server (opens Studio at `LANGGRAPH_STUDIO_URL`) |
 | `make test-unit` | Initial test selection: excludes `integration` and `provider` markers |
 | `make test-integration` | Full-graph integration tests; may call a configured LLM provider |
-| `make test` | Run `test-unit` and `test-integration`; the current contributor submission requirement |
+| `make test` | Run `test-unit` and `test-integration` for full contributor validation |
 | `make test-provider` | Live provider requests; see [provider prerequisites](#live-provider-tests) |
 | `make test-cov` | The `test-unit` marker selection with coverage (HTML + terminal) |
 | `make test-ci` | The `test-unit` marker selection with coverage (XML + terminal) |
@@ -112,7 +114,8 @@ The graph is built in [graph.py](../src/skillspector/graph.py) via **`create_gra
 flowchart LR
   START --> resolve_input
   resolve_input --> build_context
-  build_context --> analyzers
+  build_context --> inspect_dependencies
+  inspect_dependencies --> analyzers
   subgraph analyzers [Analyzers — run in parallel]
     static_all[static_*]
     behavioral[behavioral_*]
@@ -120,11 +123,14 @@ flowchart LR
     semantic[semantic_*]
   end
   analyzers --> meta_analyzer
-  meta_analyzer --> report
+  meta_analyzer --> finalize_inspection_ledger
+  finalize_inspection_ledger --> report
   report --> END
 ```
 
-There are no conditional edges: after `resolve_input` → `build_context`, all analyzer nodes run in parallel (fan-out); they all feed into `meta_analyzer` (fan-in), then `report` → `END`.
+The graph runs enabled analyzers in parallel after `inspect_dependencies`.
+Their results converge at `meta_analyzer`. The workflow then finalizes
+inspection coverage and builds the report.
 
 ### Nodes
 
@@ -132,8 +138,10 @@ There are no conditional edges: after `resolve_input` → `build_context`, all a
 |------|------|--------|
 | **resolve_input** | Consumes `input_path` or `skill_path`; resolves URLs/zips/files via InputHandler; sets `skill_path` and (when needed) `temp_dir_for_cleanup` | [resolve_input.py](../src/skillspector/nodes/resolve_input.py) |
 | **build_context** | Reads `skill_path`, populates `components`, `file_cache`, `ast_cache`, `manifest`, `component_metadata`, `has_executable_scripts` | [build_context.py](../src/skillspector/nodes/build_context.py) |
-| **Analyzers** | 22 nodes; each returns `AnalyzerNodeResponse` (list of `Finding`). State reducer appends to `findings`. | [nodes/analyzers/__init__.py](../src/skillspector/nodes/analyzers/__init__.py) (`ANALYZER_NODE_IDS`, `ANALYZER_NODES`) |
+| **inspect_dependencies** | Runs the requested dependency-content inspection before analyzer fan-out. | [graph.py](../src/skillspector/graph.py) |
+| **Analyzers** | Discovered nodes return `AnalyzerNodeResponse`. The state reducer appends to `findings`. | [Analyzer registry](../src/skillspector/nodes/analyzers/__init__.py) |
 | **meta_analyzer** | Per-file LLM filter/enrich of canonical `findings`; emits ordered `effective_finding_ids` for report selection. One LLM call per file (or per chunk for oversized files); token budgets from `constants.py`; falls back when `use_llm` is False. | [meta_analyzer.py](../src/skillspector/nodes/meta_analyzer.py), [llm_analyzer_base.py](../src/skillspector/llm_analyzer_base.py) |
+| **finalize_inspection_ledger** | Consolidates inspection evidence for the coverage and execution fields in the report. | [finalize_inspection_ledger.py](../src/skillspector/nodes/finalize_inspection_ledger.py) |
 | **report** | Applies baseline suppression (`state["baseline"]`), then builds SARIF 2.1.0, computes `risk_score`, `risk_severity`, `risk_recommendation` from the non-suppressed findings; writes `report_body` from `output_format` (terminal/json/markdown/sarif) | [report.py](../src/skillspector/nodes/report.py) |
 
 ---
@@ -226,7 +234,8 @@ Optional state keys: `mode`, `model_config`, `output_format`, `use_llm`. The fin
   - [tests/nodes/](../tests/nodes/): `test_build_context.py`, `test_resolve_input.py`, `test_report.py`, `test_llm_analyzer_base.py`
   - [tests/nodes/analyzers/](../tests/nodes/analyzers/): analyzer tests (`test_registry.py`, `test_static_patterns.py`)
 - **Initial checks**: `make test-unit`, `make lint`, and `make format-check` after following the [canonical setup](../README.md#setup). The unit target excludes tests marked `integration` or `provider`; that selection is not the entire CI gate or a guarantee of network isolation.
-- **Full contributor check**: `make test` runs unit and integration tests, as required by [CONTRIBUTING.md](../CONTRIBUTING.md#how-to-contribute). `make test-integration` invokes the full graph and may send test content to a configured LLM provider; review the environment and provider prerequisites before running it. The initial unit selection does not replace this requirement.
+- **Full contributor check**: `make test` runs unit and integration tests and must pass for the standard [contributor workflow](../CONTRIBUTING.md#how-to-contribute). `make test-integration` invokes the full graph and may send test content to a configured LLM provider. Review the [environment and provider prerequisites](#2-prerequisites-and-setup) before running it.
+- **Draft PRs**: If you cannot run integration tests, follow the [draft PR path in CONTRIBUTING](../CONTRIBUTING.md#when-you-cannot-run-integration-tests). It explains which initial checks to run, what to record in the PR, and how maintainers obtain the remaining results before merge.
 - **Coverage and live checks**: `make test-cov` and `make test-ci` use the same marker exclusions as `make test-unit`. `make test-provider` makes live requests and needs the corresponding [provider configuration](#live-provider-tests).
 - **Key tests**: [test_graph.py](../tests/integration/test_graph.py) invokes the graph and asserts `findings`, `sarif_report`, `risk_score`, `report_body`; [test_input_handler.py](../tests/unit/test_input_handler.py) covers directory, zip, and single-file resolution; [test_resolve_input.py](../tests/nodes/test_resolve_input.py) covers the resolve_input node; [test_build_context.py](../tests/nodes/test_build_context.py) asserts `component_metadata` and `has_executable_scripts`.
 
@@ -272,25 +281,54 @@ block a merge request.
 
 ### Registering an analyzer
 
-1. Add the node id to **`ANALYZER_NODE_IDS`** and the implementation to **`ANALYZER_NODES`** in [nodes/analyzers/__init__.py](../src/skillspector/nodes/analyzers/__init__.py).
-2. No change to [graph.py](../src/skillspector/graph.py) is required: edges from `build_context` to each analyzer and from each analyzer to `meta_analyzer` are added in a loop using `ANALYZER_NODE_IDS`.
+1. Add a Python module directly under
+   [`src/skillspector/nodes/analyzers/`](../src/skillspector/nodes/analyzers/).
+   Export a unique `ANALYZER_ID` and a callable `node`. The
+   [registry](../src/skillspector/nodes/analyzers/__init__.py) discovers these
+   sibling modules and builds `ANALYZER_NODE_IDS` and `ANALYZER_NODES`.
+2. If the module defines `is_available()`, [graph construction](../src/skillspector/graph.py)
+   calls it and omits the node when it returns false. The graph wraps enabled
+   nodes with the analyzer guard and wires them between `inspect_dependencies`
+   and `meta_analyzer`. Semantic nodes report provider availability during the scan.
+3. For an intentional new analyzer ID, update `EXPECTED_ANALYZER_NODE_IDS` in
+   [`test_registry.py`](../tests/nodes/analyzers/test_registry.py). The registry
+   tests compare the full expected and discovered ID sets. Add a focused
+   behavior test and run it alongside them.
 
 ### Node signature
 
-- **Input**: `state: SkillspectorState` (or `dict[str, object]`).
-- **Output**: **`AnalyzerNodeResponse`** — a dict with key `"findings"` and value `list[Finding]`.
+Use `node(state: SkillspectorState) -> AnalyzerNodeResponse`. The
+[response type](../src/skillspector/state.py) requires a `findings` list and
+defines optional fields for inspection evidence, analyzer status, and summaries.
+
+### Walk through an existing analyzer
+
+The [`structured_skill_roles` module](../src/skillspector/nodes/analyzers/structured_skill_roles.py)
+exports an ID and a node that reads validated structured-skill context. The
+registry discovers it, and the graph runs it after dependency inspection.
+When structured context is present, it returns an SSR-1 report summary and an
+empty findings list. The
+[behavior test](../tests/nodes/analyzers/test_structured_skill_roles.py) uses
+a small local fixture and checks the summary without model credentials.
+
+From the repository root after activating the development environment, run
+the behavior and registry tests together.
+
+```bash
+python -m pytest tests/nodes/analyzers/test_registry.py tests/nodes/analyzers/test_structured_skill_roles.py
+```
 
 ### Static pattern analyzers
 
-Use [static_runner.run_static_patterns](../src/skillspector/nodes/analyzers/static_runner.py) with one or more pattern modules. Each module must provide:
-
-- **`analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFinding]`**
-
-Use [pattern_defaults](../src/skillspector/nodes/analyzers/pattern_defaults.py) for category and remediation. Examples: [static_patterns_prompt_injection.py](../src/skillspector/nodes/analyzers/static_patterns_prompt_injection.py), [static_patterns_data_exfiltration.py](../src/skillspector/nodes/analyzers/static_patterns_data_exfiltration.py).
-
-### Placeholder analyzers
-
-Return `{"findings": []}`. All analyzer nodes are currently implemented; use this pattern for any new placeholder analyzer added before its detection logic lands. The LLM-backed semantic analyzers also return `{"findings": []}` when `use_llm` is False.
+For changes to an existing static pattern, start in its analyzer module and
+add a focused test. The base callback signature is
+`analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFinding]`.
+The [output-handling analyzer](../src/skillspector/nodes/analyzers/static_patterns_output_handling.py)
+shows how a node calls
+[`run_static_patterns_with_ledger`](../src/skillspector/nodes/analyzers/static_runner.py)
+to return findings and inspection evidence. Use
+[pattern defaults](../src/skillspector/nodes/analyzers/pattern_defaults.py)
+for category and remediation.
 
 ---
 
@@ -383,9 +421,9 @@ Base URL env vars are not needed for live provider tests; the tests intentionall
 |------|-------------------|
 | **Get started** | Follow the [README development setup](../README.md#setup). Re-activate the virtual environment in each new terminal. |
 | **Run workflow** | `skillspector scan <path>` for CLI; `make langgraph-dev` for LangGraph Studio; or `graph.invoke({"input_path": "...", "output_format": "json"})` (or `skill_path`) programmatically |
-| **Add analyzer** | Implement node returning `{"findings": list[Finding]}`, register in `nodes/analyzers/__init__.py` |
+| **Add analyzer** | Follow [Registering an analyzer](#registering-an-analyzer) and run the focused behavior and registry tests. |
 | **Initial checks** | `make test-unit`, `make lint`, `make format-check`; see [Testing](#7-testing) for scope |
-| **Full contributor tests** | `make test` includes integration tests that may call a configured LLM provider; review [Testing](#7-testing) and provider prerequisites first |
+| **Full contributor tests** | See [Testing](#7-testing) for `make test`, provider prerequisites and the draft PR path |
 
 
 ### Report input origin

@@ -50,7 +50,7 @@ def _resolve_openai_project_headers() -> dict[str, str] | None:
 class OpenAIProvider:
     """Stock OpenAI credentials + bundled-YAML metadata provider."""
 
-    DEFAULT_MODEL = "gpt-5.4"
+    DEFAULT_MODEL = "gpt-6.1-sol"
     SLOT_DEFAULTS: dict[str, str] = {}
 
     def prepare_chat_model_imports(self) -> None:
