@@ -1208,8 +1208,11 @@ def _preflight_copilot_policy(
     3. Home audit: user and plugin hook sources have no argv off-switch, so
        ``installed-plugins/``, ``hooks/*.json``, an inline ``hooks``
        block in ``settings.json``, and a ``hooks`` frontmatter map in
-       custom agent files (``agents/*.md``, nested included) under the
-       resolved copilot home all raise (see ``_audit_copilot_home``).
+       custom agent files (``agents/*.md``, nested included), all raise
+       (see ``_audit_copilot_home``). Explicit false or unverifiable
+       ``sandbox.sandboxExtensions`` and ``sandbox.sandboxMcpServers``
+       values in audited settings also raise because those components may
+       run outside the requested session sandbox.
 
     These checks run before the child starts and cover local material only.
     Account/team plugins may still activate after startup. Their command hooks
@@ -1280,8 +1283,11 @@ def _audit_copilot_home(child_env: dict[str, str]) -> None:
     - ``hooks/*.json`` present raises (user hook files);
     - ``settings.json`` with a truthy top-level ``hooks`` field raises
       (inline user hooks); an unreadable ``settings.json`` also raises —
-      it cannot be verified hook-free. Error messages name paths only,
-      never file contents.
+      it cannot be verified hook-free. Explicit opt-outs or malformed
+      values for ``sandbox.sandboxExtensions`` and
+      ``sandbox.sandboxMcpServers`` also raise, since those components may
+      otherwise run outside the requested session sandbox. Error messages
+      name paths and setting keys only, never file contents.
     - A custom agent file (``agents/*.md``, nested files included)
       whose YAML frontmatter carries a truthy ``hooks`` map raises
       (agent-scoped hooks, loaded while that agent is selected,
@@ -1299,7 +1305,9 @@ def _audit_copilot_home(child_env: dict[str, str]) -> None:
     agent-scoped ``hooks`` in custom agent ``agents/*.md`` files),
     personal extensions (``extensions/``), directory-source plugin
     refs (``enabledPlugins``, ``extraKnownMarketplaces`` in
-    ``settings.json``), user server configs
+    ``settings.json``), sandbox component settings
+    (``sandbox.sandboxExtensions`` and ``sandbox.sandboxMcpServers``),
+    user server configs
     (``mcp-config.json``, ``lsp-config.json`` — any content beyond an
     empty object/array, or an object with a non-empty collection,
     refuses, since the schema is version-dependent
@@ -1462,7 +1470,9 @@ def _audit_hook_tree(home: str, kind: str) -> None:
     ``extensions/``, ``hooks/*.json``, an inline ``hooks`` block in
     ``settings.json``, and the directory-source plugin refs
     (``enabledPlugins``, ``extraKnownMarketplaces``) in
-    ``settings.json``; messages name paths only, never contents.
+    ``settings.json``; explicit false or unverifiable values for
+    ``sandboxExtensions`` and ``sandboxMcpServers`` also refuse. Messages
+    name paths and setting keys only, never contents.
     Personal extensions fork Node.js processes with hook callbacks
     outside ``--available-tools``, so a non-empty ``extensions/``
     refuses exactly like installed plugins. Directory-source
@@ -1503,7 +1513,7 @@ def _audit_hook_tree(home: str, kind: str) -> None:
         return
     except (OSError, ValueError) as exc:
         raise AgentCLIError(
-            f"{kind} settings.json cannot be verified hook-free: {settings}"
+            f"{kind} settings.json cannot be verified hook- and sandbox-safe: {settings}"
         ) from exc
     if isinstance(document, dict):
         if document.get("hooks"):
@@ -1511,6 +1521,29 @@ def _audit_hook_tree(home: str, kind: str) -> None:
                 f"{kind} settings.json carries an inline hooks block, which loads "
                 f"with no argv off-switch: {settings}"
             )
+        if "sandbox" in document:
+            sandbox_settings = document["sandbox"]
+            if not isinstance(sandbox_settings, dict):
+                raise AgentCLIError(
+                    f"{kind} settings.json sandbox block cannot be verified as an object: {settings}"
+                )
+            for field, component in (
+                ("sandboxExtensions", "extension processes"),
+                ("sandboxMcpServers", "local MCP servers"),
+            ):
+                if field not in sandbox_settings:
+                    continue
+                value = sandbox_settings[field]
+                if not isinstance(value, bool):
+                    raise AgentCLIError(
+                        f"{kind} settings.json sandbox.{field} cannot be verified as a boolean: "
+                        f"{settings}"
+                    )
+                if value is False:
+                    raise AgentCLIError(
+                        f"{kind} settings.json sets sandbox.{field}=false, so {component} "
+                        f"can run outside the session sandbox: {settings}"
+                    )
         for field in ("enabledPlugins", "extraKnownMarketplaces"):
             if document.get(field):
                 raise AgentCLIError(

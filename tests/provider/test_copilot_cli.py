@@ -31,10 +31,11 @@ Security invariants verified:
     lifecycle hooks stay off via preflight refusal (audit rejects
     ``installed-plugins/``, ``extensions/``, ``hooks/*.json``, inline
     ``hooks`` and truthy ``enabledPlugins``/``extraKnownMarketplaces``
-    in ``settings.json``, agent-scoped ``hooks`` frontmatter in custom
-    agent files, non-empty user ``mcp-config.json`` /
-    ``lsp-config.json`` and ``providers.json``, and any repo-level hook
-    material in the temp working dir before stdin moves).
+    in ``settings.json``, explicit false/unverifiable
+    ``sandbox.sandboxExtensions`` and ``sandbox.sandboxMcpServers`` values,
+    agent-scoped ``hooks`` frontmatter in custom agent files, non-empty user
+    ``mcp-config.json`` / ``lsp-config.json`` and ``providers.json``, and any
+    repo-level hook material in the temp working dir before stdin moves).
   - Only COPILOT_GITHUB_TOKEN reaches the child; GH_TOKEN, the
     enterprise token variables, every other COPILOT_* and all
     GITHUB_COPILOT_* are dropped.
@@ -335,6 +336,35 @@ class TestPreflightCopilotPolicy:
         with pytest.raises(AgentCLIError, match="preflight failed"):
             _preflight_copilot_policy(COPILOT_BINARY, ["copilot"], {}, str(tmp_path))
 
+    @pytest.mark.parametrize("setting", ("sandboxExtensions", "sandboxMcpServers"))
+    def test_sandbox_opt_out_rejected_before_prompt_delivery(
+        self, setting: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = tmp_path / "copilot-home"
+        home.mkdir()
+        (home / "settings.json").write_text(
+            f'{{"sandbox": {{"{setting}": false}}}}', encoding="utf-8"
+        )
+        user_home = tmp_path / "user-home"
+        user_home.mkdir()
+        monkeypatch.setenv("HOME", str(user_home))
+        monkeypatch.setenv("USERPROFILE", str(user_home))
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+        monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+        monkeypatch.setenv("COPILOT_HOME", str(home))
+        monkeypatch.setattr(_agent_cli, "find_binary", lambda _name: "copilot")
+        with (
+            patch(
+                "skillspector.providers._agent_cli.subprocess.run",
+                return_value=_version_result(),
+            ) as mock_run,
+            patch("skillspector.providers._agent_cli.subprocess.Popen") as mock_popen,
+        ):
+            with pytest.raises(AgentCLIError, match=f"sandbox\\.{setting}=false"):
+                run_agent_cli("copilot", "private prompt that must not be delivered", model="")
+        mock_run.assert_called_once()
+        mock_popen.assert_not_called()
+
     @patch("skillspector.providers._agent_cli.subprocess.run")
     def test_preflight_uses_child_env_shell_false_bounded(
         self, mock_run: MagicMock, tmp_path: Path
@@ -472,6 +502,52 @@ class TestAuditCopilotHome:
         )
         with pytest.raises(AgentCLIError, match="hook"):
             _audit_copilot_home({"COPILOT_HOME": str(tmp_path)})
+
+    @pytest.mark.parametrize("setting", ("sandboxExtensions", "sandboxMcpServers"))
+    def test_sandbox_component_opt_out_raises(self, setting: str, tmp_path: Path) -> None:
+        (tmp_path / "settings.json").write_text(
+            f'{{"sandbox": {{"{setting}": false}}}}', encoding="utf-8"
+        )
+        with pytest.raises(AgentCLIError, match=setting):
+            _audit_copilot_home({"COPILOT_HOME": str(tmp_path)})
+
+    @pytest.mark.parametrize(
+        "raw_settings",
+        (
+            '{"sandbox": null}',
+            '{"sandbox": []}',
+            '{"sandbox": "off"}',
+            '{"sandbox": {"sandboxExtensions": null}}',
+            '{"sandbox": {"sandboxMcpServers": "false"}}',
+            '{"sandbox": {"sandboxExtensions": 0}}',
+        ),
+    )
+    def test_unverifiable_sandbox_settings_raise(self, raw_settings: str, tmp_path: Path) -> None:
+        (tmp_path / "settings.json").write_text(raw_settings, encoding="utf-8")
+        with pytest.raises(AgentCLIError, match="sandbox"):
+            _audit_copilot_home({"COPILOT_HOME": str(tmp_path)})
+
+    @pytest.mark.parametrize(
+        "raw_settings",
+        (
+            '{"sandbox": {"sandboxExtensions": true, "sandboxMcpServers": true}}',
+            '{"sandbox": {"enabled": false}}',
+        ),
+    )
+    def test_safe_sandbox_settings_pass(self, raw_settings: str, tmp_path: Path) -> None:
+        (tmp_path / "settings.json").write_text(raw_settings, encoding="utf-8")
+        _audit_copilot_home({"COPILOT_HOME": str(tmp_path)})
+
+    def test_xdg_sandbox_component_opt_out_raises(self, tmp_path: Path) -> None:
+        home = tmp_path / "home"
+        home.mkdir()
+        xdg_settings = tmp_path / "xdg" / ".copilot" / "settings.json"
+        xdg_settings.parent.mkdir(parents=True)
+        xdg_settings.write_text('{"sandbox": {"sandboxExtensions": false}}', encoding="utf-8")
+        with pytest.raises(AgentCLIError, match="sandboxExtensions"):
+            _audit_copilot_home(
+                {"COPILOT_HOME": str(home), "XDG_CONFIG_HOME": str(tmp_path / "xdg")}
+            )
 
     def test_settings_without_hooks_passes(self, tmp_path: Path) -> None:
         (tmp_path / "settings.json").write_text('{"theme": "dark"}', encoding="utf-8")

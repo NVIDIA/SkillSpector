@@ -944,7 +944,7 @@ Issues (2)
 >
 > `opencode_cli` currently fails closed unless the installed OpenCode version is one of the individually verified releases (`1.18.31`, `1.18.32`, `1.18.33`, `1.18.34`, `1.18.35`, `1.19.0`, `1.19.1`, `1.19.2`, `1.19.3`, `1.19.4`), whose configuration precedence and deny-all semantics are verified by this release; every other version, including prereleases, still fails closed.
 >
-> `copilot_cli` currently fails closed unless the installed Copilot CLI version is exactly `1.0.129`. It requests the CLI OS-level session sandbox and keeps its deny-all tool allowlist. Enforced account/team plugins may still load; hook and local MCP process isolation depends on host sandbox support. A fail-closed sandbox on unsupported hosts requires administrator-managed `sandbox.failIfUnavailable`.
+> `copilot_cli` currently fails closed unless the installed Copilot CLI version is exactly `1.0.129`. It requests the session sandbox and keeps its deny-all tool allowlist. Preflight rejects explicit false or unverifiable `sandbox.sandboxExtensions` and `sandbox.sandboxMcpServers` settings in audited Copilot/XDG homes. Account/team plugins may still load and their skills may affect prompt context; effective managed policy and host sandbox enforcement remain outside the local audit. A fail-closed sandbox on unsupported hosts requires administrator-managed `sandbox.failIfUnavailable`.
 >
 > Residual: Copilot CLI falls back to `gh auth token` when no other credential is available, so a stored gh login can still reach the child. This is inherent to Copilot auth.
 
