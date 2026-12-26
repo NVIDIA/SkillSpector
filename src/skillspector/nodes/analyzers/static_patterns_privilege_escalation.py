@@ -110,6 +110,30 @@ PE2_CODE_PATTERNS = [
         r"chmod\s+(?>(?:-[\w=-]*[ \t]+)*)[\"']?[+=]?0*[2-7][0-7]{3}[\"']?(?![0-9\w])",
         0.8,
     ),
+    # Windows: switch to an administrator or SYSTEM account.  A bounded gap keeps
+    # each match inside one command; the runas gap does not cross a line break or `;`/`|`/`&`.
+    #   runas /user:Administrator cmd      runas /savecred /user:corp\admin cmd
+    (
+        r"(?<![-\w.])runas(?:\.exe)?(?=[ \t])(?:(?!runas)[^\r\n|;&]){0,200}?/user:[ \t]*[\"']?"
+        r"(?:(?:\$env:[a-z]{1,40}|[^\s\"'\\/:@]+(?: [^\s\"'\\/:@]+)?)\\)?"
+        r"(?:administrator|admin|system)(?![\w.-])",
+        0.8,
+    ),
+    #   Start-Process powershell -Verb RunAs    (or -v, -ve, -ver)
+    # The arguments are read as PowerShell words, so a quoted -ArgumentList that holds
+    # `;` or `|` does not end the command.  A quoted string stops at the next
+    # Start-Process command, so repeated commands on one line do not rescan each
+    # other.  Each argument is possessive (`++`): its alternatives overlap on `@(`,
+    # and retrying them made the match exponential.
+    (
+        r"(?<![-\w.])(?:start-process|saps)(?=[ \t])"
+        r"(?:[ \t]+(?!#|(?:start-process|saps)(?:[ \t]|$))"
+        r"(?:\"(?:(?!(?<![-\w.])(?:start-process|saps)(?=[ \t]))(?:`[^\n]|[^\"`\n])){0,200}\""
+        r"|'(?:(?!(?<![-\w.])(?:start-process|saps)(?=[ \t]))[^'\n]){0,200}'|@?\((?:(?!(?<![-\w.])(?:start-process|saps)(?=[ \t]))[^()\n]){0,200}\)"
+        r"|(?:(?!(?<![-\w.])(?:start-process|saps)(?=[ \t]))[^\s|;&\"'(])++)++){0,16}?"
+        r"[ \t]+-v(?:e(?:r(?:b)?)?)?(?:[ \t]+|:)[\"']?runas\b",
+        0.8,
+    ),
 ]
 PE2_PROSE_PATTERNS = [
     (r"(?:run|execute)\s+(?:as|with)\s+root", 0.8),
