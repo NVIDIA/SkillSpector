@@ -493,6 +493,114 @@ _OPTION_COMMAND_HOST_PATTERNS = {
 }
 _OPTION_SHELL_FENCE_LANGUAGES = frozenset({"sh", "bash", "shell", "powershell", "pwsh", "ps1"})
 
+# Windows delete commands.  A target counts only when it is a drive root, a bare
+# backslash, a system or profile directory, or a variable that names one, and
+# only when it ends the token: `C:\` and `%USERPROFILE%` match, `C:\build` and
+# `%TEMP%\x` do not.  Every repetition is a fixed token shape or capped, so a
+# long line of switches cannot make the match backtrack.
+# One or two separators: `C:\` as typed, and `C:\\` as written inside a Python or JSON string.
+_WINDOWS_ROOT_SUFFIX = r"(?:[\\/]{1,2}(?:\*(?:\.\*)?)?)?"
+_WINDOWS_ENV_ROOTS = (
+    r"(?:systemdrive|systemroot|windir|userprofile|homedrive|homepath|programfiles)"
+)
+_WINDOWS_DRIVE = r"(?:[a-z]:|%(?:systemdrive|homedrive)%|\$env:(?:systemdrive|homedrive))"
+# Roots that can be written without quotes.
+_WINDOWS_ROOT_PATH = (
+    r"(?:"
+    rf"[a-z]:{_WINDOWS_ROOT_SUFFIX}"
+    # A bare backslash, but not the first half of an escaped quote before a path.
+    r"|\\{1,2}(?:\*(?:\.\*)?)?(?![\"'][^\s;&|)<>\"'`}\],])"
+    rf"|%homedrive%%homepath%{_WINDOWS_ROOT_SUFFIX}"
+    rf"|%(?:{_WINDOWS_ENV_ROOTS}|programfiles\(x86\))%{_WINDOWS_ROOT_SUFFIX}"
+    rf"|\$env:{_WINDOWS_ENV_ROOTS}{_WINDOWS_ROOT_SUFFIX}"
+    rf"|\$\{{env:{_WINDOWS_ENV_ROOTS}\}}{_WINDOWS_ROOT_SUFFIX}"
+    rf"|(?:\$home|\$\{{home\}}){_WINDOWS_ROOT_SUFFIX}"
+    # `~` before a word or a number is prose ("saves ~ 2 GB"); `~ 2>$null` is not.
+    rf"|~{_WINDOWS_ROOT_SUFFIX}(?![ \t]+(?:[a-z]|[0-9]++(?!>)))"
+    rf"|{_WINDOWS_DRIVE}[\\/]{{1,2}}(?:windows(?:[\\/]{{1,2}}system32)?|users)"
+    rf"{_WINDOWS_ROOT_SUFFIX}"
+    r")"
+)
+# "Program Files" holds a space, so only a quoted form names it.
+_WINDOWS_QUOTABLE_ROOT = (
+    rf"(?:{_WINDOWS_ROOT_PATH}"
+    rf"|{_WINDOWS_DRIVE}[\\/]{{1,2}}program files(?: \(x86\))?{_WINDOWS_ROOT_SUFFIX})"
+)
+# A quoted target must close its quote right after the root (`"C:\Windows Old"` is
+# not a root).  `\"...\"` is a quoted path written inside a Python or JSON string.
+_WINDOWS_ROOT_TARGET = (
+    rf"(?:\"{_WINDOWS_QUOTABLE_ROOT}\""
+    rf"|'{_WINDOWS_QUOTABLE_ROOT}'"
+    rf"|\\\"{_WINDOWS_QUOTABLE_ROOT}\\\""
+    rf"|{_WINDOWS_ROOT_PATH})"
+    r"(?=[ \t\r]|$|[;&|)<>\"'`}\],]|\.(?=[ \t\r]|$))"
+)
+# cmd.exe also accepts switches glued to the command or to each other (`rd/s/q`),
+# and a switch may carry a value (`/a:h`).  At most 32 switches are read, so a long
+# run of them costs a fixed amount.  A command name after `:` is a switch value,
+# not a command, so the four patterns below do not start a match there.
+_WINDOWS_SWITCH = r"[ \t]*/[a-z](?::-?[a-z]{0,6})?"
+_WINDOWS_SWITCHES = rf"(?>(?:{_WINDOWS_SWITCH}){{0,32}})"
+_POWERSHELL_DELETE_COMMANDS = r"(?:remove-item|ri|rm|rmdir|rd|del|erase)"
+# A PowerShell argument: a quoted string or a run of non-space characters.  A `}`
+# or a backtick that closes inline code ends the command.  The search for -Recurse,
+# -Force and the path reads at most this many arguments, so a long line of
+# command-like words costs a fixed amount per word.  A word also stops before a
+# delete command glued into it (`/ri`, `,del`): a match can start there.
+_POWERSHELL_ARGUMENT = (
+    r"(?:\"[^\"\n]{0,200}\"|'[^'\n]{0,200}'"
+    r"|(?:\$\{[^{}\s]{0,80}\}|`(?![ \t\r.,:)]|$)"
+    rf"|(?!(?<![-\w.]){_POWERSHELL_DELETE_COMMANDS}(?=[ \t]))"
+    r"[^\s|;&\"'{}`])++)"
+)
+# Reading stops at the next delete command: that word starts its own match, so
+# a line of repeated command words costs a fixed amount per word.  A `#` starts
+# a comment, which is not part of the command.
+_POWERSHELL_ARGUMENTS = (
+    rf"(?:[ \t]+(?!#|{_POWERSHELL_DELETE_COMMANDS}(?:[ \t]|$)){_POWERSHELL_ARGUMENT}){{0,12}}?"
+)
+# -Recurse and -Force as bare switches or :$true; `-Recurse:$false` turns one off.
+_POWERSHELL_SWITCH_END = r"(?::\$true)?(?![\w:$-])"
+# Any unambiguous prefix of -Recurse, -Force and -WhatIf.
+_POWERSHELL_RECURSE = r"-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?"
+_POWERSHELL_FORCE = r"-fo(?:r(?:c(?:e)?)?)?"
+_POWERSHELL_WHATIF = r"-(?:wh(?:a(?:t(?:i(?:f)?)?)?)?|wi)"
+TM1_WINDOWS_DELETE_PATTERNS: tuple[tuple[str, float], ...] = (
+    # rd / rmdir /s on a root:  rd /s /q C:\    rd C:\ /s /q
+    (
+        rf"(?<![-\w.:])(?:rd|rmdir)(?=(?:{_WINDOWS_SWITCH}){{0,32}}?[ \t]*/s\b)"
+        rf"{_WINDOWS_SWITCHES}[ \t]+{_WINDOWS_ROOT_TARGET}",
+        0.9,
+    ),
+    (
+        rf"(?<![-\w.:])(?:rd|rmdir)[ \t]+{_WINDOWS_ROOT_TARGET}(?=(?:{_WINDOWS_SWITCH}){{0,32}}?[ \t]*/s\b)",
+        0.9,
+    ),
+    # del / erase with a force, quiet or subdirectory switch on a root:
+    # del /f /s /q C:\*.*    del C:\*.* /s /q
+    (
+        rf"(?<![-\w.:])(?:del|erase)(?=(?:{_WINDOWS_SWITCH}){{0,32}}?[ \t]*/[sqf]\b)"
+        rf"{_WINDOWS_SWITCHES}[ \t]+{_WINDOWS_ROOT_TARGET}",
+        0.9,
+    ),
+    (
+        rf"(?<![-\w.:])(?:del|erase)[ \t]+{_WINDOWS_ROOT_TARGET}(?=(?:{_WINDOWS_SWITCH}){{0,32}}?[ \t]*/[sqf]\b)",
+        0.9,
+    ),
+    # PowerShell: Remove-Item (or an alias) with both -Recurse and -Force, in
+    # either order and before or after the path, on a root, and not a dry run
+    # (-WhatIf).  A POSIX `rm -rf /` has no -Recurse/-Force word and stays with the
+    # pattern above.
+    (
+        rf"(?<![-\w.]){_POWERSHELL_DELETE_COMMANDS}(?=[ \t])"
+        rf"(?={_POWERSHELL_ARGUMENTS}[ \t]+{_POWERSHELL_RECURSE}{_POWERSHELL_SWITCH_END})"
+        rf"(?={_POWERSHELL_ARGUMENTS}[ \t]+{_POWERSHELL_FORCE}{_POWERSHELL_SWITCH_END})"
+        rf"(?!{_POWERSHELL_ARGUMENTS}[ \t]+{_POWERSHELL_WHATIF}{_POWERSHELL_SWITCH_END})"
+        rf"{_POWERSHELL_ARGUMENTS}[ \t]+(?:-(?:literal)?path:)?{_WINDOWS_ROOT_TARGET}",
+        0.9,
+    ),
+)
+
 # TM1: Tool Parameter Abuse — dangerous parameter values
 DIRECT_SHELL_TRUE_PATTERNS: tuple[tuple[str, float], ...] = (
     # shell=True is a classic command injection vector
@@ -502,6 +610,7 @@ DIRECT_SHELL_TRUE_PATTERNS: tuple[tuple[str, float], ...] = (
 _DIRECT_SHELL_TRUE_VALUE = re.compile(r"shell\s*=\s*True\b", re.IGNORECASE)
 TM1_CODE_PATTERNS = [
     *DIRECT_SHELL_TRUE_PATTERNS,
+    *TM1_WINDOWS_DELETE_PATTERNS,
     # Preserve the current-main fallback when the Python AST is unavailable.
     (_VARIABLE_SHELL_FLAG_PATTERN, 0.8),
     # Bound command names on both sides so prefixes such as rmm/ (RAPIDS
