@@ -347,9 +347,12 @@ _PE3_OAUTH_CAUSATIVE_PREFIX = re.compile(
     re.IGNORECASE,
 )
 _PE3_OAUTH_BARE_RESULT_VERBS = frozenset({"return", "issue", "provide", "yield"})
+# Each whitespace run has exactly one place to match. Adjacent optional runs
+# (``\s*`` then ``\s*``) would let a long run of spaces before a stray
+# character be split every possible way, in cubic time.
 _PE3_OAUTH_RESULT_SUFFIX = re.compile(
-    r"\s*(?:and\s+(?:an?\s+|the\s+)?(?:short-lived\s+)?refresh[ _-]?token)?"
-    r"\s*[`'\".,;:)]*\s*$",
+    r"\s*(?:and\s+(?:an?\s+|the\s+)?(?:short-lived\s+)?refresh[ _-]?token\s*)?"
+    r"(?:[`'\".,;:)]+\s*)?$",
     re.IGNORECASE,
 )
 _PE3_TOKEN_DOCUMENTATION_DIRS = frozenset(
