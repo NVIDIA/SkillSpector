@@ -2,8 +2,11 @@
 
 **Security scanner for AI agent skills.** Detect vulnerabilities, malicious patterns, and security risks before installing agent skills.
 
-[![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
-[![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue)](LICENSE)
+[![PyPI: skillspector](https://img.shields.io/badge/PyPI-skillspector-orange)](https://pypi.org/project/skillspector/)
+[![Security: Report a Vulnerability](https://img.shields.io/badge/Security-Report%20a%20Vulnerability-red)](SECURITY.md)
+[![Docs: Scanning Guide](https://img.shields.io/badge/Docs-Scanning%20Guide-brightgreen)](https://docs.nvidia.com/skills/scanning-agent-skills)
+[![Python: 3.12–3.15](https://img.shields.io/badge/Python-3.12%E2%80%933.15-8250DF)](#python-installation-notes)
 
 ## Overview
 
