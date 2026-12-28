@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import pytest
 
+from skillspector.inspection_ledger import LedgerOutcome, LedgerReason
+from skillspector.nodes.analyzers import python_argv_commands, static_runner
 from skillspector.nodes.analyzers import static_patterns_privilege_escalation as pe
 from skillspector.nodes.analyzers import static_patterns_tool_misuse as tm
 from skillspector.nodes.analyzers.python_argv_commands import _command_text, literal_argv_commands
@@ -291,3 +293,123 @@ def test_attached_split_string_and_end_of_shell_options(argv: str, expected: str
     source = f"import subprocess\nsubprocess.run({argv})\n"
 
     assert [text for _, text in literal_argv_commands(source)] == [expected]
+
+
+# Ordinary text evidence placed after the lists; the list pass must never cost it.
+_TEXT_EVIDENCE = "import os\nos.system('sudo su')\nP = '/etc/shadow'\n"
+
+
+def _scan_pe(body: str) -> tuple[list[tuple[str, int]], dict]:
+    source = "import subprocess\n" + body + _TEXT_EVIDENCE
+    result = pe.node({"components": ["a.py"], "file_cache": {"a.py": source}})
+    found = sorted((f.rule_id, f.start_line) for f in result["findings"])
+    (event,) = result["inspection_ledger"]
+    return found, event
+
+
+def _text_findings(first_line: int) -> set[tuple[str, int]]:
+    return {("PE2", first_line + 1), ("PE3", first_line + 2)}
+
+
+def test_matches_inside_a_rebuilt_command_do_not_use_up_the_file_budget(monkeypatch) -> None:
+    monkeypatch.setattr(static_runner, "MAX_FINDINGS_PER_ARTIFACT", 50)
+    words = ", ".join(['"echo"'] + ['"sudo"'] * 200)
+    found, event = _scan_pe(f"subprocess.run([{words}])\n")
+
+    assert _text_findings(3) <= set(found)
+    assert ("PE2", 1) not in found
+    assert found.count(("PE2", 2)) == 1
+    assert event["outcome"] is LedgerOutcome.COMPLETED
+
+
+def test_a_limit_inside_a_rebuilt_command_keeps_the_rest_of_the_scan(monkeypatch) -> None:
+    real = pe.analyze
+
+    def analyze(content, file_path, file_type, **kwargs):
+        if file_type == "shell" and content.startswith("slow"):
+            raise static_runner._StaticResourceLimitError(
+                LedgerReason.RUNTIME_LIMIT, {"observed_seconds": 1.0, "limit_seconds": 0.25}
+            )
+        return real(content, file_path, file_type, **kwargs)
+
+    monkeypatch.setattr(pe, "analyze", analyze)
+    found, event = _scan_pe('subprocess.run(["slow"])\nsubprocess.run(["sudo", "id"])\n')
+
+    assert _text_findings(4) <= set(found)
+    assert ("PE2", 3) in found
+    assert event["outcome"] is LedgerOutcome.PARTIAL
+    assert event["reason_code"] == LedgerReason.RUNTIME_LIMIT
+
+
+def test_the_list_pass_stops_at_its_time_allowance_and_says_so(monkeypatch) -> None:
+    monkeypatch.setattr(python_argv_commands, "MAX_ARGV_SECONDS", 0.0)
+    found, event = _scan_pe('subprocess.run(["sudo", "id"])\n')
+
+    assert _text_findings(3) <= set(found)
+    assert ("PE2", 2) not in found
+    assert event["outcome"] is LedgerOutcome.PARTIAL
+    assert event["reason_code"] == LedgerReason.RUNTIME_LIMIT
+
+
+def test_an_isolated_scan_still_honors_the_artifact_deadline() -> None:
+    expired = static_runner._FindingBudget(10, 0.0, 0.0, lambda: 1.0)
+    token = static_runner._ACTIVE_FINDING_BUDGET.set(expired)
+    try:
+        with pytest.raises(static_runner._StaticResourceLimitError):
+            with static_runner.isolated_pattern_scan():
+                pass
+    finally:
+        static_runner._ACTIVE_FINDING_BUDGET.reset(token)
+
+
+@pytest.mark.parametrize("module", [tm, pe])
+@pytest.mark.parametrize(
+    "call",
+    [
+        'subprocess.run(["rm", "-rf", "/\\ud800"])',
+        'subprocess.run(["sh", "-c", "rm -rf /\\udfff"])',
+    ],
+)
+def test_a_lone_surrogate_in_a_list_does_not_fail_the_file(module, call: str) -> None:
+    source = "import subprocess\n" + call + "\n" + _TEXT_EVIDENCE + "os.system('rm -rf /')\n"
+    result = module.node({"components": ["a.py"], "file_cache": {"a.py": source}})
+    (event,) = result["inspection_ledger"]
+
+    assert event["outcome"] is LedgerOutcome.COMPLETED
+    assert result["findings"]
+
+
+@pytest.mark.parametrize("target", ["analysis", "building"])
+def test_a_failure_in_the_list_pass_keeps_the_text_findings(monkeypatch, target: str) -> None:
+    real = pe.analyze
+
+    def analyze(content, file_path, file_type, **kwargs):
+        if file_type == "shell" and content.startswith("boom"):
+            raise ValueError("boom")
+        return real(content, file_path, file_type, **kwargs)
+
+    def build(*_args, **_kwargs):
+        raise RecursionError
+
+    if target == "analysis":
+        monkeypatch.setattr(pe, "analyze", analyze)
+    else:
+        monkeypatch.setattr(python_argv_commands, "literal_argv_commands", build)
+    found, event = _scan_pe('subprocess.run(["boom"])\n')
+
+    assert _text_findings(3) <= set(found)
+    assert event["outcome"] is LedgerOutcome.PARTIAL
+    assert event["reason_code"] == LedgerReason.ANALYZER_RUNTIME_ERROR
+
+
+def test_the_artifact_deadline_applies_inside_an_isolated_scan() -> None:
+    now = [0.0]
+    budget = static_runner._FindingBudget(10, 0.0, 1.0, lambda: now[0])
+    token = static_runner._ACTIVE_FINDING_BUDGET.set(budget)
+    try:
+        with static_runner.isolated_pattern_scan():
+            now[0] = 2.0
+            with pytest.raises(static_runner._StaticResourceLimitError):
+                list(static_runner.iter_pattern_matches("a", "a"))
+    finally:
+        static_runner._ACTIVE_FINDING_BUDGET.reset(token)

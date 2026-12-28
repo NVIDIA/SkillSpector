@@ -31,6 +31,7 @@ import unicodedata
 from array import array
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from inspect import getattr_static
@@ -374,6 +375,29 @@ def defer_pattern_limit(error: _StaticResourceLimitError) -> None:
         raise error
     if not limits:
         limits.append(error)
+
+
+@contextmanager
+def isolated_pattern_scan() -> Iterator[list[_StaticResourceLimitError]]:
+    """Scan derived text without charging the current file's finding budget.
+
+    Findings built inside are not counted or retained for the file, and limits
+    deferred inside are handed to the caller. The artifact deadline still applies.
+    """
+    outer = _ACTIVE_FINDING_BUDGET.get()
+    private = None
+    if outer is not None:
+        outer.check_runtime()
+        private = _FindingBudget(outer.max_findings, outer.started_at, outer.deadline, outer.clock)
+    limits: list[_StaticResourceLimitError] = []
+    budget_token = _ACTIVE_FINDING_BUDGET.set(private)
+    limits_token = _DEFERRED_PATTERN_LIMITS.set(limits)
+    try:
+        with observe_analyzer_findings(lambda _finding: None):
+            yield limits
+    finally:
+        _DEFERRED_PATTERN_LIMITS.reset(limits_token)
+        _ACTIVE_FINDING_BUDGET.reset(budget_token)
 
 
 _CATEGORY_LOCK = threading.Lock()

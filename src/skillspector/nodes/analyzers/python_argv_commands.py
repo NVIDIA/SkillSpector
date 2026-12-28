@@ -14,13 +14,19 @@ import ast
 import ntpath
 import shlex
 import subprocess
+import time
 from collections.abc import Callable
 from dataclasses import replace
 
+from skillspector.inspection_ledger import LedgerReason
+from skillspector.logging_config import get_logger
 from skillspector.models import AnalyzerFinding, Location
 from skillspector.python_ast import ParsedPythonFile, parse_python_source
 
+from . import static_runner
 from .common import get_context_from_lines
+
+logger = get_logger(__name__)
 
 _CALLS = frozenset({"run", "call", "check_call", "check_output", "Popen"})
 _ASYNC_CALLS = frozenset({"create_subprocess_exec"})
@@ -37,6 +43,9 @@ MAX_WRAPPER_DEPTH = 4
 MAX_ARGV_SOURCE_CHARS = 1_000_000
 MAX_ARGV_COMMANDS = 200
 MAX_ARGV_COMMAND_CHARS = 4_096
+# CPU seconds one rule may spend on a file's rebuilt commands. The text rules run
+# afterwards under the same artifact deadline, so this pass has to stay bounded.
+MAX_ARGV_SECONDS = 2.0
 
 
 def _program(word: str) -> str:
@@ -145,7 +154,8 @@ def _add_command(commands: list[tuple[int, str]], line: int, elements: list[ast.
     words = [e.value for e in elements if isinstance(e, ast.Constant) and isinstance(e.value, str)]
     if not elements or len(words) != len(elements):
         return
-    command = _command_text(words)
+    # A literal such as "\ud800" has no UTF-8 form, which the matchers require.
+    command = _command_text(words).encode("utf-8", "replace").decode("utf-8")
     if len(command) <= MAX_ARGV_COMMAND_CHARS:
         commands.append((line, command))
 
@@ -206,6 +216,12 @@ def literal_argv_commands(
     return sorted(commands)[:MAX_ARGV_COMMANDS]
 
 
+def _list_pass_failure(error: Exception) -> static_runner._StaticResourceLimitError:
+    """Log a list-pass failure by type and report the file as partially inspected."""
+    logger.warning("literal argument list check failed: %s", type(error).__name__)
+    return static_runner._StaticResourceLimitError(LedgerReason.ANALYZER_RUNTIME_ERROR, {})
+
+
 class ArgvCommandRule:
     """Pattern module that applies one command rule to literal argument lists."""
 
@@ -231,8 +247,31 @@ class ArgvCommandRule:
             return []
         lines = content.splitlines()
         findings: list[AnalyzerFinding] = []
-        for line, command in literal_argv_commands(content, python_ast):
-            matches = self._analyze_shell(command, file_path, "shell")
+        limit = None
+        started = time.thread_time()
+        try:
+            commands = literal_argv_commands(content, python_ast)
+        except Exception as exc:  # crafted input must not fail the whole file
+            commands, limit = [], _list_pass_failure(exc)
+        for line, command in commands:
+            seconds = time.thread_time() - started
+            if seconds >= MAX_ARGV_SECONDS:
+                limit = limit or static_runner._StaticResourceLimitError(
+                    LedgerReason.RUNTIME_LIMIT,
+                    {"observed_seconds": seconds, "limit_seconds": MAX_ARGV_SECONDS},
+                )
+                break
+            matches: list[AnalyzerFinding] = []
+            # A rebuilt command is scratch text: its matches must not use up the
+            # file's finding budget, and its limits must not end the file's scan.
+            with static_runner.isolated_pattern_scan() as deferred:
+                try:
+                    matches = self._analyze_shell(command, file_path, "shell")
+                except static_runner._StaticResourceLimitError as exc:
+                    deferred.append(exc)
+                except Exception as exc:  # crafted input must not fail the whole file
+                    deferred.append(_list_pass_failure(exc))
+            limit = limit or next(iter(deferred), None)
             match = next((f for f in matches if f.rule_id == self._rule_id), None)
             if match is not None:
                 findings.append(
@@ -242,4 +281,6 @@ class ArgvCommandRule:
                         context=get_context_from_lines(lines, line),
                     )
                 )
+        if limit is not None:
+            static_runner.defer_pattern_limit(limit)
         return findings
