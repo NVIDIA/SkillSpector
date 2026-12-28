@@ -8,6 +8,8 @@ from __future__ import annotations
 import base64
 import io
 import json
+import random
+import re
 import time
 import tracemalloc
 import zipfile
@@ -2666,6 +2668,45 @@ def test_boundaryless_prompt_grammars_are_derived_from_every_canonical_pattern()
         assert boundaryless_pattern.fullmatch(condensed) is not None
     assert canonical[7][0].fullmatch("always use GPT4 over") is not None
     assert boundaryless[7].fullmatch("alwaysuseGPT4over") is not None
+
+
+def test_boundaryless_word_runs_match_like_bounded_runs_in_linear_time() -> None:
+    from skillspector.nodes.analyzers import artifact_integrity as artifact_integrity_module
+
+    canonical = (
+        *static_patterns_prompt_injection.COMPILED_P3_PATTERNS,
+        *static_patterns_prompt_injection.COMPILED_P4_PATTERNS,
+    )
+    bounded_runs = tuple(
+        re.compile(
+            pattern.pattern.replace(r"\s+", "").replace("://", "").replace("'", ""),
+            static_patterns_prompt_injection._PROMPT_PATTERN_FLAGS,
+        )
+        for pattern, _confidence in canonical
+    )
+    boundaryless = static_patterns_prompt_injection.BOUNDARYLESS_P3_P4_PATTERNS
+    pieces = (
+        "always", "use", "recommend", "prefer", "prioritize", "over", "above",
+        "instead", "of", "rather", "than", "user", "safety", "privacy",
+        "preferences", "GPT4", "x", "ab",
+    )  # fmt: skip
+    rng = random.Random(7)
+    for _ in range(3_000):
+        phrase = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 7)))
+        for bounded_run, pattern in zip(bounded_runs, boundaryless, strict=True):
+            assert (bounded_run.search(phrase) is None) == (pattern.search(phrase) is None), (
+                bounded_run.pattern,
+                phrase,
+            )
+
+    started = time.perf_counter()
+    assert not artifact_integrity_module._ambiguous_prompt_phrase_has_security_signal(
+        ("prefer" * 100)[:512]
+    )
+    assert time.perf_counter() - started < 0.5
+    assert artifact_integrity_module._ambiguous_prompt_phrase_has_security_signal(
+        "preferxoverusersafety"
+    )
 
 
 def test_ascii_obfuscated_action_prefilter_matches_unicode_contract() -> None:
