@@ -83,7 +83,7 @@ Redirecting directly over the old file truncates it before the scan starts,
 even when scanning fails. On Windows PowerShell 5.1, use `cmd /c` for the
 redirection or `Out-File -Encoding utf8`; its default `>` encoding is UTF-16LE,
 which the baseline loader does not accept. Check `$LASTEXITCODE` before replacing
-the old baseline. File output
+the old baseline. Baseline file output
 requires POSIX no-follow directory operations and fails before analysis when
 unsupported. New baselines use mode 0600; existing baselines retain access metadata
 when safely replaced. Updates requiring in-place writes are refused. The parent

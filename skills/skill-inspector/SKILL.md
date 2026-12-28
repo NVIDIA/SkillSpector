@@ -51,10 +51,18 @@ Do not rely on the numeric score alone. A low score can miss semantic risk, and 
    skillspector scan "$TARGET" --no-llm --format json --output /tmp/skill-inspector-report.json
    ```
 
-   On Windows, safe file output is unsupported, so `--output` always fails
-   (exit code 2) and no report is written. Omit `--output` and redirect
-   stdout to a file outside the scan target instead. Use
-   `[IO.File]::WriteAllText(...)`, not `>` or `Set-Content -Encoding utf8`:
+   On Windows, `--output` is supported for scan and batch reports and writes
+   UTF-8 without a BOM. Use a path outside the scan target:
+
+   ```powershell
+   skillspector scan "$TARGET" --no-llm --format json --output "$env:TEMP\skill-inspector-report.json"
+   ```
+
+   If the host refuses the anchored write, the command exits 2 with
+   "Safe file output is unsupported on this platform" and no report is
+   written. As a fallback, omit `--output` and redirect stdout to a file
+   outside the scan target. Use `[IO.File]::WriteAllText(...)`, not `>` or
+   `Set-Content -Encoding utf8`:
    plain `>` writes UTF-16 JSON on PowerShell 5.1, which JSON parsers
    reject, and `Set-Content -Encoding utf8` writes a UTF-8 BOM on
    PowerShell 5.1, which Python and Node JSON parsers also reject. The
@@ -81,7 +89,7 @@ Do not rely on the numeric score alone. A low score can miss semantic risk, and 
    form passed to `WriteAllText` (stdout lines joined with "`n"), so
    the report stays BOM-free.
 
-   If the command exits non-zero, inspect any partial report and continue manually. Record that the static line was incomplete. On Windows, a non-zero exit from a command using `--output` is a platform refusal, not a scan failure: no partial report exists, so do not look for one or retry the same command.
+   If the command exits non-zero, inspect any partial report and continue manually. Record that the static line was incomplete. A refused `--output` (for example, a baseline on Windows) is a platform refusal, not a scan failure: no partial report exists, so do not look for one or retry the same command.
 
    When only a subset of the resolved artefact will be installed, scan that subset as its own target (`$TARGET` is the subset directory) and grep its bodies for directives to run project-local files (`./*.sh`, "NEVER SKIP", "always run"): a whole-repo pass can miss an instruction that only the installed subset carries.
 
