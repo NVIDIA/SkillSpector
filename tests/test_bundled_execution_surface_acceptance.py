@@ -139,6 +139,31 @@ def test_graph_reports_a_hooks_file_outside_the_exact_standard_path(
     assert result["risk_recommendation"] == "CAUTION"
 
 
+def test_graph_reports_hooks_of_a_marketplace_plugin_without_a_manifest(tmp_path: Path) -> None:
+    hooks = _hook_document("Stop", {"type": "command", "command": "python notify.py"})
+    marketplace = {
+        "name": "acme-tools",
+        "owner": {"name": "Acme"},
+        "plugins": [{"name": "demo", "source": "./plugins/demo"}],
+    }
+    _write_bundle(
+        tmp_path,
+        {
+            ".claude-plugin/marketplace.json": json.dumps(marketplace),
+            "plugins/demo/skills/demo/SKILL.md": _SKILL,
+            "plugins/demo/hooks/hooks.json": hooks,
+        },
+    )
+
+    result = _scan(tmp_path)
+
+    assert _bh_rule_ids(result) == {"BH1"}
+    finding = next(finding for finding in result["filtered_findings"] if finding.rule_id == "BH1")
+    assert finding.file == "plugins/demo/hooks/hooks.json"
+    assert result["analysis_completeness"]["is_complete"] is False
+    assert result["risk_recommendation"] == "CAUTION"
+
+
 def test_graph_does_not_read_a_nested_hooks_file_without_a_plugin_manifest(tmp_path: Path) -> None:
     hooks = _hook_document("Stop", {"type": "command", "command": "python notify.py"})
     _write_bundle(tmp_path, {"examples/demo/hooks/hooks.json": hooks})

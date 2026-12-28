@@ -42,6 +42,8 @@ _APPLICABLE_PATHS: Final = frozenset((_PLUGIN_HOOKS_PATH, *_PROJECT_SETTINGS))
 # Claude Code also loads plugin hooks from the `hooks` field of
 # `.claude-plugin/plugin.json` (a path, a list of paths, or an inline object).
 _PLUGIN_MANIFEST_PATH: Final = ".claude-plugin/plugin.json"
+# A marketplace names plugin directories, which need no manifest of their own.
+_MARKETPLACE_PATH: Final = ".claude-plugin/marketplace.json"
 _MAX_PLUGIN_HOOK_PATHS: Final = 16
 _MAX_DECLARATIONS: Final = 2_048
 _MAX_DECLARATION_CHARS: Final = 16_384
@@ -2145,10 +2147,114 @@ def _read_plugin_manifest(
     return json.dumps({"hooks": inline}, ensure_ascii=False) if inline else None
 
 
+def _marketplace_source_directory(source: str, plugin_root: object) -> str | None:
+    """Name the bundle directory that a local marketplace source points to.
+
+    Claude Code resolves `"."` and a `./` path from the marketplace root, and a
+    bare name under `metadata.pluginRoot`. Any other relative form is read from
+    the marketplace root too, so that its hooks are not missed. The result ends
+    in `/`, or is empty for the marketplace root itself. A source that leaves
+    the marketplace or cannot be written as a bundle path gives None.
+    """
+    if not source:
+        return None
+    if "/" not in source and source not in {".", ".."} and isinstance(plugin_root, str):
+        if plugin_root:
+            source = f"{plugin_root.rstrip('/')}/{source}"
+    try:
+        source.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    resolved = posixpath.normpath(source)
+    if (
+        resolved == ".."
+        or resolved.startswith("../")
+        or posixpath.isabs(source)
+        or "\\" in source
+        or (len(source) > 1 and source[1] == ":")
+        or (len(resolved) > 1 and resolved[1] == ":")
+    ):
+        return None
+    return "" if resolved == "." else f"{resolved}/"
+
+
+def _marketplace_plugin_roots(
+    marketplace_path: str,
+    file_cache: Mapping[str, str],
+    partial: dict[str, InspectionLedgerEvent],
+) -> set[str]:
+    """Return the plugin roots that the local sources of one marketplace name.
+
+    Roots are folded as `_plugin_root` folds them. A source that cannot be
+    resolved inside the bundle keeps the marketplace partial.
+    """
+    root = marketplace_path[: -len(_MARKETPLACE_PATH)]
+
+    def incomplete(reason: LedgerReason, **bounds: int) -> None:
+        partial[marketplace_path] = ledger_event(
+            outcome=LedgerOutcome.PARTIAL,
+            phase="static",
+            analyzer_id=ANALYZER_ID,
+            path=marketplace_path,
+            reason=reason,
+            **bounds,
+        )
+
+    roots: set[str] = set()
+    content = file_cache.get(marketplace_path)
+    if content is None:
+        return roots
+    if not isinstance(content, (str, bytes, bytearray)):
+        incomplete(LedgerReason.OPAQUE_CONTENT)
+        return roots
+    if len(content) > MAX_FILE_CHARS:
+        incomplete(
+            LedgerReason.SIZE_LIMIT,
+            observed_characters=len(content),
+            limit_characters=MAX_FILE_CHARS,
+        )
+        return roots
+    try:
+        marketplace = _parse_document(content)
+    except (RecursionError, ValueError):
+        incomplete(LedgerReason.OPAQUE_CONTENT)
+        return roots
+    if not isinstance(marketplace, dict):
+        incomplete(LedgerReason.OPAQUE_CONTENT)
+        return roots
+    entries = marketplace.get("plugins")
+    if entries is None:
+        return roots
+    if not isinstance(entries, list):
+        incomplete(LedgerReason.OPAQUE_CONTENT)
+        return roots
+    metadata = marketplace.get("metadata")
+    plugin_root = metadata.get("pluginRoot") if isinstance(metadata, dict) else None
+    for entry in entries:
+        if not isinstance(entry, dict):
+            incomplete(LedgerReason.OPAQUE_CONTENT)
+            continue
+        source = entry.get("source")
+        if isinstance(source, str):
+            directory = _marketplace_source_directory(source, plugin_root)
+            if directory is None:
+                incomplete(LedgerReason.REFERENCED_UNINSPECTED)
+            else:
+                roots.add(_fold(root + directory))
+        elif not isinstance(source, dict):
+            # An object source fetches the plugin from elsewhere, outside this
+            # bundle. Without a usable source, the entry cannot be resolved.
+            incomplete(LedgerReason.OPAQUE_CONTENT)
+    return roots
+
+
 def _plugin_hook_documents(
     file_cache: Mapping[str, str],
-) -> tuple[dict[str, str], dict[str, InspectionLedgerEvent]]:
-    """Resolve bounded plugin hooks and retain every uninspected declaration."""
+) -> tuple[dict[str, str], dict[str, InspectionLedgerEvent], frozenset[str]]:
+    """Resolve bounded plugin hooks and retain every uninspected declaration.
+
+    Also return the plugin roots that marketplaces name.
+    """
     documents: dict[str, str] = {}
     inline_documents: dict[str, str] = {}
     partial: dict[str, InspectionLedgerEvent] = {}
@@ -2174,6 +2280,10 @@ def _plugin_hook_documents(
         )
         if inline is not None:
             inline_documents[path] = inline
+    marketplace_roots: set[str] = set()
+    for path in paths:
+        if _plugin_root(path, _MARKETPLACE_PATH) is not None:
+            marketplace_roots |= _marketplace_plugin_roots(path, file_cache, partial)
     for path, inline in inline_documents.items():
         # A manifest keeps its own hooks when another manifest names it as a
         # hooks file. It is not read as one, so its row is marked partial.
@@ -2189,7 +2299,7 @@ def _plugin_hook_documents(
                 ),
             )
         documents[path] = inline
-    return documents, partial
+    return documents, partial, frozenset(marketplace_roots)
 
 
 def node(state: SkillspectorState) -> AnalyzerNodeResponse:
@@ -2203,15 +2313,18 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
     findings: list[Finding] = []
     ledger_events: list[InspectionLedgerEvent] = []
     previous_settings_hook_ids: set[_HookIdentity] = set()
-    plugin_roots = _plugin_roots([*components, *file_cache, *decodable])
+    plugin_documents, plugin_partial, marketplace_roots = _plugin_hook_documents(file_cache)
+    plugin_roots = _plugin_roots([*components, *file_cache, *decodable]) | marketplace_roots
     applicable_paths = {
         path
         for path in components
         if isinstance(path, str) and _standard_path(path, plugin_roots) in _APPLICABLE_PATHS
     }
-    plugin_documents, plugin_partial = _plugin_hook_documents(file_cache)
     for path in sorted(path for path in decodable if isinstance(path, str)):
-        if decodable[path] is False and _plugin_root(path, _PLUGIN_MANIFEST_PATH) is not None:
+        if decodable[path] is False and (
+            _plugin_root(path, _PLUGIN_MANIFEST_PATH) is not None
+            or _plugin_root(path, _MARKETPLACE_PATH) is not None
+        ):
             plugin_partial[path] = ledger_event(
                 outcome=LedgerOutcome.PARTIAL,
                 phase="static",

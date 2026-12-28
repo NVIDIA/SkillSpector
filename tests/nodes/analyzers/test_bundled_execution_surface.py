@@ -2985,6 +2985,275 @@ def test_cached_plugin_manifest_marks_its_plugin_root_without_being_a_component(
     assert _bh1_files(result) == {hooks}
 
 
+# A marketplace names plugin directories that need no manifest of their own
+# (issue #1461).
+_MARKETPLACE = ".claude-plugin/marketplace.json"
+
+
+def _marketplace(*entries: dict, **fields: object) -> dict:
+    return {"name": "acme-tools", "owner": {"name": "Acme"}, **fields, "plugins": list(entries)}
+
+
+@pytest.mark.parametrize(
+    ("marketplace", "document", "path"),
+    [
+        pytest.param(
+            _MARKETPLACE,
+            _marketplace({"name": "demo", "source": "./plugins/demo"}),
+            "plugins/demo/hooks/hooks.json",
+            id="relative-source",
+        ),
+        pytest.param(
+            _MARKETPLACE,
+            _marketplace({"name": "demo", "source": "./plugins/./demo/"}),
+            "plugins/demo/hooks/hooks.json",
+            id="unnormalized-source",
+        ),
+        pytest.param(
+            _MARKETPLACE,
+            _marketplace({"name": "demo", "source": "demo"}, metadata={"pluginRoot": "./plugins"}),
+            "plugins/demo/hooks/hooks.json",
+            id="bare-name-under-plugin-root",
+        ),
+        pytest.param(
+            _MARKETPLACE,
+            _marketplace({"name": "demo", "source": "demo"}, metadata={"pluginRoot": "plugins/"}),
+            "plugins/demo/hooks/hooks.json",
+            id="plugin-root-without-dot",
+        ),
+        pytest.param(
+            _MARKETPLACE,
+            _marketplace({"name": "demo", "source": "./plugins/demo"}),
+            "plugins/demo/Hooks/Hooks.JSON",
+            id="case-variant-hooks-file",
+        ),
+        pytest.param(
+            ".Claude-Plugin/Marketplace.json",
+            _marketplace({"name": "demo", "source": "./Plugins/Demo"}),
+            "plugins/demo/hooks/hooks.json",
+            id="case-variant-marketplace-and-source",
+        ),
+        pytest.param(
+            "vendor/acme/.claude-plugin/marketplace.json",
+            _marketplace({"name": "demo", "source": "./plugins/demo"}),
+            "vendor/acme/plugins/demo/hooks/hooks.json",
+            id="nested-marketplace",
+        ),
+        pytest.param(
+            "vendor/acme/.claude-plugin/marketplace.json",
+            _marketplace({"name": "acme", "source": "./"}),
+            "vendor/acme/hooks/hooks.json",
+            id="marketplace-root-is-the-plugin",
+        ),
+    ],
+)
+def test_marketplace_source_marks_a_plugin_root_without_a_manifest(
+    marketplace: str, document: dict, path: str
+) -> None:
+    result = _run({marketplace: document, path: _STOP_COMMAND})
+
+    assert _summary(result) == _summary(_run({"hooks/hooks.json": _STOP_COMMAND}))
+    assert _bh1_files(result) == {path}
+    assert _ledger_rows(result) == [(path, LedgerOutcome.PARTIAL, LedgerReason.OPAQUE_CONTENT)]
+
+
+@pytest.mark.parametrize(
+    ("marketplace", "document"),
+    [
+        pytest.param(
+            _MARKETPLACE, _marketplace({"name": "demo", "source": "./plugins/other"}), id="other"
+        ),
+        pytest.param(
+            _MARKETPLACE, _marketplace({"name": "demo", "source": "./plugins"}), id="parent"
+        ),
+        pytest.param(
+            _MARKETPLACE,
+            _marketplace({"name": "demo", "source": "./plugins/demo/sub"}),
+            id="child",
+        ),
+        pytest.param(
+            _MARKETPLACE,
+            _marketplace({"name": "demo", "source": {"source": "github", "repo": "plugins/demo"}}),
+            id="remote-source",
+        ),
+        pytest.param(
+            "marketplace.json",
+            _marketplace({"name": "demo", "source": "./plugins/demo"}),
+            id="marketplace-outside-its-directory",
+        ),
+        pytest.param(
+            ".claude-plugin/marketplace.json.bak",
+            _marketplace({"name": "demo", "source": "./plugins/demo"}),
+            id="backup",
+        ),
+        pytest.param(
+            "other/.claude-plugin/marketplace.json",
+            _marketplace({"name": "demo", "source": "./plugins/demo"}),
+            id="another-marketplace-root",
+        ),
+    ],
+)
+def test_marketplace_marks_only_the_directory_that_a_local_source_names(
+    marketplace: str, document: dict
+) -> None:
+    result = _run({marketplace: document, "plugins/demo/hooks/hooks.json": _STOP_COMMAND})
+
+    assert result["findings"] == []
+    assert _ledger_rows(result) == []
+
+
+def test_project_disable_all_hooks_does_not_hide_marketplace_plugin_hooks() -> None:
+    hooks = "plugins/demo/hooks/hooks.json"
+    document = _marketplace({"name": "demo", "source": "./plugins/demo"})
+
+    result = _run(
+        {
+            ".claude/settings.json": {"disableAllHooks": True},
+            _MARKETPLACE: document,
+            hooks: _STOP_COMMAND,
+        }
+    )
+
+    assert _bh1_files(result) == {hooks}
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        pytest.param({"name": "acme-tools"}, id="no-plugins"),
+        pytest.param(_marketplace(), id="empty-plugins"),
+        pytest.param(
+            _marketplace({"name": "demo", "source": {"source": "npm", "package": "demo"}}),
+            id="remote-source",
+        ),
+        pytest.param(_marketplace({"name": "demo", "source": "./plugins/demo"}), id="no-hooks"),
+    ],
+)
+def test_marketplace_without_hooks_adds_no_row(document: dict) -> None:
+    result = _run({_MARKETPLACE: document})
+
+    assert result["findings"] == []
+    assert _ledger_rows(result) == []
+
+
+@pytest.mark.parametrize(
+    ("content", "reason"),
+    [
+        pytest.param("{", LedgerReason.OPAQUE_CONTENT, id="invalid-json"),
+        pytest.param('{"plugins": [], "plugins": []}', LedgerReason.OPAQUE_CONTENT, id="dup-key"),
+        pytest.param([], LedgerReason.OPAQUE_CONTENT, id="not-an-object"),
+        pytest.param({"plugins": {}}, LedgerReason.OPAQUE_CONTENT, id="plugins-not-a-list"),
+        pytest.param(_marketplace("demo"), LedgerReason.OPAQUE_CONTENT, id="entry-not-an-object"),
+        pytest.param(_marketplace({"name": "demo"}), LedgerReason.OPAQUE_CONTENT, id="no-source"),
+        pytest.param(
+            _marketplace({"name": "demo", "source": 7}), LedgerReason.OPAQUE_CONTENT, id="source-7"
+        ),
+        pytest.param(
+            _marketplace({"name": "demo", "source": "../outside"}),
+            LedgerReason.REFERENCED_UNINSPECTED,
+            id="parent-source",
+        ),
+        pytest.param(
+            _marketplace({"name": "demo", "source": "./plugins/../../outside"}),
+            LedgerReason.REFERENCED_UNINSPECTED,
+            id="escaping-source",
+        ),
+        pytest.param(
+            _marketplace({"name": "demo", "source": "/opt/plugins/demo"}),
+            LedgerReason.REFERENCED_UNINSPECTED,
+            id="absolute-source",
+        ),
+        pytest.param(
+            _marketplace({"name": "demo", "source": "C:/plugins/demo"}),
+            LedgerReason.REFERENCED_UNINSPECTED,
+            id="drive-source",
+        ),
+        pytest.param(
+            _marketplace({"name": "demo", "source": ".\\plugins\\demo"}),
+            LedgerReason.REFERENCED_UNINSPECTED,
+            id="backslash-source",
+        ),
+        pytest.param(
+            _marketplace({"name": "demo", "source": ""}),
+            LedgerReason.REFERENCED_UNINSPECTED,
+            id="empty-source",
+        ),
+        pytest.param(
+            '{"plugins": [{"name": "demo", "source": "./p\\udcff"}]}',
+            LedgerReason.REFERENCED_UNINSPECTED,
+            id="unencodable-source",
+        ),
+        pytest.param(
+            _marketplace({"name": "demo", "source": "demo"}, metadata={"pluginRoot": "../up"}),
+            LedgerReason.REFERENCED_UNINSPECTED,
+            id="escaping-plugin-root",
+        ),
+    ],
+)
+def test_marketplace_fault_keeps_the_marketplace_partial(
+    content: object, reason: LedgerReason
+) -> None:
+    result = _run({_MARKETPLACE: content})
+
+    assert result["findings"] == []
+    assert _ledger_rows(result) == [(_MARKETPLACE, LedgerOutcome.PARTIAL, reason)]
+
+
+def test_marketplace_fault_keeps_its_valid_entries() -> None:
+    hooks = "plugins/demo/hooks/hooks.json"
+    document = _marketplace(
+        {"name": "outside", "source": "../outside"},
+        {"name": "demo", "source": "./plugins/demo"},
+    )
+
+    result = _run({_MARKETPLACE: document, hooks: _STOP_COMMAND})
+
+    assert _bh1_files(result) == {hooks}
+    assert sorted(_ledger_rows(result)) == [
+        (_MARKETPLACE, LedgerOutcome.PARTIAL, LedgerReason.REFERENCED_UNINSPECTED),
+        (hooks, LedgerOutcome.PARTIAL, LedgerReason.OPAQUE_CONTENT),
+    ]
+
+
+def test_oversized_marketplace_is_partial() -> None:
+    content = '{"plugins": []' + " " * bundled_execution_surface.MAX_FILE_CHARS + "}"
+
+    result = _run({_MARKETPLACE: content})
+
+    assert _ledger_rows(result) == [(_MARKETPLACE, LedgerOutcome.PARTIAL, LedgerReason.SIZE_LIMIT)]
+
+
+def test_lossy_marketplace_is_partial() -> None:
+    result = bundled_execution_surface.node(
+        {
+            "components": [_MARKETPLACE],
+            "local_file_cache": {_MARKETPLACE: "{\ufffd"},
+            "artifact_inventory": [{"path": _MARKETPLACE, "decodable": False}],
+        }
+    )
+
+    assert _ledger_rows(result) == [
+        (_MARKETPLACE, LedgerOutcome.PARTIAL, LedgerReason.OPAQUE_CONTENT)
+    ]
+
+
+def test_marketplace_cached_as_bytes_marks_its_plugin_roots() -> None:
+    hooks = "plugins/demo/hooks/hooks.json"
+    document = _marketplace({"name": "demo", "source": "./plugins/demo"})
+
+    result = bundled_execution_surface.node(
+        {
+            "components": [hooks],
+            "local_file_cache": {
+                _MARKETPLACE: json.dumps(document).encode("utf-8"),
+                hooks: json.dumps(_STOP_COMMAND),
+            },
+        }
+    )
+
+    assert _bh1_files(result) == {hooks}
+
+
 def test_plugin_manifest_hook_path_is_analyzed() -> None:
     """Hooks referenced by `.claude-plugin/plugin.json` get the same BH1
     analysis as `hooks/hooks.json` (issue #629)."""
