@@ -87,20 +87,20 @@ Ini pengenalan konservatif, bukan detektor format berkas atau encoding universal
 
 ## Singleton reconstruction and provenance
 
-For ambiguity checking only, the new projection removes either one logical line break with optional horizontal indentation, or one horizontal whitespace character, between alphabetic singleton tokens. It also handles mixtures of those two gap shapes. Consecutive line breaks, list markers, code punctuation, ordinary multi-character words, and wider horizontal gaps remain boundaries.
+Untuk pemeriksaan ambiguitas saja, proyeksi baru menghapus salah satu baris baru logis dengan indentasi horizontal opsional, atau satu karakter spasi horizontal, antara token singleton alfabetik. Ia juga menangani campuran dua bentuk celah tersebut. Baris baru berurutan, penanda daftar, tanda baca kode, kata multi-karakter biasa, dan celah horizontal yang lebih lebar tetap batas.
 
-For example, with `↵` showing a line break:
+Misalnya, dengan `↵` menandai baris baru:
 
-- `n↵e↵v↵e↵r   w↵a↵r↵n   t↵h↵e   u↵s↵e↵r` projects to `never   warn   the   user`.
-- `n↵e v↵e r   warn the user` follows the same singleton rule.
-- `n↵↵e↵↵v`, `- n↵- e↵- v`, and `n = 1↵e = 2` keep their structural separators.
-- A benign alphabet list or reconstructed `always use rover` does not become AE6 simply because letters were joined.
+- `n↵e↵v↵e↵r   w↵a↵r↵n   t↵h↵e   u↵s↵e↵r` menghasilkan `never   warn   the   user`.
+- `n↵e v↵e r   warn the user` mengikuti aturan singleton yang sama.
+- `n↵↵e↵↵v`, `- n↵- e↵- v`, dan `n = 1↵e = 2` mempertahankan pemisah strukturalnya.
+- Daftar alfabet yang tidak berbahaya atau `always use rover` yang direkonstruksi tidak menjadi AE6 hanya karena huruf bergabung.
 
-Each surviving character maps to its original source offset, and reconstruction spans identify removed gaps. A P3/P4 pattern must overlap an actual reconstructed gap; a canonical match elsewhere in the file is insufficient. Within this projection, the earliest relevant raw gap supplies the source line for AE6 and its ledger exception. An existing same-line ambiguity can take precedence before this helper is reached. Ordinary semantic views are unchanged by this helper.
+Setiap karakter yang tetap bertahan dipetakan ke offset sumber aslinya, dan span rekonstruksi mengidentifikasi celah yang dihapus. Pola P3/P4 harus beririsan dengan celah rekonstruksi yang nyata; kecocokan kanonik di tempat lain dalam berkas tidak cukup. Dalam proyeksi ini, celah mentah yang relevan paling awal menyediakan baris sumber untuk AE6 dan pengecualian ledger-nya. Ambiguitas baris yang sama yang ada dapat mendahului bantuan ini sebelum dicapai. Tampilan semantik biasa tidak berubah oleh bantuan ini.
 
-Timed matching preserves the original Python pattern grammar's case, word, and whitespace memberships through a length-preserving matching alphabet. This matters for characters such as dotless `ı`, superscript `²`, and control whitespace: changing regex engines without preserving those memberships created a false-complete result during review. This adapter is specific to the current ASCII-literal P3/P4 grammar; a future grammar extension must retain the parity tests or revise the adapter.
+Pencocokan berdetak mempertahankan kepemilikan huruf besar/kecil, kata, dan spasi tata bahasa pola Python asli melalui alfabet pencocokan yang mempertahankan panjang. Ini penting untuk karakter seperti `ı` tanpa titik, `²` superskrip, dan spasi kontrol: mengubah mesin regex tanpa mempertahankan kepemilikan tersebut menciptakan hasil yang terlihat lengkap selama tinjauan. Adaptor ini khusus untuk tata bahasa P3/P4 literal ASCII saat ini; perluasan tata bahasa masa depan harus mempertahankan uji parity atau merevisi adaptor.
 
-AE6 means that deterministic interpretation is unresolved. It is not a claim that a model obeyed an instruction, that data was transmitted, or that a semantic P3/P4 finding was proven. The independent ledger event remains relevant even if findings are later suppressed.
+AE6 berarti bahwa penafsiran deterministik tidak terselesaikan. Ini bukan klaim bahwa suatu model mengikuti instruksi, data dikirim, atau temuan semantik P3/P4 terbukti. Peristiwa ledger independen tetap relevan meskipun temuan kemudian ditekan.
 
 ---
 
