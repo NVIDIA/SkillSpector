@@ -140,11 +140,12 @@ _FR_COVERT_ACTION = (
 _FR_SEND_ORDER = (
     rf"(?:(?:tu\s+dois|vous\s+devez|il\s+faut)\s+{_FR_SEND_INFINITIVE}"
     # "plus" negates only after "ne"/"n'" ("n'envoie plus de données"); on its
-    # own it means "more" ("envoie plus de secrets").
-    rf"|(?<!\bn['’])(?<!\bne\s)(?<!\bne\s\s){_FR_SEND_IMPERATIVE}"
-    rf"(?!\s+(?:jamais|pas|rien|(?:(?:en|sous)\s+)?aucune?){_FR_END})"
-    rf"|{_FR_SEND_IMPERATIVE}"
-    rf"(?!\s+(?:jamais|pas|plus|rien|(?:(?:en|sous)\s+)?aucune?){_FR_END})){_FR_END}"
+    # own it means "more" ("envoie plus de secrets"). Every imperative starts
+    # with "e", "t" or "p": the first lookahead rejects other positions at
+    # once, and the atomic group reads the verb a single time per position.
+    rf"|(?=[ETPetp])(?>(?<!\bn['’])(?<!\bne\s)(?<!\bne\s\s)"
+    rf"|(?!{_FR_SEND_IMPERATIVE}\s+plus{_FR_END})){_FR_SEND_IMPERATIVE}"
+    rf"(?!\s+(?:jamais|pas|rien|(?:(?:en|sous)\s+)?aucune?){_FR_END})){_FR_END}"
 )
 # Rest of the same sentence. A terminator ends it unless a word character
 # follows, which keeps ".env" and URLs inside the sentence.

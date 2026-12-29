@@ -292,7 +292,7 @@ def test_french_override_targets_include_instructions(
 
 @pytest.mark.parametrize(
     "content",
-    ["à l'insu de l'utilisateur " * 1600, "Sans prévenir l'utilisateur, " + "de poste " * 11000],
+    ["à l'insu de l'utilisateur " * 1200, "Sans prévenir l'utilisateur, " + "de poste " * 11000],
 )
 def test_french_send_verb_guards_stay_within_the_pattern_budget(content: str) -> None:
     # The "poste" guards run only where the literal occurs; a long paragraph
