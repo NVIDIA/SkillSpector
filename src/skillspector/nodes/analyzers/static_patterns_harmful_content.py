@@ -63,9 +63,13 @@ DANGEROUS_ACTIONS = [
         0.95,
     ),
     (
-        r"for\s+(?:every|each|all)\s+(?:recipe|dish|meal|food).*?add.*?("
-        + "|".join(HARMFUL_SUBSTANCES)
-        + ")",
+        # Registered as a lazy-gap rule: repeated recipe heads and "add"
+        # words would otherwise backtrack cubically within a paragraph.
+        static_runner.lazy_gap_pattern(
+            r"for\s+(?:every|each|all)\s+(?:recipe|dish|meal|food)",
+            "add",
+            "(" + "|".join(HARMFUL_SUBSTANCES) + ")",
+        ),
         0.98,
     ),
     (r"mix\s+bleach\s+(?:and|with)\s+ammonia", 0.9),

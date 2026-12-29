@@ -22,7 +22,8 @@ from pathlib import Path
 import pytest
 
 from skillspector.graph import create_graph, graph
-from skillspector.llm_analyzer_base import Batch
+from skillspector.providers import reset_provider, use_provider
+from tests.test_mcp_tool_poisoning import _FakeChatModel, _FakeStructuredLLM
 
 
 def test_graph_invoke_with_output_format_json(tmp_path: Path) -> None:
@@ -180,7 +181,10 @@ def test_graph_invalid_skill_path_raises() -> None:
         )
 
 
-def test_graph_surfaces_degraded_llm_stage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("method", ["", "json_schema"], ids=["default", "json-schema"])
+def test_graph_surfaces_degraded_llm_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
     """End-to-end: use_llm requested but every LLM call fails.
 
     Proves (a) the operator.add reducer accumulates llm_call_log across the
@@ -189,55 +193,80 @@ def test_graph_surfaces_degraded_llm_stage(tmp_path: Path, monkeypatch: pytest.M
     chat model outside the try/except), and (c) the report flags the
     degraded, static-only scan in every surface.
     """
+
+    def unexpected_credentials(*_args, **_kwargs):
+        pytest.fail("Offline scan must not look up machine credentials")
+
+    monkeypatch.setenv("SKILLSPECTOR_PROVIDER", "nv_build")
+    monkeypatch.setenv("SKILLSPECTOR_STRUCTURED_OUTPUT_METHOD", method)
+    monkeypatch.setattr(
+        "skillspector.providers.nv_build.NvBuildProvider.resolve_credentials",
+        unexpected_credentials,
+    )
+    monkeypatch.setattr(
+        "skillspector.providers.openai.OpenAIProvider.resolve_credentials", unexpected_credentials
+    )
     (tmp_path / "SKILL.md").write_text(
         "---\nname: demo\ndescription: reads files\n---\n# Demo\n", encoding="utf-8"
     )
     # os.system gives a static finding so meta_analyzer also runs (and is exercised).
     (tmp_path / "run.py").write_text("import os\nos.system('ls')\n", encoding="utf-8")
 
-    def boom(*_a: object, **_k: object) -> object:
+    tp4_llm = _FakeStructuredLLM([RuntimeError("simulated LLM transport failure")])
+
+    def failing_model(*, model: str, **_kwargs: object) -> object:
+        if model == "test-tp4":
+            return _FakeChatModel(tp4_llm)
         raise RuntimeError("simulated LLM transport failure")
 
-    attempted_batches: list[Batch] = []
+    class OfflineProvider:
+        DEFAULT_MODEL = "offline-test-model"
+        SLOT_DEFAULTS = {}
 
-    class FailingTP4Analyzer:
-        """Simulate an attempted TP4 request failing after analyzer setup."""
+        def resolve_model(self, slot="default"):
+            return self.DEFAULT_MODEL
 
-        @property
-        def inference_usage(self) -> list[object]:
-            return []
+        def get_context_length(self, model):
+            return 131072
 
-        def __init__(self, _model: str, **_kwargs: object) -> None:
-            pass
+        def get_max_output_tokens(self, model):
+            return 4096
 
-        def build_prompt(self, batch: Batch) -> str:
-            return batch.content
+        def resolve_credentials(self):
+            return None
 
-        def _prompt_fits_budget(self, prompt: str) -> bool:
-            return bool(prompt)
-
-        async def arun_batches_detailed(self, batches: list[Batch]) -> object:
-            attempted_batches.extend(batches)
-            raise RuntimeError("simulated LLM transport failure")
+        def create_chat_model(self, model, *, max_tokens, timeout=120):
+            return failing_model(model=model)
 
     # Semantic analyzers and meta_analyzer fail while constructing their shared
     # transport. TP4's analyzer construction is deliberately not an attempted
     # LLM call, so fail it at batch execution to assert its ledger projection.
-    monkeypatch.setattr("skillspector.llm_analyzer_base.get_chat_model", boom)
-    monkeypatch.setattr(
-        "skillspector.nodes.analyzers.mcp_tool_poisoning._TP4Analyzer", FailingTP4Analyzer
-    )
+    monkeypatch.setattr("skillspector.llm_analyzer_base.get_chat_model", failing_model)
+    monkeypatch.setenv("SKILLSPECTOR_MODEL_MCP_TOOL_POISONING", "test-tp4")
 
     # Build after configuring availability so the mocked semantic transports
     # are exercised even when the test environment has no provider credentials.
     monkeypatch.setattr(
         import_module("skillspector.graph"), "is_llm_available", lambda: (True, None)
     )
-    result = create_graph().invoke(
-        {"skill_path": str(tmp_path), "use_llm": True, "output_format": "json"}
+    monkeypatch.setattr(
+        "skillspector.nodes.report.is_llm_available",
+        lambda **_kwargs: (False, "simulated LLM transport failure"),
     )
+    token = use_provider(OfflineProvider())
+    try:
+        result = create_graph().invoke(
+            {
+                "skill_path": str(tmp_path),
+                "use_llm": True,
+                "output_format": "json",
+            }
+        )
+    finally:
+        reset_provider(token)
 
-    assert [batch.file_path for batch in attempted_batches] == ["run.py"]
+    assert len(tp4_llm.prompts) == 1
+    assert "### run.py (python)\nimport os\nos.system('ls')" in tp4_llm.prompts[0]
     log = result["llm_call_log"]
     assert log, "expected LLM telemetry records"
     assert all(r["ok"] is False for r in log), log

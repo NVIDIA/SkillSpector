@@ -45,10 +45,20 @@ Do not rely on the numeric score alone. A low score can miss semantic risk, and 
 
 2. Run the static scan.
 
+   Use a new report path outside the scan target for each invocation.
+   If the temporary directory is inside the target, choose a different
+   location outside it before running the example.
+
    On POSIX systems:
 
    ```bash
-   skillspector scan "$TARGET" --no-llm --format json --output /tmp/skill-inspector-report.json
+   report_dir=$(mktemp -d) || exit 2
+   report_path="$report_dir/report.json"
+   scan_exit=0
+   skillspector scan "$TARGET" --no-llm --format json --output "$report_path" || scan_exit=$?
+   printf 'Scan exit %s, report path %s\n' "$scan_exit" "$report_path"
+   if [ -s "$report_path" ]; then cat "$report_path"; fi
+   exit "$scan_exit"
    ```
 
    On Windows, safe file output is unsupported, so `--output` always fails
@@ -63,25 +73,36 @@ Do not rely on the numeric score alone. A low score can miss semantic risk, and 
    PowerShell 6+):
 
    ```powershell
+   $reportPath = Join-Path $env:TEMP ("skill-inspector-{0}.json" -f [guid]::NewGuid())
    $report = skillspector scan "$TARGET" --no-llm --format json
    $exitCode = $LASTEXITCODE
    try {
-       [IO.File]::WriteAllText("$env:TEMP\skill-inspector-report.json", ($report -join "`n"))
+       if ($report) {
+           [IO.File]::WriteAllText($reportPath, ($report -join "`n"))
+           Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8 -ErrorAction Stop
+       }
    } catch {
        exit 2
    }
    exit $exitCode
    ```
 
-   Capture `$LASTEXITCODE` immediately after the scan and exit with it:
-   a successful file write would otherwise mask a failing scan with exit
-   code 0, since `WriteAllText` itself succeeds even when the scanner
-   exits non-zero. Conversely, exit 2 if the write itself fails, so a
-   failed write after a successful scan does not exit 0 either. The string written is the same one the single-line
-   form passed to `WriteAllText` (stdout lines joined with "`n"), so
-   the report stays BOM-free.
+   Capture `$LASTEXITCODE` immediately after the scan and exit with it.
+   A successful file write can otherwise mask the scanner's status.
+   If the write fails, exit 2. Joining the stdout lines restores line breaks.
+   The two-argument `[IO.File]::WriteAllText(path, text)` overload writes
+   UTF-8 without a BOM. Inspect only the report at `$report_path` (POSIX)
+   or `$reportPath` (PowerShell) from this invocation.
 
-   If the command exits non-zero, inspect any partial report and continue manually. Record that the static line was incomplete. On Windows, a non-zero exit from a command using `--output` is a platform refusal, not a scan failure: no partial report exists, so do not look for one or retry the same command.
+   Read the scan exit status alongside the JSON report. Exit 1 can accompany
+   a complete scan with findings that exceed the risk threshold. For exit 0
+   or 1, describe static coverage as complete only when both
+   `execution_successful` and `analysis_completeness.is_complete` are `true`.
+   If either field is false, record the incomplete coverage and any
+   limitations listed in the report. If the report is unavailable or
+   unreadable, record that coverage could not be verified. For exit 2,
+   record the scan or report-write failure and inspect any report or
+   diagnostics from this invocation. Continue with manual source review.
 
    When only a subset of the resolved artefact will be installed, scan that subset as its own target (`$TARGET` is the subset directory) and grep its bodies for directives to run project-local files (`./*.sh`, "NEVER SKIP", "always run"): a whole-repo pass can miss an instruction that only the installed subset carries.
 

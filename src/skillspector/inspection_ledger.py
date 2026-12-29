@@ -84,6 +84,7 @@ class LedgerReason(StrEnum):
     SIZE_LIMIT = "size_limit"
     BINARY_CONTENT = "binary_content"
     BINARY_TEXT_PROJECTION = "binary_text_projection"
+    BINARY_TEXT_PROJECTION_LIMIT = "binary_text_projection_limit"
     BINARY_EXECUTABLE_TEXT = "binary_executable_text"
     EVAL_DATASET = "eval_dataset"
     SYNTAX_ERROR = "syntax_error"
@@ -428,6 +429,10 @@ REASON_MESSAGES: Final[dict[LedgerReason, str]] = {
     LedgerReason.BINARY_TEXT_PROJECTION: (
         "Only bounded printable text was inspected; binary structure and behavior are outside scope."
     ),
+    LedgerReason.BINARY_TEXT_PROJECTION_LIMIT: (
+        "Readable text in a binary file exceeded the inspection limit; "
+        "the remaining text was not inspected."
+    ),
     LedgerReason.BINARY_EXECUTABLE_TEXT: (
         "Readable text was inspected, but binary executable behavior remains outside analyzer coverage."
     ),
@@ -454,7 +459,7 @@ REASON_MESSAGES: Final[dict[LedgerReason, str]] = {
     LedgerReason.LLM_FORMAT_CHANGED: "Formatting could not preserve the complete original assessment.",
     LedgerReason.LLM_FORMAT_RECOVERY_EXHAUSTED: (
         "The AI answered, but its full assessment could not be verified after bounded recovery. "
-        "The formatting-recovery policy permits continuing with this warning; known findings remain."
+        "Any existing findings are retained."
     ),
     LedgerReason.LLM_CONNECTION_RETRIES_EXHAUSTED: (
         "Transient LLM provider failure persisted after bounded retries."
