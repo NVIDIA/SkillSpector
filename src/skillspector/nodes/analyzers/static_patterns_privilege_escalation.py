@@ -123,9 +123,6 @@ PE2_PROSE_PATTERNS = [
 ]
 PE2_PATTERNS = PE2_CODE_PATTERNS + PE2_PROSE_PATTERNS
 PE3_CODE_PATTERNS = [
-    # A `.pub` sibling of an SSH private key is public material, not a
-    # credential, so paths such as `~/.ssh/id_ed25519.pub` and
-    # `/home/alice/.ssh/id_rsa_work.pub` are not credential access.
     (
         r"~?/?\.ssh/(?:id_rsa|id_ed25519|id_ecdsa|id_dsa|authorized_keys|known_hosts)"
         r"(?![\w.-]*\.pub\b)",
