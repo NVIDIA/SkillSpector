@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from skillspector.models import Finding
@@ -45,6 +47,41 @@ def test_oauth_result_in_skill_docs_is_low_confidence_context() -> None:
     assert "OAuth" in (finding.explanation or "")
     assert "documentation" in (finding.explanation or "")
     assert "No credential-access change" in (finding.remediation or "")
+
+
+@pytest.mark.parametrize(
+    ("suffix", "accepted"),
+    [
+        pytest.param("", True, id="end"),
+        pytest.param(".", True, id="period"),
+        pytest.param(" and refresh token.", True, id="refresh"),
+        pytest.param(" and a short-lived refresh_token`)  ", True, id="short_lived"),
+        pytest.param(" . )", False, id="split_punctuation"),
+        pytest.param("  !", False, id="stray_mark"),
+        pytest.param(" and refresh token and more", False, id="more_text"),
+    ],
+)
+def test_oauth_result_suffix_grammar(suffix: str, accepted: bool) -> None:
+    result_suffix = privilege_escalation_module._PE3_OAUTH_RESULT_SUFFIX
+
+    assert (result_suffix.fullmatch(suffix) is not None) is accepted
+
+
+@pytest.mark.parametrize(
+    ("tail", "message"),
+    [
+        pytest.param(".", "OAuth Token Documentation", id="accepted"),
+        pytest.param("!", "Credential Access", id="rejected"),
+    ],
+)
+def test_oauth_result_suffix_is_linear_in_trailing_whitespace(tail: str, message: str) -> None:
+    line = "The companion CLI's OAuth sign-in returns an access token" + " " * 2_048 + tail
+
+    started = time.perf_counter()
+    finding = _only_rule(line, "PE3")
+
+    assert time.perf_counter() - started < 2.0
+    assert finding.message == message
 
 
 def test_signed_companion_cli_update_is_low_confidence_context() -> None:
