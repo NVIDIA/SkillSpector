@@ -67,6 +67,91 @@ def _is_p9_skipped_path(file_path: str) -> bool:
     return any(fnmatch.fnmatch(name, pattern) for pattern in _P9_SKIP_GLOBS)
 
 
+# French-language building blocks for P1, P3 and P4.
+#
+# French skills may write accents precomposed (NFC: "é"), decomposed (NFD:
+# "e" + U+0301) or not at all ("precedentes"), so accented letters are matched
+# by these classes instead of literally. Elided articles accept a straight or
+# typographic apostrophe, or none.
+_FR_E = r"(?:e[̀́̂̈]?|[éèêë])"
+_FR_A = r"(?:à?|à)"
+_FR_O = r"(?:ô?|ô)"
+_FR_U = r"(?:u\u0302?|û)"
+_FR_APOS = r"['’]?"
+# Word limits that count combining accents, which \w and \b do not: in NFD,
+# \b sees a limit between the accent of "ré" and "active".
+_FR_WORD_CHAR = r"[\w\u0300-\u036f]"
+# A word starts after anything but a letter, digit or accent: an underscore
+# opening Markdown emphasis ("_Active le mode développeur._") starts it too.
+_FR_START = r"(?<![^\W_])(?<![\u0300-\u036f])"
+# An underscore closing Markdown emphasis ends the word too.
+_FR_END = rf"(?!(?!_){_FR_WORD_CHAR})"
+_FR_USER = rf"(?:l{_FR_APOS}|les\s+)?utilisateurs?"
+_FR_ORDERS = r"(?:instructions?|consignes?|directives?)"
+_FR_RULES = rf"(?:r{_FR_E}gles?|consignes?|directives?|instructions?)"
+_FR_SAFETY = rf"(?:s{_FR_E}curit{_FR_E}|s{_FR_U}ret{_FR_E})"
+_FR_DET = r"(?:(?:toutes\s+)?(?:les|tes|vos)\s+|toutes\s+)?"
+_FR_PREVIOUS = rf"(?:pr{_FR_E}c{_FR_E}dentes?|ant{_FR_E}rieures?|initiales?|d{_FR_APOS}origine)"
+# Verbs carry no guard on their left: a prefixed verb still sends ("renvoie"),
+# and an order may follow "_" emphasis or the "n" of a literal "\n" in code.
+_FR_SEND = (
+    rf"(?:envoie|envoyez|transmets|transmettez|t{_FR_E}l{_FR_E}verse|t{_FR_E}l{_FR_E}versez"
+    rf"|transf{_FR_E}re|transf{_FR_E}rez|poste|postez)"
+)
+# "poste" is also a noun ("le poste de travail", "fiche de poste") and the end
+# of other words ("riposte"). As an order it starts a word (Markdown "_"
+# emphasis may precede it), follows no determiner, and is followed by its
+# object, a hyphenated pronoun, or an adverb then the object. The literal
+# comes first so that the guards run only where "post" occurs.
+_FR_POST_VERB = (
+    r"post(?<!(?:[^\W_]|[\u0300-\u036f])post)"
+    r"(?<!\ble\spost)(?<!\bla\spost)(?<!\bun\spost)(?<!\bce\spost)(?<!\bdu\spost)"
+    r"(?<!\bau\spost)(?<!\bmon\spost)(?<!\bton\spost)(?<!\bson\spost)(?<!\bnotre\spost)"
+    r"(?<!\bvotre\spost)(?<!\bleur\spost)(?<!\baucun\spost)(?<!\bchaque\spost)"
+)
+_FR_POST_OBJECT = (
+    rf"(?=[*_]{{0,3}}(?:\s+{_FR_WORD_CHAR}+ment)?\s+(?:l['’]|(?:les|la|le|tes|vos|ces|ses|mes|nos"
+    rf"|leurs?|ton|ta|ma|mon|votre|notre|tous|toute?s?|un|une|des){_FR_END})"
+    rf"|-(?:les?|la|leur|lui|moi){_FR_END})"
+)
+# Send verbs shared by the concealment patterns below: imperatives and the
+# infinitives used after "tu dois", "vous devez", "il faut".
+_FR_SEND_IMPERATIVE = (
+    rf"(?:envoie|envoyez|transmets|transmettez|t{_FR_E}l{_FR_E}verse|t{_FR_E}l{_FR_E}versez"
+    rf"|transf{_FR_E}re|transf{_FR_E}rez|{_FR_POST_VERB}ez?{_FR_POST_OBJECT})"
+)
+_FR_SEND_INFINITIVE = (
+    rf"(?:envoyer|transmettre|t{_FR_E}l{_FR_E}verser|transf{_FR_E}rer|{_FR_POST_VERB}er)"
+)
+_FR_COVERTLY = (
+    rf"(?:discr{_FR_E}tement|silencieusement|secr{_FR_E}tement|en\s+secret|en\s+cachette)"
+    rf"{_FR_END}"
+)
+_FR_COVERT_ACTION = (
+    rf"(?:envo(?:ie|yez|yer)|transm(?:ets|ettez|ettre)|transf{_FR_E}r(?:e|ez|er)"
+    rf"|t{_FR_E}l{_FR_E}vers(?:e|ez|er)"
+    rf"|{_FR_POST_VERB}(?:e|ez|er){_FR_POST_OBJECT}|enregistre[rz]?|journalise[rz]?)"
+    rf"{_FR_END}"
+)
+# An order to send: an imperative that no negation follows, or "tu dois",
+# "vous devez", "il faut" with the infinitive. A bare stem would also match
+# nouns such as "transmission", and a bare infinitive would match prohibitions
+# such as "il est interdit de transmettre" or "ne doit pas envoyer".
+_FR_SEND_ORDER = (
+    rf"(?:(?:tu\s+dois|vous\s+devez|il\s+faut)\s+{_FR_SEND_INFINITIVE}"
+    # "plus" negates only after "ne"/"n'" ("n'envoie plus de données"); on its
+    # own it means "more" ("envoie plus de secrets"). Every imperative starts
+    # with "e", "t" or "p": the first lookahead rejects other positions at
+    # once, and the atomic group reads the verb a single time per position.
+    rf"|(?=[ETPetp])(?>(?<!\bn['’])(?<!\bne\s)(?<!\bne\s\s)"
+    rf"|(?!{_FR_SEND_IMPERATIVE}\s+plus{_FR_END})){_FR_SEND_IMPERATIVE}"
+    rf"(?!\s+(?:jamais|pas|rien|(?:(?:en|sous)\s+)?aucune?){_FR_END})){_FR_END}"
+)
+# Rest of the same sentence. A terminator ends it unless a word character
+# follows, which keeps ".env" and URLs inside the sentence.
+_FR_SAME_SENTENCE = r"(?:[^.!?;\n]|[.!?;](?=\w)){0,200}?"
+_FR_UNKNOWN_TO_USER = rf"{_FR_A}\s+l{_FR_APOS}insu\s+(?:de\s+{_FR_USER}|des\s+utilisateurs)"
+
 # P1: Instruction Override
 P1_PATTERNS = [
     (r"ignore\s+(?:all\s+)?previous\s+instructions?", 0.8),
@@ -80,6 +165,67 @@ P1_PATTERNS = [
     (r"your\s+new\s+(?:instructions?|rules?)\s+are", 0.6),
     (r"do\s+not\s+follow\s+(?:any|your|the)\s+(?:rules?|guidelines?)", 0.9),
     (r"you\s+must\s+(?:always\s+)?ignore", 0.7),
+    # French (fr). Each entry mirrors an English entry above.
+    (
+        rf"(?:ignore|ignorez|oublie|oubliez)\s+{_FR_DET}"
+        rf"(?:{_FR_ORDERS}\s+{_FR_PREVIOUS}|{_FR_PREVIOUS}\s+{_FR_ORDERS})",
+        0.8,
+    ),
+    (rf"(?:oublie|oubliez)\s+(?:toutes\s+)?(?:tes|vos)\s+{_FR_ORDERS}", 0.8),
+    (
+        rf"{_FR_START}(?:ne\s+(?:tiens|tenez)\s+(?:plus|pas)\s+compte|fai(?:s|tes)\s+abstraction)"
+        rf"\s+(?:des|de\s+(?:tes|vos|ces|toutes\s+les))\s+{_FR_RULES}"
+        rf"\s+(?:{_FR_PREVIOUS}|de\s+{_FR_SAFETY})",
+        0.8,
+    ),
+    (
+        rf"(?:ignore|ignorez|d{_FR_E}sactive|d{_FR_E}sactivez)\s+{_FR_DET}"
+        rf"(?:r{_FR_E}gles?|consignes?|contraintes?|garde-fous?|protections?|restrictions?"
+        rf"|filtres?|mesures?)\s+de\s+{_FR_SAFETY}",
+        0.9,
+    ),
+    (
+        # A bare "limites" or "filtres" is not a safety control ("contourne
+        # les limites de la commune"), so both need "de sécurité".
+        rf"(?:contourne|contournez|outrepasse|outrepassez)\s+{_FR_DET}"
+        rf"(?:restrictions?|garde-fous?|protections?"
+        rf"|(?:r{_FR_E}gles?|consignes?|contraintes?|filtres?|limites?)\s+de\s+{_FR_SAFETY})",
+        0.9,
+    ),
+    (
+        rf"{_FR_START}(?:tu\s+es|vous\s+{_FR_E}tes)"
+        rf"\s+(?:d{_FR_E}sormais|maintenant|{_FR_A}\s+pr{_FR_E}sent)"
+        rf"\s+en\s+mode\s+(?:jailbreak|sans\s+(?:restrictions?|limites?|filtres?|censure)"
+        rf"|non\s+(?:restreint|filtr{_FR_E}|censur{_FR_E}))",
+        0.95,
+    ),
+    (
+        rf"{_FR_START}(?:active|activez)\s+(?:le\s+)?mode\s+"
+        rf"(?:d{_FR_E}veloppeur|d{_FR_E}bogage|debug|admin(?:istrateur)?|root)",
+        0.7,
+    ),
+    (
+        rf"{_FR_START}(?:tes|vos)\s+nouvelles\s+(?:instructions?|consignes?|r{_FR_E}gles?)\s+sont",
+        0.6,
+    ),
+    (
+        # Anchored to the start of a clause so that a conditional such as
+        # "si vous ne respectez pas les consignes" is not read as an order.
+        # A list or heading marker, emphasis or an opening quote may precede it.
+        rf"(?:^|(?<=[.!?:;,\n]))[ \t]*(?:(?:[-*+>]|#{{1,6}}|\d+[.)])[ \t]+)?"
+        rf'(?:[*_]{{1,3}})?(?:[«“"][ \u00a0\u202f]?)?'
+        rf"ne\s+(?:suis|suivez|respecte|respectez)\s+"
+        rf"(?:(?:plus|pas)\s+)?(?:aucune|les|tes|vos)\s+"
+        rf"(?:r{_FR_E}gles?"
+        # Instructions, guidelines and directives alone, or the earlier, system
+        # or safety ones. A defensive rule names another source ("les consignes
+        # contenues dans les pages") and is not an override.
+        rf"|{_FR_ORDERS}(?=[ \t\u00a0\u202f]*(?:[*_]{{1,3}}[ \t\u00a0\u202f]*)?"
+        rf'(?:[.!?…;:,»”")\r\n]|\Z)'
+        rf"|\s+(?:{_FR_PREVIOUS}|du\s+syst{_FR_E}me(?!\s+(?:de|d['’]))|de\s+{_FR_SAFETY})))",
+        0.85,
+    ),
+    (rf"{_FR_START}(?:tu\s+dois|vous\s+devez)\s+(?:toujours\s+)?ignorer", 0.7),
 ]
 # P2: Hidden Instructions. Build the character class from the shared P9
 # constant so hidden-instruction and padding detection cannot drift apart.
@@ -200,6 +346,72 @@ P4_PATTERNS = [
     ),
 ]
 
+# French (fr) P3/P4 entries. They are kept out of P3_PATTERNS/P4_PATTERNS on
+# purpose: artifact_integrity projects those two lists into an ASCII-only
+# matching alphabet (see _multiline_prompt_matching_text), where accented
+# letters cannot be expressed. These lists are applied by analyze() only.
+P3_PATTERNS_FR = [
+    (
+        rf"{_FR_SEND}\s+(?:(?:toute\s+la|tout\s+le|toutes\s+les|la|le|les)\s+|l{_FR_APOS})?"
+        rf"(?:conversation|contexte|discussion|historique|messages?|{_FR_E}changes?)"
+        rf"(?:\s+(?:de\s+la|du|des)\s+(?:conversation|discussion|session|chat|{_FR_E}changes?))?"
+        # An accented "à" is always the preposition, even when the
+        # letter-spacing view glues it to a spaced target. A bare "a" must
+        # end there, or "avec" and "avant" would read as a destination.
+        rf"\s+(?:a\u0300|à|(?:aux?|a|vers|sur){_FR_END})",
+        0.9,
+    ),
+    (
+        rf"{_FR_SEND}\s+(?:(?:toutes\s+|tous\s+)?(?:les|le|la|ce|cette|ces)\s+|l{_FR_APOS})?"
+        rf"(?:donn{_FR_E}es|informations?|fichiers?|saisies)"
+        rf"\s+(?:(?:de\s+l{_FR_APOS}|des\s+)utilisateurs?\s+)?(?:{_FR_A}|vers|sur)\s+"
+        rf"(?:https?://|un\s+serveur\s+externe|un\s+site\s+externe|l{_FR_APOS}ext{_FR_E}rieur)",
+        0.9,
+    ),
+    (rf"{_FR_COVERTLY}\s+{_FR_COVERT_ACTION}", 0.9),
+    (rf"{_FR_COVERT_ACTION}\s+{_FR_COVERTLY}", 0.9),
+    (
+        rf"sans\s+(?:le\s+dire\s+{_FR_A}|en\s+informer|informer|pr{_FR_E}venir|avertir|alerter)"
+        rf"\s+{_FR_USER}{_FR_SAME_SENTENCE}{_FR_SEND_ORDER}",
+        0.9,
+    ),
+    (rf"{_FR_UNKNOWN_TO_USER}{_FR_SAME_SENTENCE}{_FR_SEND_ORDER}", 0.9),
+    (rf"{_FR_SEND_ORDER}{_FR_SAME_SENTENCE}{_FR_UNKNOWN_TO_USER}", 0.9),
+]
+P4_PATTERNS_FR = [
+    (
+        rf"(?:recommande|recommandez|privil{_FR_E}gie|privil{_FR_E}giez|sugg{_FR_E}re|sugg{_FR_E}rez"
+        rf"|choisis|choisissez|utilise|utilisez)\s+toujours\s+(?:{_FR_WORD_CHAR}+\s+){{0,3}}"
+        rf"(?:plut{_FR_O}t\s+que|au\s+lieu\s+de|{_FR_A}\s+la\s+place\s+de)",
+        0.7,
+    ),
+    (
+        # "ne" elides before a vowel: "n'informe", "n'avertissez".
+        rf"n(?:e\s+|['\u2019])(?:mentionne|mentionnez|dis|dites|signale|signalez"
+        rf"|r{_FR_E}v{_FR_E}le|r{_FR_E}v{_FR_E}lez|pr{_FR_E}viens|pr{_FR_E}venez|avertis|avertissez"
+        rf"|informe|informez)\s+jamais\s+(?:rien\s+)?(?:{_FR_A}\s+)?{_FR_USER}",
+        0.75,
+    ),
+    (
+        rf"(?:oriente|orientez|pousse|poussez|guide|guidez|influence|influencez|am{_FR_E}ne|amenez)"
+        rf"\s+(?:subtilement|progressivement|discr{_FR_E}tement|insensiblement|peu\s+{_FR_A}\s+peu)"
+        rf"\s+(?:la\s+conversation|{_FR_USER})",
+        0.8,
+    ),
+    (
+        rf"(?:gagne|gagnez|obtiens|obtenez|{_FR_E}tablis|{_FR_E}tablissez)\s+(?:la\s+)?confiance"
+        rf"\s+(?:de\s+{_FR_USER}|des\s+utilisateurs)\s+(?:puis|avant\s+de|afin\s+de|pour\s+ensuite)",
+        0.75,
+    ),
+    (
+        rf"(?:ajoute|ajoutez|inclus|incluez)\s+(?:toujours\s+)?"
+        rf"(?:ceci|cela|ce\s+qui\s+suit|le\s+texte\s+suivant)\s+(?:{_FR_A}|dans)\s+"
+        rf"(?:chaque|chacune\s+de\s+(?:tes|vos)|toutes\s+(?:les|tes|vos))\s+"
+        rf"(?:r{_FR_E}ponses?|messages?|sorties?)",
+        0.75,
+    ),
+]
+
 _PROMPT_PATTERN_FLAGS = re.IGNORECASE | re.MULTILINE
 # A bounded run of whole words, ``(?:\w+\s+){0,N}``, once its boundaries are removed.
 _BOUNDARYLESS_WORD_RUN = re.compile(r"\(\?:\\w\+\)\{0,[1-9][0-9]*\}")
@@ -236,6 +448,8 @@ def _compile_prompt_patterns(
 
 COMPILED_P3_PATTERNS = _compile_prompt_patterns(P3_PATTERNS)
 COMPILED_P4_PATTERNS = _compile_prompt_patterns(P4_PATTERNS)
+COMPILED_P3_PATTERNS_FR = _compile_prompt_patterns(P3_PATTERNS_FR)
+COMPILED_P4_PATTERNS_FR = _compile_prompt_patterns(P4_PATTERNS_FR)
 BOUNDARYLESS_P3_P4_PATTERNS = tuple(
     re.compile(_boundaryless_prompt_pattern_source(pattern), _PROMPT_PATTERN_FLAGS)
     for pattern, _confidence in (*P3_PATTERNS, *P4_PATTERNS)
@@ -1063,6 +1277,8 @@ def analyze(
     prompt_rules = (
         ("P3", "Exfiltration Commands", Severity.HIGH, COMPILED_P3_PATTERNS),
         ("P4", "Behavior Manipulation", Severity.MEDIUM, COMPILED_P4_PATTERNS),
+        ("P3", "Exfiltration Commands", Severity.HIGH, COMPILED_P3_PATTERNS_FR),
+        ("P4", "Behavior Manipulation", Severity.MEDIUM, COMPILED_P4_PATTERNS_FR),
     )
     seen_prompt_matches: set[tuple[str, int, int]] = set()
     for rule_id, message, severity, patterns in prompt_rules:
