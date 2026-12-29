@@ -72,7 +72,7 @@ def _requires(node: Node, check_runtime: Callable[[], None]) -> bool:
     check_runtime()
     try:
         tree = ast.parse(node.value, mode="eval")
-    except (SyntaxError, ValueError, RecursionError):
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
         return False
     check_runtime()
     # This recognizes label expressions; it never evaluates them.
