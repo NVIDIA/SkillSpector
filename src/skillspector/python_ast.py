@@ -1952,7 +1952,7 @@ def parse_python_source(content: str, filename: str) -> ParsedPythonFile:
     lines = [line.rstrip("\r\n") for line in _python_source_lines(content)]
     try:
         tree = ast.parse(content, filename=filename)
-    except (SyntaxError, ValueError, RecursionError) as exc:
+    except (SyntaxError, ValueError, MemoryError, RecursionError) as exc:
         return ParsedPythonFile(
             tree=None,
             import_aliases={},

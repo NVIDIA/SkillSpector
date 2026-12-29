@@ -3166,7 +3166,7 @@ def _python_stdin_script_is_data_only(script: str) -> bool:
         return False
     try:
         tree = ast.parse(script, mode="exec")
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
         return False
 
     for node in ast.walk(tree):

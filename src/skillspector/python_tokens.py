@@ -144,7 +144,7 @@ def _python_literal_spans_uncached(
         with _PYTHON_OWNERSHIP_PARSE_LOCK, warnings.catch_warnings():
             warnings.simplefilter("ignore")
             ast.parse(content)
-    except (SyntaxError, ValueError, RecursionError):
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
         return None
     check_runtime()
     line_starts = [0]
@@ -281,7 +281,7 @@ def python_literal_field_text(field: str, *, raw: bool, limit: int) -> str | Non
     delimiter = '"""'
     try:
         joined = ast.parse(("rf" if raw else "f") + delimiter + field + delimiter, mode="eval").body
-    except (ValueError, SyntaxError, RecursionError):
+    except (ValueError, SyntaxError, MemoryError, RecursionError):
         return None
     if not isinstance(joined, ast.JoinedStr) or len(joined.values) != 1:
         return None
