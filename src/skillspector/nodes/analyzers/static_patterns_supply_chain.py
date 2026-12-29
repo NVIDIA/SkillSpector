@@ -4037,9 +4037,7 @@ MAX_SC11_LINK_ONLY_ENTRIES = 10_000
 # Bound on link-to-link hops followed (lexically, inside the skill root) when
 # classifying an internal link.
 MAX_SC11_LINK_HOPS = 8
-# SC11 also has its own processing budget (thread CPU seconds), so classifying links can
-# never leave SC8 less than the rest of its MAX_SC8_ANALYSIS_SECONDS, whatever the
-# link limit below is set to. Links past it are not read and the omission is recorded.
+MAX_SC11_HELD_DIRECTORIES = 16
 MAX_SC11_ANALYSIS_SECONDS = 1.0
 # SC11 has its own output budget so that links can never spend SC8's. Clients can
 # change it (SKILLSPECTOR_SC11_MAX_FINDINGS): a bundle that vendors a large tree can
@@ -4280,6 +4278,7 @@ _SC11_CAN_PIN = (
 
 
 _SC11_HANDLES = _SC11_WINDOWS_HANDLES or _PosixHandles()
+_SC11_OUT_OF_HANDLES = frozenset({errno.EMFILE, errno.ENFILE})
 
 
 def _sc11_can_pin() -> bool:
@@ -4356,24 +4355,56 @@ def _sc11_root_handle(root: Path, root_fd: int | None) -> int:
     return _SC11_HANDLES.open_root(root)
 
 
-def _sc11_open_pinned_directory(
-    root: Path, relative_directory: str, root_fd: int | None = None
-) -> int:
-    """Open a directory below the root through no-follow, handle-relative opens.
+class _Sc11DirectoryChain:
+    def __init__(self, root_fd: int) -> None:
+        self._root_fd = root_fd
+        self._names: list[str] = []
+        self._fds: list[int] = []
 
-    Raises ``OSError`` when any component is not a real directory any more, so a
-    directory replaced by a link after it was queued is never enumerated.
-    """
-    fd = _sc11_root_handle(root, root_fd)
-    try:
-        for name in (part for part in relative_directory.split("/") if part):
-            child = _SC11_HANDLES.open_child(fd, name)
-            _SC11_HANDLES.close(fd)
-            fd = child
-    except BaseException:
-        _SC11_HANDLES.close(fd)
-        raise
-    return fd
+    def open(self, relative_directory: str) -> int:
+        names = [part for part in relative_directory.split("/") if part]
+        try:
+            return self._descend(names, max(1, MAX_SC11_HELD_DIRECTORIES))
+        except OSError as exc:
+            if exc.errno not in _SC11_OUT_OF_HANDLES:
+                raise
+        self.close()
+        return self._descend(names, 1)
+
+    def scandir(self, relative_directory: str, handle: int) -> Any:
+        try:
+            return _SC11_HANDLES.scandir(handle)
+        except OSError as exc:
+            if exc.errno not in _SC11_OUT_OF_HANDLES:
+                raise
+        self.close()
+        names = [part for part in relative_directory.split("/") if part]
+        return _SC11_HANDLES.scandir(self._descend(names, 1))
+
+    def _descend(self, names: list[str], limit: int) -> int:
+        shared = 0
+        for held, wanted in zip(self._names, names, strict=False):
+            if held != wanted:
+                break
+            shared += 1
+        while len(self._names) > shared:
+            self._names.pop()
+            if self._fds:
+                _SC11_HANDLES.close(self._fds.pop())
+        if not self._fds:
+            self._names.clear()
+        for name in names[len(self._names) :]:
+            parent = self._fds[-1] if self._fds else self._root_fd
+            self._fds.append(_SC11_HANDLES.open_child(parent, name))
+            self._names.append(name)
+            if len(self._fds) > limit:
+                _SC11_HANDLES.close(self._fds.pop(0))
+        return self._fds[-1] if self._fds else self._root_fd
+
+    def close(self) -> None:
+        self._names.clear()
+        while self._fds:
+            _SC11_HANDLES.close(self._fds.pop())
 
 
 def _sc11_classify_link(
@@ -4625,14 +4656,18 @@ def _scan_shipped_bytecode(
             root_fd = _SC11_HANDLES.open_root(skill_path)
         except OSError:
             root_fd = None
+    chain = None if root_fd is None else _Sc11DirectoryChain(root_fd)
     try:
         return _scan_shipped_bytecode_walk(
             skill_path,
             timeout_seconds=timeout_seconds,
             max_findings=max_findings,
             root_fd=root_fd,
+            chain=chain,
         )
     finally:
+        if chain is not None:
+            chain.close()
         if root_fd is not None:
             _SC11_HANDLES.close(root_fd)
 
@@ -4643,6 +4678,7 @@ def _scan_shipped_bytecode_walk(
     timeout_seconds: float | None = None,
     max_findings: int | None = None,
     root_fd: int | None = None,
+    chain: _Sc11DirectoryChain | None,
 ) -> _ShippedBytecodeScanResult:
     """Discover shipped bytecode with deterministic aggregate resource bounds.
 
@@ -4818,6 +4854,8 @@ def _scan_shipped_bytecode_walk(
                     )
                 )
             return
+        if chain is not None:
+            chain.close()
         link_started_at = time.thread_time()
         try:
             emit_symlink_finding(relative_path)
@@ -4967,9 +5005,9 @@ def _scan_shipped_bytecode_walk(
         directory_overflow = False
         runtime_stop = False
         dir_fd: int | None = None
-        if pinned_traversal:
+        if chain is not None:
             try:
-                dir_fd = _sc11_open_pinned_directory(root, relative_directory, root_fd)
+                dir_fd = chain.open(relative_directory)
             except OSError as exc:
                 # Queued as a real directory, but no longer one: never enumerate it.
                 add_limitation(
@@ -4999,7 +5037,9 @@ def _scan_shipped_bytecode_walk(
             continue
         try:
             scanning: Any = (
-                os.scandir(directory) if dir_fd is None else _SC11_HANDLES.scandir(dir_fd)
+                os.scandir(directory)
+                if chain is None or dir_fd is None
+                else chain.scandir(relative_directory, dir_fd)
             )
             with scanning as scanner:
                 for entry in scanner:
@@ -5043,9 +5083,6 @@ def _scan_shipped_bytecode_walk(
                 )
             )
             continue
-        finally:
-            if dir_fd is not None:
-                _SC11_HANDLES.close(dir_fd)
         if directory_overflow:
             if runtime_stop:
                 break

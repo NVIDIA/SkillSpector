@@ -56,7 +56,7 @@ The SC11 limit has its own budget, so links never displace SC8 bytecode findings
 limit are not read and the omission is recorded as a limitation; links are read in directory order,
 not by severity, so a lower limit weakens coverage. SC11 also has a fixed 1-second CPU budget
 (measured on a Mac: 5,000 links of 40-component targets took 2.9 s unbudgeted, so the link limit alone
-does not bound the time), which always leaves SC8 at least 4 of its shared 5 seconds. Links past the
+does not bound the time). Walking the tree also counts against SC8's 5 seconds. Links past the SC11
 time budget are not read, and the omission is recorded the same way.
 
 The 64 MiB ceiling accounts for the canonical raw bytes retained for analysis. Local decoded text

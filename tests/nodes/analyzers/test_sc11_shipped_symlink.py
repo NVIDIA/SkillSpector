@@ -963,6 +963,217 @@ def test_sc11_queued_vendor_directory_swapped_before_its_scan_is_not_enumerated(
     )
 
 
+def _deep_bundle(tmp_path: Path, depth: int, leaves: int) -> tuple[Path, str]:
+    skill = _skill(tmp_path)
+    relative = "/".join(f"d{index:02d}" for index in range(depth))
+    deep = skill / relative
+    deep.mkdir(parents=True)
+    for index in range(leaves):
+        (deep / f"n{index:02d}").mkdir()
+    late = f"n{leaves - 1:02d}/late.pyc"
+    (deep / late).write_bytes(b"x")
+    return skill, f"{relative}/{late}"
+
+
+@needs_pinning
+def test_sc11_walk_opens_each_directory_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skill, late = _deep_bundle(tmp_path, depth=30, leaves=20)
+    (skill / late).parent.parent.joinpath("node_modules").mkdir()
+    handles = supply_chain._SC11_HANDLES
+    real_open_child = handles.open_child
+    opened: list[str] = []
+
+    def opening(parent, name, **kwargs):
+        if not kwargs:
+            opened.append(name)
+        return real_open_child(parent, name, **kwargs)
+
+    monkeypatch.setattr(handles, "open_child", opening)
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+    monkeypatch.undo()
+
+    assert late in {f.file for f in result.findings if f.rule_id == "SC8"}
+    assert len(opened) == 30 + 20 + 1
+
+
+def _track_walk_handles(
+    monkeypatch: pytest.MonkeyPatch, budget: int
+) -> tuple[list[int], list[int], list[str]]:
+    handles = supply_chain._SC11_HANDLES
+    real_open_root, real_dup = handles.open_root, handles.dup
+    real_open_child, real_close = handles.open_child, handles.close
+    real_scandir = handles.scandir
+    live: list[int] = []
+    peak = [0]
+    refused: list[str] = []
+
+    def take(call: str, needed: int) -> None:
+        if len(live) + needed > budget:
+            refused.append(call)
+            raise OSError(errno.EMFILE, "too many open files", call)
+
+    def track(handle: int) -> int:
+        live.append(handle)
+        peak[0] = max(peak[0], len(live))
+        return handle
+
+    def opening(parent, name, **kwargs):
+        if kwargs:
+            return real_open_child(parent, name, **kwargs)
+        take("open_child", 1)
+        return track(real_open_child(parent, name))
+
+    def scanning(handle):
+        take("scandir", 1)
+        return real_scandir(handle)
+
+    def closing(handle: int) -> None:
+        if handle in live:
+            live.remove(handle)
+        real_close(handle)
+
+    monkeypatch.setattr(handles, "open_root", lambda path: track(real_open_root(path)))
+    monkeypatch.setattr(handles, "dup", lambda handle: track(real_dup(handle)))
+    monkeypatch.setattr(handles, "open_child", opening)
+    monkeypatch.setattr(handles, "scandir", scanning)
+    monkeypatch.setattr(handles, "close", closing)
+    return live, peak, refused
+
+
+@needs_pinning
+@pytest.mark.parametrize("budget", [4, 5, 8])
+def test_sc11_walk_keeps_going_when_it_cannot_hold_every_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: int
+) -> None:
+    skill, late = _deep_bundle(tmp_path, depth=8, leaves=3)
+    live, _, refused = _track_walk_handles(monkeypatch, budget)
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+    monkeypatch.undo()
+
+    assert refused
+    assert late in {f.file for f in result.findings if f.rule_id == "SC8"}
+    assert not result.limitations
+    assert live == []
+
+
+@needs_pinning
+def test_sc11_walk_holds_no_ancestors_while_a_link_is_classified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skill, _ = _deep_bundle(tmp_path, depth=8, leaves=3)
+    deep = skill / "/".join(f"d{index:02d}" for index in range(8))
+    _link("n00", deep / "inside")
+    live, _, _ = _track_walk_handles(monkeypatch, 1000)
+    real_classify = supply_chain._sc11_classify_link
+    held: list[int] = []
+
+    def classifying(*args, **kwargs):
+        held.append(len(live))
+        return real_classify(*args, **kwargs)
+
+    monkeypatch.setattr(supply_chain, "_sc11_classify_link", classifying)
+    supply_chain._scan_shipped_bytecode(str(skill))
+    monkeypatch.undo()
+
+    assert held == [1]
+
+
+@needs_pinning
+@pytest.mark.parametrize(
+    ("limit_name", "limit", "links_read"),
+    [("MAX_SC11_FINDINGS", 1, 1), ("MAX_SC11_ANALYSIS_SECONDS", 0.0, 0)],
+)
+def test_sc11_links_past_the_limit_do_not_make_the_walk_reopen_ancestors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    limit_name: str,
+    limit: float,
+    links_read: int,
+) -> None:
+    skill, late = _deep_bundle(tmp_path, depth=20, leaves=10)
+    deep = skill / "/".join(f"d{index:02d}" for index in range(20))
+    for index in range(10):
+        _link("gone", deep / f"n{index:02d}" / "extra")
+    monkeypatch.setattr(supply_chain, limit_name, limit)
+    handles = supply_chain._SC11_HANDLES
+    real_open_child = handles.open_child
+    real_classify = supply_chain._sc11_classify_link
+    opened: list[str] = []
+    classified: list[int] = []
+
+    def opening(parent, name, **kwargs):
+        if not kwargs:
+            opened.append(name)
+        return real_open_child(parent, name, **kwargs)
+
+    def classifying(*args, **kwargs):
+        before = len(opened)
+        result = real_classify(*args, **kwargs)
+        classified.append(len(opened) - before)
+        del opened[before:]
+        return result
+
+    monkeypatch.setattr(handles, "open_child", opening)
+    monkeypatch.setattr(supply_chain, "_sc11_classify_link", classifying)
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+    monkeypatch.undo()
+
+    assert late in {f.file for f in result.findings if f.rule_id == "SC8"}
+    assert len([f for f in result.findings if f.rule_id == "SC11"]) == links_read
+    assert len(classified) == links_read
+    assert len(opened) == 20 + 10 + 20 * links_read
+
+
+@needs_pinning
+def test_sc11_walk_bounds_held_handles_and_reopens_what_it_released(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skill = _skill(tmp_path)
+    late = {"a/b/c/d/e/f/late.pyc", "a/z/late.pyc"}
+    for relative in late:
+        (skill / relative).parent.mkdir(parents=True, exist_ok=True)
+        (skill / relative).write_bytes(b"x")
+    monkeypatch.setattr(supply_chain, "MAX_SC11_HELD_DIRECTORIES", 2)
+    live, peak, _ = _track_walk_handles(monkeypatch, 1000)
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+    monkeypatch.undo()
+
+    assert {f.file for f in result.findings if f.rule_id == "SC8"} == late
+    assert not result.limitations
+    assert peak[0] == 4
+    assert live == []
+
+
+@needs_pinning
+def test_sc11_held_ancestor_swapped_for_a_link_is_not_followed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = tmp_path / "outside"
+    (outside / "b").mkdir(parents=True)
+    (outside / "b" / "outside.pyc").write_bytes(b"x")
+    skill = _skill(tmp_path)
+    (skill / "a" / "b").mkdir(parents=True)
+    (skill / "a" / "b" / "inside.pyc").write_bytes(b"x")
+    handles = supply_chain._SC11_HANDLES
+    real_open_child = handles.open_child
+    state = {"swapped": False}
+
+    def opening(parent, name, **kwargs):
+        if name == "b" and not kwargs and not state["swapped"]:
+            state["swapped"] = True
+            _swap_directory_for_link(skill / "a", skill / "moved", outside)
+        return real_open_child(parent, name, **kwargs)
+
+    monkeypatch.setattr(handles, "open_child", opening)
+    result = supply_chain._scan_shipped_bytecode(str(skill))
+    monkeypatch.undo()
+
+    assert state["swapped"]
+    assert {f.file for f in result.findings if f.rule_id == "SC8"} == {"a/b/inside.pyc"}
+
+
 @needs_pinning
 def test_sc11_opens_the_skill_root_once_and_reuses_the_handle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2097,9 +2308,13 @@ def test_sc11_walk_reads_the_root_spelling_through_the_pinned_root(
         root_fd = handles.open_root(str(tmp_path / "skill"))
     else:
         root_fd = os.open(tmp_path / "skill", os.O_RDONLY)
+    chain = supply_chain._Sc11DirectoryChain(root_fd)
     try:
-        supply_chain._scan_shipped_bytecode_walk(str(tmp_path / "skill"), root_fd=root_fd)
+        supply_chain._scan_shipped_bytecode_walk(
+            str(tmp_path / "skill"), root_fd=root_fd, chain=chain
+        )
     finally:
+        chain.close()
         if handles is not None:
             handles.close(root_fd)
         else:
