@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A literal argument list is checked like the equivalent command string."""
 
 from __future__ import annotations
 
@@ -102,34 +101,27 @@ def test_asyncio_runtime_values_and_unknown_calls_are_skipped(body: str) -> None
 @pytest.mark.parametrize(
     ("argv", "command"),
     [
-        # POSIX shells by any path, with or without ``.exe``, in any case.
         ('["bash.exe", "-c", "rm -rf /"]', "rm -rf /"),
         ('["BASH.EXE", "-lc", "rm -rf /"]', "rm -rf /"),
         (r'["C:\\Program Files\\Git\\bin\\bash.exe", "-c", "rm -rf /"]', "rm -rf /"),
         ('["C:/Program Files/Git/bin/sh.exe", "-c", "rm -rf /"]', "rm -rf /"),
-        # ``env`` in front of a shell, with its options and assignments.
         ('["/usr/bin/env", "bash", "-c", "rm -rf /"]', "rm -rf /"),
         ('["env", "-i", "PATH=/bin", "sh", "-c", "rm -rf /"]', "rm -rf /"),
         ('["env", "-u", "HOME", "sh", "-c", "rm -rf /"]', "rm -rf /"),
-        # Option clusters and option values before the script.
         ('["bash", "-ce", "rm -rf /"]', "rm -rf /"),
         ('["bash", "-o", "pipefail", "-c", "rm -rf /"]', "rm -rf /"),
         ('["sh", "+o", "nounset", "-c", "rm -rf /"]', "rm -rf /"),
         ('["fish", "-c", "rm -rf /"]', "rm -rf /"),
         ('["bash", "+x", "-c", "rm -rf /"]', "rm -rf /"),
-        # Several cmd words are quoted as Windows quotes them when it joins them.
         (r'["cmd", "/c", "echo", "a\"b"]', r"echo a\"b"),
-        # env options that take a value, bundled options, and -S.
         ('["env", "-iu", "HOME", "sh", "-c", "rm -rf /"]', "rm -rf /"),
         ('["env", "-P", "/bin", "sh", "-c", "rm -rf /"]', "rm -rf /"),
         ('["env", "-S", "sh -c \'rm -rf /\'"]', "rm -rf /"),
         ('["env", "env", "sh", "-c", "rm -rf /"]', "rm -rf /"),
-        # cmd: one word is the command line, several words are joined as Windows does.
         (r'["cmd", "/c", "rd /s /q C:\\"]', "rd /s /q C:\\"),
         (r'["CMD.EXE", "/C", "del", "/f", "C:\\x y"]', "del /f ARG"),
         (r'["cmd", "/d", "/s", "/k", "echo hi"]', "echo hi"),
         ('["cmd", "/r", "echo", "rm -rf /"]', "echo ARG"),
-        # PowerShell: -Command by any unambiguous prefix, the rest joined.
         (
             r'["powershell", "-NoProfile", "-Command", "Remove-Item -Force C:\\x"]',
             r"Remove-Item -Force C:\x",
@@ -153,21 +145,18 @@ def test_windows_and_wrapped_shells_are_unwrapped(argv: str, command: str) -> No
 @pytest.mark.parametrize(
     ("argv", "command"),
     [
-        # Not a shell invocation: the words stay a plain command, spaces are data.
         ('["bash.exe", "script.sh"]', "bash.exe script.sh"),
         ('["cmd", "/c"]', "cmd /c"),
         ('["cmd", "echo hi"]', "cmd ARG"),
         ('["powershell", "-File", "run.ps1"]', "powershell -File run.ps1"),
         ('["powershell", "-EncodedCommand", "AAAA"]', "powershell -EncodedCommand AAAA"),
         ('["powershell", "-Command"]', "powershell -Command"),
-        # Other -C... parameters are not -Command, and a bare dash is not a parameter.
         (
             '["powershell", "-ConfigurationName", "x", "Get-Date"]',
             "powershell -ConfigurationName x Get-Date",
         ),
         ('["powershell", "-", "Get-Date"]', "powershell - Get-Date"),
         ('["pwsh", "-Culture", "en-US", "Get-Date"]', "pwsh -Culture en-US Get-Date"),
-        # What follows a script file or -File belongs to that script, not to the shell.
         ('["bash", "build.sh", "-c", "Release"]', "bash build.sh -c Release"),
         ('["sh", "./gen.sh", "-c", "rm -rf /tmp/x"]', "sh ./gen.sh -c ARG"),
         ('["pwsh", "-File", "a.ps1", "-c", "x"]', "pwsh -File a.ps1 -c x"),
@@ -209,8 +198,6 @@ def test_a_long_env_prefix_is_read_only_up_to_a_bound() -> None:
         + ', "sh", "-c", "rm -rf /"])\n'
     )
 
-    # Sixteen words are skipped; the rest is no longer an ``env`` invocation, so the
-    # script is not unwrapped (and the work per call stays bounded).
     assert literal_argv_commands(source) == [(2, "A=1 A=1 A=1 A=1 sh -c ARG")]
 
 
@@ -282,7 +269,7 @@ def test_more_env_and_shell_option_forms(argv: str, expected: str) -> None:
     ("argv", "expected"),
     [
         ('["env", "-Ssudo id"]', "sudo id"),
-        ('["env", "-S\'sudo id\'"]', "ARG"),  # a program literally named `sudo id`
+        ('["env", "-S\'sudo id\'"]', "ARG"),
         ('["env", "-Ssudo id", "-n"]', "sudo id -n"),
         ('["env", "-ia", "x", "sudo", "id"]', "sudo id"),
         ('["bash", "--", "-c", "sudo id"]', "bash -- -c ARG"),
@@ -295,7 +282,6 @@ def test_attached_split_string_and_end_of_shell_options(argv: str, expected: str
     assert [text for _, text in literal_argv_commands(source)] == [expected]
 
 
-# Ordinary text evidence placed after the lists; the list pass must never cost it.
 _TEXT_EVIDENCE = "import os\nos.system('sudo su')\nP = '/etc/shadow'\n"
 
 

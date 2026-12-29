@@ -379,11 +379,6 @@ def defer_pattern_limit(error: _StaticResourceLimitError) -> None:
 
 @contextmanager
 def isolated_pattern_scan() -> Iterator[list[_StaticResourceLimitError]]:
-    """Scan derived text without charging the current file's finding budget.
-
-    Findings built inside are not counted or retained for the file, and limits
-    deferred inside are handed to the caller. The artifact deadline still applies.
-    """
     outer = _ACTIVE_FINDING_BUDGET.get()
     private = None
     if outer is not None:
