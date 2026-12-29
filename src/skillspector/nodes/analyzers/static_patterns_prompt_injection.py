@@ -201,6 +201,8 @@ P4_PATTERNS = [
 ]
 
 _PROMPT_PATTERN_FLAGS = re.IGNORECASE | re.MULTILINE
+# A bounded run of whole words, ``(?:\w+\s+){0,N}``, once its boundaries are removed.
+_BOUNDARYLESS_WORD_RUN = re.compile(r"\(\?:\\w\+\)\{0,[1-9][0-9]*\}")
 
 
 def _boundaryless_prompt_pattern_source(pattern: str) -> str:
@@ -210,11 +212,17 @@ def _boundaryless_prompt_pattern_source(pattern: str) -> str:
     artifact-integrity view removes those boundaries, URL punctuation, and the
     possessive apostrophe. Reject any new whitespace construct instead of
     silently compiling a divergent fail-closed grammar.
+
+    Without boundaries, a bounded word run ``(?:\\w+){0,N}`` matches exactly
+    the same strings as ``\\w*``, but backtracks through every split of the run
+    into up to N words. Write it as ``\\w*`` so a condensed phrase is matched
+    in quadratic rather than quartic time.
     """
     unsupported_whitespace = re.search(r"\\s(?!\+)", pattern)
     if unsupported_whitespace is not None:
         raise ValueError(f"unsupported prompt-pattern whitespace: {pattern!r}")
-    return pattern.replace(r"\s+", "").replace("://", "").replace("'", "")
+    condensed = pattern.replace(r"\s+", "").replace("://", "").replace("'", "")
+    return _BOUNDARYLESS_WORD_RUN.sub(lambda _match: r"\w*", condensed)
 
 
 def _compile_prompt_patterns(

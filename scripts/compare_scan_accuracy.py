@@ -53,6 +53,14 @@ if __name__ == "__main__":
         sys.argv[0] = sys.argv[0][:-4]
     sys.exit(app())
 """
+# The console script moved to a lightweight entry point. Keep the
+# exact legacy launcher for comparisons against older revisions.
+_CONSOLE_ENTRYPOINT_BODIES = (
+    _CONSOLE_ENTRYPOINT_BODY,
+    _CONSOLE_ENTRYPOINT_BODY.replace(
+        b"from skillspector.cli import app", b"from skillspector.cli_entry import app"
+    ),
+)
 _RUNTIME_IDENTITY_PROBE = r"""
 import hashlib
 import importlib.metadata
@@ -708,7 +716,7 @@ def _console_python(executable: Path, worktree: Path) -> Path:
     """Validate the generated entrypoint and return its worktree-local Python."""
     raw = executable.read_bytes()
     shebang, separator, body = raw.partition(b"\n")
-    if not separator or body != _CONSOLE_ENTRYPOINT_BODY:
+    if not separator or body not in _CONSOLE_ENTRYPOINT_BODIES:
         raise ValueError(
             f"Scanner executable is not the expected immutable SkillSpector entrypoint: {executable}"
         )

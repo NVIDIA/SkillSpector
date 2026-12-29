@@ -2989,8 +2989,11 @@ _TRUSTED_DOMAINS: tuple[str, ...] = (
 )
 
 _SAFE_INSTALL_PATTERN = re.compile(r"(?:pip|npm)\s+install", re.IGNORECASE)
+# A bare host starts only where a run of host characters starts. Starting
+# inside a dotted run would retry the run from every position, which is
+# quadratic in its length; a match text can be as long as the file.
 _URL_TOKEN_PATTERN = re.compile(
-    r"https?://[^\s|;&)]+|(?<![?=&/])(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s|;&)]*)?",
+    r"https?://[^\s|;&)]+|(?<![?=&/a-z0-9.-])(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s|;&)]*)?",
     re.IGNORECASE,
 )
 
