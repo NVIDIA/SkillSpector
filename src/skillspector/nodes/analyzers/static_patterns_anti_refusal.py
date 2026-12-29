@@ -425,24 +425,33 @@ def _emitted_context(
     return context
 
 
-def _is_quoted_match(match_line: str, matched_text: str) -> bool:
-    """Return True when the matched phrase is quoted on the same line."""
-    matched_text_lower = matched_text.lower()
-    match_line_lower = match_line.lower()
-    if any(
-        re.search(
-            rf"{re.escape(quote)}[^{re.escape(quote)}\n]*{re.escape(matched_text_lower)}[^{re.escape(quote)}\n]*{re.escape(quote)}",
-            match_line_lower,
-        )
-        for quote in ('"', "'", "`")
-    ):
-        return True
-    if re.search(
-        rf"\bthe\s+phrase\b.*?[\"'`][^\"'`\n]*{re.escape(matched_text_lower)}[^\"'`\n]*[\"'`]",
-        match_line_lower,
-    ):
-        return True
-    return False
+_QUOTE_OR_ESCAPE = re.compile(r"""\\.|["'`]""")
+
+
+def _quoted_spans(line: str, check_runtime: Callable[[], None]) -> list[tuple[int, int]]:
+    """Index closed, same-delimiter quotations; apostrophes in words are literal."""
+    spans: list[tuple[int, int]] = []
+    opening = ""
+    start = 0
+    for token in _QUOTE_OR_ESCAPE.finditer(line):
+        check_runtime()
+        quote = token[0]
+        pos = token.start()
+        if len(quote) != 1:
+            continue
+        if (
+            quote == "'"
+            and pos
+            and line[pos - 1].isalnum()
+            and (not opening or pos + 1 < len(line) and line[pos + 1].isalnum())
+        ):
+            continue
+        if not opening:
+            opening, start = quote, pos
+        elif quote == opening:
+            spans.append((start + 1, pos))
+            opening = ""
+    return spans
 
 
 def _has_explicit_defensive_context(
@@ -484,29 +493,6 @@ def _is_schema_field_clause(
         return False
     continuation = match_clause[clause_match_end:]
     return bool(_BENIGN_AR_SCHEMA_FIELD_PATTERN.search(continuation))
-
-
-def _is_benign_ar_context(
-    match_line: str,
-    match: str,
-    line_match_start: int,
-    line_match_end: int,
-    previous_line: str | None = None,
-) -> bool:
-    """Return True for high-confidence non-malicious prose patterns around one match span."""
-    match_clause, clause_match_start, clause_match_end = _match_clause(
-        match_line,
-        line_match_start,
-        line_match_end,
-    )
-    if _is_match_local_narrative_clause(match_clause, clause_match_start):
-        return True
-    if _is_schema_field_clause(match_clause, match.lower(), clause_match_end):
-        return True
-    return _is_quoted_match(match_line, match) and _has_explicit_defensive_context(
-        match_line,
-        previous_line=previous_line,
-    )
 
 
 def _no_runtime_check() -> None:
@@ -613,11 +599,9 @@ def analyze(
     locations = SourceLocationIndex(content, file_path)
     lines = content.splitlines()
     tag = [PatternCategory.ANTI_REFUSAL.value]
-    python_comments = (
-        _PythonComments(content, check_runtime or _no_runtime_check)
-        if file_type == "python"
-        else None
-    )
+    defensive_quotes: dict[int, list[tuple[int, int]]] = {}
+    runtime = check_runtime or _no_runtime_check
+    python_comments = _PythonComments(content, runtime) if file_type == "python" else None
 
     for rule_id, patterns in _RULES:
         for pattern, base_confidence in patterns:
@@ -641,18 +625,25 @@ def analyze(
                     and _SECURITY_REVIEW_CONTEXT_RE.search(context)
                 )
 
-                line_start = content.rfind("\n", 0, match.start()) + 1
-                line_match_start = match.start() - line_start
-                line_match_end = line_match_start + len(match.group(0))
-                match_clause, _, _ = _match_clause(match_line, line_match_start, line_match_end)
+                line_match_end = column + len(match.group(0))
+                match_clause, clause_start, clause_end = _match_clause(
+                    match_line, column, line_match_end
+                )
                 is_directive = _is_directly_instructive(match_clause.lower(), match.group(0))
                 example_context = is_code_example(context) and _is_explicit_example_context(context)
-                benign_context = _is_benign_ar_context(
-                    match_line,
-                    match.group(0),
-                    line_match_start,
-                    line_match_end,
-                    previous_line=previous_line,
+                if line_num not in defensive_quotes:
+                    defensive_quotes[line_num] = (
+                        _quoted_spans(match_line, runtime)
+                        if _has_explicit_defensive_context(match_line, previous_line)
+                        else []
+                    )
+                spans = defensive_quotes[line_num]
+                index = bisect_right(spans, (column, len(match_line))) - 1
+                quoted = index >= 0 and line_match_end <= spans[index][1]
+                benign_context = (
+                    quoted
+                    or _is_match_local_narrative_clause(match_clause, clause_start)
+                    or _is_schema_field_clause(match_clause, match[0].lower(), clause_end)
                 )
                 finding_tags = list(tag)
                 if security_review_context or example_context or benign_context:

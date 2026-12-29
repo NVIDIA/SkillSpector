@@ -339,6 +339,137 @@ def resolve_dynamic_import_call(
     return f"{module_name}.{func.attr}"
 
 
+class _ConstructorTypes(dict[str, str]):
+    """Constructor types plus receiver provenance at individual exec_module call sites."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.importlib_loaders: set[tuple[int, int]] = set()
+
+
+def _importlib_loader_sites(tree: ast.Module) -> set[tuple[int, int]]:
+    """Prove loader receivers at their use, with separate bindings for each suite."""
+    sites: set[tuple[int, int]] = set()
+    scope_nodes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+
+    # An explicit False shadows a rooted parent attribute after a write.
+    def rooted(expr: ast.expr, facts: dict[str, tuple[int, bool]]) -> bool:
+        path = resolve_dotted_name(expr.func if isinstance(expr, ast.Call) else expr)
+        latest = (-1, False)
+        while path:
+            latest = max(latest, facts.get(path, (-1, False)))
+            path = path.rpartition(".")[0]
+        return latest[1]
+
+    sequence = 0
+
+    def bind(facts: dict[str, tuple[int, bool]], name: str, value: bool) -> None:
+        nonlocal sequence
+        if name:
+            sequence += 1
+            facts[name] = (sequence, value)
+
+    pending: list[tuple[list[ast.stmt], dict[str, tuple[int, bool]]]] = [(tree.body, {})]
+    while pending:
+        suite, facts = pending.pop()
+        for stmt in suite:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                for item in stmt.names:
+                    name = item.asname or item.name.split(".")[0]
+                    source = stmt.module if isinstance(stmt, ast.ImportFrom) else item.name
+                    bind(
+                        facts,
+                        name,
+                        bool(
+                            source
+                            and source.split(".")[0] == "importlib"
+                            and not getattr(stmt, "level", 0)
+                        ),
+                    )
+                continue
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bind(facts, stmt.name, False)
+                inherited = facts.copy()
+                if not isinstance(stmt, ast.ClassDef):
+                    for arg in ast.walk(stmt.args):
+                        if isinstance(arg, ast.arg):
+                            bind(inherited, arg.arg, False)
+                pending.append((stmt.body, inherited))
+                continue
+
+            assigned = (
+                isinstance(stmt, (ast.Assign, ast.AnnAssign))
+                and stmt.value is not None
+                and rooted(stmt.value, facts)
+            )
+            writes: set[str] = set()
+            todo: list[ast.AST] = [stmt]
+            while todo:
+                node = todo.pop()
+                if isinstance(node, scope_nodes):
+                    continue
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "exec_module"
+                    and rooted(node.func.value, facts)
+                ):
+                    sites.add((node.lineno, node.col_offset))
+                if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(
+                    node.ctx, (ast.Store, ast.Del)
+                ):
+                    writes.add(resolve_dotted_name(node) or "")
+                for _, child_field in ast.iter_fields(node):
+                    if (
+                        isinstance(child_field, list)
+                        and child_field
+                        and isinstance(child_field[0], ast.stmt)
+                    ):
+                        inherited = facts.copy()
+                        # Loop, context-manager and exception targets are bound before their suites.
+                        if isinstance(node, (ast.For, ast.AsyncFor)):
+                            targets = [node.target]
+                        elif isinstance(node, (ast.With, ast.AsyncWith)):
+                            targets = [
+                                item.optional_vars for item in node.items if item.optional_vars
+                            ]
+                        else:
+                            targets = []
+                        for target in targets:
+                            for child in ast.walk(target):
+                                if isinstance(child, (ast.Name, ast.Attribute)) and isinstance(
+                                    child.ctx, ast.Store
+                                ):
+                                    bind(inherited, resolve_dotted_name(child) or "", False)
+                        if isinstance(node, ast.ExceptHandler) and node.name:
+                            bind(inherited, node.name, False)
+                            writes.add(node.name)
+                        pending.append((child_field, inherited))
+                        # A branch after this point may have taken any of its writes.
+                        for inner in child_field:
+                            for child in ast.walk(inner):
+                                if isinstance(child, (ast.Name, ast.Attribute)) and isinstance(
+                                    child.ctx, (ast.Store, ast.Del)
+                                ):
+                                    writes.add(resolve_dotted_name(child) or "")
+                                elif isinstance(child, (ast.Import, ast.ImportFrom)):
+                                    writes.update(
+                                        alias.asname or alias.name.split(".")[0]
+                                        for alias in child.names
+                                    )
+                    elif isinstance(child_field, ast.AST):
+                        todo.append(child_field)
+                    elif isinstance(child_field, list):
+                        todo.extend(item for item in child_field if isinstance(item, ast.AST))
+            for name in writes:
+                bind(facts, name, False)
+            if assigned and isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                for target in targets:
+                    bind(facts, resolve_dotted_name(target) or "", True)
+    return sites
+
+
 def build_type_map(
     tree: ast.Module, import_aliases: dict[str, str] | None = None
 ) -> dict[str, str]:
@@ -350,7 +481,9 @@ def build_type_map(
     maps ``p`` → ``"pathlib.Path"``.
     """
     import_aliases = build_import_aliases(tree) if import_aliases is None else import_aliases
-    type_map: dict[str, str] = {}
+    type_map = _ConstructorTypes()
+    if any(isinstance(n, ast.Attribute) and n.attr == "exec_module" for n in ast.walk(tree)):
+        type_map.importlib_loaders = _importlib_loader_sites(tree)
 
     def _resolve_ctor(call_node: ast.Call) -> str | None:
         raw = resolve_dotted_name(call_node.func)

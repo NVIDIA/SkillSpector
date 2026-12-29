@@ -20,13 +20,15 @@ from __future__ import annotations
 import errno
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from secrets import token_hex
+from shutil import copyfileobj
 from stat import S_ISREG, filemode
+from typing import BinaryIO
 
-from skillspector.input_handler import _normalize_root_owned_alias
+from skillspector.input_handler import _normalize_root_owned_alias, _open_regular_file_no_follow
 
 _SECURE_OUTPUT_SUPPORTED = (
     hasattr(os, "O_NOFOLLOW")
@@ -122,9 +124,32 @@ def write_text_no_follow(path: str | Path, text: str) -> None:
     cannot redirect the write; a parent swap cannot change the opened directory.
     Platforms without these guarantees must use explicitly managed stdout.
     """
+    _write_output_no_follow(path, lambda stream: stream.write(text.encode("utf-8")))
+
+
+def copy_report_no_follow(
+    source: Path, destination: Path, parent_identity: tuple[int, int]
+) -> None:
+    """Publish an extension's staged report in the previously validated directory."""
+    with _open_regular_file_no_follow(source) as report:
+        _write_output_no_follow(
+            destination, lambda stream: copyfileobj(report, stream), parent_identity=parent_identity
+        )
+
+
+def _write_output_no_follow(
+    path: str | Path,
+    write: Callable[[BinaryIO], object],
+    *,
+    parent_identity: tuple[int, int] | None = None,
+) -> None:
     temporary_name = None
     try:
         with open_output_parent(path) as (absolute, directory_fd):
+            if parent_identity is not None:
+                parent = os.fstat(directory_fd)
+                if (parent.st_dev, parent.st_ino) != parent_identity:
+                    raise ValueError("Report output directory changed during the scan.")
             try:
                 try:
                     existing = os.stat(absolute.name, dir_fd=directory_fd, follow_symlinks=False)
@@ -156,9 +181,9 @@ def write_text_no_follow(path: str | Path, text: str) -> None:
                     dir_fd=directory_fd,
                 )
                 temporary_name = candidate
-                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                with os.fdopen(fd, "wb") as stream:
                     restrict_temporary_access(stream.fileno(), output_kind="report")
-                    stream.write(text)
+                    write(stream)
                 os.replace(
                     temporary_name,
                     absolute.name,

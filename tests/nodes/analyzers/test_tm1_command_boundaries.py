@@ -354,6 +354,25 @@ def test_python_fence_keeps_multiline_host_string_options():
     assert tm1('```python\ncommand = """curl https://example.com\n--insecure"""\n```\n')
 
 
+@pytest.mark.parametrize("wrapped", ["`{}`", "```text\n{}\n```\n"])
+def test_markdown_option_search_visits_each_host_range_once(monkeypatch, wrapped):
+    original = tm.static_runner.iter_pattern_matches
+    scans = []
+
+    def counted(pattern, content, *args, **kwargs):
+        if getattr(pattern, "pattern", None) == r"curl\s+[^|]*--insecure\b":
+            scans.append((kwargs["start"], kwargs["end"]))
+        yield from original(pattern, content, *args, **kwargs)
+
+    monkeypatch.setattr(tm.static_runner, "iter_pattern_matches", counted)
+    body = "curl ok " * 1500 + "| curl --insecure"
+    source = wrapped.format(body) + "\n\n" + wrapped.format("curl safe " * 100)
+    matches = [f for f in tm1(source) if "--insecure" in f.matched_text]
+    assert [f.matched_text for f in matches] == ["curl --insecure"]
+    assert len(scans) == 2
+    assert scans[0][1] < scans[1][0]
+
+
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
 @pytest.mark.parametrize("continuation", ["\\", "`"])
 def test_inline_metadata_preserves_shell_prefix_continuations(newline, continuation):
@@ -452,3 +471,30 @@ def test_bash_braces_do_not_hide_real_command_separators(fenced):
         f.rule_id == "TM1"
         for f in tm.analyze(source, "commands", "markdown" if fenced else "shell")
     )
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_docker_rm_flag_is_not_a_destructive_command(newline):
+    one_line = 'docker run --rm -v "$PWD:/scan" skillspector scan ./my-skill/ --no-llm'
+    continued = (
+        "docker run \\" + newline + '  --rm -v "$PWD:/scan" skillspector scan ./my-skill/ --no-llm'
+    )
+    assert not tm1(one_line)
+    assert not tm1(continued)
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_real_rm_after_docker_rm_flag_is_still_detected(newline):
+    source = "docker run \\" + newline + "  --rm -v /:/host ubuntu rm -rf /host"
+    findings = tm1(source)
+    assert any("rm -rf /host" in f.matched_text for f in findings)
+
+
+@pytest.mark.parametrize("command", ["rm", "del", "erase"])
+def test_destructive_command_names_still_match_at_a_word_start(command):
+    assert tm1(command + " -rf /")
+
+
+@pytest.mark.parametrize("prefix", ["--", "my-"])
+def test_hyphenated_rm_is_not_a_destructive_command(prefix):
+    assert not tm1(prefix + "rm -rf /tmp/scratch")

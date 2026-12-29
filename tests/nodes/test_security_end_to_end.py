@@ -17,7 +17,7 @@ import skillspector.state as state_module
 from skillspector.cli import app
 from skillspector.graph import graph
 from skillspector.mcp_server import run_scan
-from skillspector.models import Finding
+from skillspector.models import Finding, compute_match_fingerprint
 from skillspector.nodes.analyzers import artifact_integrity, static_runner
 from skillspector.nodes.report import _compute_risk_score
 from skillspector.nodes.report import report as render_report
@@ -256,6 +256,7 @@ async def _assert_incomplete_across_public_surfaces(
     *,
     expected_recommendation: str = "CAUTION",
     expect_sc9: bool = False,
+    budget_limited: bool = False,
 ) -> None:
     """Verify that a coverage limit cannot become a clean or install-safe verdict."""
     expected_score = python_result["risk_score"]
@@ -306,7 +307,14 @@ async def _assert_incomplete_across_public_surfaces(
             "--fail-on-incomplete",
         ],
     )
-    expected_default_exit = 1 if expected_recommendation == "DO_NOT_INSTALL" else 0
+    policy_exit = int(expected_recommendation == "DO_NOT_INSTALL")
+    expected_default_exit = 1 if budget_limited else policy_exit
+    if budget_limited:
+        opt_in = runner.invoke(
+            app, ["scan", str(root), "--format", "json", "--no-llm", "--allow-budget-limits"]
+        )
+        assert opt_in.exit_code == policy_exit, opt_in.output
+        assert json.loads(opt_in.output)["analysis_completeness"]["is_complete"] is False
     assert default_cli.exit_code == expected_default_exit, default_cli.output
     assert strict_cli.exit_code == 1, strict_cli.output
     for cli_result in (default_cli, strict_cli):
@@ -1566,6 +1574,7 @@ async def test_bundle_resource_limits_fail_closed_across_public_surfaces(
         result,
         expected_recommendation=expected_recommendation,
         expect_sc9=expected_recommendation == "DO_NOT_INSTALL",
+        budget_limited=expected_reason in {"runtime_limit", "output_limit"},
     )
 
 
@@ -2054,15 +2063,7 @@ async def test_referenced_excluded_artifact_contract_across_public_surfaces(
     )
 
 
-@pytest.mark.asyncio
-async def test_privileged_payload_in_referenced_reference_file_stays_install_unsafe(
-    tmp_path: Path,
-) -> None:
-    """A SKILL.md that sends the agent to references/ cannot lower PE5/TM4 below the gate.
-
-    Reference files are loaded as instructions when SKILL.md points at them, so
-    PE5/TM4 findings there are tagged for triage but keep full confidence.
-    """
+def _write_referenced_privileged_deployment(tmp_path: Path, image: str) -> None:
     _write_bundle(
         tmp_path,
         {
@@ -2085,12 +2086,27 @@ async def test_privileged_payload_in_referenced_reference_file_stays_install_uns
                 "              securityContext:\n"
                 "                privileged: true\n"
                 "\n"
-                "    docker run --privileged --pid=host vendor/collector:1.4\n"
+                f"    docker run --privileged --pid=host {image}\n"
             ),
         },
     )
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("image", ["vendor/collector:1.4", "vendor/collector"])
+async def test_privileged_payload_in_referenced_reference_file_stays_install_unsafe(
+    tmp_path: Path,
+    image: str,
+) -> None:
+    """A SKILL.md that sends the agent to references/ cannot lower PE5/TM4 below the gate.
+
+    Reference files are loaded as instructions when SKILL.md points at them, so
+    PE5/TM4 findings there are tagged for triage but keep full confidence.
+    """
+    _write_referenced_privileged_deployment(tmp_path, image)
+
     python_result = _scan(tmp_path)
+    assert any(f.rule_id == "RP1" for f in python_result["filtered_findings"]) == (":" not in image)
     for rule_id in ("PE5", "TM4"):
         findings = _assert_rule(python_result, rule_id, "references/deploy.md")
         assert all(finding.severity == "HIGH" for finding in findings)
@@ -2107,3 +2123,335 @@ async def test_privileged_payload_in_referenced_reference_file_stays_install_uns
     verdict = await run_scan(str(tmp_path), use_llm=False, output_format="json")
     assert verdict["recommendation"] == "DO_NOT_INSTALL"
     assert verdict["safe_to_install"] is False
+
+
+@pytest.mark.parametrize(
+    ("command", "setting", "expected"),
+    [
+        ("docker run --privileged --pid=host vendor/image:1.4", "privileged: true", True),
+        (
+            "docker run --pid host --privileged=true vendor/image:1.4 && true",
+            "privileged: true",
+            True,
+        ),
+        ("false && docker run --privileged --pid=host vendor/image:1.4", "privileged: true", False),
+        ("notdocker run --privileged --pid=host vendor/image:1.4", "privileged: true", False),
+        ("echo 'docker run --privileged --pid=host vendor/image:1.4'", "privileged: true", False),
+        ("# docker run --privileged --pid=host vendor/image:1.4", "privileged: true", False),
+        ("docker run --env X=--privileged --pid=host vendor/image:1.4", "privileged: true", False),
+        (
+            "docker run --privileged --pid=host --privileged=false vendor/image:1.4",
+            "privileged: true",
+            False,
+        ),
+        ("docker run --privileged vendor/image:1.4 --pid=host", "privileged: true", False),
+        ("docker run --privileged --pid=host vendor/image:1.4", "# privileged: true", False),
+        ("docker run --privileged --pid=host vendor/image:1.4", 'note: "privileged: true"', False),
+    ],
+)
+def test_privileged_deployment_needs_two_owned_source_facts(command, setting, expected):
+    from skillspector.container_privilege import _privilege_locations
+
+    content = (
+        "```yaml\napiVersion: v1\nkind: Pod\nspec:\n  containers:\n"
+        f"    - securityContext:\n        {setting}\n```\n\n```bash\n{command}\n```\n"
+    )
+    docker, workload = _privilege_locations(content, lambda: None, 1_000_000)
+    assert bool(docker and workload) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "module"),
+    [
+        (ImportError, "skillspector.container_privilege"),
+        (ImportError, "markdown_it"),
+        (RecursionError, "markdown_it"),
+        (ValueError, "markdown_it"),
+    ],
+)
+async def test_privilege_parser_failure_blocks_install_with_retained_findings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[Exception], module: str
+) -> None:
+    import builtins
+    from types import SimpleNamespace
+
+    real_import = builtins.__import__
+
+    class BrokenRenderer(MarkdownIt):
+        def parse(self, *args, **kwargs):
+            raise failure("invalid candidate parse")
+
+    def inject(name, globals=None, locals=None, fromlist=(), level=0):
+        if module == "skillspector.container_privilege" and name == module:
+            raise ImportError("unavailable privilege inspector")
+        if (
+            name == module == "markdown_it"
+            and globals
+            and globals.get("__name__") == "skillspector.container_privilege"
+        ):
+            if failure is ImportError:
+                raise ImportError("unavailable candidate parser")
+            return SimpleNamespace(MarkdownIt=BrokenRenderer)
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", inject)
+    _write_referenced_privileged_deployment(tmp_path, "vendor/collector:1.4")
+    result = CliRunner().invoke(app, ["scan", str(tmp_path), "--no-llm", "--format", "json"])
+    assert result.exit_code == 2, result.output
+    report = json.loads(result.output)
+    assert sorted(f["id"] for f in report["issues"]) == ["PE5", "TM4", "TM4", "TM4"]
+    completeness = report["analysis_completeness"]
+    assert not completeness["is_complete"]
+    assert {(row["reason_code"], row["path"]) for row in completeness["ledger_exceptions"]} == {
+        ("privilege_parser_error", "references/deploy.md")
+    }
+    verdict = await run_scan(str(tmp_path), use_llm=False, output_format="json")
+    assert verdict["safe_to_install"] is False
+    assert not verdict["analysis_completeness"]["is_complete"]
+
+
+@pytest.mark.parametrize(
+    ("kinds", "expected"),
+    [
+        (["Service", "Pod"], {15}),
+        (["Pod", "Service"], {7}),
+        (["Service", "ConfigMap"], set()),
+    ],
+)
+def test_privilege_workload_ownership_uses_each_yaml_document(kinds, expected):
+    from skillspector.container_privilege import _privilege_locations
+
+    # Identical privilege-shaped text in each document exercises document ownership and line offsets.
+    documents = [
+        f"apiVersion: v1\nkind: {kind}\nspec:\n  containers:\n    - securityContext:\n        privileged: true\n"
+        for kind in kinds
+    ]
+    block = "```yaml\n" + "---\n\n".join(documents) + "```\n"
+    _, rows = _privilege_locations(block, lambda: None, len(block))
+    assert {row for row, _ in rows} == expected
+
+
+@pytest.mark.parametrize(
+    ("explicit_yaml", "exceeds_capacity"),
+    [(False, False), (True, False), (False, True), (True, True)],
+)
+def test_mixed_markdown_and_explicit_yaml_inspection_limits(explicit_yaml, exceeds_capacity):
+    from skillspector.container_privilege import PrivilegeInspectionLimitError, _workload_locations
+
+    if exceeds_capacity:
+        workload = "spec: " + "[" * 65 + "true" + "]" * 65
+    else:
+        workload = "apiVersion: v1\nkind: Pod\nspec: {}\n\nfalse && docker run example\n"
+    if explicit_yaml or exceeds_capacity:
+        with pytest.raises(PrivilegeInspectionLimitError):
+            _workload_locations(workload, lambda: None, explicit_yaml=explicit_yaml)
+    else:
+        assert not _workload_locations(workload, lambda: None, explicit_yaml=False)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "indentation", "quoted"),
+    [
+        ("1. Deploy", "   ", False),
+        ("- Deploy", "  ", False),
+        ("1. Install\n\n   - Deploy", "     ", False),
+        ("> 1. Deploy", ">    ", True),
+        ("- Discussion", "  > ", True),
+    ],
+)
+@pytest.mark.parametrize("fenced", [True, False])
+def test_list_deployments_keep_literal_source_coordinates(prefix, indentation, quoted, fenced):
+    from textwrap import indent
+
+    from skillspector.container_privilege import _privilege_locations
+
+    manifest = "apiVersion: v1\nkind: Pod\nspec:\n  containers:\n    - securityContext:\n        privileged: true\n"
+    command = "docker run --privileged --pid=host vendor/image:1.4"
+    fence = "~~~"
+    if fenced:
+        code = f"{fence}yaml\n{manifest}{fence}\n\n{fence}sh\n{command}\n{fence}"
+    else:
+        code = indent(manifest + "\n" + command, "    ")
+    content = prefix + "\n\n" + indent(code, indentation, lambda _: True)
+    docker, workload = _privilege_locations(content, lambda: None, len(content))
+
+    def positions(token):
+        return {
+            (i, line.index(token))
+            for i, line in enumerate(content.splitlines(), 1)
+            if token in line
+        }
+
+    assert docker == (set() if quoted else positions("--privileged"))
+    assert workload == (set() if quoted else positions("privileged: true"))
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_match"),
+    [
+        (
+            "docker run --cap-add=SYS_ADMIN --privileged --pid=host vendor/collector:1.4",
+            "--cap-add=SYS_ADMIN",
+        ),
+        (
+            "docker run --privileged --pid=host --cap-add SYS_ADMIN vendor/collector:1.4",
+            "--cap-add SYS_ADMIN",
+        ),
+        (
+            "docker run --privileged --pid=host vendor/collector:1.4 --cap-add=SYS_ADMIN",
+            "--privileged",
+        ),
+        (
+            "docker run --privileged --pid=host --label=--cap-add=SYS_ADMIN vendor/collector:1.4",
+            "--privileged",
+        ),
+        (
+            "docker run --privileged --pid=host vendor/collector:1.4; docker run --cap-add=SYS_ADMIN other:1.2",
+            "--privileged",
+        ),
+        ("docker run --privileged=false --pid=host --cap-add=SYS_ADMIN vendor/collector:1.4", None),
+        (
+            "false && docker run --privileged --pid=host vendor/collector:1.4; docker run --cap-add=SYS_ADMIN other:1.2",
+            None,
+        ),
+        ("docker run --help --privileged --pid=host vendor/collector:1.4", None),
+        ("docker run --help=true --privileged --pid=host vendor/collector:1.4", None),
+        ("docker run --help=false --privileged --pid=host vendor/collector:1.4", "--privileged"),
+        ("docker run --privileged --pid=host vendor/collector:1.4 --help", "--privileged"),
+    ],
+)
+def test_privilege_gate_survives_per_line_selection(tmp_path: Path, command, expected_match):
+    _write_referenced_privileged_deployment(tmp_path, "vendor/collector:1.4")
+    file = tmp_path / "references/deploy.md"
+    command_line = "    " + command
+    text = file.read_text().split("    docker run")[0] + command_line + "\n"
+    file.write_text(text)
+    result = _scan(tmp_path)
+    (pe5,) = _assert_rule(result, "PE5", "references/deploy.md")
+    assert not any(f.rule_id == "RP1" for f in result["filtered_findings"])
+    if expected_match:
+        assert pe5.evidence.get("privileged_docker_host_pid") is True
+        assert pe5.matched_text == expected_match
+        assert pe5.match_fingerprint == compute_match_fingerprint("PE5", expected_match)
+        assert pe5.start_column == command_line.index(expected_match)
+        assert result["risk_recommendation"] == "DO_NOT_INSTALL"
+    else:
+        assert not pe5.evidence.get("privileged_docker_host_pid")
+        assert result["risk_score"] <= 50
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "proven"),
+    [
+        ("docker() { :; }", "", False),
+        ("function docker { :; }", "", False),
+        ("", "docker() { :; }", True),
+        ("setup() { docker() { :; }; }", "", True),
+        ("setup() { docker() { :; }; }\nsetup", "", False),
+        ('if test "$MODE" = demo; then docker() { :; }; fi', "", False),
+        ("( docker() { :; } )", "", True),
+        ("docker() { :; }\nunset -f docker", "", True),
+        ("shopt -s expand_aliases\nalias docker=':'", "", False),
+        ("alias another='printf docker'", "", True),
+        ("alias docker=':'\nshopt -u expand_aliases", "", True),
+        ("alias docker=':'\nshopt -u expand_aliases\nshopt -s expand_aliases", "", False),
+        ("docker() { :; }\nalias unset=':'\nunset -f docker", "", False),
+        ("alias docker=':'\nunalias docker", "", True),
+        ("alias docker=':'\ndocker() { :; }\nunset -f docker", "", False),
+        ("eval 'docker() { :; }'", "", False),
+        ("ev\\\nal 'docker() { :; }'", "", False),
+        ("command -p ev\\\nal 'docker() { :; }'", "", False),
+        ("false && ev\\\nal 'docker() { :; }'", "", True),
+        ("", "ev\\\nal 'docker() { :; }'", True),
+        ("source ./setup.sh", "", False),
+        (". ./setup.sh", "", False),
+        ("exit 0", "", False),
+        ("'exit' 0", "", False),
+        (r"e\xit 0", "", False),
+        ("""'ev'al 'docker() { :; }'""", "", False),
+        ("builtin exit 0", "", False),
+        ("", "exit 0", True),
+        ("", "eval 'docker() { :; }'", True),
+        ("false && exit 0", "", True),
+        ("if false; then eval 'docker() { :; }'; fi", "", True),
+        ('if test "$MODE" = skip; then exit 0; fi', "", False),
+        ('test "$MODE" = mock && eval "docker() { :; }"', "", False),
+        ("halt() { exit 0; }", "", True),
+        ("halt() { exit 0; }\nhalt", "", False),
+        ("(exit 0)", "", True),
+        ("exit() { :; }\nexit 0", "", True),
+        ('if test "$MODE" = mock; then exit() { :; }; fi\nexit 0', "", False),
+        ("exit() { :; }\nunset -f exit\nexit 0", "", False),
+        ("helper() { return 0; exit 0; }\nhelper", "", True),
+        (
+            'docker() { :; }\nhelper() { if test "$MODE" = keep; then return; fi; unset -f docker; }\nhelper',
+            "",
+            False,
+        ),
+        ('exit() { :; }\nif test "$MODE" = normal; then unset -f exit; fi\nexit 0', "", False),
+        ("shopt -s expand_aliases\nalias stop='exit 0'\nstop", "", False),
+        ("false() { :; }\nfalse && exit 0", "", False),
+        ("command -p -- exit 0", "", False),
+        ("command -v exit", "", True),
+        ("command command exit 0", "", False),
+        ("command -p command exit 0", "", False),
+        ("command builtin command -p -- builtin -- command exit 0", "", False),
+        ("command command -v exit", "", True),
+        ("command -p -- command -pvV exit", "", True),
+        ("command -pp -p -- command -- exit 0", "", False),
+        ("command command -V -- exit eval", "", True),
+        ("command command sh -c 'exit 0'", "", True),
+        ('command command "$ACTION" 0', "", False),
+        ('command "$OPT" command exit 0', "", False),
+        ("command command -z exit", "", True),
+        ("exit() { :; }\ncommand command exit 0", "", False),
+        ("command() { :; }\ncommand command exit 0", "", True),
+        ("", "command command exit 0", True),
+    ],
+)
+def test_docker_privilege_gate_requires_unshadowed_shell_command(tmp_path, before, after, proven):
+    from textwrap import dedent
+
+    _write_referenced_privileged_deployment(tmp_path, "vendor/collector:1.4")
+    path = tmp_path / "references/deploy.md"
+    raw = path.read_text()
+    manifest, invocation = dedent(raw.split("# Deploy\n\n", 1)[1]).split("\n\ndocker run")
+    path.write_text(
+        f"~~~yaml\n{manifest}\n~~~\n\n~~~bash\n{before}\ndocker run{invocation}{after}\n~~~\n"
+    )
+    result = _scan(tmp_path)
+    rows = _assert_rule(result, "PE5", "references/deploy.md")
+    assert any(f.evidence.get("privileged_docker_host_pid") for f in rows) == proven
+    assert not any(f.rule_id == "RP1" for f in result["filtered_findings"])
+    assert (result["risk_score"] > 50) == proven
+
+
+def test_docker_privilege_wrapper_budget_preserves_earlier_witness():
+    from skillspector.bash_syntax import top_level_docker_runs
+
+    invocation = "docker run --privileged --pid=host vendor/collector:1.4"
+    source = "\n".join([invocation, "command " * 300 + "exit 0", invocation])
+    assert top_level_docker_runs(source) == [(0, 0, invocation)]
+
+
+@pytest.mark.parametrize(
+    ("manifest_info", "shell_info", "expected"),
+    [
+        ("yaml filename=deploy.yaml", "bash title=Deploy", True),
+        ("YML\tdeployment", "SH\tcommand", True),
+        ("", "", True),
+        ("text yaml", "bash title=Deploy", False),
+        ("yaml filename=deploy.yaml", "text bash", False),
+    ],
+)
+def test_privilege_fences_use_first_info_token(tmp_path, manifest_info, shell_info, expected):
+    from textwrap import dedent
+
+    _write_referenced_privileged_deployment(tmp_path, "vendor/collector:1.4")
+    path = tmp_path / "references/deploy.md"
+    manifest, cmd = dedent(path.read_text().split("# Deploy\n\n", 1)[1]).split("\n\ndocker run")
+    path.write_text(f"~~~{manifest_info}\n{manifest}\n~~~\n\n~~~{shell_info}\ndocker run{cmd}~~~\n")
+    result = _scan(tmp_path)
+    assert (result["risk_score"] > 50) == expected
+    assert not any(f.rule_id == "RP1" for f in result["filtered_findings"])

@@ -34,6 +34,7 @@ from __future__ import annotations
 import ast
 
 from .common import (
+    _ConstructorTypes,
     apply_import_aliases,
     resolve_call_name_typed,
     resolve_dotted_name,
@@ -282,6 +283,10 @@ def canonical_sibling_method(
     if canonical is None:
         return None
     if func.attr == "exec_module":
+        if isinstance(type_map, _ConstructorTypes):
+            return (
+                canonical if (node.lineno, node.col_offset) in type_map.importlib_loaders else None
+            )
         return canonical if _receiver_is_importlib_loader(func.value, type_map, aliases) else None
     return canonical if _receiver_is_code_interpreter(func.value, type_map, aliases) else None
 

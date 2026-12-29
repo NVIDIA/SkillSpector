@@ -1185,8 +1185,25 @@ def _reconcile_inspected_containers(state: SkillspectorState) -> dict[str, objec
     }
     if not containers:
         return {}
+    # An opaque member has no content coverage. Only exempt complete bytes
+    # that pass the same passive raster checks used for documentation images.
+    raw = state.get("raw_file_cache") or {}
+    for member in {member for members in containers.values() for member in members}:
+        item = inventory.get(member)
+        if (
+            item is not None
+            and item["disposition"] == "out_of_scope"
+            and item.get("content_kind") in {ContentKind.BINARY, ContentKind.OPAQUE}
+            and not item.get("referenced")
+            and not _has_verified_passive_raster(member, item, raw)
+        ):
+            item["disposition"] = ArtifactDisposition.PARTIAL
+            item["reason"] = LedgerReason.OPAQUE_CONTENT.value
     completeness, _ = finalize_ledger(state)
-    if format_recovery_policy_accepted(completeness):
+    if format_recovery_policy_accepted(completeness) and not any(
+        item.get("reason") == LedgerReason.OPAQUE_CONTENT and item["disposition"] == "partial"
+        for item in rows
+    ):
         # Traversal succeeded; the member's AI warning remains in the ledger.
         # Do not turn accepted formatting uncertainty into an archive-access gap.
         return {}

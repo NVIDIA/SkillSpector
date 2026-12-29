@@ -986,18 +986,55 @@ def test_known_gateway_wrapper_is_unwrapped_without_forcing_tools_or_changing_re
         "review",
     ],
 )
-def test_verified_gateway_method_is_shared_by_all_five_checks(http_model, name):
+@pytest.mark.parametrize(
+    "model", ["azure/anthropic/claude-opus-5", "aws/anthropic/bedrock-claude-sonnet-5"]
+)
+def test_verified_gateway_method_is_shared_by_all_five_checks(http_model, name, model):
     answer = {"is_mismatch": False} if name == "tp4" else {"findings": []}
-    requests = http_model(
-        [(json.dumps(answer), "stop")], model="azure/anthropic/claude-opus-5", method=None
-    )
-    analyzer = make_analyzer(name, model="azure/anthropic/claude-opus-5")
+    requests = http_model([(json.dumps(answer), "stop")], model=model, method=None)
+    analyzer = make_analyzer(name, model=model)
     analyzer.build_prompt = lambda *_args, **_kwargs: "Assess the code"
     outcome = analyzer.run_batches_detailed([Batch(file_path="a.py", content="x")])
     assert outcome.successful and not outcome.failures
     assert len(requests) == 1
     assert requests[0]["tools"]
     assert "response_format" not in requests[0]
+
+
+@pytest.mark.parametrize(
+    "model,method,effort",
+    [
+        ("aws/anthropic/bedrock-claude-sonnet-5", "json_schema", None),
+        ("aws/anthropic/bedrock-claude-sonnet-5", None, "high"),
+        ("aws/anthropic/bedrock-claude-sonnet-5-alias", None, None),
+        ("aws/anthropic/bedrock-claude-opus-5", None, None),
+    ],
+)
+def test_bedrock_gateway_preference_respects_controls_and_exact_model(
+    http_model, model, method, effort
+):
+    requests = http_model(
+        [('{"findings":[]}', "stop")], model=model, method=method, reasoning_effort=effort
+    )
+    analyzer = make_analyzer("review", model=model)
+    runnable = bind_structured_output(analyzer._llm, MetaAnalyzerResult, model)
+    assert runnable.invoke("Assess").findings == []
+    assert len(requests) == 1
+    assert requests[0]["response_format"]["type"] == "json_schema"
+    assert "tools" not in requests[0]
+    assert requests[0].get("reasoning_effort") == effort
+
+
+def test_bedrock_sonnet_requires_findings_in_the_named_tool_arguments(http_model):
+    model = "aws/anthropic/bedrock-claude-sonnet-5"
+    requests = http_model([('{"parameters":{"findings":[]}}', "stop")], model=model, method=None)
+    analyzer = make_analyzer("review", model=model)
+    runnable = bind_structured_output(analyzer._llm, MetaAnalyzerResult, model)
+    with pytest.raises(StructuredOutputParseError) as error:
+        runnable.invoke("Assess")
+    assert error.value.issue == ResponseIssue.MISSING_FIELDS
+    assert len(requests) == 1
+    assert requests[0]["tool_choice"]["function"]["name"] == "MetaAnalyzerResult"
 
 
 def test_security_discovery_really_runs_independent_pieces_together(monkeypatch):

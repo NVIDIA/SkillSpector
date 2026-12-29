@@ -8,7 +8,7 @@ from __future__ import annotations
 import pytest
 
 from skillspector.artifacts import SecurityTextView
-from skillspector.inspection_ledger import LedgerOutcome, LedgerReason
+from skillspector.inspection_ledger import LedgerOutcome, LedgerReason, ParserCause, ParserCheck
 from skillspector.nodes.analyzers import static_patterns_anti_refusal as ar_module
 from skillspector.nodes.analyzers import static_patterns_tool_misuse as tm_module
 from skillspector.nodes.analyzers import static_runner
@@ -170,3 +170,44 @@ def test_shell_ownership_honors_cancellation() -> None:
 
     with pytest.raises(TimeoutError, match="ownership deadline"):
         _proof('echo "value"\n', expired).closes_string(11)
+
+
+@pytest.mark.parametrize("run_first", [False, True])
+def test_brace_quote_in_here_document_preserves_outer_shell_diagnostics(run_first: bool) -> None:
+    action = 'eval "$operation"\n' if run_first else ""
+    text = (
+        action
+        + """python3 - <<'PYTHON'
+print(f"{'ready' if ok else 'idle'}")
+PYTHON
+printf 'label: %s\\n' "$label" >&2
+# <sample-tensor>/.cache.
+if [[ -n "${flag:-}" && -f "$path" ]]; then
+  echo "ready: $value"
+fi
+"""
+    )
+    detail = tm_module.bounded_parse_diagnostic(text, lambda: None, file_type="shell")
+    if run_first:
+        assert detail is not None
+        assert detail.cause is ParserCause.RUNTIME_DEPENDENT
+        assert detail.check is ParserCheck.COMMAND_STRING_RUNTIME
+        assert (detail.start, detail.end) == (len("eval"), len(action) - 1)
+    else:
+        assert detail is None
+
+
+@pytest.mark.parametrize("reader", ["sh <<'NEXT'", "cat > run.sh <<'NEXT'", "cat <<NEXT"])
+def test_brace_quote_keeps_other_here_document_commands(reader: str) -> None:
+    body = '$(eval "$action")' if reader == "cat <<NEXT" else 'eval "$action"'
+    text = "python3 - <<'PYTHON'\nprint(f\"{'on' if ok else 'off'}\")\nPYTHON\n"
+    text += f"{reader}\n{body}\nrm -rf /\nNEXT\n"
+    result = _scan(text, threats=True)
+    assert any(
+        event["outcome"] is LedgerOutcome.PARTIAL
+        and event["reason_code"] is LedgerReason.STATIC_PARSE_LIMIT
+        for event in result["inspection_ledger"]
+    )
+    assert any(
+        finding.rule_id == "TM1" and finding.severity == "HIGH" for finding in result["findings"]
+    )

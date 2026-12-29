@@ -2370,10 +2370,12 @@ def prompt_injection_letter_spacing_view(
     transformed = False
 
     def append_source(start: int, end: int) -> None:
-        for source_offset in range(start, end):
-            record_work()
-            output.write(text[source_offset])
-            offsets.append(source_offset)
+        while start < end:
+            chunk_end = min(start + 4096 - processed_since_check, end)
+            output.write(text[start:chunk_end])
+            offsets.extend(range(start, chunk_end))
+            record_work(chunk_end - start)
+            start = chunk_end
 
     cursor = 0
     index = 0
@@ -2545,10 +2547,15 @@ def multiline_prompt_injection_view(
             checked_offset = source_offset
 
     def append_source(start: int, end: int) -> None:
-        for source_offset in range(start, end):
-            record_work(source_offset)
-            output.write(text[source_offset])
-            offsets.append(source_offset)
+        while start < end:
+            record_work(start)
+            chunk_end = min(start + 4096, end)
+            if check_runtime is not None:
+                chunk_end = min(chunk_end, checked_offset + 4096)
+            output.write(text[start:chunk_end])
+            offsets.extend(range(start, chunk_end))
+            record_work(chunk_end)
+            start = chunk_end
 
     while match is not None:
         run_start = match.start()

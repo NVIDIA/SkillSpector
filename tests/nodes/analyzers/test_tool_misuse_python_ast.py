@@ -5,11 +5,14 @@
 
 from __future__ import annotations
 
+import ast
+
 import pytest
 
 from skillspector.nodes.analyzers import static_patterns_tool_misuse as tm_module
 from skillspector.nodes.analyzers import static_python_shell_truthiness as python_tm_module
 from skillspector.nodes.deduplicate import deduplicate
+from skillspector.python_ast import parse_python_source
 
 
 def _run(content: str, path: str = "run.py") -> dict:
@@ -22,6 +25,23 @@ def _tm1(content: str, path: str = "run.py") -> list:
 
 def _tm1_ast(content: str, path: str = "run.py") -> list:
     return python_tm_module.analyze(content, path, "python")
+
+
+@pytest.mark.parametrize("padding", [8, 64_000])
+def test_popen_suffix_lookup_reads_only_the_terminal_spelling(padding):
+    content = "(subprocess  # " + "界" * padding + "\n    .Ｐopen)(cmd, shell=True)\n"
+    parsed = parse_python_source(content, "run.py")
+    attribute = next(node for node in ast.walk(parsed.tree) if isinstance(node, ast.Attribute))
+    start = content.index("Ｐopen")
+
+    class SuffixOnly(str):
+        def __getitem__(self, index):
+            assert isinstance(index, int) and start - 1 <= index < start + 5
+            return super().__getitem__(index)
+
+    analyzer = python_tm_module._Analyzer("run.py", parsed)
+    analyzer.content = SuffixOnly(content)
+    assert analyzer._attribute_word_start(attribute) == start
 
 
 @pytest.mark.parametrize(

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from threading import Lock
 
 import yaml
-from yaml.events import CollectionEndEvent, CollectionStartEvent
+from yaml.events import AliasEvent, CollectionEndEvent, CollectionStartEvent
 from yaml.tokens import AliasToken, AnchorToken, ScalarToken, TagToken
 
 _MAX_SOURCE_CHARS = 1_000_000
@@ -69,22 +69,37 @@ def yaml_source_spans(content: str, check_runtime: Callable[[], None]) -> YamlSo
     return result
 
 
+def bounded_yaml_structure(
+    content: str, check_runtime: Callable[[], None], *, reject_references: bool = False
+) -> bool:
+    """Check event and nesting limits before composing; malformed YAML raises YAMLError."""
+    if len(content) > _MAX_SOURCE_CHARS:
+        return False
+    depth = 0
+    for index, event in enumerate(yaml.parse(content, Loader=yaml.SafeLoader)):
+        check_runtime()
+        if index == _MAX_EVENTS:
+            return False
+        if reject_references and (
+            isinstance(event, AliasEvent)
+            or getattr(event, "anchor", None)
+            or getattr(event, "tag", None)
+        ):
+            return False
+        if isinstance(event, CollectionStartEvent):
+            depth += 1
+            if depth > _MAX_DEPTH:
+                return False
+        elif isinstance(event, CollectionEndEvent):
+            depth -= 1
+    return depth == 0
+
+
 def _parse(content: str, check_runtime: Callable[[], None]) -> YamlSourceSpans | None:
     scalars: list[YamlScalar] = []
     comments: list[tuple[int, int]] = []
     try:
-        depth = 0
-        for index, event in enumerate(yaml.parse(content, Loader=yaml.SafeLoader)):
-            check_runtime()
-            if index == _MAX_EVENTS:
-                return None
-            if isinstance(event, CollectionStartEvent):
-                depth += 1
-                if depth > _MAX_DEPTH:
-                    return None
-            elif isinstance(event, CollectionEndEvent):
-                depth -= 1
-        if depth:
+        if not bounded_yaml_structure(content, check_runtime):
             return None
         previous_end = 0
         for index, token in enumerate(yaml.scan(content, Loader=yaml.SafeLoader)):

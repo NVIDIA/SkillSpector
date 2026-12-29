@@ -41,9 +41,7 @@ from random import uniform
 from typing import Any, Literal, cast, get_args
 
 import tiktoken
-from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import BaseMessage
-from langchain_openai.chat_models.base import BaseChatOpenAI
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from tiktoken import registry as tiktoken_registry
 
@@ -82,7 +80,6 @@ from skillspector.model_info import get_max_input_tokens
 from skillspector.models import Finding
 from skillspector.providers import UnknownProviderError, get_active_provider, has_cli_capability
 from skillspector.providers._agent_cli import MAX_INPUT_BYTES
-from skillspector.providers.gemini import GeminiProvider
 from skillspector.response_recovery import (
     parse_recovery_value,
     recover_payload,
@@ -95,6 +92,7 @@ from skillspector.structured_response import (
     completed_response_text,
     validate_payload,
 )
+from skillspector.terminal_text import visible_terminal_text
 
 logger = get_logger(__name__)
 
@@ -189,6 +187,8 @@ REQUEST_FRAMING_TOKENS = 256
 
 def _input_token_counter_key(chat_model: object) -> tuple[object, ...]:
     """Retain the selected counter for equivalent client configurations."""
+    from langchain_openai.chat_models.base import BaseChatOpenAI
+
     if not isinstance(chat_model, BaseChatOpenAI):
         return ("conservative_utf8_bytes",)
     custom = getattr(chat_model, "custom_get_token_ids", None)
@@ -208,6 +208,7 @@ def _input_token_counter(chat_model: object) -> tuple[Callable[[str], int], str]
     A model label must not silently inherit another model's tokenizer. Byte
     length is a conservative bound for text when no verified codec is known.
     """
+    from langchain_openai.chat_models.base import BaseChatOpenAI
 
     def byte_bound(text: str) -> int:
         return len(text.encode("utf-8", errors="replace"))
@@ -620,6 +621,9 @@ def _uses_native_connection_retries(
     max_retries: int = API_CONNECTION_MAX_RETRIES,
 ) -> bool:
     """Set the native retry budget and report whether native retries remain enabled."""
+    from langchain_anthropic import ChatAnthropic
+    from langchain_openai.chat_models.base import BaseChatOpenAI
+
     if isinstance(chat_model, BaseChatOpenAI):
         for client in (chat_model.root_client, chat_model.root_async_client):
             if client is not None:
@@ -637,6 +641,9 @@ def _retarget_request_timeout(chat_model: object, timeout: float | None) -> bool
     Returns ``False`` for transports that keep no mutable deadline, so the caller can
     fall back to constructing a replacement model for that call.
     """
+    from langchain_anthropic import ChatAnthropic
+    from langchain_openai.chat_models.base import BaseChatOpenAI
+
     if isinstance(chat_model, BaseChatOpenAI):
         clients = (chat_model.root_client, chat_model.root_async_client)
         if any(client is None for client in clients):
@@ -963,6 +970,11 @@ class Batch:
                 f"–{self.source_end_column} of {self.source_line_length} characters)"
             )
         return label
+
+    @property
+    def log_label(self) -> str:
+        """Escape path controls for a single terminal log record."""
+        return visible_terminal_text(self.file_label)
 
 
 @dataclass(frozen=True)
@@ -1654,6 +1666,10 @@ class LLMAnalyzerBase:
         await asyncio.sleep(delay if remaining is None else min(delay, remaining))
 
     def _model_for_call(self) -> tuple[object, object | None]:
+        from langchain_openai.chat_models.base import BaseChatOpenAI
+
+        from skillspector.providers.gemini import GeminiProvider
+
         remaining = self._require_time_remaining()
         if not self._dynamic_timeout:
             return self._llm, self._structured_llm
@@ -1842,7 +1858,7 @@ class LLMAnalyzerBase:
                         logger.warning(
                             "LLM prompt for %s exceeds the provider input limit "
                             "(%d > %d bytes); the batch will fail closed",
-                            batch.file_label,
+                            batch.log_label,
                             size,
                             max_input_bytes,
                         )
@@ -2033,7 +2049,7 @@ class LLMAnalyzerBase:
         """Invoke and parse one batch synchronously."""
         logger.debug(
             "LLM call for %s (tokens~%d, findings=%d)",
-            batch.file_label,
+            batch.log_label,
             estimate_tokens(prompt),
             len(batch.findings),
         )
@@ -2076,7 +2092,7 @@ class LLMAnalyzerBase:
                     raise
                 logger.warning(
                     "LLM structured output rejected for %s; retrying with tool calling",
-                    batch.file_label,
+                    batch.log_label,
                 )
                 try:
                     response = self._invoke_with_failure_diagnostic(fallback, prompt)
@@ -2099,7 +2115,7 @@ class LLMAnalyzerBase:
                     raise
         else:
             response = _raw_response_text(self._invoke_with_failure_diagnostic(llm, prompt))
-        logger.debug("LLM response for %s", batch.file_label)
+        logger.debug("LLM response for %s", batch.log_label)
         return batch, self.parse_response(response, batch)
 
     def _formatting_call(self, source: str) -> tuple[object, str]:
@@ -2573,7 +2589,7 @@ class LLMAnalyzerBase:
                 structured_retries += 1
                 logger.warning(
                     "LLM structured response validation failed for %s; retrying in %.2fs (%d/%d)",
-                    batch.file_label,
+                    batch.log_label,
                     delay,
                     structured_retries,
                     STRUCTURED_RESPONSE_MAX_RETRIES,
@@ -2611,7 +2627,7 @@ class LLMAnalyzerBase:
                 connection_retries += 1
                 logger.warning(
                     "Transient LLM provider failure for %s; retrying in %.2fs (%d/%d)",
-                    batch.file_label,
+                    batch.log_label,
                     delay,
                     connection_retries,
                     API_CONNECTION_MAX_RETRIES,
@@ -2624,7 +2640,7 @@ class LLMAnalyzerBase:
         """Invoke and parse one batch asynchronously."""
         logger.debug(
             "LLM call for %s (tokens~%d, findings=%d)",
-            batch.file_label,
+            batch.log_label,
             estimate_tokens(prompt),
             len(batch.findings),
         )
@@ -2667,7 +2683,7 @@ class LLMAnalyzerBase:
                     raise
                 logger.warning(
                     "LLM structured output rejected for %s; retrying with tool calling",
-                    batch.file_label,
+                    batch.log_label,
                 )
                 try:
                     response = await self._ainvoke_with_failure_diagnostic(fallback, prompt)
@@ -2690,7 +2706,7 @@ class LLMAnalyzerBase:
                     raise
         else:
             response = _raw_response_text(await self._ainvoke_with_failure_diagnostic(llm, prompt))
-        logger.debug("LLM response for %s", batch.file_label)
+        logger.debug("LLM response for %s", batch.log_label)
         return batch, self.parse_response(response, batch)
 
     async def _ainvoke_batch_with_retries(
@@ -2754,7 +2770,7 @@ class LLMAnalyzerBase:
                 structured_retries += 1
                 logger.warning(
                     "LLM structured response validation failed for %s; retrying in %.2fs (%d/%d)",
-                    batch.file_label,
+                    batch.log_label,
                     delay,
                     structured_retries,
                     STRUCTURED_RESPONSE_MAX_RETRIES,
@@ -2792,7 +2808,7 @@ class LLMAnalyzerBase:
                 connection_retries += 1
                 logger.warning(
                     "Transient LLM provider failure for %s; retrying in %.2fs (%d/%d)",
-                    batch.file_label,
+                    batch.log_label,
                     delay,
                     connection_retries,
                     API_CONNECTION_MAX_RETRIES,
@@ -2835,7 +2851,7 @@ class LLMAnalyzerBase:
             except _StructuredResponseValidationError as exc:
                 logger.warning(
                     "LLM response validation failed for %s (%s)",
-                    batch.file_label,
+                    batch.log_label,
                     exc.reason,
                 )
                 outcome.failures.append(
@@ -2856,7 +2872,7 @@ class LLMAnalyzerBase:
             except (ValueError, NotImplementedError):
                 raise
             except Exception as exc:
-                logger.warning("LLM batch failed for %s (%s)", batch.file_label, type(exc).__name__)
+                logger.warning("LLM batch failed for %s (%s)", batch.log_label, type(exc).__name__)
                 outcome.failures.append(
                     BatchFailure(
                         batch=batch,
@@ -2985,7 +3001,7 @@ class LLMAnalyzerBase:
             if isinstance(result, _StructuredResponseValidationError):
                 logger.warning(
                     "LLM response validation failed for %s (%s)",
-                    batch.file_label,
+                    batch.log_label,
                     result.reason,
                 )
                 outcome.failures.append(
@@ -3009,7 +3025,7 @@ class LLMAnalyzerBase:
                 raise result
             if isinstance(result, BaseException):
                 logger.warning(
-                    "LLM batch failed for %s (%s)", batch.file_label, type(result).__name__
+                    "LLM batch failed for %s (%s)", batch.log_label, type(result).__name__
                 )
                 outcome.failures.append(
                     BatchFailure(

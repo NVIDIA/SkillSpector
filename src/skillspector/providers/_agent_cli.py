@@ -846,13 +846,18 @@ def _parse_opencode_output(raw: str) -> str:
 def _claude_auth_check(binary: str) -> tuple[bool, str | None]:
     """Check claude is authenticated via ``claude auth status`` (no inference)."""
     try:
-        result = subprocess.run(
-            [binary, "auth", "status"],
-            capture_output=True,
-            shell=False,
-            timeout=15,
-            env=_scrub_env(),
-        )
+        with tempfile.TemporaryDirectory(
+            prefix="skillspector_claude_auth_", ignore_cleanup_errors=True
+        ) as cwd:
+            result = subprocess.run(
+                [binary, "--setting-sources=", "auth", "status"],
+                cwd=cwd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                shell=False,
+                timeout=15,
+                env=_scrub_env(),
+            )
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
         return False, f"claude auth status check failed: {exc}"
     out = (result.stdout or b"").decode("utf-8", errors="replace").strip()

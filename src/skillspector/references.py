@@ -17,6 +17,8 @@ from io import StringIO
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
+import yaml
+
 from skillspector.artifacts import ArtifactDisposition, BundleReference, ReferenceKind
 
 MAX_REFERENCE_SOURCE_BYTES = 1_000_000
@@ -24,6 +26,7 @@ MAX_RAW_REFERENCE_CANDIDATES = 4096
 MAX_ACCEPTED_REFERENCES = 256
 MAX_REFERENCE_RECORDS = 1024
 MAX_REFERENCE_RUNTIME_SECONDS = 2.0
+_MAX_VERSION_FRONTMATTER_CHARS = 64 * 1024
 _MAX_EVIDENCE = 160
 _MAX_MARKDOWN_DESTINATION_CHARS = 512
 _MARKDOWN_REFERENCE_START = re.compile(
@@ -45,8 +48,13 @@ _HTML_CONTEXT_START = re.compile(
     r"<!--|<\?|<!\[CDATA\[|<![A-Z]|</?([A-Za-z][A-Za-z0-9-]*)(?=[\s/>])",
     re.IGNORECASE,
 )
-# Only a complete, strict JSON VERSION field is proven metadata. Never
-# suppress numeric paths or other quoted references by value alone.
+_FRONTMATTER_VERSION = re.compile(
+    r"""^[ \t]*(?:version|'version'|"version"):[ \t]*(['"])"""
+    r"(?P<version>v?[0-9]+(?:\.[0-9]+)+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)"
+    r"\1(?=[ \t]*(?:#|\r?$))"
+)
+# Require the complete JSON VERSION field shape. Numeric paths elsewhere
+# retain their normal reference accounting.
 _JSON_VERSION_FIELD = re.compile(
     r'^[ \t]*"VERSION"[ \t]*:[ \t]*"(?P<version>[0-9]+\.[0-9]+\.[0-9]+)"[ \t]*(?:,[ \t]*)?$'
 )
@@ -70,6 +78,65 @@ _INLINE_CODE_COMMAND_PATH = re.compile(
     r"pwsh|powershell)\b[ \t]+"
     r"((?:\./)?(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+)(?![\w/.-])"
 )
+
+_DOTTED_IDENTIFIER = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", re.ASCII)
+_DATA_FIELD_PREFIX = re.compile(
+    r"(?:(?:Use|Inspect|Read|Check)[ \t\r\n]+)?(?:the[ \t\r\n]+|a[ \t\r\n]+)?"
+    r"(?:(?:configuration|config|object|record)[ \t\r\n]+)?"
+    r"(?:field|property|key|selector):?",
+    re.IGNORECASE,
+)
+_DATA_FIELD_READ_PREFIX = re.compile(
+    r"(?:Use|Inspect|Read|Check)(?:[ \t\r\n]+(?:the|a))?|The", re.IGNORECASE
+)
+_DATA_FIELD_SUFFIX = re.compile(
+    r"[ \t\r\n]+(?:"
+    r"(?:field|property|key|selector)\b|"
+    r"from[ \t\r\n]+(?:the[ \t\r\n]+)?(?:live[ \t\r\n]+)?"
+    r"(?:catalog|record|object|configuration)[ \t\r\n]+(?:data|evidence|values)\b)",
+    re.IGNORECASE,
+)
+_DATA_FIELD_SCALAR_SUFFIX = re.compile(
+    r"[ \t\r\n]+carries[ \t\r\n]+(?:the|a)[ \t\r\n]+"
+    r"(?:[A-Za-z][A-Za-z_-]{0,31}[ \t\r\n]+)?(?:identity|value)\b",
+    re.IGNORECASE,
+)
+_DATA_FIELD_CLAUSE_END = re.compile(r"[;!?]|\.[ \t\r\n]|\r?\n[ \t]*\r?\n")
+_DATA_FIELD_FILE_CONTEXT = re.compile(
+    r"\b(?:files?|filenames?|paths?|directories|directory|scripts?|commands?|"
+    r"run|execute|source|open|load|import|include|download|upload|copy|move|delete|"
+    r"cat|less|more|head|tail|grep|sed|awk|bash|sh|zsh|python\d*|node|perl|ruby|"
+    r"curl|wget|chmod|cp|mv|rm)\b|[$|&<>\\]",
+    re.IGNORECASE,
+)
+
+
+def _is_documented_data_field(text: str, start: int, end: int) -> bool:
+    """Recognize bounded, adjacent prose about a scalar rather than an artifact."""
+    if end - start > 128 or _DOTTED_IDENTIFIER.fullmatch(text, start, end) is None:
+        return False
+    if (
+        start < 1
+        or end >= len(text)
+        or text[start - 1] != "`"
+        or text[end] != "`"
+        or (start > 1 and text[start - 2] in "`\\")
+        or (end + 1 < len(text) and text[end + 1] == "`")
+    ):
+        return False
+    context_start = max(0, start - 161)
+    clauses = _DATA_FIELD_CLAUSE_END.split(text[context_start : start - 1])
+    if context_start and len(clauses) == 1:
+        return False
+    before = clauses[-1].strip()
+    after = _DATA_FIELD_CLAUSE_END.split(text[end + 1 : end + 161], maxsplit=1)[0]
+    if _DATA_FIELD_FILE_CONTEXT.search(before) or _DATA_FIELD_FILE_CONTEXT.search(after):
+        return False
+    return bool(
+        _DATA_FIELD_PREFIX.fullmatch(before)
+        or (_DATA_FIELD_READ_PREFIX.fullmatch(before) and _DATA_FIELD_SUFFIX.match(after))
+        or (before.lower() in {"only", "the"} and _DATA_FIELD_SCALAR_SUFFIX.match(after))
+    )
 
 
 @dataclass(frozen=True)
@@ -285,13 +352,53 @@ def _html_context_end(match: re.Match[str]) -> re.Pattern[str] | None:
     return None
 
 
+def _quoted_frontmatter_scalars(
+    text: str, *, deadline: float, clock: Callable[[], float]
+) -> set[tuple[int, int]]:
+    """Locate real quoted YAML scalars, conservatively retaining refs on failure.
+
+    Parse events rather than constructing YAML objects or expanding aliases.
+    The optional metadata exemption has bounded input, events, and runtime.
+    Unsupported or oversized frontmatter keeps normal reference accounting.
+    """
+    if not text.startswith(("---\n", "---\r\n")):
+        return set()
+    prefix = text[:_MAX_VERSION_FRONTMATTER_CHARS]
+    closing = re.search(r"^---[ \t]*\r?$", prefix[4:], re.MULTILINE)
+    if closing is None:
+        return set()
+    frontmatter = prefix[: closing.start() + 4]
+    # Every eligible field contains this literal. Skip YAML parsing otherwise.
+    if "version" not in frontmatter:
+        return set()
+    spans: set[tuple[int, int]] = set()
+    events = yaml.parse(frontmatter)
+    try:
+        for count, event in enumerate(events, 1):
+            if count >= MAX_RAW_REFERENCE_CANDIDATES or clock() >= deadline:
+                return set()
+            if (
+                isinstance(event, yaml.ScalarEvent)
+                and event.style in {"'", '"'}
+                and event.start_mark.line == event.end_mark.line
+            ):
+                # Absolute offsets bind the parsed scalar to the same source
+                # characters even when YAML recognizes extra line separators.
+                spans.add((event.start_mark.index + 1, event.end_mark.index - 1))
+    except yaml.YAMLError:
+        return set()
+    finally:
+        events.close()
+    return spans
+
+
 def _candidate_strings(
     text: str,
     *,
     deadline: float,
     clock: Callable[[], float],
     corroborate_images: bool = False,
-) -> tuple[list[tuple[str, int, int, str, ReferenceKind]], tuple[str, ...]]:
+) -> tuple[list[tuple[str, int, int, str, ReferenceKind, bool]], tuple[str, ...]]:
     """Extract path-like strings without materializing all matches or lines.
 
     Each candidate iterator contributes at most one pending match to a small
@@ -299,7 +406,7 @@ def _candidate_strings(
     attacker-controlled line cannot be fully enumerated and sorted before the
     candidate and time ceilings are enforced.
     """
-    candidates: list[tuple[str, int, int, str, ReferenceKind]] = []
+    candidates: list[tuple[str, int, int, str, ReferenceKind, bool]] = []
     limitations: set[str] = set()
     seen: set[tuple[int, int, str]] = set()
     active_fence: tuple[str, int, int, int] | None = None
@@ -309,11 +416,14 @@ def _candidate_strings(
     in_frontmatter = False
     previous_line_blank = True
     source_offset = 0
+    quoted_scalars = _quoted_frontmatter_scalars(text, deadline=deadline, clock=clock)
     for line_number, line in enumerate(StringIO(text), 1):
         if clock() >= deadline:
             return candidates, ("runtime",)
         stripped_line = line.rstrip("\r\n")
         json_version_match = _JSON_VERSION_FIELD.fullmatch(stripped_line)
+        yaml_version_match = _FRONTMATTER_VERSION.match(stripped_line) if quoted_scalars else None
+        line_start = source_offset
         source_offset += len(line)
         following_line_blank = source_offset == len(text) or bool(
             re.match(r"[ \t]{0,3}(?:\r?\n|\Z)", text[source_offset : source_offset + 5])
@@ -450,6 +560,12 @@ def _candidate_strings(
             )
             if pattern_index == 0:
                 markdown_destination_span = (match.start, match.end)
+            is_yaml_version_metadata = (
+                reference_kind is ReferenceKind.QUOTED_OR_CODE
+                and yaml_version_match is not None
+                and (match.start, match.end) == yaml_version_match.span("version")
+                and (line_start + match.start, line_start + match.end) in quoted_scalars
+            )
             is_json_version_metadata = (
                 reference_kind is ReferenceKind.QUOTED_OR_CODE
                 and json_version_match is not None
@@ -458,6 +574,7 @@ def _candidate_strings(
             if (
                 not inside_destination
                 and not redundant_image_label
+                and not is_yaml_version_metadata
                 and not is_json_version_metadata
             ):
                 key = (line_number, match.start, raw)
@@ -470,6 +587,15 @@ def _candidate_strings(
                             match.start + 1,
                             _evidence(cleaned_line, match.start + 1),
                             reference_kind,
+                            reference_kind is ReferenceKind.QUOTED_OR_CODE
+                            and not line_in_frontmatter
+                            and not line_in_fence
+                            and not line_is_indented_code
+                            and not line_in_html
+                            and inline_code_delimiter == 1
+                            and _is_documented_data_field(
+                                text, line_start + match.start, line_start + match.end
+                            ),
                         )
                     )
                     if len(candidates) >= MAX_RAW_REFERENCE_CANDIDATES:
@@ -493,13 +619,16 @@ def _candidate_strings(
 def _normalize_candidate(raw: str, source_path: str) -> str | None:
     """Return a contained relative POSIX candidate, or None when unsupported."""
     raw = raw.strip()
-    split = urlsplit(raw)
+    try:
+        split = urlsplit(raw)
+    except ValueError:
+        return None
     if split.scheme or split.netloc or raw.startswith(("/", "\\", "#")):
         return None
     # Split URI syntax before decoding so %23/%3F remain filename characters.
     # Decode exactly once, then apply containment checks to the decoded path.
     path_part = unquote(split.path).replace("\\", "/")
-    if not path_part or path_part.startswith("/"):
+    if not path_part or "\x00" in path_part or path_part.startswith("/"):
         return None
     if len(path_part) >= 2 and path_part[1] == ":":
         return None
@@ -537,7 +666,7 @@ def documentation_image_provenance(
     identities = set()
     non_passive_targets: set[str] = set()
     non_passive_basenames: set[str] = set()
-    for raw, line, column, _evidence_text, kind in candidates:
+    for raw, line, column, _evidence_text, kind, _is_data_field in candidates:
         target = _normalize_candidate(raw, source_path)
         if kind in {ReferenceKind.DOCUMENTATION_IMAGE, ReferenceKind.MARKDOWN_IMAGE}:
             if target is not None:
@@ -627,7 +756,7 @@ def resolve_bundle_references_with_metadata(
     records: list[BundleReference] = []
     source_sha256: str | None = None
     accepted_keys: set[tuple[str, str]] = set()
-    for raw, line, column, evidence, reference_kind in candidates:
+    for raw, line, column, evidence, reference_kind, is_data_field in candidates:
         if clock() > effective_deadline:
             limitations.append("runtime")
             break
@@ -669,6 +798,9 @@ def resolve_bundle_references_with_metadata(
                 else:
                     status = "missing"
                 disposition = ArtifactDisposition.PARTIAL
+        # Inventory matches and explicit file references retain their normal accounting.
+        if status == "missing" and is_data_field:
+            continue
         if status != "rejected":
             accepted_key = (status, resolved_target or target or raw)
             if accepted_key not in accepted_keys:

@@ -37,11 +37,10 @@ source .venv/bin/activate
 # Install SkillSpector in development mode
 pip install -e .
 
-# Copy and edit the environment template
-cp contrib/batch_scan/.env.example .env
+# Export provider settings in your shell before launching the batch scanner.
 ```
 
-The `.env` file needs these keys (see `.env.example` for the full template):
+Set the following process environment variables for LLM scanning. See `.env.example` for sample values.
 
 | Variable | Required | Purpose |
 |----------|----------|---------|
@@ -341,7 +340,7 @@ fi
 
 | Symptom | Fix |
 |---------|-----|
-| "No LLM API key configured" | Set up `.env` or use `--no-llm` |
+| "No LLM API key configured" | Export the provider environment variables or use `--no-llm` |
 | Connection errors / 429 | Reduce `--workers` |
 | Skills timing out (90s of scanning) | Check network and API-pool capacity; the saved report retains an ERROR entry and other skills continue. Worker startup has its own 90s bound. |
 | "Event loop is closed" | Harmless, suppressed |

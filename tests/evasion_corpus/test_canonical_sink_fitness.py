@@ -62,6 +62,56 @@ def _canonical_for(code: str) -> str | None:
     return resolve_to_canonical_sink(_outermost_call(code), aliases, type_map)
 
 
+@pytest.mark.parametrize(
+    ("statements", "lines"),
+    [
+        ("alias = spec\nalias.loader.exec_module(input())", [4]),
+        ("holder.loader = spec.loader\nholder.loader.exec_module(input())", [4]),
+        (
+            "alias = spec.loader\nalias.exec_module(input())\nalias = app.loader\nalias.exec_module(input())",
+            [4],
+        ),
+        ("spec.loader = app.loader\nspec.loader.exec_module(input())", []),
+        ("for spec in apps:\n    spec.loader.exec_module(input())", []),
+        ("with app() as spec:\n    spec.loader.exec_module(input())", []),
+        ("try:\n    run()\nexcept Exception as spec:\n    spec.loader.exec_module(input())", []),
+        (
+            "def first():\n    local = spec.loader\n    local.exec_module(input())\ndef other(local):\n    local.exec_module(input())",
+            [5],
+        ),
+        ("if flag:\n    alias = spec.loader\nalias.exec_module(input())", []),
+    ],
+)
+def test_loader_provenance_is_bound_at_each_call_site(statements, lines):
+    code = "import importlib.util\nspec = importlib.util.find_spec('demo')\n" + statements
+    tree = ast.parse(code)
+    aliases = build_import_aliases(tree)
+    types = build_type_map(tree, aliases)
+    calls = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr == "exec_module"
+    ]
+    assert (
+        sorted(
+            n.lineno for n in calls if resolve_to_canonical_sink(n, aliases, types) == "__import__"
+        )
+        == lines
+    )
+    assert (
+        sorted(
+            {
+                f.start_line
+                for f in _run_ast(code)
+                if f.rule_id == "AST3" and "exec_module" in f.matched_text
+            }
+        )
+        == lines
+    )
+
+
 @pytest.mark.parametrize("row", EQUIVALENT_SPELLINGS, ids=lambda r: r.label)
 def test_equivalent_spelling_canonicalizes(row: Spelling) -> None:
     """Every equivalent spelling reduces to its single canonical sink id."""

@@ -1127,14 +1127,15 @@ class ShellSourceResolver:
         if self.source_identity and re.fullmatch(r'dirname\s+"\$\{BASH_SOURCE\[0\]\}"', raw):
             parent = self.context.path.rpartition("/")[0] or "."
             return ShellSourceValue(parent, "bundle_path")
-        directory = re.fullmatch(r"cd\s+(.+?)\s*&&\s*pwd", raw, re.DOTALL)
+        directory = re.match(r"cd[ \t]+", raw)
         if directory is not None:
-            value = self.word(
-                start + directory.start(1),
-                start + directory.end(1),
-                depth=depth + 1,
-                fail_stop=True,
-            )
+            operand = directory.end()
+            word, stop, limited = self.read_word(raw, operand, self.check_runtime)
+            if word is None or limited or not self._spend(stop - operand):
+                return None
+            if re.fullmatch(r"[ \t]*&&[ \t\n]*pwd", raw[stop:]) is None:
+                return None
+            value = self.word(start + operand, start + stop, depth=depth + 1, fail_stop=True)
             return value if value is not None and value.kind == "bundle_path" else None
         words = self._words(start, end)
         if not words:

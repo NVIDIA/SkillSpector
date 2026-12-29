@@ -12,7 +12,7 @@ deterministic analyzers.
 from __future__ import annotations
 
 import io
-import re
+import posixpath
 import stat
 import struct
 import tarfile
@@ -22,6 +22,9 @@ import zlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from xml.parsers import expat
+
+import regex  # type: ignore[import-untyped]
 
 from skillspector.artifacts import (
     ArtifactDisposition,
@@ -45,13 +48,20 @@ from skillspector.inspection_ledger import (
     ledger_event,
 )
 from skillspector.passive_svg import is_structurally_valid_passive_svg
-from skillspector.python_ast import PythonSourceClassification, classify_python_source
+from skillspector.python_ast import (
+    MAX_PYTHON_SHEBANG_CHARS,
+    PythonSourceClassification,
+    classify_python_source,
+)
 from skillspector.resource_limits import bounded_capacity
 
 ARCHIVE_MAX_DEPTH = 3
 ARCHIVE_MAX_MEMBERS = bounded_capacity("SKILLSPECTOR_ARCHIVE_MAX_MEMBERS", 4_096, 10_000)
 ARCHIVE_MAX_MEMBER_BYTES = bounded_capacity(
     "SKILLSPECTOR_ARCHIVE_MAX_MEMBER_BYTES", MAX_FILE_BYTES, MAX_ANALYZABLE_FILE_BYTES
+)
+ARCHIVE_MAX_WORKSHEET_BYTES = bounded_capacity(
+    "SKILLSPECTOR_ARCHIVE_MAX_MEMBER_BYTES", MAX_ANALYZABLE_FILE_BYTES, MAX_ANALYZABLE_FILE_BYTES
 )
 ARCHIVE_MAX_UNCOMPRESSED_BYTES = 25 * 1024 * 1024
 ARCHIVE_MAX_CENTRAL_DIRECTORY_BYTES = 4 * 1024 * 1024
@@ -60,6 +70,7 @@ ARCHIVE_MAX_SECONDS = 5.0
 ARCHIVE_MAX_METADATA_DEPTH = 32
 ARCHIVE_MAX_VIRTUAL_PATH_BYTES = 65535
 
+PYTHON_ZIPAPP_SUFFIXES = frozenset({".pyz", ".pyzw"})
 _ZIP_SIGNATURES = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
 _EXECUTABLE_SUFFIXES = frozenset(
     {
@@ -115,10 +126,37 @@ _EXPECTED_SUFFIXES: dict[str, frozenset[str]] = {
     "docx": frozenset({".docx", ".docm", ".dotx", ".dotm"}),
     "xlsx": frozenset({".xlsx", ".xlsm", ".xltx", ".xltm"}),
     "pptx": frozenset({".pptx", ".pptm", ".potx", ".potm", ".ppsx", ".ppsm"}),
-    "zip": frozenset({".zip"}),
+    # Wheels and Python zipapps use standard ZIP suffixes (PEPs 427 and 441).
+    "zip": frozenset({".zip", ".whl"}) | PYTHON_ZIPAPP_SUFFIXES,
     "tar": frozenset({".tar"}),
     "gzip": frozenset({".gz", ".tgz"}),
 }
+
+
+_OFFICE_CONTENT_TYPES_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
+_OFFICE_RELATIONSHIPS_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+_OFFICE_RELATIONSHIP_PREFIXES = (
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/",
+)
+_SPREADSHEET_NAMESPACES = (
+    "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+    "http://purl.oclc.org/ooxml/spreadsheetml/main",
+)
+_WORKSHEET_CONTENT_TYPE = (
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
+)
+_PRINTER_CONTENT_TYPE = (
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.printerSettings"
+)
+_WORKBOOK_CONTENT_TYPES = frozenset(
+    {
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml",
+        "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+        "application/vnd.ms-excel.template.macroEnabled.main+xml",
+    }
+)
 
 
 @dataclass
@@ -290,7 +328,10 @@ def _central_directory_bounds(data: bytes) -> _CentralDirectory | None:
         or directory_size == 0xFFFFFFFF
         or directory_offset == 0xFFFFFFFF
     )
-    if needs_zip64:
+    # ZIP64 records can be present even when the classic fields have not overflowed.
+    if needs_zip64 or (
+        eocd_offset >= 20 and data[eocd_offset - 20 : eocd_offset - 16] == _ZIP64_LOCATOR_SIGNATURE
+    ):
         zip64_offset = _zip64_record_offset(data, locator_offset=eocd_offset - 20)
         if zip64_offset is None:
             return None
@@ -351,8 +392,19 @@ def _count_central_directory_entries(
 
 
 def is_zip_content(data: bytes) -> bool:
-    """Return whether bytes begin with a supported ZIP-family signature."""
-    return data.startswith(_ZIP_SIGNATURES)
+    """Recognize a ZIP signature, optionally preceded by a Python shebang."""
+    if data.startswith(_ZIP_SIGNATURES):
+        return True
+    if not data.startswith(b"#!"):
+        return False
+    newline = data.find(b"\n", 2, MAX_PYTHON_SHEBANG_CHARS + 1)
+    if newline < 0 or not data.startswith(_ZIP_SIGNATURES, newline + 1):
+        return False
+    shebang = data[: newline + 1]
+    return (
+        b"\0" not in shebang
+        and classify_python_source("", shebang) is PythonSourceClassification.PYTHON
+    )
 
 
 def _archive_type(data: bytes) -> str | None:
@@ -455,6 +507,229 @@ def _zip_member_is_link(info: zipfile.ZipInfo) -> bool:
     return bool(mode and stat.S_ISLNK(mode))
 
 
+def _reject_office_xml(*_args: object) -> None:
+    raise ValueError("Unsupported Office package XML")
+
+
+def _parse_office_xml(
+    data: bytes,
+    *,
+    budget: _Budget,
+    max_bytes: int,
+    start: Callable[[str, dict[str, str]], None],
+    end: Callable[[str], None] | None = None,
+    characters: Callable[[str], None] | None = None,
+) -> bool:
+    if len(data) > max_bytes or budget.expired():
+        return False
+    parser = expat.ParserCreate(namespace_separator="}")
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.CharacterDataHandler = characters
+    parser.StartDoctypeDeclHandler = _reject_office_xml
+    parser.EntityDeclHandler = _reject_office_xml
+    parser.ExternalEntityRefHandler = lambda *_args: 0
+    try:
+        for offset in range(0, len(data), 65_536):
+            if budget.expired():
+                return False
+            parser.Parse(data[offset : offset + 65_536], False)
+        parser.Parse(b"", True)
+    except (expat.ExpatError, ValueError):
+        return False
+    return not budget.expired()
+
+
+def _office_xml_records(
+    data: bytes, *, relationships: bool, budget: _Budget
+) -> list[tuple[str, dict[str, str]]] | None:
+    """Read bounded OPC metadata without DTDs, entities, or an XML object tree."""
+    namespace = _OFFICE_RELATIONSHIPS_NS if relationships else _OFFICE_CONTENT_TYPES_NS
+    root = "Relationships" if relationships else "Types"
+    records: list[tuple[str, dict[str, str]]] = []
+    depth = 0
+
+    def start(name: str, attributes: dict[str, str]) -> None:
+        nonlocal depth
+        if budget.expired():
+            _reject_office_xml()
+        depth += 1
+        if depth == 1 and name == f"{namespace}}}{root}" and not attributes:
+            return
+        allowed = {"Relationship"} if relationships else {"Default", "Override"}
+        local_name = name.removeprefix(f"{namespace}}}")
+        if (
+            depth != 2
+            or not name.startswith(f"{namespace}}}")
+            or local_name not in allowed
+            or len(records) >= ARCHIVE_MAX_MEMBERS
+        ):
+            _reject_office_xml()
+        records.append((local_name, attributes))
+
+    def end(_name: str) -> None:
+        nonlocal depth
+        depth -= 1
+
+    def characters(text: str) -> None:
+        if text.strip():
+            _reject_office_xml()
+
+    if _parse_office_xml(
+        data, budget=budget, max_bytes=MAX_FILE_BYTES, start=start, end=end, characters=characters
+    ):
+        return records
+    return None
+
+
+def _office_spreadsheet_xml(data: bytes, root: str, budget: _Budget) -> bool:
+    """Establish a well-formed workbook or worksheet without building a tree."""
+    allowed_roots = {f"{namespace}}}{root}" for namespace in _SPREADSHEET_NAMESPACES}
+    saw_root = False
+
+    def start(name: str, _attributes: dict[str, str]) -> None:
+        nonlocal saw_root
+        if not saw_root:
+            if name not in allowed_roots:
+                _reject_office_xml()
+            saw_root = True
+
+    return (
+        _parse_office_xml(data, budget=budget, max_bytes=MAX_ANALYZABLE_FILE_BYTES, start=start)
+        and saw_root
+    )
+
+
+def _office_content_types(data: bytes, budget: _Budget) -> dict[str, str] | None:
+    records = _office_xml_records(data, relationships=False, budget=budget)
+    if records is None:
+        return None
+    content_types: dict[str, str] = {}
+    seen: set[str] = set()
+    for kind, attributes in records:
+        field = "Extension" if kind == "Default" else "PartName"
+        if set(attributes) != {field, "ContentType"}:
+            return None
+        name = attributes[field]
+        if kind == "Default":
+            if not name or not name.isascii() or not name.isalnum():
+                return None
+            key = "." + name.lower()
+        else:
+            if not name.startswith("/") or _safe_member_name(name[1:]) != name[1:]:
+                return None
+            key = name
+        canonical = key.casefold()
+        if canonical in seen:
+            return None
+        seen.add(canonical)
+        content_types[key] = attributes["ContentType"]
+    return content_types
+
+
+def _office_relationships(
+    data: bytes, *, source: str, budget: _Budget
+) -> dict[str, tuple[str, str]] | None:
+    records = _office_xml_records(data, relationships=True, budget=budget)
+    if records is None:
+        return None
+    relationships: dict[str, tuple[str, str]] = {}
+    for _kind, attributes in records:
+        if not {"Id", "Type", "Target"}.issubset(attributes) or set(attributes) - {
+            "Id",
+            "Type",
+            "Target",
+            "TargetMode",
+        }:
+            return None
+        identifier = attributes["Id"]
+        if not identifier or identifier in relationships:
+            return None
+        target = attributes["Target"]
+        mode = attributes.get("TargetMode", "Internal")
+        if mode not in {"Internal", "External"}:
+            return None
+        if mode == "External":
+            relationships[identifier] = (attributes["Type"], "")
+            continue
+        if not target or any(character in target for character in "\\%?#:"):
+            return None
+        resolved = posixpath.normpath(
+            target[1:]
+            if target.startswith("/")
+            else posixpath.join(posixpath.dirname(source), target)
+        )
+        if _safe_member_name(resolved) != resolved:
+            return None
+        relationships[identifier] = (attributes["Type"], resolved)
+    return relationships
+
+
+def _office_part_type(path: str, content_types: dict[str, str] | None) -> str | None:
+    if content_types is None:
+        return None
+    return content_types.get("/" + path, content_types.get(Path(path).suffix.lower()))
+
+
+def _office_related_parts(relationships: dict[str, tuple[str, str]] | None, kind: str) -> set[str]:
+    if relationships is None:
+        return set()
+    return {
+        target
+        for relation_type, target in relationships.values()
+        if target and relation_type in {prefix + kind for prefix in _OFFICE_RELATIONSHIP_PREFIXES}
+    }
+
+
+def _is_office_devmode(data: bytes, mode: int) -> bool:
+    """Recognize the complete DEVMODEW envelope, not the safety of driver-private bytes."""
+    if (
+        len(data) < 220
+        or mode & 0o111
+        or data.startswith(b"#!")
+        or has_binary_executable_magic(data)
+    ):
+        return False
+    version, _driver, size, extra = struct.unpack_from("<HHHH", data, 64)
+    if version != 0x0401 or size != 220 or len(data) != size + extra:
+        return False
+    for start, required in ((0, True), (102, False)):
+        try:
+            field = data[start : start + 64].decode("utf-16-le")
+        except UnicodeDecodeError:
+            return False
+        name, separator, padding = field.partition("\x00")
+        if not separator or (required and not name) or padding.strip("\x00"):
+            return False
+        if not all(character.isprintable() for character in name):
+            return False
+    return True
+
+
+def _zipapp_has_root_entry_point(infos: list[zipfile.ZipInfo], budget: _Budget) -> bool:
+    """Check the bounded member table for an unambiguous regular Python entry point."""
+    entry_name = "__main__.py"
+    found = False
+    for info in infos:
+        _check_archive_time(budget)
+        member_name = _safe_member_name(info.filename) or ""
+        if member_name.startswith(f"{entry_name}/"):
+            return False
+        if member_name != entry_name:
+            continue
+        mode = info.external_attr >> 16
+        if (
+            found
+            or info.orig_filename != entry_name
+            or stat.S_IFMT(mode) not in (0, stat.S_IFREG)
+            or info.external_attr & 0x10  # DOS directory attribute
+            or info.flag_bits & 0x1  # Encrypted member
+        ):
+            return False
+        found = True
+    return found
+
+
 _BINARY_EXECUTABLE_MAGICS = (
     b"MZ",
     b"\x7fELF",
@@ -470,6 +745,7 @@ _BINARY_EXECUTABLE_MAGICS = (
 )
 
 _TYPESCRIPT_DECLARATION_SUFFIXES = (".d.ts", ".d.cts", ".d.mts")
+_TYPESCRIPT_DECLARATION_TIMEOUT_SECONDS = 0.05
 _TYPESCRIPT_AMBIENT_MEMBER = (
     r"(?:export\s+)?(?:"
     r"interface\s+[A-Za-z_$][\w$]*(?:\s*<[^\r\n{}]*>)?\s*\{[^\r\n{}]*\}|"
@@ -479,7 +755,7 @@ _TYPESCRIPT_AMBIENT_MEMBER = (
     r"class\s+[A-Za-z_$][\w$]*\s*\{[^\r\n{}]*\}"
     r")"
 )
-_TYPESCRIPT_DECLARATION_FILE = re.compile(
+_TYPESCRIPT_DECLARATION_FILE = regex.compile(
     r"\A\s*(?:(?:"
     r"(?:(?:export\s+)?declare\s+(?:const|let|var|function|class)\b[^\r\n;{}]*;)|"
     rf"(?:declare\s+(?:export\s+)?namespace\s+[A-Za-z_$][\w$]*\s*\{{(?:\s*{_TYPESCRIPT_AMBIENT_MEMBER})*\s*\}}\s*;?)|"
@@ -489,7 +765,7 @@ _TYPESCRIPT_DECLARATION_FILE = re.compile(
     r"(?:import\s+type\s+(?:[A-Za-z_$][\w$]*(?:\s*,\s*\{[^{}]*\})?|\{[^{}]*\}|\*\s+as\s+[A-Za-z_$][\w$]*)\s+from\s+[\"'][^\"'\r\n]+[\"']\s*;)|"
     r"(?:export\s*\{[^{}]*\}\s*;?)"
     r")\s*)+\Z",
-    re.DOTALL,
+    regex.DOTALL,
 )
 
 
@@ -554,9 +830,18 @@ def _looks_like_typescript_declaration(path: str, data: bytes, *, complete_conte
     except UnicodeDecodeError:
         return False
     uncommented = _strip_typescript_comments(text)
-    return bool(
-        uncommented and uncommented.strip() and _TYPESCRIPT_DECLARATION_FILE.fullmatch(uncommented)
-    )
+    if not uncommented or not uncommented.strip():
+        return False
+    try:
+        return (
+            _TYPESCRIPT_DECLARATION_FILE.fullmatch(
+                uncommented, timeout=_TYPESCRIPT_DECLARATION_TIMEOUT_SECONDS
+            )
+            is not None
+        )
+    except TimeoutError:
+        # When declaration status cannot be proven in time, classify as executable.
+        return False
 
 
 def has_binary_executable_magic(data: bytes) -> bool:
@@ -972,12 +1257,49 @@ def _inspect_zip_bytes(
         budget.members += len(infos)
         infos = _sorted_infos(infos)
         current_type = _container_type([info.filename for info in infos])
+        office_infos: dict[str, zipfile.ZipInfo] = {}
+        office_content_types: dict[str, str] | None = None
+        office_relationships: dict[str, dict[str, tuple[str, str]] | None] = {}
+        worksheet_parts: set[str] = set()
+        workbook_part_valid = False
+        name_counts: dict[str, int] = {}
+        if current_type == "xlsx":
+            for info in infos:
+                name = _safe_member_name(info.filename)
+                if name is not None:
+                    canonical = name.casefold()
+                    name_counts[canonical] = name_counts.get(canonical, 0) + 1
+            office_infos = {
+                info.filename: info
+                for info in infos
+                if name_counts.get(info.filename.casefold()) == 1
+                and not info.is_dir()
+                and stat.S_IFMT(info.external_attr >> 16) in {0, stat.S_IFREG}
+                and not info.flag_bits & 0x1
+            }
+            # Inspect metadata and its owning workbook before worksheet data.
+            infos.sort(
+                key=lambda info: (
+                    0
+                    if info.filename == "[Content_Types].xml"
+                    else 1
+                    if info.filename.endswith(".rels")
+                    else 2
+                    if info.filename == "xl/workbook.xml"
+                    else 3
+                )
+            )
         effective_outer_disguised = (
             outer_disguised
             if outer_disguised is not None
             else outer_expected_type is None or outer_expected_type != current_type
         )
         if depth == 1:
+            if (
+                not effective_outer_disguised
+                and Path(outer_path).suffix.lower() in PYTHON_ZIPAPP_SUFFIXES
+            ):
+                effective_outer_disguised = not _zipapp_has_root_entry_point(infos, budget)
             _record_outer_metadata(
                 result,
                 path=outer_path,
@@ -995,6 +1317,7 @@ def _inspect_zip_bytes(
             inherited_reason_list.append("disguised_container")
         inherited_reasons = tuple(inherited_reason_list)
         seen_names: dict[str, bool] = {}
+        owned_parts: set[str] = set()
 
         for info in infos:
             if budget.expired():
@@ -1116,7 +1439,12 @@ def _inspect_zip_bytes(
                     limit_bytes=budget.max_uncompressed_bytes,
                 )
                 continue
-            if info.file_size > budget.max_member_bytes:
+            member_limit = (
+                min(ARCHIVE_MAX_WORKSHEET_BYTES, MAX_ANALYZABLE_FILE_BYTES)
+                if safe_name in worksheet_parts and workbook_part_valid
+                else budget.max_member_bytes
+            )
+            if info.file_size > member_limit:
                 _add_unreadable_component(
                     result,
                     virtual_path=virtual_path,
@@ -1134,13 +1462,13 @@ def _inspect_zip_bytes(
                     path=virtual_path,
                     reason=LedgerReason.ARCHIVE_MEMBER_SIZE_LIMIT,
                     observed_bytes=info.file_size,
-                    limit_bytes=budget.max_member_bytes,
+                    limit_bytes=member_limit,
                 )
                 continue
 
             try:
                 with archive.open(info) as source:
-                    member_data = source.read(budget.max_member_bytes + 1)
+                    member_data = source.read(member_limit + 1)
             except NotImplementedError:
                 _add_unreadable_component(
                     result,
@@ -1211,7 +1539,7 @@ def _inspect_zip_bytes(
                 )
                 _exception(result, path=virtual_path, reason=LedgerReason.ARCHIVE_TRUNCATED)
                 continue
-            if len(member_data) > budget.max_member_bytes:
+            if len(member_data) > member_limit:
                 _add_unreadable_component(
                     result,
                     virtual_path=virtual_path,
@@ -1229,7 +1557,7 @@ def _inspect_zip_bytes(
                     path=virtual_path,
                     reason=LedgerReason.ARCHIVE_MEMBER_SIZE_LIMIT,
                     observed_bytes=len(member_data),
-                    limit_bytes=budget.max_member_bytes,
+                    limit_bytes=member_limit,
                 )
                 continue
 
@@ -1311,8 +1639,104 @@ def _inspect_zip_bytes(
                     virtual_path=virtual_path,
                 )
             )
+            owned_parts.add(safe_name)
+            if safe_name in office_infos:
+                metadata_changed = False
+                metadata_parsed = False
+                if safe_name == "[Content_Types].xml":
+                    office_content_types = _office_content_types(member_data, budget)
+                    metadata_changed = True
+                    metadata_parsed = True
+                elif safe_name == "xl/workbook.xml" and worksheet_parts:
+                    workbook_part_valid = _office_spreadsheet_xml(member_data, "workbook", budget)
+                    metadata_parsed = True
+                elif safe_name.endswith(".rels"):
+                    parent, _, filename = safe_name.rpartition("/")
+                    if parent.endswith("/_rels"):
+                        relationship_source = parent[:-6] + "/" + filename[:-5]
+                        if relationship_source in office_infos:
+                            office_relationships[relationship_source] = _office_relationships(
+                                member_data, source=relationship_source, budget=budget
+                            )
+                            metadata_changed = relationship_source == "xl/workbook.xml"
+                            metadata_parsed = True
+                if metadata_changed:
+                    worksheet_parts = (
+                        {
+                            target
+                            for target in _office_related_parts(
+                                office_relationships.get("xl/workbook.xml"), "worksheet"
+                            )
+                            if target in office_infos
+                            and _office_part_type(target, office_content_types)
+                            == _WORKSHEET_CONTENT_TYPE
+                        }
+                        if _office_part_type("xl/workbook.xml", office_content_types)
+                        in _WORKBOOK_CONTENT_TYPES
+                        else set()
+                    )
+                if metadata_parsed and budget.expired():
+                    budget.halted = True
+                    _time_exception(result, path=virtual_path, budget=budget)
+                    return
+
             if budget.halted:
                 return
+
+        if not workbook_part_valid:
+            if len(result.ledger_events) == initial_exceptions:
+                result.inspected_containers[container_virtual_path] = member_paths
+            return
+        metadata_by_path = {str(item["path"]): item for item in result.metadata}
+        inventory_by_path = {item["path"]: item for item in result.artifact_inventory}
+        for worksheet in sorted(worksheet_parts):
+            if budget.expired():
+                budget.halted = True
+                _time_exception(result, path=container_virtual_path, budget=budget)
+                return
+            worksheet_path = f"{container_virtual_path}!/{worksheet}"
+            worksheet_data = result.raw_file_cache.get(worksheet_path)
+            if worksheet not in owned_parts or worksheet_data is None:
+                continue
+            printer_parts = _office_related_parts(
+                office_relationships.get(worksheet), "printerSettings"
+            )
+            if len(printer_parts) != 1:
+                continue
+            printer_part = next(iter(printer_parts))
+            printer_path = f"{container_virtual_path}!/{printer_part}"
+            printer_info = office_infos.get(printer_part)
+            printer_data = result.raw_file_cache.get(printer_path)
+            printer_parent, _, printer_name = printer_part.rpartition("/")
+            printer_relations = posixpath.join(printer_parent, "_rels", printer_name + ".rels")
+            if (
+                printer_info is None
+                or printer_data is None
+                or printer_part not in owned_parts
+                or Path(printer_part).suffix.lower() != ".bin"
+                or printer_relations.casefold() in name_counts
+                or _office_part_type(printer_part, office_content_types) != _PRINTER_CONTENT_TYPE
+                or not _is_office_devmode(printer_data, printer_info.external_attr >> 16)
+            ):
+                continue
+            # The worksheet is already admitted and scanned under the archive limits.
+            # Parse its XML only for the optional printer classification.
+            worksheet_valid = _office_spreadsheet_xml(worksheet_data, "worksheet", budget)
+            if budget.expired():
+                budget.halted = True
+                _time_exception(result, path=worksheet_path, budget=budget)
+                return
+            if not worksheet_valid:
+                continue
+            metadata = metadata_by_path[printer_path]
+            metadata["executable"] = False
+            metadata["concealed_executable"] = False
+            metadata["office_printer_settings"] = True
+            # Preserve full text inspection when already supported. Otherwise
+            # retain raw YARA and an explicit bounded binary-projection scope.
+            artifact = inventory_by_path[printer_path]
+            if artifact["content_kind"] == ContentKind.BINARY:
+                artifact["readable_binary"] = True
 
     if len(result.ledger_events) == initial_exceptions:
         result.inspected_containers[container_virtual_path] = member_paths
