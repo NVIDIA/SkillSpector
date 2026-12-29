@@ -6,6 +6,7 @@
 [![PyPI: skillspector](https://img.shields.io/badge/PyPI-skillspector-orange)](https://pypi.org/project/skillspector/)
 [![Security: Report a Vulnerability](https://img.shields.io/badge/Security-Report%20a%20Vulnerability-red)](SECURITY.md)
 [![Docs: Scanning Guide](https://img.shields.io/badge/Docs-Scanning%20Guide-brightgreen)](https://docs.nvidia.com/skills/scanning-agent-skills)
+[![Paper: arXiv 2612.38115](https://img.shields.io/badge/Paper-arXiv%3A2612.38115-B31B1B?logo=arxiv&logoColor=white)](https://arxiv.org/abs/2612.38115)
 [![Python: 3.12–3.15](https://img.shields.io/badge/Python-3.12%E2%80%933.15-8250DF)](#python-installation-notes)
 
 ## Overview
