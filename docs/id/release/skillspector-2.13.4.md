@@ -2,7 +2,6 @@
 
 > **Bahasa:** Dokumentasi ini dalam Bahasa Indonesia · English version [here](../../release/skillspector-2.13.4.md)
 
-
 Rilis pemeliharaan ini mencakup perbaikan v2.13.3 dan perbaikan terpilih pada kompatibilitas penyedia, inspeksi sumber, dan pemulihan respons AI yang malformasi.
 
 ## Perbaikan

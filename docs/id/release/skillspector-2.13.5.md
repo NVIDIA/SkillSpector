@@ -2,7 +2,6 @@
 
 > **Bahasa:** Dokumentasi ini dalam Bahasa Indonesia · English version [here](../../release/skillspector-2.13.5.md)
 
-
 Rilis pemeliharaan ini meningkatkan pemrosesan terbatas dan inspeksi skill besar, data terstruktur, dan artefak hasil yang didukung. Rilis ini mempertahankan default penyedia, perlindungan file keluaran, pemulihan respons, dan penanganan metadata Office pasif dari 2.13.4.
 
 ## Perbaikan

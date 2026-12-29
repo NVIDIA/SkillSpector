@@ -1,6 +1,6 @@
 # Peningkatan kepemilikan kutipan JSON
 
-> **Bahasa:** Dokumentasi ini dalam Bahasa Indonesia · English version [here](../json-quote-ownership-migration.md)
+> **Bahasa:** Dokumentasi ini dalam Bahasa Indonesia · English version [here](../../release/json-quote-ownership-migration.md)
 
 Status: perubahan yang belum dirilis setelah dasar 2.12.0. Versi rilis akan ditetapkan
 selama persiapan rilis; catatan ini tidak mendeskripsikan perilaku 2.12.0 yang sudah

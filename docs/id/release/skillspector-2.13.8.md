@@ -2,7 +2,6 @@
 
 > **Bahasa:** Dokumentasi ini dalam Bahasa Indonesia · English version [here](../../release/skillspector-2.13.8.md)
 
-
 Rilis patch ini berdasar pada v2.13.7 dengan perbaikan untuk inspeksi arsip, parsing perintah, laporan SARIF rekursif, dan diagnostik startup pindai Windows. [Rilis v2.13.7 yang terbit](https://github.com/NVIDIA/SkillSpector/releases/tag/v2.13.7)
 
 ## Pemindai dan perbaikan laporan

@@ -2,7 +2,6 @@
 
 > **Bahasa:** Dokumentasi ini dalam Bahasa Indonesia · English version [here](../../release/skillspector-2.13.6.md)
 
-
 Rilis pemeliharaan ini berdasar pada v2.13.5 dan memperbaiki inspeksi statis yang tidak lengkap pada metadata JSON lengkap yang berisi nama bungkus shell bersih.
 
 ## Perbaikan

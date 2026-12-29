@@ -2,7 +2,6 @@
 
 > **Bahasa:** Dokumentasi ini dalam Bahasa Indonesia · English version [here](../../release/skillspector-2.13.0.md)
 
-
 ## Ringkasan
 
 Rilis ini mem-backport selektif pengawasan keamanan, perbaikan pindai yang memblokir, dan dukungan Python eksekusi ke v2.12.0. Rilis ini memuat 55 PR terpilih; #743 termasuk melalui #734. Rilis ini tidak memuat setiap perubahan yang digabung ke `main` sejak v2.12.0.

@@ -2,7 +2,6 @@
 
 > **Bahasa:** Dokumentasi ini dalam Bahasa Indonesia · English version [here](../../release/skillspector-2.13.3.md)
 
-
 Rilis patch ini berdasar pada rilis pemeliharaan v2.13.2 yang sudah terbit, mempertahankan perbaikannya dan versi Python yang didukung, sekaligus menambahkan perbaikan keamanan P0 dan integritas pindai yang digabung terpilih, termasuk empat pembaruan keamanan dependensi.
 
 ## Perbaikan

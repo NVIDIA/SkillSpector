@@ -1,6 +1,6 @@
 # SkillSpector v2.12.0
 
-> **Bahasa:** Dokumentasi ini dalam Bahasa Indonesia · English version [here](../skillspector-2.12.0.md)
+> **Bahasa:** Dokumentasi ini dalam Bahasa Indonesia · English version [here](../../release/skillspector-2.12.0.md)
 
 Status rilis: kandidat; publikasi menunggu.
 
@@ -86,3 +86,138 @@ Kandidat ini juga mencakup perbaikan kelengkapan referensi Markdown dan perintah
 - Menyelesaikan penyambungan list/tuple literal terbatas yang dipakai sebagai nama `getattr` reflektif: nama berbahaya menghasilkan AST9, sedangkan nama benign yang tidak terresolusi atau dibangun mempertahankan AST7. Panjang output yang akan datang diperiksa sebelum alokasi ([#544](https://github.com/NVIDIA/SkillSpector/pull/544)).
 - Memerlukan batas kata untuk token `ROP` framework eksploitasi YARA, mempertahankan kontrol `ROP(elf)` tanpa temuan HIGH palsu untuk Rust `drop(&mut self)` ([#607](https://github.com/NVIDIA/SkillSpector/pull/607)).
 - Men-redact userinfo kredensial pada URL dan field kueri yang sensitif di seluruh bukti temuan bersarang dan input analisis meta sumber dependensi ([#383](https://github.com/NVIDIA/SkillSpector/pull/383)).
+- Mencoba ulang kegagalan koneksi, tenggat, status HTTP terpilih, dan layanan/throttling Bedrock yang sementara dengan backoff terbatas dan penanganan `Retry-After` yang terbatas. Penundaan percobaan ulang mematuhi tenggat alur kerja; retry SDK Bedrock dinonaktifkan untuk menghindari penggabungan anggaran retry, dan kegagalan yang tidak teratasi mempertahankan analisis tidak lengkap dengan diagnostik yang di-sanitize ([#555](https://github.com/NVIDIA/SkillSpector/pull/555)).
+- Membatasi JSON Registry MCP lokal dan YAML/JSON baseline penekanan sebelum ekspansi, menolak berkas input non-regular, dan membatasi byte, penyusunan bersarang, dan jumlah catatan. Ekstensi Pi menyelesaikan biner yang dipasang secara eksplisit dan menahan penulisan laporan sebelum mempublikasikan secara atom di dalam workspace, mempertahankan laporan diagnostik ketika tersedia ([#562](https://github.com/NVIDIA/SkillSpector/pull/562)).
+- Membatasi pola statis yang ditujukan untuk prosa menjadi satu paragraf sehingga teks yang berhubungan di bawah garis kosong tidak menggabung menjadi temuan; pola kode eksekusi dan terstruktur mempertahankan pencocokan multiline ([#491](https://github.com/NVIDIA/SkillSpector/pull/491)).
+- Mendeteksi akses namespace modul yang diimpor melalui `__dict__` atau `vars(module)` menggunakan subscript, `get`, `setdefault`, dan `pop`: kunci dinamis menghasilkan AST7 dan nama literal berbahaya menghasilkan AST9 ([#517](https://github.com/NVIDIA/SkillSpector/pull/517)).
+- Memeriksa `.venv`, `venv`, dan `.tox` untuk file `.pyc`/`.pyo` yang dikirim di bawah batas traversal yang ada sehingga lingkungan Python tidak dapat senyap menyembunyikan temuan bytecode SC8 ([#571](https://github.com/NVIDIA/SkillSpector/pull/571)).
+- Deklarasi hook aktif yang alur data payload-nya tetap tidak dimodelkan sekarang mempertahankan temuan mekanisme BH1 dan mencatat cakupan parsial `opaque_content`, membuat kelengkapan menjadi false dan mencegah rekomendasi `SAFE` ([#573](https://github.com/NVIDIA/SkillSpector/pull/573)).
+- Rekonstruksi penjarakannya huruf kapital tidak lagi memperlakukan pemecahan baris logis sebagai awal rangkaian token, sehingga CRLF atau tanda baca pada judul sebelumnya tidak dapat mengubah teks yang bersebelahan pengenal menjadi temuan P3/P4 palsu; AE6 tetap mencatat bentuk yang ambigu ([#564](https://github.com/NVIDIA/SkillSpector/pull/564)).
+- Pemindaian `--format sarif` rekursif tanpa `--output` sekarang menerbitkan log SARIF yang digabung ke stdout. Advisori SARIF, progres, status verbose, dan peringatan transitif tetap di stderr sehingga keluaran tetap dapat diparse ([#565](https://github.com/NVIDIA/SkillSpector/pull/565)).
+- Tautan berkas `/blob/` GitHub dan GitLab ditulis ulang ke bentuk berkas mentah sebelum unduh, mencegah pemindaian HTML forger sebagai ganti berkas yang diminta ([#566](https://github.com/NVIDIA/SkillSpector/pull/566)).
+- Menargetkan ulang tenggat alur kerja dinamis pada klien OpenAI, Anthropic, dan agent-CLI yang ada alih-alih membuat klien baru setiap panggilan, mencegah churn pool koneksi dan kesalahan pembersihan loop event tertutup sambil mempertahankan perilaku retry dan konkurensi ([#520](https://github.com/NVIDIA/SkillSpector/pull/520)).
+- Mempertahankan kepemilikan Markdown seluruh dokumen saat memulihkan perintah dari string JSON yang tervalidasi sehingga isi pagar atau literal tidak ditafsirkan kembali sebagai Markdown mandiri dan perintah yang belum terselesaikan tidak dapat menjadi hasil bersih melalui adjacency JSON yang tidak berkaitan ([#559](https://github.com/NVIDIA/SkillSpector/pull/559)).
+- Menginventarisasi konten eksekusi dan dimuat yang biasanya dikecualikan, mempertahankan bukti cakupan root, menyelesaikan jalur perintah tanpa ekstensi yang eksplisit, dan memeriksa kontainer keluarga ZIP yang dikecualikan di bawah batas yang ada. Eksklusi eksekutif yang dirujuk atau inspeksi artefak yang dikecualikan yang tidak lengkap kini menerbitkan bukti HIGH SC9/tidak lengkap dengan skor minimum yang ada 51 (`DO_NOT_INSTALL`); pengecualian sempit untuk file `.git/hooks/*.sample` langsung dan non-bin tetap ada ([#548](https://github.com/NVIDIA/SkillSpector/pull/548)).
+- Memperluas komponen nama pendek Windows 8.3 sebelum membandingkan jalur yang diminta dengan handle yang dibuka, mengizinkan jalur yang valid di bawah direktori profil ber-spasi sambil mempertahankan pemeriksaan reparse point dan fail-closed ([#484](https://github.com/NVIDIA/SkillSpector/pull/484)).
+- Menghindari hasil AE1 palsu dari placeholder JSON yang valid, kode inline, kontainer daftar dan blokutip, JSON ber-indentasi, tabel Markdown, dan sintaks Make literal ([#516](https://github.com/NVIDIA/SkillSpector/pull/516)).
+- Membatasi traversal kutipan JSON tanpa terus-menerus memindai akhiran yang beririsan ([#521](https://github.com/NVIDIA/SkillSpector/pull/521)).
+- Menerbitkan temuan pelanggaran analisis AE7 HIGH untuk batas ukuran per berkas yang menyisakan artefak yang diperiksa sebagian, kecuali AE1 sudah mencakup jalur tersebut. Menyediakan prefiks teks yang terbatas dan penanda wilayah yang belum ditinjau secara eksplisit ke analisis LLM yang diaktifkan; wilayah yang belum dibaca tetap tidak lengkap ([#509](https://github.com/NVIDIA/SkillSpector/pull/509)).
+- Mempertahankan sidik bukti bukti penuh, identitas aturan YARA konkret, dan lokasi kejadian yang presisi melalui proyeksi, deduplikasi, dan kompaksi laporan. Temuan terpisah dipertahankan sementara proyeksi duplikat kejadian yang sama diringkas ([#409](https://github.com/NVIDIA/SkillSpector/pull/409)).
+- Menambahkan rekonstruksi terbatas untuk instruksi prompt P3/P4 dengan penjarakannya huruf kapital, mempertahankan bukti sumber, dan menggunakan AE6 sebagai fallback cakupan tidak lengkap untuk rekonstruksi ambigu yang tercakup; pekerjaan multiline berikutnya memperluas akuntansi ini tanpa menjadikannya decoder universal ([#470](https://github.com/NVIDIA/SkillSpector/pull/470), [#563](https://github.com/NVIDIA/SkillSpector/pull/563)).
+- Menemukan keterampilan di dalam direktori bertitik, mempertahankan pembatasan lokal-warisan yang diwarisi untuk keterampilan anak, dan mempartisi cache pemindaian transitif berdasarkan pembatasan privasi tersebut ([#410](https://github.com/NVIDIA/SkillSpector/pull/410)).
+- Mempertahankan kegagalan penemuan tidak lengkap dan analisis semantik yang diminta, termasuk penyedia yang tidak tersedia dan telemetri keberhasilan/kegagalan campuran, alih-alih memungkinkan hasil pemindaian lengkap ([#410](https://github.com/NVIDIA/SkillSpector/pull/410)).
+- Menerbitkan laporan JSON rekursif ke stdout ketika jalur keluaran tidak disediakan ([#467](https://github.com/NVIDIA/SkillSpector/pull/467)).
+- Menggunakan versi manifes proyek untuk analisis RP3 ([#474](https://github.com/NVIDIA/SkillSpector/pull/474)).
+- Mempertahankan kecocokan paket yang diketahui yang persis saat mengevaluasi kesamaan nama paket SC6 ([#530](https://github.com/NVIDIA/SkillSpector/pull/530)).
+- Menghindari memperlakukan prosa yang dipisahkan garis miring sebagai rujukan berkas lokal ([#451](https://github.com/NVIDIA/SkillSpector/pull/451)).
+- Menurunkan tingkat keparahan false positif untuk hasil OAuth CLI companion dan dokumentasi self-update yang ditandatangani yang diklasifikasikan sebagai benign, dan menyediakan penjelasan kontekstual untuk installer pipe-to-shell yang diberi peringatan. Klasifikator kontekstual ini memiliki jalur fail-open PE3 dan RA1 yang belum terresolusi (lihat Keterbatasan yang Diketahui) ([#547](https://github.com/NVIDIA/SkillSpector/pull/547)).
+- Mengabaikan rujukan AS3 literal ke keterampilan yang sedang berjalan hanya dengan identitas sumber terpilih yang terpercaya, mempertahankan identitas tersebut melalui materialisasi lokal, repositori, dan arsip. Nama manifes mengonfirmasi identitas tersebut tetapi tidak dengan sendirinya mengotorisasi penekanan; sumber ambigu, jalur keterampilan akrab, dan akses yang di-obfuscate tetap dapat dilaporkan ([#506](https://github.com/NVIDIA/SkillSpector/pull/506), [#580](https://github.com/NVIDIA/SkillSpector/pull/580)).
+- Melewati kasus uji symlink ketika platform menolak pembuatan symlink ([#501](https://github.com/NVIDIA/SkillSpector/pull/501)).
+
+## Pengujian dan Portabilitas
+
+- Menambahkan regresi penerimaan untuk acuan diri/eksternal dan hasil hilang/ambigu yang terpisah; ini menambah cakupan uji alih-alih perilaku runtime baru ([#551](https://github.com/NVIDIA/SkillSpector/pull/551)).
+- Membuat fixture uji Basic-auth secara eksplisit sintetis ([#600](https://github.com/NVIDIA/SkillSpector/pull/600)).
+- Membuat fixture secure-open, FIFO, build-context sensitif baris baru, OMS bersarang, dan YARA non-ASCII deterministik di lingkungan Windows dan non-POSIX ([#503](https://github.com/NVIDIA/SkillSpector/pull/503), [#502](https://github.com/NVIDIA/SkillSpector/pull/502), [#505](https://github.com/NVIDIA/SkillSpector/pull/505), [#518](https://github.com/NVIDIA/SkillSpector/pull/518), [#504](https://github.com/NVIDIA/SkillSpector/pull/504)).
+- Menambahkan uji Node 22+ tanpa dependensi untuk helper alat OpenCode dan pekerjaan CI TypeScript OpenCode berjudul persis ([#537](https://github.com/NVIDIA/SkillSpector/pull/537)).
+
+## Keamanan
+
+- Byte wajib yang tidak didukung yang dikenali menghasilkan eksekusi gagal dan keluar kode CLI 2, sedangkan rekonstruksi yang tidak terselesaikan tetapi tercakup menghasilkan cakupan sebagian, catatan laporan tidak lengkap, dan pemblokiran instalasi MCP. Analisis semantik yang berhasil atau detail ledger yang terpotong tidak menghapus hasil tersebut.
+- Temuan SC10 sumber dependensi tetap otoritatif melalui filtrasi LLM opsional; endpoint pribadi yang dimaksudkan tetap terlihat oleh kebijakan dan memerlukan tinjauan. Bukti laporan bersarang dan provenance menggunakan sanitasi kredensial.
+- Kegagalan pemuatan registry, pemendahan/kegagalan rekursif, dan kehabisan anggaran analisis deskripsi tetap terlihat sebagai cakupan tidak lengkap. Pengecualian sempit PNG pasif AE1 tidak mengklaim inspeksi semantik atau mengizinkan instalasi MCP dari pemindaian yang tidak lengkap.
+- Berkas registry lokal dibatasi 16 MiB, 64 tingkat penyusunan bersarang, dan 10.000 catatan server/paket/remote gabungan. Baseline dibatasi 2 MiB, 64 tingkat penyusunan bersarang, dan 10.000 aturan/sidik bukti, dengan batas tambahan pada node YAML, skalar, dan ekspansi alias.
+- Laporan ekstensi Pi harus tetap di dalam workspace. Penggantian bertahap menghindari penulisan melalui hard link yang ada; jalur symlink dan non-berkas ditolak. Ini mengubah persyaratan jalur keluaran dan penemuan eksekutif ekstensi Pi.
+- Subproses CLI agen juga menghapus kredensial proxy Anthropic dan API SkillSpector dari variabel lingkungan yang diwarisi ([#562](https://github.com/NVIDIA/SkillSpector/pull/562)).
+- Payload hook aktif yang alur datanya tidak dimodelkan tetap terlihat melalui BH1 dan sekarang membuat analisis sebagian dengan `opaque_content`, mencegah hasil lengkap atau `SAFE` untuk hook tersebut.
+- Konten eksekusi atau dimuat yang dikecualikan diinventarisasi sebelum pengecualian. Byte yang dirujuk atau di luar cakupan kini menghasilkan bukti SC9 dan analisis tidak lengkap yang memblokir gerbang instalasi ketat; pengecualian sempit dibatasi pada file `.git/hooks/*.sample` langsung dan non-bin.
+- Analisis batch multi-bahasa hanya mengonsumsi snapshot yang memenuhi syarat penyedia dan tervalidasi, sehingga deteksi bahasa dan pengisian celah tidak membaca ulang konten jalur hanya-lokal atau yang diganti setelah pemindaian inti.
+- Integrasi OpenCode statis secara default. Alat asli men-redact bentuk kredensial yang umum dan membatasi keluaran, sedangkan penyedia semantik menggunakan argv/stdin dan memperlakukan autentikasi yang hilang, keluaran kosong, atau aliran peristiwa yang tidak didukung sebagai kegagalan.
+- Instruksi penghapusan yang nyata tetap dapat dilaporkan. Perbaikan perintah runtime di #514 mempertahankan cakupan tidak lengkap untuk bentuk yang tidak terselesaikan tetapi tercakup dan gagal gerbang instalasi CLI/MCP yang ketat, termasuk ketika analisis semantik berhasil. Rekonstruksi tetap terbatas, bukan interpreter shell lengkap.
+- Kepemilikan string JSON mempertahankan bukti sumber dan tidak menghapus isi string dari analisis.
+- Temuan dan status keluar dapat berubah setelah pemasangan versi baru: berkas yang berlebihan dapat menambahkan temuan AE7 HIGH, instruksi dengan penjarakannya huruf kapital dapat menghasilkan temuan P3/P4 atau AE6, dan kecocokan yang berbeda yang sebelumnya digabung dapat meningkatkan jumlah temuan dan skor risiko yang dipertahankan. Analisis yang diminta yang hilang tetap tidak lengkap meskipun analisis statis selesai.
+- Klasifikasi CLI companion yang kesadaran konteks dapat menurunkan keparahan, skor, atau rekomendasi untuk dokumentasi yang diklasifikasikan sebagai benign. Cakupan tidak fail-closed untuk setiap frasa transfer token atau self-update: pengecualian PE3 dan RA1 yang diketahui di bawah dapat salah diturunkan atau terlewat. Temuan installer pipe-to-shell yang diberi peringatan tetap dapat dilaporkan.
+- Rujukan keterampilan saat ini yang literal dan didukung identitas sumber terpilih yang terpercaya tidak lagi menghasilkan temuan AS3; teks manifes saja tidak dapat menghapus pengecualian rujukan keterampilan akrab. Jalur yang diubah atau di-obfuscate, enumerasi eksplisit, AS1, dan AS2 tetap dapat dilaporkan.
+
+## Perubahan yang Membingkiri dan Migrasi
+
+- Berkas utama yang tidak didukung yang sebelumnya diterima atau pengodean instruksi wajib yang tidak valid kini dapat gagal dengan `unsupported_primary_content` dan keluar kode CLI 2 tanpa memandang flag ketat. Gunakan instruksi UTF-8 yang didukung atau input ZIP yang didukung; identitas wajib juga berlaku di dalam arsip bersarang yang terbatas.
+- Perintah yang dipilih saat runtime, ambiguitas prompt multiline, dan acuan Markdown melebihi batas kini dapat mengubah hasil lengkap/`SAFE` menjadi sebagian/`CAUTION`, keluar kode 1 dari `--fail-on-incomplete`, dan `safe_to_install=false` pada MCP. Keluar kode 0 CLI default bukan bukti kelengkapan; AE6 menandai interpretasi yang belum terselesaikan, bukan pelanggaran semantik yang terkonfirmasi.
+- Konsumen AE1 sebaiknya menoleransi pola tambahan `Incomplete referenced artifact analysis` dan lapangan bukti yang terbatas seperti `target_path`, `target_disposition`, `reasons`, dan `reasons_truncated`. Teks bantuan Perl yang proven dapat kehilangan temuan AE1 palsu tanpa menghapus payload atau sumber ambigunya.
+- Konsumen laporan sebaiknya menoleransi lapangan tambahan `metadata.llm_provenance` dan alasan ledger seperti `analyzer_load_error` dan `transitive_child_scan_failed`, mempertahankan bukti pemendahan/kegagalan agregat, dan menangani kolom kode-unicode nol-berbasis JSON versus satu-berbasis SARIF.
+- Biji LLM harus memenuhi bilangan bulat bertanda 64-bit. Provenance membedakan setelan yang diminta dari parameter yang diteruskan yang teramati dan bukan jaminan reproduksibilitas; revisi sumber mungkin tidak diketahui kecuali dikemas atau disuplai dengan `SKILLSPECTOR_BUILD_REVISION`.
+- SC10 dapat menandai registry pribadi yang dimaksudkan sebagai HIGH; tinjau sumbernya dan gunakan alur baseline yang ada untuk kasus yang diterima. Deteksi pemicu, flag shell, reflektif, XOR, dan bytecode baru serta keparahan GHSA yang dikoreksi dapat menaikkan temuan atau skor. Kecocokan ROP Rust palsu dan temuan AE1 PNG pasif yang terverifikasi sempit dapat menghilang tanpa menghapus catatan cakupan.
+- Pemilihan subtes pohon GitHub melakukan pencarian ref iklan di dalam tenggat pengingoran. Penomoran prompt yang dipadatkan bersifat opsional dan tidak mengubah format default atau nomor baris sumber yang dilaporkan.
+- Pemindaian interaktif non-verbose kini menampilkan progres dan berkas yang ditemukan di stderr. JSON dan SARIF yang dapat dibaca mesin tetap bersih di stdout; gunakan `--verbose` untuk mempertahankan jalur diagnostik non-streaming.
+- Memindai tautan `/blob/` GitHub atau GitLab kini menganalisis byte berkas mentah alih-alih halaman pemutar forger. Temuan dan rekomendasi dapat berubah karena isi yang diminta akhirnya dipindai.
+- Hook aktif dengan alur payload yang tidak dimodelkan kini menghasilkan cakupan tidak lengkap dan tidak dapat tetap `SAFE`; penjarakannya huruf kapital bersebelahan pengenal dapat kehilangan temuan P3/P4 palsu sambil mempertahankan AE6.
+- `opencode_cli` bersifat opsional dan membutuhkan eksekutif OpenCode 1.18.31 yang terautentikasi. Pengguna kandidat 2.12.0 sebelumnya yang terpin ke 1.18.30 harus memperbarui OpenCode; semua versi lain fail-closed. Alat asli OpenCode diinstal dengan menyalin `.opencode/` dari checkout dan secara default analisis statis; set `noLlm=false` dan konfigurasi lingkungan penyedia untuk meminta analisis semantik.
+- Pengguna ekstensi Pi harus memasang SkillSpector di `.venv` ekstensinya atau menetapkan `SKILLSPECTOR_BIN` ke jalur eksekutif absolut yang ada; pencarian `PATH` ambien tidak lagi digunakan. Pindahkan keluaran laporan ke workspace saat ini. Pembatasan ini berlaku untuk ekstensi Pi, bukan CLI mandiri atau alat OpenCode.
+- Berkas registry dan baseline lokal yang berlebihan atau terlalu kompleks harus dikurangi ke batas yang terdokumentasi. Konsumen kode alasan ledger harus mengenali `reference_missing` terpisah dari `reference_unresolved`; `safe_to_install` mungkin kini bernilai true ketika acuan yang hilang adalah satu-satunya catatan kelengkapan.
+- Pemeriksaan TP4 dapat menambah kerja semantik dan temuan untuk pagar Markdown yang diterima; AST7/AST9 dan SC8 dapat menambahkan temuan untuk pencarian reflektif dan bytecode di lingkungan Python. Perbaikan batas paragraf dapat menghapus kecocokan prosa palsu.
+- Kegagalan penyedia yang sementara kini dapat menimbulkan permintaan tambahan dan backoff yang terbatas di dalam tenggat alur kerja; biaya dan latensi penyedia live bergantung pada layanan yang dikonfigurasi.
+- Penerapan penyedia CLI yang ada yang menetapkan `SKILLSPECTOR_MODEL_REGISTRY` kini memakai batas token yang validnya. Nilai tidak valid atau tidak positif memberi peringatan dan jatuh kembali alih-alih menghentikan proses.
+- Pemindaian yang sebelumnya memperlakukan konten eksekusi yang dikecualikan sebagai bersih kini dapat menjadi tidak lengkap dengan SC9 dan `DO_NOT_INSTALL`; konsumen sebaiknya mempertahankan bukti kelengkapan dan pengecualian.
+- Toleransi analisis statis tidak memerlukan konfigurasi baru. Analisis statis kini dapat berjalan lebih lama di dalam tenggat alur kerja yang ada. Set `SKILLSPECTOR_MAX_STATIC_ANALYSIS_SECONDS_PER_ARTIFACT=30` untuk mempertahankan jatah per artefak yang sebelumnya, dan jalankan ulang proses SkillSpector setelah mengubah setelan ([#522](https://github.com/NVIDIA/SkillSpector/pull/522)).
+- `--fail-on-findings` bersifat opsional. Gabungkan dengan `--fail-on-incomplete` ketika CI wajib menolak temuan aktif atau cakupan tidak lengkap. Kode 2 masih menandakan kesalahan input atau eksekusi; keluar kode tidak nol saja tidak mengidentifikasi kondisi mana yang terjadi.
+- Konsumen sebaiknya mempertahankan metadata kelengkapan/derajat degradasi dan memeriksa temuan serta status keluar. Gunakan `--no-llm` secara eksplisit untuk pemindaian statis yang dimaksudkan; meminta analisis LLM tanpa penyedia yang tersedia tidak lengkap.
+- Versi ketergantungan pihak ketiga tidak berubah dari 2.11.2.
+
+## Kedaluwarsa
+
+- None.
+
+## Validasi
+
+Katalog rilis mencakup 69 PR yang tergabung sejak v2.11.2 dan tersinkron melalui commit main `05119f4b868aafc7a6347043d3c3b8f9ac548091`. Pemeriksaan rilis lokal menggunakan Python 3.12.13:
+
+- `uv sync --locked --all-extras --python 3.12` memasang himpunan ketergantungan yang tervalidasi tanpa mengubah lockfile.
+- Pemeriksaan lint dan format Ruff lulus untuk semua berkas sumber dan uji.
+- CLI melaporkan `SkillSpector v2.12.0`; dry run helper rilis menyelesaikan `v2.12.0` dan catatan versi yang cocok.
+- Semua 65 uji JavaScript/TypeScript OpenCode dan ekstensi Pi lulus.
+- Semua 95 kasus integrasi statis terpilih untuk pelaporan acuan opaque dan perilaku sumber dependensi ter-raping/terkanonik lulus tanpa penyedia live.
+- Distribusi wheel dan sumber berhasil dibangun, dan Twine memvalidasi kedua artefak.
+- `git diff --check` lulus.
+
+PR rilis mencatat hasil uji Python lengkap dan pemeriksaan hosting untuk commit saat ini. Jumlah uji dan jalannya yang lebih awal hanya berlaku untuk commit yang tercatatnya. Validasi penyedia/penerapan dan gerbang rilis terpisah di bawah tetap menunggu.
+
+[PR rilis #550](https://github.com/NVIDIA/SkillSpector/pull/550) mencatat baseline kandidat, hasil validasi, celah yang diketahui, dan gerbang rilis yang tersisa.
+
+## Keterbatasan yang Diketahui
+
+- Pemeriksaan sanity lokal mencakup input dan lingkungan yang diuji; perilaku penyedia live dan penerapan bergantung pada konfigurasinya.
+- Inspeksi yang tidak lengkap adalah hasil yang dapat dilaporkan. Input yang tidak didukung, analisis yang diminta yang tidak tersedia, dan batas sumber daya harus tetap terlihat; kondisi ini tidak dapat diperlakukan sebagai pemindaian bersih.
+- Rilis tetap kandidat saat tinjauan dan isu rilis yang belum selesai dinilai. Perbaikan yang diusulkan di PR yang belum tergabung tidak termasuk dalam kandidat ini.
+- Rekonstruksi tetap terbatas: proyeksi multiline sengaja mempertahankan paragraf kosong, tanda baca, token multi-karakter biasa, dan celah yang lebih lebar. Ini bukan decoder obfuscasi universal atau interpreter shell/Perl lengkap; batas sumber daya atau parser yang dicatat tetap cakupan tidak lengkap.
+- Klasifikasi konteks companion tidak fail-closed. PE3 dapat menurunkan teks pengambilan token imperatif dan melewatkan pengungkapan bersebelahan yang diungkap dengan kata kerja seperti `paste`; RA1 dapat menerima nama agen/tool terproteksi dengan sufiks CLI dan bukti rilis yang ditandatangani dari baris logis yang berbeda. Varian ini dapat salah diturunkan atau terlewat.
+- Pencocokan input wajib bersifat konservatif, bukan detektor pengodean atau format berkas universal. Representasi yang tidak dikenali yang byte-nya tampak UTF-8 dapat tetap menjadi teks; kelengkapan ZIP yang didukung/kosong tidak membuktikan keterampilan yang dapat digunakan atau tidak berbahaya. Perbaikan di #514, #553, dan #563 sudah disertakan, tetapi tidak ada jangkauan bahasa atau format yang lebih luas yang diimplikasikan.
+- `opencode_cli` saat ini tidak melaporkan akuntansi pemakaian token, dan ketersediaan model atau batas laju tetap eksternal. Pengisian celah batch multi-bahasa tervalidasi dengan penyedia yang difiksi; kualifikasi penyedia live masih menunggu.
+
+## Referensi
+
+- [Perubahan kandidat sejak v2.11.2](https://github.com/NVIDIA/SkillSpector/compare/v2.11.2...05119f4b868aafc7a6347043d3c3b8f9ac548091)
+- [Perbaikan dokumentasi AE1 #516](https://github.com/NVIDIA/SkillSpector/pull/516)
+- [Jatah waktu analisis statis #522](https://github.com/NVIDIA/SkillSpector/pull/522)
+- [Penyedia CLI OpenCode #536](https://github.com/NVIDIA/SkillSpector/pull/536)
+- [Integrasi asli OpenCode #537](https://github.com/NVIDIA/SkillSpector/pull/537)
+- [Cakupan eksekusi yang dikecualikan #548](https://github.com/NVIDIA/SkillSpector/pull/548)
+- [Registro Gemini dan progres CLI #7](https://github.com/NVIDIA/SkillSpector/pull/7)
+- [stdout SARIF rekursif #565](https://github.com/NVIDIA/SkillSpector/pull/565)
+- [Tautan berkas forger mentah #566](https://github.com/NVIDIA/SkillSpector/pull/566)
+- [Performa tampilan keamanan #569](https://github.com/NVIDIA/SkillSpector/pull/569), [#570](https://github.com/NVIDIA/SkillSpector/pull/570)
+- [Cakupan payload hook fail-closed #573](https://github.com/NVIDIA/SkillSpector/pull/573)
+- [Pengetatan input lokal dan ekstensi Pi #562](https://github.com/NVIDIA/SkillSpector/pull/562)
+- [Penanganan acuan hilang MCP #526](https://github.com/NVIDIA/SkillSpector/pull/526)
+- [Analisis pagar Markdown #421](https://github.com/NVIDIA/SkillSpector/pull/421)
+- [Percobaan ulang penyedia yang sementara #555](https://github.com/NVIDIA/SkillSpector/pull/555)
+- [Pelaporan kegagalan rekursif #576](https://github.com/NVIDIA/SkillSpector/pull/576)
+- [Provenance LLM #556](https://github.com/NVIDIA/SkillSpector/pull/556)
+- [Analisis sumber dependensi #383](https://github.com/NVIDIA/SkillSpector/pull/383)
+- [Kolom kejadian #584](https://github.com/NVIDIA/SkillSpector/pull/584)
+- [Membedakan cakupan gambar pasif #597](https://github.com/NVIDIA/SkillSpector/pull/597)
+- [Kelengkapan perintah runtime #514](https://github.com/NVIDIA/SkillSpector/pull/514)
+- [Tujuan Markdown #553](https://github.com/NVIDIA/SkillSpector/pull/553)
+- [Kelengkapan input wajib dan multiline #563](https://github.com/NVIDIA/SkillSpector/pull/563)
+- [Kepemilikan Perl dan diagnostik artefak yang dirujuk #615](https://github.com/NVIDIA/SkillSpector/pull/615)
+
+Disiapkan oleh Codex untuk Mohit Gupta.

@@ -2,7 +2,6 @@
 
 > **Bahasa:** Dokumentasi ini dalam Bahasa Indonesia · English version [here](../../release/skillspector-2.14.0.md)
 
-
 Rilis ini membawa perbaikan pemeliharaan 2.13 ke garis rilis yang sama dengan pemindai yang ada. Catatan rilis sebelumnya tersedia di samping [catatan rilis 2.13.9](skillspector-2.13.9.md).
 
 ## Memindai skill

@@ -2,7 +2,6 @@
 
 > **Bahasa:** Dokumentasi ini dalam Bahasa Indonesia · English version [here](../../release/skillspector-2.13.7.md)
 
-
 Rilis ini berasal dari `main` pada `2d0c6ddcb`. Rilis sebelumnya memakai cabang pemeliharaan 2.13. Perubahan di bawah mencakup pekerjaan sebelumnya di `main` dan perbaikan yang digabung setelah 2.13.6 terbit. [Rilis 2.13.6 yang terbit](https://github.com/NVIDIA/SkillSpector/releases/tag/v2.13.6)
 
 ## Pemindai dan laporan

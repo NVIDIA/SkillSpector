@@ -1,6 +1,6 @@
 # SkillSpector v2.11.1
 
-> **Bahasa:** Dokumentasi ini dalam Bahasa Indonesia · English version [here](../skillspector-2.11.1.md)
+> **Bahasa:** Dokumentasi ini dalam Bahasa Indonesia · English version [here](../../release/skillspector-2.11.1.md)
 
 Released: 2026-09-07
 

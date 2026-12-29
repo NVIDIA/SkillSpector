@@ -2,7 +2,6 @@
 
 > **Bahasa:** Dokumentasi ini dalam Bahasa Indonesia · English version [here](../../release/skillspector-2.13.9.md)
 
-
 Rilis patch ini memulihkan perilaku pemindai yang sudah terbit pada garis pemeliharaan 2.13. [Rilis 2.13.8 yang terbit](https://github.com/NVIDIA/SkillSpector/releases/tag/v2.13.8)
 
 ## Perbaikan pemindai dan laporan

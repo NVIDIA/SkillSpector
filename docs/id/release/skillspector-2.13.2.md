@@ -2,7 +2,6 @@
 
 > **Bahasa:** Dokumentasi ini dalam Bahasa Indonesia · English version [here](../../release/skillspector-2.13.2.md)
 
-
 Rilis patch ini mengonfirmasi ke rilis pemeliharaan v2.13.1 yang sudah terbit dan mem-backport tiga perbaikan untuk laporan analisis tidak lengkap yang salah. Rilis ini mempertahankan perbaikan pemeliharaan yang ada, lock dependensi pihak ketiga, dan default penyedia.
 
 ## Perbaikan
