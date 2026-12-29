@@ -1,572 +1,534 @@
 # Batas Sumber Analisis
+
 > **Bahasa:** Dokumentasi ini dalam Bahasa Indonesia · English version [here](../ANALYSIS_RESOURCE_BOUNDS.md)
 
-SkillSpector applies deterministic resource ceilings to untrusted skill bundles. A ceiling is a
-safety boundary, not an allowlist and not evidence that the portion examined was clean. When a
-relevant ceiling is reached, the scanner records the limitation and reports partial analysis.
+SkillSpector menerapkan plafon sumber deterministik pada paket skill yang tidak terpercaya. Plafon adalah batas keamanan, bukan daftar yang diizinkan, dan bukan bukti bahwa bagian yang diperiksa bersih. Bila plafon yang relevan tercapai, scanner mencatat keterbatasan itu dan melaporkan analisis parsial.
 
-Values below are implementation defaults. MiB means 1,048,576 bytes.
+Nilai di bawah adalah default implementasi. MiB berarti 1,048,576 byte.
 
 ## Inspeksi dependensi npm terkunci
 
-`--inspect-dependencies` adds bounded acquisition and a separate static worker for
-each supported, integrity-verified locked artifact. Downloads and decompressed
-tar bytes both consume the remaining shared workflow byte budget. Worker runtime,
-memory, output, member counts, expansion, and source sizes have independent caps.
-Failures and unsupported content remain in the completeness ledger. See
-[dependency inspection limits and supported platforms](DEPENDENCY_CONTENT_INSPECTION.md).
+`--inspect-dependencies` menambahkan pengambilan yang dibatasi dan pekerja statis terpisah untuk setiap artefak terkunci yang didukung dan tervalidasi integritas. Pengunduhan dan byte tar yang di-decompres keduanya mengonsumsi anggaran byte alur kerja bersama yang tersisa. Waktu runtime pekerja, memori, keluaran, jumlah member, ekspansi, dan ukuran sumber memiliki batas mandiri. Kegagalan dan konten yang tidak didukung tetap di ledger kelengkapan. Lihat [batas inspeksi dependensi dan platform yang didukung](DEPENDENCY_CONTENT_INSPECTION.md).
 
-## Penemuan dan materialisasi bundle
+## Penemuan dan materialisasi paket
 
-| Resource | Ceiling | Scope |
+| Sumber daya | Plafon | Cakupan |
 |---|---:|---|
-| Discovered entries | 10,000 | One skill bundle |
-| Entries materialized from one directory | 10,000 | One directory |
-| Filesystem traversal depth | 64 | One skill bundle |
-| Discovery time | 30 seconds | One skill bundle |
-| Canonical cached source bytes | 64 MiB | Ordinary files and expanded nested members combined |
-| Cached bytes from one filesystem artifact | 16 MiB | One artifact |
-| End-to-end workflow time | 1080 seconds | One graph execution |
-| Cache and context-processing time | 60 seconds | One skill bundle, within the workflow deadline |
+| Entri yang ditemukan | 10.000 | Satu paket skill |
+| Entri yang diproduksi dari satu direktori | 10.000 | Satu direktori |
+| Kedalaman penjelasan filesystem | 64 | Satu paket skill |
+| Waktu penemuan | 30 detik | Satu paket skill |
+| Byte sumber kanonik yang di-cache | 64 MiB | Berkas biasa dan anggota bertingkat yang di-ekspansi digabung |
+| Byte yang di-cache dari satu artefak filesystem | 16 MiB | Satu artefak |
+| Waktu alur kerja ujung ke ujung | 1080 detik | Satu eksekusi graf |
+| Waktu pemrosesan kache dan konteks | 60 detik | Satu paket skill, dalam tenggat alur kerja |
 
-Retained inspection-work capacities can be adjusted before starting the scanner:
+Kapasitas kerja inspeksi yang dipertahankan dapat disesuaikan sebelum memulai scanner:
 
-| Environment variable | Default | Maximum | Unit |
+| Variabel lingkungan | Default | Maksimum | Unit |
 |---|---:|---:|---|
-| `SKILLSPECTOR_MAX_INSPECTION_LEDGER_EVENTS` | 100,000 | 1,000,000 | Work-accounting records |
-| `SKILLSPECTOR_ARCHIVE_MAX_MEMBERS` | 4,096 | 10,000 | Members across all archives |
-| `SKILLSPECTOR_ARCHIVE_MAX_MEMBER_BYTES` | 1,000,000 | 16 MiB | Bytes in one expanded archive member |
-| `SKILLSPECTOR_MAX_PYTHON_AST_SOURCE_CHARS` | 1,000,000 | 8,000,000 | Characters in one Python source |
-| `SKILLSPECTOR_TP4_MAX_FILES` | 128 | 10,000 | Files admitted to TP4 |
-| `SKILLSPECTOR_TP4_MAX_FILE_CODE_BYTES` | 1 MiB | 16 MiB | UTF-8 bytes in one TP4 source |
-| `SKILLSPECTOR_TP4_MAX_TOTAL_CODE_BYTES` | 4 MiB | 64 MiB | UTF-8 source bytes admitted to TP4 |
-| `SKILLSPECTOR_TP4_MAX_TOTAL_INPUT_BYTES` | 4 MiB | 64 MiB | All serialized TP4 prompt bytes |
+| `SKILLSPECTOR_MAX_INSPECTION_LEDGER_EVENTS` | 100.000 | 1.000.000 | Rekening kerja |
+| `SKILLSPECTOR_ARCHIVE_MAX_MEMBERS` | 4.096 | 10.000 | Anggota di seluruh arsip |
+| `SKILLSPECTOR_ARCHIVE_MAX_MEMBER_BYTES` | 1.000.000 | 16 MiB | Byte dalam satu anggota arsip yang di-ekspansi |
+| `SKILLSPECTOR_MAX_PYTHON_AST_SOURCE_CHARS` | 1.000.000 | 8.000.000 | Karakter dalam satu sumber Python |
+| `SKILLSPECTOR_TP4_MAX_FILES` | 128 | 10.000 | Berkas yang diterima TP4 |
+| `SKILLSPECTOR_TP4_MAX_FILE_CODE_BYTES` | 1 MiB | 16 MiB | Byte UTF-8 dalam satu sumber TP4 |
+| `SKILLSPECTOR_TP4_MAX_TOTAL_CODE_BYTES` | 4 MiB | 64 MiB | Byte sumber UTF-8 yang diterima TP4 |
+| `SKILLSPECTOR_TP4_MAX_TOTAL_INPUT_BYTES` | 4 MiB | 64 MiB | Semua byte pesan TP4 yang diserialkan |
 
-Values must be positive decimal integers; byte settings use bytes rather than MiB suffixes.
-Unset or blank values retain the default. Invalid or out-of-range values warn without logging
-the supplied value and retain the default. Settings are read on import and require a process
-restart. A larger ledger retains independent analyzer results for each artifact; the public
-finding-output limit remains 10,000. All other limits still apply, including the shared workflow
-deadline, remaining artifact/byte allowance, Python AST cache budget, per-request token budget,
-TP4 batch limit, archive expansion ratio, depth and inspection time. Raising a capacity does not
-guarantee completion; omitted work remains explicitly incomplete. Larger Python AST settings can
-increase peak memory even though cached source characters remain bounded.
+Nilai harus bilangan desimal positif; setelan byte memakai byte, bukan sufiks MiB. Nilai
+tidak diatur atau kosong mempertahankan default. Nilai tidak valid atau di luar rentang
+memperingati tanpa mencatat nilai yang diberikan dan mempertahankan default. Setelan dibaca
+saat impor dan memerlukan restart proses. Ledger yang lebih besar mempertahankan hasil
+analitik independen untuk setiap artefak; batas keluaran temuan publik tetap 10.000. Semua
+batas lain tetap berlaku, termasuk tenggat alur kerja bersama, anggaran sumber/byte tersisa,
+anggaran kache AST Python, anggaran token per permintaan, batas batch TP4, rasio ekspansi
+arsip, kedalaman, dan waktu inspeksi. Menaikkan kapasitas tidak menjamin penyelesaian;
+pekerjaan yang dihilangkan tetap secara eksplisit tidak lengkap. Setelan AST Python yang
+lebih besar dapat menaikkan memori puncak meskipun karakter sumber ter-cache tetap terbatas.
 
-The 64 MiB ceiling accounts for the canonical raw bytes retained for analysis. Local decoded text
-and LLM-safe text are derived only from those bounded bytes; they do not authorize another source
-read allowance. Exact raw bytes from readable nested members consume the remaining portion of the
-same 64 MiB budget. The byte ceiling is an input-accounting limit, not a promise that Python object
-overhead or decoded Unicode storage occupies exactly the same amount of memory.
+Plafon 64 MiB memperhitungkan byte asli kanonik yang dipertahankan untuk analisis. Teks terdekode
+lokal dan teks yang aman bagi LLM hanya diturunkan dari byte terbatas itu; mereka tidak memberi
+izin anggaran pembacaan sumber lain. Byte asli persis dari anggota bertingkat yang dapat dibaca
+mengonsumsi sisa anggaran 64 MiB yang sama. Plafon byte ini batas akuntansi input, bukan janji
+bahwa overhead objek Python atau penyimpanan Unicode terdekode menempati jumlah memori yang
+persis sama.
 
-Files larger than 16 MiB receive a bounded local projection and a `partial` inventory disposition.
-They are not sent to an external model. Lexical static analysis uses 256,000-character windows with
-an 8,192-character overlap. Unicode-derived security views are re-sliced to the same ceiling before
-pattern modules receive them. Whole-file Python AST analysis defaults to 1,000,000 characters;
-`SKILLSPECTOR_MAX_PYTHON_AST_SOURCE_CHARS` sets its bounded per-file ceiling. The shared parsed-AST
-cache retains at most 8,000,000 source characters per scan.
+Berkas lebih besar dari 16 MiB menerima proyeksi lokal terbatas dan disposition inventaris
+`partial`. Mereka tidak dikirim ke model eksternal. Analisis leksikal statis memakai jendela
+256.000 karakter dengan overlap 8.192 karakter. Tampilan keamanan berbasis Unicode di-potong
+ulang ke plafon yang sama sebelum modul pola menerimanya. Analisis AST Python seluruh berkas
+default ke 1.000.000 karakter; `SKILLSPECTOR_MAX_PYTHON_AST_SOURCE_CHARS` menetapkan plafon
+per berkas yang terbatas. Kache AST yang di-parse bersama mempertahankan paling banyak
+8.000.000 karakter sumber per pindai.
 
 ## Kontainer bersarang
 
-Archive inspection shares the bundle's remaining artifact, byte, and processing-time allowances.
-Its additional ceilings are:
+Inspeksi arsip berbagi anggaran artefak, byte, dan waktu pemrosesan sisa paket. Plafon tambahannya:
 
-| Resource | Ceiling | Scope |
+| Sumber daya | Plafon | Cakupan |
 |---|---:|---|
-| Recursion depth | 3 | One outer-to-inner provenance chain |
-| Members | 4,096 | All outer and nested containers combined |
-| Expanded bytes | 25 MiB | All outer and nested containers combined |
-| Central-directory bytes | 4 MiB | One container, before ZIP metadata allocation |
-| Materialized member | 1,000,000 bytes (configurable) | One member |
-| Compression ratio | 100:1 | One member |
-| Archive-inspection time | 5 seconds | All outer and nested containers combined |
+| Kedalaman rekursi | 3 | Satu rantai provenance luar→dalam |
+| Anggota | 4.096 | Semua kontainer luar dan bertingkat digabung |
+| Byte yang di-ekspansi | 25 MiB | Semua kontainer luar dan bertingkat digabung |
+| Byte direktori pusat | 4 MiB | Satu kontainer, sebelum alokasi metadata ZIP |
+| Anggota yang diproduksi | 1.000.000 byte (dapat disesuaikan) | Satu anggota |
+| Rasio kompresi | 100:1 | Satu anggota |
+| Waktu inspeksi arsip | 5 detik | Semua kontainer luar dan bertingkat digabung |
 
-The effective member and expanded-byte ceilings are the smaller of these values and the enclosing
-bundle's remaining allowances. EOCD and ZIP64 metadata, declared counts, central-directory bytes,
-and actual central headers are checked before ZIP metadata objects are created. See
-[Nested Artifact Inspection](NESTED_ARTIFACT_INSPECTION.md) for provenance and containment rules.
+Plafon efektif untuk anggota dan byte yang di-ekspansi adalah nilai terkecil antara nilai
+ini dan anggaran sisa paket yang membungkusnya. Metadata EOCD dan ZIP64, deklarasi jumlah,
+byte direktori pusat, dan header direktori pusat yang sebenarnya diperiksa sebelum objek
+metadata ZIP dibuat. Lihat [Inspeksi Artefak Bersarang](NESTED_ARTIFACT_INSPECTION.md) untuk
+aturan provenance dan pengecualian.
 
 ## Manifest YAML
 
-Only a bounded primary `SKILL.md` frontmatter prefix is eligible for YAML parsing:
+Hanya awalan frontmatter `SKILL.md` primer yang terbatas memenuhi syarat untuk parsing YAML:
 
-| Resource | Ceiling |
+| Sumber daya | Plafon |
 |---|---:|
-| Frontmatter bytes | 256 KiB |
-| YAML nodes | 10,000 |
-| YAML nesting depth | 64 |
-| Projected manifest records | 1,024 |
-| Projected manifest characters | 256 KiB |
-| Manifest parse time | 1 second |
+| Byte frontmatter | 256 KiB |
+| Node YAML | 10.000 |
+| Kedalaman bersarang YAML | 64 |
+| Rekaman manifest yang diproyeksi | 1.024 |
+| Karakter manifest yang diproyeksi | 256 KiB |
+| Waktu parsing manifest | 1 detik |
 
-The closing frontmatter delimiter must be present inside the bounded prefix. Node, depth, projected
-output, and time limits are checked before the bounded document is accepted. YAML aliases are
-charged for each projected occurrence, so a compact alias graph cannot amplify the returned
-manifest past these limits. A malformed or incomplete claimed frontmatter leaves the manifest
-empty, marks the primary artifact `partial`, and records an allowlisted parse error or limit reason.
+Pemisah penutup frontmatter harus ada di dalam awalan terbatas. Batas node, kedalaman,
+keluaran yang diproyeksi, dan waktu diperiksa sebelum dokumen terbatas diterima. Aliase YAML
+dikenakan biaya untuk setiap kemunculan yang diproyeksi, sehingga graf alias yang ringkas
+tidak dapat meluaskan manifest yang dikembalikan melampaui batas ini. Frontmatter yang diklaim
+rusak atau tidak lengkap meninggalkan manifest kosong, menandai artefak primer `partial`, dan
+mencatat alasan kesalahan parsing atau batas yang diizinkan.
 
-## Pemilikan kutipan JSON
+## Kepemilikan kutipan JSON
 
-Standalone `.json` artifacts also have a separate, **2,097,152-character** host-syntax
-prepass for command-parser completeness. It reuses the iterative grammar to prove the
-entire original document, then treats only JSON punctuation outside strings as word
-boundaries. The proof carries through bounded windows only with ordered source mappings
-and intact original quote delimiters. String contents and all finding views stay visible;
-individual command-word, reconstruction, archive, output, and runtime limits still apply.
-This allowance does not expand the Markdown/frontmatter quote-ownership limits below.
-Concrete destructive commands inside original JSON strings retain an explicit incomplete
-interpretation until their finding provenance is supported. Existing raw and reconstructed
-findings remain visible; structural syntax ownership cannot turn that gap into a clean scan.
+Artefak `.json` mandiri juga memiliki pra-pemrosesan sintaks host sendiri, **2.097.152
+karakter**, untuk kelengkapan parser perintah. Ia memakai grammar iteratif untuk membuktikan
+seluruh dokumen asli, lalu memperlakukan hanya tanda baca JSON di luar string sebagai batas
+kata. Bukti itu tetap bertahan melalui jendela terbatas hanya dengan pemetaan sumber berurutan
+dan pemisah kutip asli yang utuh. Isi string dan seluruh tampilan temuan tetap terlihat; batas
+kata perintah, rekonstruksi, arsip, keluaran, dan waktu runtime tetap berlaku masing-masing.
+Anggaran ini tidak memperluas batas kepemilikan kutip Markdown/frontmatter di bawah.
 
-The deterministic instruction parser can distinguish structural JSON quotes from instruction
-delimiters only after validating a complete JSON value within **131,072 source characters**.
-This is a structural capacity limit, independent of file-size and scan-time allowances.
-Candidates through 65,536 characters keep the established bounded JSON decoder path. Larger
-candidates use an iterative syntax validator that does not allocate decoded strings, numbers,
-arrays, or objects. A failed small-input decode is never retried through the larger-input path.
+Perintah destruktif yang nyata di dalam string JSON asli tetap mendapat pemaknaan tidak lengkap
+eksplisit sampai provenance temuannya tervalidasi. Temuan mentah dan ter-rekonstruksi yang ada
+tetap terlihat; kepemilikan sintaks struktural tidak dapat mengubah jurang itu menjadi pindai
+bersih.
 
-The inclusive ceiling counts characters, not UTF-8 bytes or decoded JSON string lengths:
+Parser instruksi deterministik dapat membedakan kutip JSON struktural dari pemisah instruksi
+hanya setelah memvalidasi nilai JSON lengkap di dalam **131.072 karakter sumber**. Ini batas
+kapasitas struktural, independent dari batas ukuran berkas dan waktu pindai. Kandidat sampai
+65.536 karakter mempertahankan jalur dekoder JSON terbatas yang sudah ada. Kandidat yang lebih
+besar memakai validator sintaks iteratif yang tidak mengalokasikan string, angka, array, atau
+objek terdekode. Dekode input kecil yang gagal tidak pernah dicoba lagi lewat jalur input besar.
 
-- Standalone JSON includes surrounding whitespace. After bounded frontmatter, only the body
-  following the closing delimiter is counted.
-- An explicitly labeled, closed JSON fence counts its body, including newlines and raw list or
-  blockquote prefixes. Opening and closing fence lines are excluded.
-- Unicode characters count once; each source character of an escape such as `\u0061` counts.
-  The frontmatter boundary search has its own 65,536-character prefix bound.
+Plafon inklusif menghitung karakter, bukan byte UTF-8 atau panjang string JSON terdekode:
 
-The iterative validator reads one complete value and trailing JSON whitespace. It rejects
-invalid escapes, raw controls inside strings, malformed numbers, unmatched delimiters, missing
-separators, trailing commas, and additional values. No quotes acquire ownership before validation
-reaches the end. Validation retains a byte per open container in a non-recursive grammar stack;
-the source ceiling therefore bounds nesting storage, token count, and the number of quote spans.
-There is no separate decoded-value allocation or integer-conversion cost. Deadline/cancellation
-checks occur within whitespace, string, number, and container processing, with fewer than 256
-validation characters between checks. The normalized fence-validation copy has a separate
-524,288-character ceiling to account for tabs expanding into at most four columns. Quote offsets
-continue to refer to the original source. The later quote-span collection is also bounded by
-the source characters and retains its existing runtime checks.
+- JSON mandiri mencakup spasi di sekitarnya. Setelah frontmatter terbatas, hanya isi di
+  belakang pemisah penutup yang dihitung.
+- Bingkai JSON yang ditandai dan ditutup secara eksplisit menghitung isinya, termasuk baris
+  baru dan awalan daftar atau blok kutip mentah. Baris bingkai pembuka dan penutup dikeluarkan.
+- Karakter Unicode dihitung sekali; setiap karakter sumber dari escape seperti `\u0061` dihitung.
+  Pencarian batas frontmatter punya batas awalan 65.536 karakter tersendiri.
 
-This validates structural quote ownership; it does not exempt string contents from security
-analysis. Real commands and reconstructed instructions still pass through the existing analyzers.
-The unchanged 256,000-character analysis windows and their bounded context remain separate limits.
-A JSON value that straddles a window or exceeds another parser/runtime allowance may remain
-incomplete, even when its total size is below the JSON ownership ceiling. No unvalidated window
-fragment is treated as a complete value.
+Validator iteratif membaca satu nilai lengkap dan spasi JSON di belakangnya. Ia menolak escape
+tidak valid, kontrol mentah di dalam string, angka yang rusak, pemisah yang tak cocok, pemisah
+yang hilang, koma trailing, dan nilai tambahan. Tidak ada kutip yang memperoleh kepemilikan
+sebelum validasi sampai akhir. Validasi mempertahankan satu byte per kontainer terbuka pada
+tumpukan grammar non-rekursif; plafon sumber karena itu membatasi penyimpanan bersarang, jumlah
+token, dan jumlah rentang kutip. Tidak ada alokasi nilai terdekode terpisah atau biaya konversi
+integer. Pemeriksaan tenggat/pembatalan terjadi di dalam pemrosesan spasi, string, angka, dan
+kontainer, dengan kurang dari 256 karakter validasi antara pemeriksaan. Salinan validasi bingkai
+yang dinormalisasi punya plafon 524.288 karakter terpisah untuk mengakui tab yang mengembang
+menjadi maksimum empat kolom. Offset kutip tetap merujuk sumber asli. Kumpulan rentang kutip
+berikutnya juga dibatasi oleh karakter sumber dan mempertahankan pemeriksaan waktu runtime yang
+ada.
 
-When marker reconstruction is already incomplete and its first unresolved directive lies in an
-oversized JSON candidate, the ledger reports `json_quote_ownership_limit`. Its message identifies
-the zero-based, end-exclusive source character span `[start, end)`, observed character count,
-limit, and next step; the ledger also retains `observed_characters` and `limit_characters`.
-The exception's `path` identifies the source artifact. It does not assert that the candidate is
-valid JSON or that capacity is the only unresolved instruction issue. Invalid, truncated, and
-oversized candidates never acquire quote ownership. Unrelated parser failures retain their
-existing reason codes; an unclosed fence cannot establish a complete JSON body boundary.
+Ini memvalidasi kepemilikan kutip struktural; ia tidak membebaskan isi string dari analisis
+keamanan. Perintah nyata dan instruksi ter-rekonstruksi tetap lewat analyzer yang ada. Jendela
+analisis 256.000 karakter yang tidak berubah dan konteks terbatasnya tetap batas terpisah.
+Nilai JSON yang melintasi jendela atau melewati anggaran parser/waktu runtime lain dapat tetap
+tidak lengkap, meskipun ukuran totalnya di bawah plafon kepemilikan JSON. Fraksi jendela yang
+belum tervalidasi tidak diperlakukan sebagai nilai lengkap.
 
-To resolve a capacity limitation, split the input into smaller **complete** JSON values or
-documents, preserve all required content and references, and rescan. Do not truncate the input
-or remove a required reference. Raising the timeout cannot raise this structural ceiling.
-Findings remain visible, and unresolved coverage remains incomplete: CLI `--fail-on-incomplete`
-returns nonzero and the MCP installation gate rejects it, even after successful semantic analysis.
-JSON with no unresolved instruction parsing may still complete without needing quote ownership.
+Bila rekonstruksi penanda berdekatan sudah tidak lengkap dan direktif yang belum terselesaikan
+pertama berada dalam kandidat JSON berukuran besar, ledger melaporkan
+`json_quote_ownership_limit`. Pesannya mengidentifikasi rentang karakter sumber berbasis nol
+dan eksklusif akhir `[start, end)`, jumlah karakter teramati, batas, dan langkah berikutnya;
+ledger juga mempertahankan `observed_characters` dan `limit_characters`. `path` pengecualian ini
+mengidentifikasi artefak sumber. Ia tidak menyatakan bahwa kandidat itu JSON valid atau bahwa
+kapasitas satu-satunya masalah instruksi yang tidak terselesaikan. Kandidat tidak valid, terpotong,
+dan berukuran besar tidak pernah memperoleh kepemilikan kutip. Kegagalan parser yang tidak
+berkaitan mempertahankan kode alasan yang ada; bingkai yang tak ditutup tidak dapat membuktikan
+batas isi JSON lengkap.
 
-This extends the supported candidate size from 65,536 to 131,072 characters with a different,
-bounded validation algorithm. Previously incomplete valid examples can now complete when the
-remaining analysis also succeeds. Consumers that enumerate ledger reasons must recognize
-`json_quote_ownership_limit` for unresolved candidates exceeding the current ceiling, while
-continuing to reject incomplete reports regardless of reason. Do not add the old generic
-`obfuscated_instruction_text` as a second exception merely to preserve an exact-string predicate.
-That generic reason remains available for separate unresolved instruction parsing.
+Untuk menyelesaikan keterbatasan kapasitas, pecah input menjadi nilai JSON atau dokumen **lengkap**
+yang lebih kecil, pertahankan semua isi dan rujukan yang diperlukan, lalu pindai ulang. Jangan
+memotong input atau menghapus rujukan yang diperlukan. Menaikkan tenggat tidak dapat menaikkan
+plafon struktural ini. Temuan tetap terlihat, dan cakupan yang tidak terselesaikan tetap tidak
+lengkap: CLI `--fail-on-incomplete` mengembalikan kode non-nol dan gerbang instalasi MCP menolaknya,
+meskipun analisis semantik berhasil. JSON tanpa pemaknaan instruksi yang tidak terselesaikan mungkin
+tetap selesai tanpa perlu kepemilikan kutip.
 
-Historical expectations tied to the 65,536-character ceiling must be retained as versioned
-compatibility evidence. A proposed successor contract may require complete analysis for an
-otherwise supported 65,537-character benign value and move the size-boundary rejection control to
-131,073 characters. Such a dataset migration needs explicit acceptance; it does not retroactively
-turn an old failed contract into a pass or weaken an existing expected-complete requirement.
-Further increases require new resource measurements and review, including dense strings, deep
-nesting, malformed input, cancellation, and analysis-window interactions.
+Ini memperbesar ukuran kandidat yang didukung dari 65.536 menjadi 131.072 karakter dengan algoritma
+validasi terbatas yang berbeda. Contoh valid yang sebelumnya tidak lengkap dapat kini selesai bila
+analisis sisanya juga berhasil. Konsumen yang enumerasi alasan ledger harus mengenal
+`json_quote_ownership_limit` untuk kandidat yang tidak terselesaikan melebihi plafon sekarang,
+sambil tetap menolak laporan yang tidak lengkap apa pun alasannya. Jangan tambahkan alasan generik
+`obfuscated_instruction_text` lama sebagai pengecualian sekadar untuk mempertahankan predikat string
+persis. Alasan generik itu tetap tersedia untuk pemaknaan instruksi yang tidak terselesaikan secara
+terpisah.
 
-## Referensi intra-bundle
+Ekspektasi historis yang terkait plafon 65.536 karakter harus dipertahankan sebagai bukti
+kompatibilitas versi. Kontrak penerus yang diusulkan mungkin mensyaratkan analisis lengkap untuk nilai
+tidak berbahaya 65.537 karakter yang didukung dan memindahkan kontrol penolakan batas ukuran ke
+131.073 karakter. Migrasi dataset semacam itu membutuhkan penerimaan eksplisit; itu tidak secara
+retroaktif mengubah kontrak gagal lama menjadi lulus atau melemahkan persyaratan selesai yang ada.
+Peningkatan lebih lanjut memerlukan pengukuran sumber dan tinjauan baru, termasuk string padat,
+bersarang dalam, input rusak, pembatalan, dan interaksi jendela analisis.
 
-Reference extraction from the primary instructions is independently bounded:
+## Rujukan di dalam paket
 
-| Resource | Ceiling |
+Ekstraksi rujukan dari instruksi primer dibatasi secara independen:
+
+| Sumber daya | Plafon |
 |---|---:|
-| Source bytes examined | 1,000,000 |
-| Raw candidates considered | 4,096 |
-| Accepted references | 256 |
-| Output records | 1,024 |
-| Extraction time | 2 seconds |
+| Byte sumber yang diperiksa | 1.000.000 |
+| Kandidat mentah yang dipertimbangkan | 4.096 |
+| Rujukan yang diterima | 256 |
+| Rekaman keluaran | 1.024 |
+| Waktu ekstraksi | 2 detik |
 
-Truncated extraction and missing or ambiguous local references are explicit partial-coverage
-conditions. A referenced binary, opaque, or otherwise uninspected artifact is not treated as a
-successfully analyzed reference.
+Ekstraksi terpotong dan rujukan lokal yang hilang atau ambigu merupakan kondisi cakupan parsial
+yang eksplisit. Artefak biner, opak, atau yang tidak diperiksa lainnya tidak diperlakukan sebagai
+rujukan yang berhasil dianalisis.
 
-AE1 is suppressed only for a positively identified rendered Markdown image whose complete
-bytes verify as a minimal, non-interlaced PNG and whose canonical inspection evidence has
-only unsupported-format limitations. Active, ambiguous, escaped, code, and missing-kind
-references retain AE1, as do non-PNG formats, executable or concealed content, other failures,
-unknown reasons, and mixed limitations. Suppression leaves the coverage exception, coverage
-metrics, incomplete-scan recommendation, and `--fail-on-incomplete` behavior unchanged. Such
-an image-only limitation may report LOW severity while still recommending `CAUTION` because
-the scan remains incomplete.
+AE1 hanya ditekan untuk gambar Markdown yang dirender dan didekati positif bila byte lengkapnya
+terverifikasi sebagai PNG minimal tanpa interlacing dan bukti inspeksi kanoniknya hanya memiliki
+keterbatasan format yang tidak didukung. Rujukan aktif, ambigu, ter-escape, kode, dan tanpa jenis
+tetap mempertahankan AE1, seperti juga format non-PNG, isi yang dapat dieksekusi atau disembunyikan,
+kegagalan lain, alasan tak diketahui, dan keterbatasan campuran. Penekanan tidak mengubah pengecualian
+cakupan, metrik cakupan, rekomendasi pindai tidak lengkap, dan perilaku `--fail-on-incomplete`.
+Keterbatasan hanya-gambar semacam itu dapat melaporkan severity LOW sambil tetap merekomendasikan
+`CAUTION` karena pindai tetap tidak lengkap.
 
-### Mendetrikasi artefak referensi yang tidak lengkap
+### Mendiagnosis artefak rujukan yang tidak lengkap
 
-AE1 uses the check name **Incomplete referenced artifact analysis**. Its location
-is the reference in the source document. The affected file appears separately in
-`evidence.target_path`, with its final `target_disposition` and up to 16 distinct
-reason records. Each reason identifies the canonical `reason_code`, message,
-phase, and analyzer; target line numbers and observed/limit values appear when
-the ledger provides them. `reasons_truncated: true` means this finding contains
-only a subset of the reasons. Review the target's entries in
-`analysis_completeness.ledger_exceptions`, including any output-limit records,
-before deciding how to resolve the failure.
+AE1 memakai nama pemeriksaan **Analisis artefak rujukan yang tidak lengkap**. Lokasinya adalah
+rujukan dalam dokumen sumber. Berkas yang terpengaruh muncul terpisah dalam
+`evidence.target_path`, beserta `target_disposition` akhirnya dan sampai 16 catatan alasan yang
+berbeda. Setiap alasan mengidentifikasi `reason_code`, pesan, tahap, dan analyzer kanonik; nomor baris
+target dan nilai teramati/batas muncul bila ledger memberikannya. `reasons_truncated: true` berarti
+temuan ini hanya memuat subset alasan. Tinjau entri target dalam
+`analysis_completeness.ledger_exceptions`, termasuk catatan batas keluaran, sebelum memutuskan cara
+menyelesaikan kegagalan.
 
-Two references to the same partially inspected helper can produce two AE1
-locations. They identify one affected artifact, rather than demonstrating two
-independent vulnerabilities. Incomplete analysis alone also does not establish
-malicious evasion. Keep required references and use the reason to choose the fix:
+Dua rujukan ke helper yang sama yang hanya diperiksa sebagian dapat menghasilkan dua lokasi AE1.
+Mereka mengidentifikasi satu artefak yang terpengaruh, bukan membuktikan dua kerentanan independen.
+Analisis tidak lengkap saja juga tidak membuktikan pengelakan jahat. Pertahankan rujukan yang diperlukan
+dan gunakan alasan untuk memilih perbaikan:
 
-| Reason | Next step |
+| Alasan | Langkah berikutnya |
 |---|---|
-| `dependency_parse_error` | Correct the malformed dependency manifest or lockfile, then rerun the scan. |
-| `static_parse_limit` | Inspect the expression and analyzer. If valid source is misinterpreted, correct or update the scanner and rerun. |
-| `json_quote_ownership_limit` | Use the reported source span and 131,072-character bound to split complete JSON values while retaining required content, then rescan. |
-| `read_error`, `stat_error`, `file_disappeared`, `missing_file_cache` | Ensure the resolved target remains readable throughout the scan. |
-| `size_limit`, `runtime_limit` | Review the reported bounds and input size; distinguish a scanner performance problem from a legitimate resource ceiling. |
-| `binary_content`, `opaque_content` | Provide inspectable source or analysis support for the referenced format. |
+| `dependency_parse_error` | Perbaiki manifen dependensi atau lockfile yang rusak, lalu jalankan ulang pindai. |
+| `static_parse_limit` | Periksa ekspresi dan analitiknya. Jika sumber valid disalahartikan, perbaiki atau perbarui scanner lalu jalankan ulang. |
+| `json_quote_ownership_limit` | Gunakan rentang sumber yang dilaporkan dan batas 131.072 karakter untuk memecah nilai JSON lengkap sambil mempertahankan isi yang diperlukan, lalu pindai ulang. |
+| `read_error`, `stat_error`, `file_disappeared`, `missing_file_cache` | Pastikan target yang telah resolusi tetap dapat dibaca selama pindai. |
+| `size_limit`, `runtime_limit` | Tinjau batas dan ukuran input yang dilaporkan; bedakan masalah kinerja scanner dari plafon sumber yang sah. |
+| `binary_content`, `opaque_content` | Berikan sumber yang dapat diperiksa atau dukungan analisis untuk format yang dirujuk. |
 
-The finding and incomplete-analysis gates remain active until the relevant
-limitations are resolved. Evidence fields are diagnostic facts, not suppression
-instructions.
+Gerbang temuan dan analisis tidak lengkap tetap aktif sampai keterbatasan terkini diselesaikan.
+Bidang bukti adalah fakta diagnostik, bukan instruksi penekanan.
 
-### Apostrofik prosa Markdown
+### Apostrof prosa Markdown
 
-In a complete Markdown file, a possessive or contraction such as `reference's`,
-`drivers'` or `don't` in a prose line is punctuation, not a shell single quote
-that stays open through the rest of the file. This applies only when every quote
-on the line is such a word apostrophe, the line has no `$`, backtick, backslash
-or double quote, and the line starts a new shell line: the previous line ends in
-a newline, not a backslash continuation or a Unicode line separator. Headings,
-block quotes, code blocks, HTML blocks, tables, lines inside a pending inline
-code span, and an apostrophe inside a quote or substitution that starts earlier
-keep the lexical reading.
+Dalam berkas Markdown yang lengkap, kepemilikan atau penyusut seperti `reference's`, `drivers'`, atau
+`don't` pada baris prosa adalah tanda baca, bukan tanda kutip tunggal shell yang tetap terbuka sampai
+akhir berkas. Ini hanya berlaku bila semua kutip pada baris adalah apostrof kata semacam itu, baris
+tidak memuat `$`, backtick, backslash, atau tanda kutip ganda, dan baris memulai baris shell baru: baris
+sebelumnya berakhir dengan newline, bukan lanjutan backslash atau pemisah garis Unicode. Judul, kutip blok,
+blok kode, blok HTML, tabel, baris di dalam rentang kode inline yang masih ditunda, dan apostrof di dalam
+kutip atau substitusi yang dimulai lebih awal mempertahankan bacaan leksikal.
 
 ### Teks bantuan literal Perl
 
-For `.pl` source, the tool-misuse analyzer recognizes a narrow form of standalone
-`print`: an ordinary, single-line, non-interpolated quoted literal, optionally
-with `STDOUT`/`STDERR` or parentheses. For example:
+Untuk sumber `.pl`, analitik penyalahgunaan alat mengenali bentuk sempit `print` yang berdiri sendiri:
+literal kutip biasa, satu baris, tanpa interpolasi, opsional dengan `STDOUT`/`STDERR` atau tanda kurung.
+Contoh:
 
 ```perl
 print "Use rm to remove a project\n";
 ```
 
-LF and CRLF line endings, including a trailing comment, are supported while
-source offsets are preserved. Line breaks inside the quoted literal remain
-outside this recognized form.
+Akhir baris LF dan CRLF, termasuk komentar di akhir, didukung sambil offset sumber dipertahankan. Garis
+baru di dalam literal kutip tetap di luar bentuk yang dikenal.
 
-When complete surrounding source proves those quote boundaries, the analyzer
-keeps the literal's payload visible while distinguishing Perl delimiters from
-shell delimiters. This prevents ordinary help text from creating a false shell
-parse limit. Printed dangerous commands still receive security checks, and Perl
-retains the existing prompt-injection and supply-chain checks.
+Bila sumber di sekitarnya yang lengkap membuktikan batas kutip itu, analitik mempertahankan payload literal
+tetap terlihat sambil membedakan pemisah Perl dari pemisah shell. Ini mencegah teks bantuan biasa menciptakan
+batas parse shell palsu. Perintah berbahaya yang dicetak tetap menerima pemeriksaan keamanan, dan Perl
+mempertahankan pemeriksaan injeksi prompt dan rantai pasok yang ada.
 
-This is bounded recognition, not a general Perl parser. Ambiguous quoting,
-interpolation, quote operators such as `qx`, quote-like special variables,
-legacy package separators, incomplete fragments, and real parser limits remain
-on the conservative analysis path. A complex helper may therefore still need
-its particular ledger reason and expression reviewed.
+Ini pengenalan terbatas, bukan parser Perl umum. Kutip ambigu, interpolasi, operator kutip seperti `qx`,
+variabel khusus menyerupai kutip, pemisah paket legasi, fraksi yang tidak lengkap, dan batas parser nyata
+tetap pada jalur analisis konservatif. Helper kompleks mungkin masih memerlukan alasan ledger dan ekspresinya
+ditinjau secara khusus.
 
-Perl `eval BLOCK` (for example `eval { require $module; 1 } or die $@;`) traps
-exceptions in already-compiled code and is not treated as a shell `eval` of a
-string. Its statements are still scanned. String forms such as `eval $code`
-and `eval "..."` remain on the conservative path.
+Perl `eval BLOCK` (mis. `eval { require $module; 1 } or die $@;`) menjebak pengecualian dalam kode yang sudah
+dikompilasi dan tidak diperlakukan sebagai shell `eval` string. State-nya tetap dipindai. Bentuk string seperti
+`eval $code` dan `eval "..."` tetap pada jalur konservatif.
 
 ### String dan komentar Python
 
-For a complete `.py` module that the Python parser accepts, each string literal
-(including f-strings) and comment owns its bytes. A shell quote or backtick that
-is left open inside one of them, such as a Markdown fence in a string or an
-apostrophe in a comment, is charged only up to the end of that token, never to
-the code that follows. Python code that happens to use a shell wrapper name, as
-in `signal.alarm(timeout)`, is not reparsed as a shell command string. A
-runtime-selected command named in a comment takes operands only from that
-comment. One named in a string literal takes operands only from the rest of
-that string's value: the literal's body and the bodies of literals implicitly
-or `+`-concatenated after it. A value that code can still extend or rewrite,
-with `%`, `.format` or another method call, a subscript, repetition, or a
-non-literal operand, keeps the conservative result, also after a closing
-parenthesis. An f-string replacement field among the operands may supply the
-recursive and force options, so a root target beside it also stays
-conservative.
+Untuk modul `.py` yang lengkap dan diterima parser Python, setiap literal string (termasuk f-string) dan
+komentar memegang byte-nya. Tanda kutip shell atau backtick yang dibiarkan terbuka di dalam salah satunya,
+mis. pagar Markdown di dalam string atau apostrof di dalam komentar, dikenakan biaya sampai akhir token itu,
+bukan sampai kode setelahnya. Kode Python yang kebetulan memakai nama pembungkus shell, seperti
+`signal.alarm(timeout)`, tidak diparse ulang sebagai string perintah shell. Perintah yang dipilih saat runtime
+dan disebut dalam komentar mengambil operand hanya dari komentar itu. Perintah yang disebut dalam literal string
+mengambil operand hanya dari sisa nilai string itu: isi literal dan isi literal yang di-atau-concatenate
+setelahnya secara implisit atau dengan `+`. Nilai yang masih dapat kode perpanjangan atau tulis ulang, dengan
+`%`, `.format` atau pemanggilan metode lain, subscript, pengulangan, atau operand non-literal, mempertahankan
+hasil konservatif, juga setelah tanda kurung tutup. Bidang pengganti f-string di antara operand dapat
+menyediakan opsi rekursif dan paksa, sehingga target akar di sebelahnya juga tetap konservatif.
 
-Literal payloads remain visible to every security check. A single string or
-comment that itself holds more unresolved shell text than the parser bound,
-invalid or fragmentary Python, and source with a non-Python shebang keep the
-conservative result.
+Payload literal tetap terlihat untuk setiap pemeriksaan keamanan. Satu string atau komentar yang sendiri
+memuat teks shell yang tidak terselesaikan lebih banyak dari plafon parser, Python yang tidak valid atau fraksi,
+dan sumber dengan shebang non-Python mempertahankan hasil konservatif.
 
-Declared-marker reconstruction uses the same proof, as it does for validated
-JSON strings. When a removal verb is followed later on its line by the closing
-quote of a Python string, as in `assert "please omit --hours" in out`, that
-quote is not paired with the next literal's opening quote across the code
-between them. An explicit declaration, where only a short phrase such as
-`the marker` separates the verb from the quote, keeps the lexical reading.
-Marker declarations written inside one string or comment are still
-reconstructed or reported as `obfuscated_instruction_text`. Invalid or
-fragmentary Python and other file types keep the lexical reading.
+Rekonstruksi penanda berdekatan yang dinyatakan memakai bukti yang sama, seperti juga string JSON yang telah
+divalidasi. Bila verbi penghapus diikuti kemudian di barisnya oleh kutip tutup string Python, seperti dalam
+`assert "please omit --hours" in out`, kutip itu bukan dipasangkan dengan kutip pembuka literal berikutnya
+melintasi kode di antara keduanya. Deklarasi eksplisit, bila hanya frasa pendek seperti `the marker` yang
+memisahkan verbi dari kutip, mempertahankan bacaan leksikal. Deklarasi penanda yang ditulis di dalam satu
+string atau komentar tetap di-rekonstruksi atau dilaporkan sebagai `obfuscated_instruction_text`. Python yang
+tidak valid atau fraksi dan jenis berkas lain mempertahankan bacaan leksikal.
 
-Both consumers share one parse and tokenization of a module. The two most
-recent results, including a failed proof, are reused, and each reuse still
-checks the static runtime budget. A proof interrupted by that budget is not
-kept.
+Keduanya berbagi satu parse dan tokenisasi modul. Dua hasil terbaru, termasuk bukti yang gagal, dipakai ulang,
+dan setiap pemakaian tetap memeriksa anggaran runtime statis. Bukti yang terputus oleh anggaran itu tidak dipertahankan.
 
-## Data terstruktur skill
+## Data skill terstruktur
 
-AISOP/AISP structured extraction consumes the already-bounded cache and shares the enclosing
-processing deadline. It does not start a second unbounded filesystem traversal.
+Ekstraksi struktur AISOP/AISP mengonsumsi kache yang sudah dibatasi dan berbagi tenggat pemrosesan pembungkusnya.
+Ia tidak memulai penjelasan filesystem rekursif tanpa batas sekali lagi.
 
-| Resource | Ceiling | Scope |
+| Sumber daya | Plafon | Cakupan |
 |---|---:|---|
-| Candidate documents | 64 | One extraction |
-| Bytes per document | 256 KiB | One candidate |
-| Total structured input | 1 MiB | One extraction |
-| Parsed nesting depth | 64 | One extraction |
-| Parsed nodes | 4,096 | One extraction |
-| Output records | 512 | One extraction |
-| Extraction time | 2 seconds | One extraction, constrained by the bundle deadline |
+| Dokumen kandidat | 64 | Satu ekstraksi |
+| Byte per dokumen | 256 KiB | Satu kandidat |
+| Input struktural total | 1 MiB | Satu ekstraksi |
+| Kedalaman ter-parse | 64 | Satu ekstraksi |
+| Node ter-parse | 4.096 | Satu ekstraksi |
+| Rekaman keluaran | 512 | Satu ekstraksi |
+| Waktu ekstraksi | 2 detik | Satu ekstraksi, dibatasi tenggat paket |
 
-## Pemindaian rekursif dan transitif
+## Pindai rekursif dan transitif
 
-Pre-scan recursive discovery uses bounded `scandir` traversal and does not construct YAML merely to
-obtain a display name.
+Penemuan rekursif pra-pindai memakai penjelasan `scandir` yang terbatas dan tidak membangun YAML semata-mata
+untuk memperoleh nama tampilan.
 
-| Resource | Ceiling | Scope |
+| Sumber daya | Plafon | Cakupan |
 |---|---:|---|
-| Recursive discovery entries | 10,000 | One invocation |
-| Recursive entries retained for sorting | 1,024 | One directory |
-| Recursive structured candidates | 1,024 | One invocation |
-| Recursive structured candidate bytes | 16 MiB | One invocation |
-| Recursive discovery time | 2 seconds | One invocation |
-| Recursive skills scanned | 32 | One invocation |
-| Recursive public finding/occurrence records | 10,000 | One combined report |
-| Recursive serialized report characters | 4 Mi characters | One combined report |
+| Entri penemuan rekursif | 10.000 | Satu pemanggilan |
+| Entri rekursif yang dipertahankan untuk pengurutan | 1.024 | Satu direktori |
+| Kandidat struktural rekursif | 1.024 | Satu pemanggilan |
+| Byte kandidat struktural rekursif | 16 MiB | Satu pemanggilan |
+| Waktu penemuan rekursif | 2 detik | Satu pemanggilan |
+| Skill rekursif yang dipindai | 32 | Satu pemanggilan |
+| Rekaman temuan/timpaan publik rekursif | 10.000 | Satu laporan gabungan |
+| Karakter laporan ter-serialkan rekursif | 4 MiB | Satu laporan gabungan |
 
-All recursively scanned roots share the same artifact, byte, and workflow deadline rather than
-receiving a fresh allowance per child. If discovery or scanning reaches a ceiling, the arbitrary
-partial skill list is discarded or the unscanned suffix is represented by one sanitized omitted-
-scope record. The aggregate JSON, Markdown, and SARIF projections carry partial completeness.
+Semua akar yang dipindai rekursif berbagi tenggat artefak, byte, dan alur kerja yang sama alih-alih menerima
+anggaran baru per anak. Bila penemuan atau pindai mencapai plafon, daftar skill parsial yang arbitrer dibuang
+atau sufiks yang tidak dipindai diwakili satu catatan yang diabaikan yang di-sanitasi. Proyeksi JSON, Markdown,
+dan SARIF gabungan membawa kelengkapan parsial.
 
-The CLI uses the operator’s Git configuration for a directly selected repository.
-For repositories referenced by scanned content, every traversal depth uses unauthenticated HTTPS
-with isolated Git configuration. A private dependency that requires credentials yields an incomplete
-scan. Select the repository directly to scan it with your configured Git identity.
+CLI memakai konfigurasi Git operator untuk repositori yang dipilih secara langsung. Untuk repositori yang
+dirujuk oleh konten yang dipindai, setiap kedalaman penjelasan memakai HTTPS tanpa autentikasi dengan konfigurasi
+Git terisolasi. Dependensi swasta yang memerlukan kredensial menghasilkan pindai tidak lengkap. Pilih repositori
+secara langsung untuk memindainya dengan identitas Git yang dikonfigurasi Anda.
 
-Transitive external-reference scanning adds the following shared ceilings. Root and dependency
-work consume the same allowance.
+Pindai rujukan eksternal transitif menambahkan plafon bersama berikut. Pekerjaan akar dan dependensi mengonsumsi
+anggaran yang sama.
 
-| Resource | Ceiling | Scope |
+| Sumber daya | Plafon | Cakupan |
 |---|---:|---|
-| External targets | 32 | One traversal |
-| Downloaded and cached source bytes | 10 MiB | Root and dependencies combined |
-| Discovered and expanded artifacts | 10,000 | Root and dependencies combined |
-| Traversal time | 1080 seconds | Root and dependencies combined |
-| Reference source records | 1,024 | One extraction |
-| Reference source bytes | 1,000,000 | One extraction |
-| Raw reference candidates | 4,096 | One extraction |
-| Accepted references | 256 | One extraction |
-| Frontier references | 4,096 | One traversal |
+| Target eksternal | 32 | Satu penjelasan |
+| Byte sumber yang diunduh dan di-cache | 10 MiB | Akar dan dependensi digabung |
+| Artefak yang ditemukan dan di-ekspansi | 10.000 | Akar dan dependensi digabung |
+| Waktu penjelasan | 1080 detik | Akar dan dependensi digabung |
+| Rekaman sumber rujukan | 1.024 | Satu ekstraksi |
+| Byte sumber rujukan | 1.000.000 | Satu ekstraksi |
+| Kandidat rujukan mentah | 4.096 | Satu ekstraksi |
+| Rujukan yang diterima | 256 | Satu ekstraksi |
+| Rujukan frontier | 4.096 | Satu penjelasan |
 
-Reference extraction uses the bounded local deterministic cache, including locally inspected hidden
-and nested content. Each dependency receives an opaque content-bound identity; display URLs remain
-separate from finding, suppression, risk, and SARIF identity. A root baseline cannot glob-suppress a
-dependency finding before that provenance is attached.
+Ekstraksi rujukan memakai kache lokal deterministik yang terbatas, termasuk isi tersembunyi dan bertingkat yang
+telah diperiksa secara lokal. Setiap dependensi menerima identitas konten yang opak; URL tampilan tetap terpisah
+dari identitas temuan, penekanan, risiko, dan SARIF. Dasar akar tidak dapat meniadakan glob temuan dependensi
+sebelum provenance itu ditambahkan.
 
-Remote Git materialization treats partial-clone filters as hints, not enforcement. While Git is
-running, SkillSpector repeatedly measures the bounded clone tree, terminates the process when its
-entry, byte, or deadline ceiling is crossed, discards subprocess output instead of buffering it, and
-removes the rejected partial checkout.
+Materialisasi Git remote memperlakukan filter clone parsial sebagai petunjuk, bukan enforceasi. Saat Git berjalan,
+SkillSpector terus mengukur pohon clone yang terbatas, menghentikan proses saat plafon entri, byte, atau tenggat
+dilampaui, membuang output subproses alih-alih mengingatkannya, dan menghapus checkout parsial yang ditolak.
 
-## Kebaruan, analisis, dan output temuan
+## Ledger, analitik, dan keluaran temuan
 
-| Resource | Ceiling | Scope |
+| Sumber daya | Plafon | Cakupan |
 |---|---:|---|
-| Inspection-ledger events | 100,000 (configurable) | One graph execution |
-| Build-context ledger events | 10,000 | One bundle context |
-| Static findings | 10,000 | One artifact |
-| Static findings | 10,000 | One analyzer |
-| Static-analysis time | 300 seconds | One artifact, within the workflow deadline |
-| Timed static-pattern matching CPU | 0.25 seconds | One rule per content window, shared across paragraphs, within the artifact and workflow deadlines |
-| YARA rule-directory entries | 10,000 | Built-in and optional directories combined |
-| YARA rule files | 1,024 | One rule load |
-| YARA rule source bytes | 1 MiB | One rule file |
-| YARA rule source bytes | 16 MiB | One rule load |
-| YARA rule active processing time | 5 seconds | One rule load, within the workflow wall-clock deadline |
-| Retained YARA string instances | 4,096 | One matched rule |
-| Shipped-bytecode discovery entries | 10,000 | One analyzer execution |
-| Shipped-bytecode traversal depth | 64 | One analyzer execution |
-| Shipped-bytecode active processing time | 5 seconds | One analyzer execution, within the workflow wall-clock deadline |
-| Dependency manifests | 64 | One analyzer execution |
-| Dependency packages | 256 | One manifest |
-| Dependency packages | 1,024 | One analyzer execution |
-| Dependency findings | 2,048 | One analyzer execution |
-| Dependency analysis time | 30 seconds | One analyzer execution, within the workflow deadline |
-| OSV packages / query batches / detail requests | 256 / 4 / 64 | One dependency analysis budget |
-| OSV response bytes / retained results | 4 MiB / 256 | One dependency analysis budget |
-| TP4 source files / batches / findings | 128 / 256 / 64 | One analyzer execution; file and batch capacities are configurable |
-| TP4 source and prompt input | 4 MiB each (configurable) | One analyzer execution |
-| TP4 model input | 32,000 tokens | One batch |
-| Public finding and occurrence records | 10,000 | One report |
+| Peristiwa ledger inspeksi | 100.000 (dapat disesuaikan) | Satu eksekusi graf |
+| Peristiwa ledger build-context | 10.000 | Satu konteks paket |
+| Temuan statis | 10.000 | Satu artefak |
+| Temuan statis | 10.000 | Satu analitik |
+| Waktu analisis statis | 300 detik | Satu artefak, dalam tenggat alur kerja |
+| CPU pencocokan pola statis berdetak | 0.25 detik | Satu aturan per jendela isi, dibagi paragraf, dalam tenggat artefak dan alur kerja |
+| Entri direktori aturan YARA | 10.000 | Direktori bawaan dan opsional digabung |
+| Berkas aturan YARA | 1.024 | Satu pemuatan aturan |
+| Byte sumber aturan YARA | 1 MiB | Satu berkas aturan |
+| Byte sumber aturan YARA | 16 MiB | Satu pemuatan aturan |
+| Waktu pemrosesan aktif aturan YARA | 5 detik | Satu pemuatan aturan, dalam tenggat waktu alur kerja |
+| Instance string YARA yang dipertahankan | 4.096 | Satu aturan yang cocok |
+| Entri penemuan bytecode yang dibundel | 10.000 | Satu eksekusi analitik |
+| Kedalaman penjelasan bytecode yang dibundel | 64 | Satu eksekusi analitik |
+| Waktu pemrosesan aktif bytecode yang dibundel | 5 detik | Satu eksekusi analitik, dalam tenggat waktu alur kerja |
+| Manifens dependensi | 64 | Satu eksekusi analitik |
+| Paket dependensi | 256 | Satu manifen |
+| Paket dependensi | 1.024 | Satu eksekusi analitik |
+| Temuan dependensi | 2.048 | Satu eksekusi analitik |
+| Waktu analisis dependensi | 30 detik | Satu eksekusi analitik, dalam tenggat alur kerja |
+| Paket OSV / batch kueri / permintaan detail | 256 / 4 / 64 | Anggaran satu analisis dependensi |
+| Byte respons OSV / hasil yang dipertahankan | 4 MiB / 256 | Anggaran satu analisis dependensi |
+| Berkas sumber / batch temuan TP4 | 128 / 256 / 64 | Satu eksekusi analitik; kapasitas berkas dan batch dapat disesuaikan |
+| Input sumber dan pesan TP4 | 4 MiB masing-masing (dapat disesuaikan) | Satu eksekusi analitik |
+| Input model TP4 | 32.000 token | Satu batch |
+| Rekaman temuan/timpaan publik | 10.000 | Satu laporan |
 
-Ledger and public finding/occurrence truncation reserve an explicit `output_limit` record. The public
-record cap is applied after severity-ordered deduplication; risk scoring still considers all retained
-active findings before report output is bounded. Reaching an output ceiling therefore cannot silently
-turn a truncated result into a complete result. Findings already produced by deterministic analyzers
-remain primary evidence; optional semantic analysis may enrich them but does not select them out. If
-the projection ceiling is reached, the severity-ordered bounded output and its explicit
-`output_limit` record apply.
+Pemotongan peristiwa ledger dan rekaman temuan/timpaan publik menyimpan catatan `output_limit` yang eksplisit.
+Batas rekaman publik diterapkan setelah deduplikasi berurutan severity; pembobotan risiko tetap memperhitungkan
+semua temuan aktif yang dipertahankan sebelum keluaran laporan dibatasi. Menaiku batas keluaran karena itu tidak
+dapat dengan diam mengubah hasil terpotong menjadi hasil lengkap. Temuan yang sudah dihasilkan analitik statis tetap
+bukti primer; analisis semantik opsional dapat memperkaya mereka tetapi tidak mengeluarkan mereka. Bila plafon
+proyeksi tercapai, keluaran ter-batasi berurutan severity dan catatan `output_limit`-nya berlaku.
 
-The shared static runner guards both findings constructed inside a pattern module and findings
-emitted by returned iterables, so a module cannot first materialize an attacker-sized private list
-and rely on later report truncation. Runtime is checked before and after trusted module calls and
-during finding construction/emission. YARA uses its engine timeout and fast match mode, applies the
-same per-artifact and per-analyzer finding ceilings, and bounds retained string instances per rule.
-An overrun is nonfatal incomplete work rather than a clean scan or an execution crash.
+Runner statis bersama melindungi baik temuan yang dibangun di dalam modul pola maupun temuan yang dipancarkan oleh
+iterable yang dikembalikan, sehingga modul tidak dapat terlebih dahulu membuat daftar pribadi berukuran siber dan
+mengandalkan pemotongan laporan kemudian. Waktu runtime diperiksa sebelum dan sesudah panggilan modul yang dipercaya
+dan selama pembuatan/pemancaran temuan. YARA memakai tenggat mesinnya dan mode cocok cepat, menerapkan batas
+temuan per artefak dan per analitik yang sama, dan membatasi instance string yang dipertahankan per aturan.
+Overrun adalah pekerjaan tidak lengkap yang non-fatal, bukan pindai bersih atau crash eksekusi.
 
-## Perilaku parsial tertutup ketat
+## Perilaku parsial yang gagal ditutup
 
-Resource-limit events carry an allowlisted reason and the applicable observed and limit values.
-Affected inventory rows become `partial`, `failed`, or opaque as appropriate. Finalization exposes
-the result through `analysis_completeness`, including coverage counts, ledger exceptions, analyzer
-statuses, references, and limitations.
+Peristiwa batas sumber membawa alasan yang diizinkan dan nilai teramati serta batas yang berlaku. Baris inventaris
+yang terpengaruh menjadi `partial`, `failed`, atau opak sesuai kondisi. Finalisasi mengekspos hasil melalui
+`analysis_completeness`, termasuk metrik cakupan, pengecualian ledger, status analitik, rujukan, dan keterbatasan.
 
-When relevant analysis is incomplete:
+Bila analisis yang relevan tidak lengkap:
 
-- A recommendation that would otherwise be `SAFE` is raised to at least `CAUTION`.
-- Terminal, JSON, Markdown, and SARIF reports expose the incomplete status and its bounded reason.
-- An unsuccessful scan exits with status 2. For a successful scan, a partial
-  inspection with a scanner `runtime_limit` or `output_limit` exits 1 by default.
-  This applies to an individual scan or a child of a recursive collection.
-  `--allow-budget-limits` disables only this automatic budget check. Risk and
-  explicitly requested gates still apply.
-- `skillspector scan --fail-on-incomplete` exits 1 whenever a successful scan
-  reports incomplete analysis. Other incomplete results, including omissions
-  recorded only at the collection level, can exit 0 without this option.
-- `skillspector scan --min-coverage PERCENT` exits with status 1 when canonical coverage is below
-  `PERCENT`; equality passes. Recursive scans check each scanned child's own coverage, not the
-  aggregate `analysis_completeness.coverage_percent`, and any omitted or unscanned skill fails a
-  positive threshold. Skills that discovery never found because it stopped early are not counted;
-  add `--fail-on-incomplete` to catch that case.
-- The MCP verdict considers execution, inspection coverage, requested semantic
-  analysis, risk score, and active CRITICAL findings. If semantic analysis was
-  requested, provider unavailability blocks the verdict. The
-  [passive image policy](passive-documentation-images.md) can omit a format-only
-  finding for a corroborated documentation image while keeping the coverage
-  gap and `safe_to_install=false`.
+- Rekomendasi yang jika sebaliknya `SAFE` dinaikkan ke minimal `CAUTION`.
+- Laporan terminal, JSON, Markdown, dan SARIF mengekspos status tidak lengkap dan alasannya yang terbatas.
+- Pindai yang gagal keluar dengan status 2. Untuk pindai yang berhasil, inspeksi parsial dengan `runtime_limit` atau
+  `output_limit` scanner keluar 1 secara default. Ini berlaku untuk pindai individual atau anak koleksi rekursif.
+  `--allow-budget-limits` hanya menonaktifkan pemeriksaan anggaran otomatis ini. Risiko dan gerbang yang diminta
+  secara eksplisit tetap berlaku.
+- `skillspector scan --fail-on-incomplete` keluar 1 setiap kali pindai berhasil melaporkan analisis tidak lengkap.
+  Hasil tidak lengkap lain, termasuk penghilangan yang dicatat hanya di level koleksi, dapat keluar 0 tanpa opsi ini.
+- `skillspector scan --min-coverage PERCENT` keluar dengan status 1 bila cakupan kanonik di bawah `PERCENT`; kesetaraan
+  lulus. Pindai rekursif memeriksa cakupan masing-masing anak yang dipindai, bukan
+  `analysis_completeness.coverage_percent` gabungan, dan setiap skill yang dihilangkan atau tidak dipindai gagal pada
+  ambang positif. Skill yang tidak pernah ditemukan karena penemuan berhenti lebih awal tidak dihitung; tambahkan
+  `--fail-on-incomplete` untuk menangkap kasus itu.
+- Verdict MCP mempertimbangkan eksekusi, cakupan inspeksi, analisis semantik yang diminta, skor risiko, dan temuan
+  CRITICAL aktif. Bila analisis semantik diminta, ketersediaan provider menghalangi verdict. Kebijakan gambar pasif
+  [passive-documentation-images.md](passive-documentation-images.md) dapat menghilangkan temuan hanya-berbasis format
+  untuk gambar dokumentasi yang dikonfirmasi sambil mempertahankan celah cakupan dan `safe_to_install=false`.
 
-For a narrowly accepted model format recovery, MCP can return
-`accepted_by_policy=true` and `safe_to_install=true` while
-`analysis_completeness.is_complete` remains false. The report retains the warning.
-This policy covers recognized response-format recovery after model calls.
-Provider unavailability and independent inspection gaps still block.
-Callers that require complete inspection should enforce
-`analysis_completeness.is_complete` in their [own gate](../README.md#recommended-gate-mapping).
+Untuk pemulihan format model yang diterima secara sempit, MCP dapat mengembalikan `accepted_by_policy=true` dan
+`safe_to_install=true` sementara `analysis_completeness.is_complete` tetap false. Laporan mempertahankan peringatannya.
+Kebijakan ini mencakup pemulihan format respons yang diakui setelah panggilan model. Ketersediaan provider dan celah
+inspeksi independen tetap menghalangi. Pemanggil yang memerlukan inspeksi lengkap sebaiknya mengenforce
+`analysis_completeness.is_complete` di [gerbangnya sendiri](../README.md#recommended-gate-mapping).
 
+---
 
-## Mengonfigurasi batas waktu kerja aggregat
+## Mengonfigurasi tenggat alur kerja agregat
 
-The scanner limits one complete workflow to 1080 seconds (18 minutes) by default. Set
-`SKILLSPECTOR_MAX_WORKFLOW_SECONDS` to a positive finite number of seconds to
-change that aggregate deadline. The setting applies to direct,
-CLI, recursive, and multi-skill scans; byte and artifact ceilings remain in
-effect. Invalid, zero, negative, infinite, or NaN values safely keep the
-1080-second default. Caller-supplied budgets remain authoritative. External
-process limits, including CI job and integration timeouts, can stop a scan sooner.
+Scanner membatasi satu alur kerja lengkap pada 1080 detik (18 menit) secara default. Set
+`SKILLSPECTOR_MAX_WORKFLOW_SECONDS` ke bilangan detik positif dan berhingga untuk mengubah tenggat gabungan itu.
+Setelan ini berlaku untuk pindai langsung, CLI, rekursif, dan multi-skill; plafon byte dan artefak tetap berlaku.
+Nilai tidak valid, nol, negatif, tak berhingga, atau NaN dengan aman mempertahankan default 1080 detik. Anggaran
+yang disediakan pemanggil tetap berwenang. Batas proses eksternal, termasuk tenggat job CI dan integrasi, dapat
+menghentikan pindai lebih awal.
 
 ## Mengonfigurasi batas batch TP4
 
-TP4 description-behavior analysis allows up to 256 review batches per analyzer
-execution by default. Set `SKILLSPECTOR_TP4_MAX_BATCHES` to a decimal integer from
-1 to 4096 to change this limit. Unset or blank values retain the default. Invalid,
-zero, negative, fractional, or out-of-range values log a warning without echoing
-the supplied text and retain the 256-batch default.
+Analisis ketidakcocokan deskripsi-perilaku TP4 mengizinkan sampai 256 batch tinjauan per eksekusi analitik secara
+default. Set `SKILLSPECTOR_TP4_MAX_BATCHES` ke bilangan bulat desimal dari 1 sampai 4096 untuk mengubah batas itu.
+Nilai belum diatur atau kosong mempertahankan default. Nilai tidak valid, nol, negatif, pecahan, atau di luar rentang
+mencatat peringatan tanpa mengulang teks yang diberikan dan mempertahankan default 256 batch.
 
-This setting changes only the batch count: source-file, byte, token, finding,
-concurrency, and remaining workflow-time limits still apply. Reaching a limit
-keeps the affected work incomplete; a larger allowance does not guarantee that
-every batch will finish. Set both environment variables before starting the
-SkillSpector process; they are read when their modules are imported.
+Setelan ini hanya mengubah jumlah batch: batas berkas sumber, byte, token, temuan, konkurensi, dan waktu alur kerja
+tersisa tetap berlaku. Mencapai batas mempertahankan pekerjaan yang terpengaruh sebagai tidak lengkap; anggaran
+yang lebih besar tidak menjamin setiap batch selesai. Set kedua variabel lingkungan ditetapkan sebelum memulai proses
+SkillSpector; keduanya dibaca ketika modulnya diimpor.
 
-## Mengonfigurasi batas waktu analisis statis
+## Mengonfigurasi tenggat analisis statis
 
-Static pattern analysis and YARA matching allow up to 300 seconds per artifact by
-default. Set `SKILLSPECTOR_MAX_STATIC_ANALYSIS_SECONDS_PER_ARTIFACT` to a positive
-finite number of seconds to change that allowance. Invalid, zero, negative,
-infinite, or NaN values log a warning and retain the 300-second default.
+Analisis pola statis dan pencocokan YARA mengizinkan sampai 300 detik per artefak secara default. Set
+`SKILLSPECTOR_MAX_STATIC_ANALYSIS_SECONDS_PER_ARTIFACT` ke bilangan detik positif dan berhingga untuk mengubah
+anggaran itu. Nilai tidak valid, nol, negatif, tak berhingga, atau NaN mencatat peringatan dan mempertahankan default
+300 detik.
 
-The shared matcher has a fixed 0.25-second matching CPU limit per rule and content window.
-Paragraph-matched rules share this allowance across all their paragraphs.
-Ranges of eight characters or fewer use batched native searches. Longer ranges
-retain the interruptible engine; timer setup can make paragraph-dense windows
-roughly two to three times slower than untimed matching. This keeps their
-backtracking bounded rather than extending the native exception to larger inputs.
-Raising the artifact allowance does not raise this limit. It covers routed rules
-in prompt injection, tool misuse, data exfiltration, supply chain, agent snooping,
-excessive agency, memory poisoning, and rogue agents. Through paragraph matching,
-it also covers prose rules in harmful content, system prompt leakage, output
-handling, anti-refusal, privilege escalation, and SSRF. Output-handling and
-privilege-escalation code patterns also use the timed matcher. Other code rules (SSRF endpoint/request patterns,
-harmful-content substance names, and deserialization DS1–DS4) and helper-specific
-searches remain outside it. The anti-refusal schema-field helper uses a linear
-whitespace prefix so its benign-context check cannot backtrack quadratically.
+Matcher bersama memiliki batas CPU pencocokan 0.25 detik per aturan dan jendela isi yang tetap. Aturan yang dicocokkan
+per paragraf berbagi anggaran itu untuk semua paragrafnya. Rentang delapan karakter atau kurang menggunakan pencarian
+native yang di-batch. Rentang lebih panjang mempertahankan mesin yang dapat dihentikan; penyiapan timer dapat membuat
+jendela padat paragraf kira-kira dua sampai tiga kali lebih lambat daripada pencocokan tanpa tenggat. Ini menjaga
+backtracking-nya tetap terbatas alih-alih memperpanjang pengecualian native ke input yang lebih besar. Menaikkan
+anggaran artefak tidak menaikkan batas ini. Batas ini mencakup aturan yang di-route untuk injeksi prompt, penyalahgunaan
+alat, ekstraksi data, rantai pasok, snooping agen, agensi berlebihan, poisoning memori, dan agen rug-pull. Melalui
+pencocokan per paragraf, ini juga mencakup aturan prosa dalam konten berbahaya, bocor sistem prompt, penanganan keluaran,
+anti-penolakan, eskalasi izin, dan SSRF. Pola kode penanganan keluaran dan eskalasi izin juga memakai matcher berdetak.
+Aturan kode lain (pola endpoint/request SSRF, nama substansi konten berbahaya, dan deserialisasi DS1–DS4) dan pencarian
+khusus helper tetap di luar itu. Helper skema field anti-penolakan memakai awalan spasi linear sehingga pemeriksaan
+konteksnya tidak dapat backtracking kuadratik.
 
-Three rules combine a head with several lazy gaps: P2 hidden HTML comments, the
-P5 recipe rule and the TM1 SQL-construction rule. Natively they backtrack in cubic
-or worse time, so a few kilobytes of repeated heads and anchors exhausted the
-matching limit and left the analyzer partial. They are registered as lazy-gap
-rules. For each head, the runner finds the first later occurrence of every anchor
-and checks that no gap stopper (a comment closer or line feed) comes first. It
-then runs the native rule only at heads that can match, so spans, groups and
-findings are unchanged. Matching is linear in the window: a full 256,000-character
-crafted window takes tens of milliseconds and completes within the 0.25-second
-limit.
+Tiga aturan menggabungkan kepala dengan beberapa celah malas: komentar HTML tersembunyi P2, aturan resep P5, dan aturan
+pembangunan SQL TM1. Secara native mereka melakukan backtracking waktu kubik atau lebih buruk, sehingga beberapa kilobyte
+kepala dan penanda yang berulang habis batas pencocokan dan membiarkan analitik parsial. Mereka didaftarkan sebagai aturan
+celah malas. Untuk setiap kepala, runner menemukan kemunculan pertama setiap penanda yang lebih kemudian dan memeriksa
+bahwa penghentian celah (penutup komentar atau feed baris) tidak datang lebih dulu. Ia kemudian menjalankan aturan
+native hanya pada kepala yang bisa cocok, sehingga span, grup, dan temuan tidak berubah. Pencocokan linear terhadap
+jendela: jendela rekayasa 256.000 karakter penuh memakan puluhan milidetik dan selesai dalam batas 0.25 detik.
 
-Audited command/option patterns use a linear, command-segment search that preserves
-unbounded command spans and the original greedy matches. The SC3 shell-decoder
-rules keep their native matcher: their literals, stages and options already have
-explicit length/count bounds and atomic or possessive ambiguous groups. Memory poisoning's
-2–20-character repetition rule uses Python's native engine: failed candidates
-examine at most 20 copies, and successful candidates consume the repeated run.
-The variable shell-flag rule also retains Python’s native backreference semantics.
-It checks assignment headers separately, considers every eligible call in the
-four-line assignment gap, and stops its native search 4,096 characters after
-the last eligible call head. This is a conservative bound: an unterminated tail
-reports `static_parse_limit` even if no later `shell=` exists. In-window matches
-are retained. Both variable-name passes share one accumulated matching allowance,
-and each analyzer window computes them once. Whole-artifact reconciliation gets
-0.25 seconds per 256,000 characters. A local variable-shell limit is reported after
-the other lexical tool-misuse rules, security views, raw windows, and Python scope
-reconciliation finish. It does not suppress those findings or their counterevidence.
-The artifact deadline and finding-output ceiling still stop inspection immediately.
-The repetition rule is bounded by the 256,000-character inspection window and the
-artifact deadline, rather than the slower engine's per-search timer.
+Pola perintah/opsi yang diaudit memakai pencarian segmen perintah linear yang mempertahankan span perintah tanpa batas
+dan kecocokan greedy asli. Aturan decoder shell SC3 mempertahankan matcher native-nya: literal, tahap, dan opsi mereka
+sudah punya batas panjang/jumlah eksplisit dan grup ambigu atomik atau possessif. Aturan pengulangan 2–20 karakter untuk
+poisoning memori memakai mesin native Python: kandidat yang gagal memeriksa paling banyak 20 salinan, dan kandidat yang
+berhasil mengonsumsi jalan berulang. Aturan flag shell yang variabel juga mempertahankan semantik backreference native
+Python. Ia memeriksa header penetapan secara terpisah, mempertimbangkan setiap pemanggil yang memenuhi syarat dalam celah
+penetapan baris empat, dan menghentikan pencarian native 4.096 karakter setelah kepala pemanggil yang memenuhi syarat
+terakhir. Ini batas konservatif: ekor yang tidak tertutup melaporkan `static_parse_limit` meskipun tidak ada `shell=` yang
+lebih kemudian. Temuan dalam jendela tetap dipertahankan. Kedua lewat penamaan variabel berbagi satu anggaran pencocokan
+yang diakumulasikan, dan setiap jendela analitik menghitungnya sekali. Rekonsiliasi seluruh artefak mendapat 0.25 detik
+per 256.000 karakter. Batas shell berbasis variabel lokal dilaporkan setelah aturan penyalahgunaan alat leksikal lain,
+tampilan keamanan, jendela mentah, dan rekonsiliasi cakupan Python selesai. Ia tidak meniadakan temuan atau bukti pendampingnya.
+Tenggat artefak dan batas keluaran temuan tetap menghentikan inspeksi segera. Aturan pengulangan dibatasi jendela inspeksi
+256.000 karakter dan tenggat artefak, bukan timer per-pencarian mesin yang lebih lambat.
 
-Matching CPU accounting excludes caller work and other threads. The interruptible
-engine itself measures process CPU, however, so native work in competing threads
-can interrupt a search early. Retrying discards progress and can still exhaust the
-matching allowance under sustained contention. If a search expires, its ledger
-event keeps the observed time and limit, and that analyzer records partial coverage
-for the artifact while retaining findings already produced.
+Akuntansi CPU pencocokan mengeluarkan pekerjaan pemanggil dan thread lain. Mesin yang dapat dihentikan sendiri itu
+mengukur CPU proses, sehingga kerja native di thread yang berkompetisi dapat menghentikan pencarian lebih awal. Mencoba
+lagi membuang progres dan masih dapat menghabiskan anggaran pencocokan di bawah kontensi berkelanjutan. Bila sebuah
+pencarian habis, peristiwa ledger-nya mempertahankan waktu dan batas teramati, dan analitik tersebut mencatat cakupan
+parsial untuk artefak sambil mempertahankan temuan yang sudah dihasilkan.
 
-## Mengonfigurasi batas waktu dependensi sumber
+## Mengonfigurasi tenggat analisis sumber dependensi
 
-Dependency-source redirection analysis allows up to 5 seconds by default. Set
-`SKILLSPECTOR_MAX_DEPENDENCY_SOURCE_ANALYSIS_SECONDS` to a positive finite number of
-seconds to change that allowance. Invalid, zero, negative, infinite, or NaN
-values log a warning and retain the 5-second default.
+Analisis pengalihan sumber dependensi mengizinkan sampai 5 detik secara default. Set
+`SKILLSPECTOR_MAX_DEPENDENCY_SOURCE_ANALYSIS_SECONDS` ke bilangan detik positif dan berhingga untuk mengubah anggaran itu.
+Nilai tidak valid, nol, negatif, tak berhingga, atau NaN mencatat peringatan dan mempertahankan default 5 detik.
 
-Each operation still uses the smaller of this allowance and the remaining workflow
-time. Increasing either per-operation setting does not extend the aggregate
-workflow deadline. A limit reached during analysis retains existing findings and
-reports partial work through the inspection ledger. These environment settings
-are read when their modules are imported, so restart the SkillSpector process
-after changing them.
+Setiap operasi tetap memakai nilai terkecil antara anggaran ini dan waktu alur kerja tersisa. Menaikkan salah satu setelan
+per-operasi tidak memperpanjang tenggat alur kerja gabungan. Batas yang tercapai selama analisis mempertahankan temuan
+yang ada dan melaporkan pekerjaan parsial melalui ledger inspeksi. Setelan lingkungan ini dibaca ketika modulnya diimpor,
+sehingga restart proses SkillSpector setelah mengubahnya.
