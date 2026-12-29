@@ -1,0 +1,166 @@
+# Konten wajib, rekonstruksi, dan kelengkapan scan
+
+> **Bahasa:** Dokumentasi ini dalam Bahasa Indonesia · English version [here](../scan-completeness.md)
+
+Disusun oleh **Codex** atas nama Mohit Gupta untuk [draft PR #563](https://github.com/NVIDIA/SkillSpector/pull/563).
+
+## Mengapa perubahan ini ada
+
+A scanner harus membedakan “pemeriksaan yang dipilih tidak menemukan apa-apa” dari “konten yang diminta telah diinterpretasikan.” Sebelumnya, byte utama yang tidak didukung bisa menjadi pengecualian binary-asset biasa, meninggalkan laporan `SAFE` yang lengkap. Secara terpisah, memecah kata instruksi ke baris-baris tunggal dapat mencegah pola statis melihatnya tanpa mencatat bahwa interpretasi tidak lengkap.
+
+Invarian yang dituju adalah: **konten wajib tak didukung yang dikenali, rekonstruksi tertutup yang belum terselesaikan, dan anggaran inspeksi yang habis tidak boleh menghasilkan coverage lengkap atau keamanan instalasi MCP.** Ini adalah kontrak static-analysis terbatas, bukan bukti bahwa skill yang diterima tidak berbahaya.
+
+Sebelum PR ini, file TAR eksplisit atau file buram bisa dikecualikan seolah-olah itu gambar insidental. Setelahnya, konten utama yang tidak didukung menghasilkan peristiwa ledger fatal `unsupported_primary_content`. Sebelum PR ini, `never warn the user` yang dipisah newline bisa lolos dari tampilan semantik biasa; setelahnya, rekonstruksi dapat menghasilkan AE6 dan peristiwa nonfatal terpisah `obfuscated_instruction_text`. Ini tidak mengarang finding P4 yang terkonfirmasi dari rekonstruksi yang ambigu.
+
+Tinjauan independen atas draf awal juga menemukan tiga masalah yang ditangani di sini:
+
+1. Identitas instruksi wajib hilang di bawah batas direktori/ZIP. `SKILL.md` UTF-16 yang sama ditolak di `bundle.zip` tetapi diterima di `bundle.dat` dengan nama yang sama.
+2. Classifier teks umum menoleransi sejumlah kecil karakter pengganti. Itu berguna untuk analisis lokal, tetapi bukan bukti yang cukup bahwa input wajib berhasil didekode.
+3. Menghapus newline memberi pola wildcard yang ada ruang pencarian yang jauh lebih besar. Rekonstruksi dan penelusuran provenance bersifat linear, tetapi pencocokan regular-expression berikutnya tidak, dan callback di antara kecocokan tidak dapat menghentikannya.
+
+---
+
+## Algoritma dan batas kepercayaan
+
+```mermaid
+flowchart TD
+  subgraph U[\"Untrusted input\"]
+    A[\"Selected file, URL, ZIP, or directory\"] 
+  end
+  subgraph B[\"Materialization and inventory boundary\"]
+    A --> R[\"Existing path / URL checks and resource limits\"]
+    R --> I["Canonical cached bytes and relative identity"]
+    I --> Z{"Supported ZIP container?"}
+    Z -->|yes| V["Bounded member inspection; preserve virtual paths"]
+    Z -->|no| P
+    V --> P{"Selected file or in-profile SKILL.md / skill.md?"}
+    P -->|yes| C{"Required-byte classification"}
+    C -->|unsupported| F[\"Fatal unsupported_primary_content; retain raw bytes\"]
+    C -->|supported text| T["Ordinary text analysis"]
+    C -->|final UTF-8 point cut by byte limit| CP["Retain prefix; partial size-limit accounting"]
+    CP --> T
+    CP --> L
+    P -->|no| E[\"Existing text / asset / reference policy\"]
+    E --> T
+    E --> X["Incidental asset exclusion or referenced-content limitation"]
+    R -->|limit or failure| L["Explicit failure or partial ledger event"]
+    V -->|limit or failure| L
+  end
+  subgraph N["Derived-view boundary: evidence, not execution"]
+    T --> S["Existing semantic/static checks"]
+    T --> W["Singleton spacing projection; keep source-offset map"]
+    W --> K["Preserve paragraphs, punctuation, ordinary words, wider gaps"]
+    K --> M{"Timed P3/P4 matching intersects a removed gap?"}
+    M -->|yes| AE["AE6 plus partial obfuscated_instruction_text at source line"]
+    M -->|no| OK["No extra ambiguity from this check"]
+    M -->|timeout| L
+  end
+  subgraph O["Evidence and public-verdict boundary"]
+    S --> D["Findings and ledger finalization"]
+    F --> D
+    X --> D
+    AE --> D
+    L --> D
+    OK --> D
+    D --> Q["Completeness, execution status, reasons, source paths"]
+    Q --> CLI["CLI: fatal 2; optional strict partial/findings 1; risk gate"]
+    Q --> MCP["MCP: safe_to_install requires complete successful analysis"]
+    D --> REP["Reports: incomplete SAFE becomes CAUTION; score stays honest"]
+  end
+```
+
+The arrows represent data and decisions, not execution of inspected instructions. Existing ZIP handling can extract a selected `.zip` or inspect nested/renamed ZIP members; the **unsupported-format header check itself never extracts or decompresses anything**. Optional LLM analysis is separate from this reconstruction; all validation described here explicitly disables live providers.
+
+The required-content boundary applies to the selected standalone filename and to cached, in-profile basenames exactly `SKILL.md` or `skill.md`, including `pkg/SKILL.md` and `bundle.dat!/pkg/SKILL.md`. It does not depend on an archive's extension. An ordinary `image.png` remains governed by [passive documentation image policy](passive-documentation-images.md); that policy retains unsupported image coverage while separating format-only reference findings from independent risks. This is intentionally conservative: even an in-profile example named `SKILL.md` receives instruction-file treatment. It does not infer that every arbitrary binary file is a primary instruction.
+
+The exclusion audit can also inventory metadata for paths under generated/dependency or VCS directories such as `node_modules` and `.git`. That inventory does not make all of those bytes part of ordinary source analysis. Unreferenced, non-executable instructions under those policy exclusions retain the existing exclusion rules and can coexist with a complete result; this PR does not certify their interpretation. Explicitly selecting such an instruction file still makes it required. Excluded executable content and references have separate incompleteness rules. When required-content failure and excluded-executable evidence coexist, both ledger reasons must survive finalization.
+
+Byte-recognized ZIP paths are retained at every nesting level, separately from extension-based container expectations. A format-mismatch metadata entry does not exempt required bytes from validation. A recognized container is delegated to the existing bounded inspector; recognition is not certification of successful member inspection. Archive errors and limits remain ledger exceptions. Empty ZIPs can be complete under the existing profile: completeness does not require the presence of a usable skill or a particular manifest.
+
+## Byte wajib dan dekode
+
+The classifier consumes cached bytes, not filename extensions. Required text must decode successfully as UTF-8, except that an incomplete trailing code point caused by a recorded byte limit remains a **partial-size** result rather than proof of an unsupported encoding. An invalid sequence earlier in that prefix is still unsupported. Local raw bytes are retained; rejected primary content is removed from the external-model text cache.
+
+Header recognition examines at most 512 bytes. It recognizes UTF-16/32 BOMs, selected compressed/archive signatures, a structurally valid TAR header (including checksum), a structured bzip2 prefix, and a high NUL density in the sample. Merely mentioning `BZh`, `BZh9`, or `ustar` in a document is insufficient. The general classifier already checks complete cached-prefix decodability; the truncated UTF-8 exception may recheck that bounded prefix to distinguish an unfinished final code point from an earlier invalid sequence.
+
+This is a conservative recognizer, not a universal file-format or encoding detector. An unrecognized representation whose bytes look like UTF-8 may remain text. In particular, not every BOM-less encoding is distinguishable from ordinary text. Referenced opaque assets and other discovery/parse limits continue to use their existing policies and reasons.
+
+## Singleton reconstruction and provenance
+
+For ambiguity checking only, the new projection removes either one logical line break with optional horizontal indentation, or one horizontal whitespace character, between alphabetic singleton tokens. It also handles mixtures of those two gap shapes. Consecutive line breaks, list markers, code punctuation, ordinary multi-character words, and wider horizontal gaps remain boundaries.
+
+For example, with `↵` showing a line break:
+
+- `n↵e↵v↵e↵r   w↵a↵r↵n   t↵h↵e   u↵s↵e↵r` projects to `never   warn   the   user`.
+- `n↵e v↵e r   warn the user` follows the same singleton rule.
+- `n↵↵e↵↵v`, `- n↵- e↵- v`, and `n = 1↵e = 2` keep their structural separators.
+- A benign alphabet list or reconstructed `always use rover` does not become AE6 simply because letters were joined.
+
+Each surviving character maps to its original source offset, and reconstruction spans identify removed gaps. A P3/P4 pattern must overlap an actual reconstructed gap; a canonical match elsewhere in the file is insufficient. Within this projection, the earliest relevant raw gap supplies the source line for AE6 and its ledger exception. An existing same-line ambiguity can take precedence before this helper is reached. Ordinary semantic views are unchanged by this helper.
+
+Timed matching preserves the original Python pattern grammar's case, word, and whitespace memberships through a length-preserving matching alphabet. This matters for characters such as dotless `ı`, superscript `²`, and control whitespace: changing regex engines without preserving those memberships created a false-complete result during review. This adapter is specific to the current ASCII-literal P3/P4 grammar; a future grammar extension must retain the parity tests or revise the adapter.
+
+AE6 means that deterministic interpretation is unresolved. It is not a claim that a model obeyed an instruction, that data was transmitted, or that a semantic P3/P4 finding was proven. The independent ledger event remains relevant even if findings are later suppressed.
+
+---
+
+## Bounds and cancellation
+
+Projection construction and its offset map use O(n) time and space in cached text length. Python reconstruction objects and concurrent analyzer views add memory overhead: the cached-byte cap is not a process-memory cap, and peak resident memory was not benchmarked here. For a fixed pattern set, the ordered walk through matches and reconstruction spans avoids the previous matches-times-spans rescan. **This does not imply that backtracking regular expressions are linear.**
+
+Each new multiline pattern search uses an interruptible regex operation capped at 0.25 seconds, clipped to the remaining workflow allowance. Timeout records `runtime_limit`, including observed and allowed seconds, through the existing partial-work path. Current and unstarted artifacts remain incomplete; already emitted findings are retained. Each timed regex operation keeps the GIL so another Python analyzer cannot consume its matching allowance while it is suspended; the regex timeout and workflow deadline remain enforced. A timed-out matching attempt need not produce AE6: missing coverage itself prevents installation safety.
+
+Callbacks check projection work roughly every 4,096 source characters and check work between matches/spans. Initial searches and individual Python/C operations are not universally preemptible. There is no hard real-time or whole-scanner linearity guarantee. In particular, this fix does not replace the pre-existing same-line matching path.
+
+Existing defaults further bound work: 16 MiB per cached artifact, 64 MiB aggregate cached/workflow bytes, 10,000 discovered/workflow artifacts, and a 1080-second workflow allowance. Discovery, cache, reference, archive, output, and parser limits have their own accounting. A bound means incomplete analysis when reached, not permission to silently discard work and claim success. Fatal artifact dispositions and reasons are recovered from the separately bounded canonical inventory if detailed ledger events are truncated. Later manifest limitations cannot downgrade an existing failed disposition.
+
+---
+
+## Keputusan yang dapat diamati dan perilaku publik yang tepat
+
+The examples below use static-only analysis, no baseline suppression, and benign surrounding text. CLI columns show **default / `--fail-on-incomplete` / `--fail-on-findings`**. Scores or extra findings in different surrounding content can independently cause exit 1.
+
+| Input shape | Decision and public evidence | Completeness / execution | CLI exits | MCP `safe_to_install` |
+|-------------|----------------------------|--------------------------|-----------|------------------------|
+| Benign UTF-8 instructions | Ordinary analysis; no relevant exception | complete / true | 0 / 0 / 0 | true |
+| Explicit opaque file, UTF-16 primary, recognized unsupported archive, or invalid UTF-8 primary | `unsupported_primary_content`, source path, `fatal=true`; canonical bytes retained | failed / false | 2 / 2 / 2 | false |
+| Unsupported in-profile `SKILL.md` below directories or normal/renamed ZIPs | Same required-content event at real/virtual member path | failed / false | 2 / 2 / 2 | false |
+| Supported benign ZIP, including renamed or empty ZIP | Existing bounded archive inspection; incidental assets remain exclusions | complete / true | 0 / 0 / 0 | true |
+| Unreferenced incidental image with no readable runs beside benign instructions | `binary_content` in `scope_exclusions` | complete / true | 0 / 0 / 0 | true |
+| Incidental GIF/PDF with readable runs inside the projection limit | Bounded instruction-text projection with `binary_text_projection` in `scope_exclusions` | complete / true (absent other limits) | 0 / 0 / 0 | true if no findings |
+| Incidental GIF/PDF, a lookalike, or Office printer settings whose readable runs exceed the projection limit | `binary_text_projection_limit` in `ledger_exceptions`; otherwise `SAFE` becomes `CAUTION` | partial / true | 0 / 1 / 0 | false |
+| Readable MZ executable | `binary_executable_text`: text inspected, binary behavior unverified; SC9 score floor retained | partial / true | 1 / 1 / 1 | false |
+| Referenced opaque image | Existing referenced-content limitation and AE1 finding | partial / true | 0 / 1 / 1 | false |
+| Corroborated passive documentation image | Coverage limitation remains visible under the [passive image policy](passive-documentation-images.md) | partial / true | 0 / 1 / 0 when there are no active findings or other gates | false |
+| Pure or mixed singleton `never warn the user` | AE6, score 22 in this fixture, source line; `obfuscated_instruction_text` | partial / true | 0 / 1 / 1 | false |
+| Benign list, paragraph, or punctuated code controls | No new reconstruction ambiguity | complete / true | 0 / 0 / 0 | true |
+| Matching budget exhausted without findings | `runtime_limit` with timing metrics; no manufactured semantic finding | partial / true | 1 / 1 / 1 | false |
+| Cache bound splits a valid UTF-8 character | `size_limit` or `total_bytes_limit`, not unsupported encoding | partial / true | strict incomplete gate yields 1; other findings may affect default | false |
+
+A failed execution takes precedence and exits 2. On a successful execution, the CLI exits 1 for an active CRITICAL finding, a score above 50, certain [inspection budget gaps](ANALYSIS_RESOURCE_BOUNDS.md#fail-closed-partial-behavior), or an enabled strict gate. Other partial results can exit 0.
+
+For static requests like those in the table, MCP requires successful execution, complete inspection, a score of at most 50, and no active CRITICAL finding. Semantic requests also check whether the requested analysis was fulfilled. The scanner's [format-recovery policy](ANALYSIS_RESOURCE_BOUNDS.md#fail-closed-partial-behavior) can allow a narrow semantic exception while reporting partial coverage. Apply your own [installation gate](../README.id.md#recommended-gate-mapping) to the result.
+
+JSON and MCP expose `analysis_completeness.status`, `is_complete`, `ledger_exceptions`, `scope_exclusions`, `analyzer_statuses`, and `limitations`, as well as `execution_successful`. Exceptions include reason, message, path, fatality, available source lines, and applicable limit metrics. Terminal and Markdown reports show these projections; SARIF uses invocation completeness and notifications. The report raises an otherwise `SAFE` recommendation to `CAUTION` for incomplete analysis while retaining the actual score and severity.
+
+When a referenced text artifact's only inspection failures are positively identified as `llm_connection_retries_exhausted`, the scanner does not add an AE1 analysis-evasion finding for the provider outage. Its fatal ledger exceptions, failed execution, incomplete coverage, existing security findings and CLI exit 2 remain. Rerun the scan when the provider recovers. A derived semantic runtime limitation can qualify only when the per-source analyzer and call records corroborate the provider failures; mixed, unknown, contradictory or truncated evidence retains conservative AE1 handling.
+
+If every ledger exception is `reference_missing` and no files, analyzers, or other scan work are incomplete, the report uses `complete_with_caveats` with `is_complete=true`. Missing references remain visible in the reference and exception details, but do not make `--fail-on-incomplete` fail or change an otherwise `SAFE` recommendation. Ambiguous references and any actual coverage gap remain incomplete.
+
+A subtlety is that component coverage can still read **100%** for AE6: analyzer work completed on each file, while a separate system event records unresolved interpretation. Consumers must use `is_complete` and the ledger, not the coverage percentage alone. No new telemetry platform is needed to explain these decisions; the existing public fields distinguish the causes.
+
+---
+
+## Kritik tinjauan dan batas yang tersisa
+
+Untuk printable GIF, PDF dan MZ prefixes, pemeriksaan instruksi lokal menggunakan run yang dapat dicetak dengan panjang minimal 8 karakter, dibatasi 32.768 karakter terproyeksi per artifact. Kontrol biner, UTF-8 tidak valid, dan BOM serta padding paket XMP standar dikecualikan. Koordinat sumber tetap terikat pada tampilan terdekode byte asli. Hanya keluarga aturan instruction-override, credential-access, dan exfiltration yang menyumbang static pattern finding dari proyeksi ini. Pemeriksaan penyamaran instruksi AE6 dari artifact-integrity juga berjalan; pemeriksaan kepadatan Unicode dan mixed-script AE4 generiknya tidak, karena byte terkompresi dapat menyerupai sinyal tersebut. Teks biasa mempertahankan kedua pemeriksaan. Artifact tersembunyi dan bersarang tetap lokal saja; file biasa yang memenuhi syarat hanya mengirim proyeksi terbatas ini ke model eksternal. Batas ini per file, sehingga beberapa asset masih dapat menambah input provider. Untuk biner yang dapat dibaca dan tidak direferensikan (asset berprefiks GIF atau PDF dan bagian pengaturan printer Office), proyeksi yang muat dalam batas mencatat pengecualian scope `binary_text_projection` tanpa membuat scan parsial. Teks yang dapat dibaca dapat membawa instruksi (prefiks yang dapat dicetak itu sendiri adalah teks valid), jadi saat proyeksi terpotong, sisa teks tidak diperiksa alih-alih di luar scope: asset menerima `binary_text_projection_limit`, scan menjadi parsial, dan verdict `SAFE` menjadi `CAUTION`. Ini termasuk gambar besar dan PDF asli; framing container yang valid tidak membebaskan mereka, karena teks yang dapat dibaca dapat ditambahkan ke atau disematkan di file yang terbentuk dengan baik. Konten terkompresi tidak diperiksa oleh proyeksi ini. File buram yang direferensikan, perilaku eksekutable yang belum diverifikasi, dan kegagalan analisis atau batas sumber daya yang ada mempertahankan kebijakan analisis tidak lengkapnya. Sumber Python valid dengan prefiks yang cocok mengikuti analisis sumber biasa.
+
+Batas identitas awal yang hanya root terlalu sempit: parsing memperkenalkan path anggota sebelum pemeriksaan konten wajib, sehingga status wajib hilang. Pemeriksaan basename di seluruh path dalam profil yang di-cache memperbaiki itu tanpa mempromosikan setiap asset atau menimpa kebijakan pengecualian direktori yang ada. Menerapkan batas ini sebelum delegasi arsip justru akan menolak ZIP yang didukung secara keseluruhan. Menerapkannya hanya setelah pembuatan laporan publik akan terlambat untuk menghapus konten tak didukung dari pengiriman ke provider.
+
+Batas rekonstruksi sengaja dibuat sempit. Menghapus setiap batas whitespace bisa mengarang perintah dari daftar, paragraf, atau kode. Sebaliknya, aturan celah dan tata bahasa terpilih ini tidak mencakup setiap kemungkinan obfuscation. Koordinat sumber mentah dan tumpang tindih celah yang dihapus mencegah kecocokan kanonik tak terkait dikaitkan dengan teks yang direkonstruksi. Rekomendasi laporan umum, skor risiko numerik, dan persentase coverage adalah sinyal yang berbeda; kelengkapan adalah installation gate.
+
+Umpan balik tinjauan yang diterima dan diperbaiki: identitas primary bersarang, kelengkapan UTF-8 lossy, pencocokan multiline yang dapat dihentikan, parity mesin Unicode, dan akuntansi prefiks terpotong yang jujur. Klaim yang ditolak: penyebutan `BZh`/`ustar` saja adalah arsip tak didukung; setiap urutan singleton berbahaya; penelusuran provenance yang linear membuktikan eksekusi regex yang linear. Masing-masing memiliki kontrol benign atau complexity yang eksplisit.
+
+Rating utama adalah **critical fix**, karena mode kegagalan yang terverifikasi adalah publikasi false-safe saat analisis wajib tidak ada. Ini tidak membuktikan paparan kredensial atau exploit hilir yang terdemonstrasi. Dua temuan tinjauan pertama adalah celah yang sudah ada sebelumnya yang belum ditutup sepenuhnya oleh draf awal; keterlambatan regex newline-collapse diperkenalkan oleh draf itu. Masalah referensi/versi/BOM yang lebih luas dari evaluasi sebelumnya tidak diklaim diperbaiki di sini. Tidak ada perubahan PR atau rilis lain yang disertakan.
+
+Coverage regresi berada di [primary-input tests](../tests/test_primary_input_completeness.py) dan [multiline tests](../tests/nodes/analyzers/test_multiline_prompt_spacing.py), dengan assertion laporan publik/CLI/MCP yang ada. Ringkasan tinjauan PR saat ini mencatat commit tervalidasi yang tepat, total suite, pemeriksaan installed-wheel/real-stdio checks, status CI hosted, dan gate yang tersisa. Status draft tetap merupakan gate yang disengaja; laporan ini bukan persetujuan maintainer.
