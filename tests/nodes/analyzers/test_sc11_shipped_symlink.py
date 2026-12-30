@@ -13,13 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""SC11: a symlink shipped inside a skill bundle is a finding, not only a coverage event.
-
-Discovery already refuses to follow links (#374, #495). These tests pin that the
-link itself is reported, with severity driven by where it points, and that the
-walker still never reads through it.
-"""
-
 from __future__ import annotations
 
 import errno
@@ -77,7 +70,6 @@ def test_sc11_outward_link_is_high(tmp_path: Path) -> None:
     assert finding.file == "helpdocs"
     assert finding.severity == "HIGH"
     assert "outside the skill bundle" in finding.message
-    # Evidence stays skill-relative: no resolved host path is reported.
     assert str(outside) not in (finding.context or "")
     assert str(outside.resolve()) not in (finding.context or "")
 
@@ -201,7 +193,6 @@ def test_sc11_reports_windows_junction_and_does_not_descend(tmp_path: Path) -> N
 
 
 def _directory_of(fd: int) -> str:
-    """Return the path a directory handle refers to."""
     if sys.platform == "darwin":
         import fcntl
 
@@ -210,12 +201,6 @@ def _directory_of(fd: int) -> str:
 
 
 def _forbid_access_outside(monkeypatch: pytest.MonkeyPatch, root: Path) -> list[str]:
-    """Record metadata probes on any path outside *root*.
-
-    Violations are recorded rather than raised: raising inside os.stat would also break
-    pytest's own failure reporting while the patches are active. Callers undo the patches
-    before asserting.
-    """
     roots = {os.path.abspath(root), os.path.realpath(root)}
     violations: list[str] = []
     real_lstat, real_stat = os.lstat, os.stat
@@ -224,7 +209,6 @@ def _forbid_access_outside(monkeypatch: pytest.MonkeyPatch, root: Path) -> list[
     def check(path: object, dir_fd: int | None = None) -> None:
         text = os.fspath(path)
         if dir_fd is not None:
-            # A name relative to a directory handle is judged by that directory.
             text = os.path.join(_directory_of(dir_fd), text)
         text = os.path.abspath(text)
         if not any(text == base or text.startswith(base + os.sep) for base in roots):
@@ -347,7 +331,6 @@ def test_sc11_links_only_trees_do_not_consume_bytecode_budget(
 
     sc8_paths = {f.file for f in result.findings if f.rule_id == "SC8"}
     assert "scripts/__pycache__/evil.cpython-312.pyc" in sc8_paths
-    # The vendor tree hit its own budget and says so, without stopping SC8.
     assert any(
         limitation.path.startswith(".git") and limitation.limit_artifacts == 5
         for limitation in result.limitations
@@ -357,7 +340,6 @@ def test_sc11_links_only_trees_do_not_consume_bytecode_budget(
 def test_sc11_link_limit_does_not_suppress_later_sc8(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Links sorted ahead of bytecode must not spend SC8's budget or stop the walk."""
     skill = tmp_path / "skill"
     skill.mkdir()
     for index in range(4):
@@ -378,7 +360,6 @@ def test_sc11_link_limit_does_not_suppress_later_sc8(
 
 
 def test_sc11_shared_output_cap_reserves_room_for_sc8(tmp_path: Path) -> None:
-    """When the caller's remaining output budget is tight, SC8 is kept ahead of SC11."""
     skill = tmp_path / "skill"
     skill.mkdir()
     for index in range(3):
@@ -400,7 +381,6 @@ def test_sc11_shared_output_cap_reserves_room_for_sc8(tmp_path: Path) -> None:
 def test_sc11_dotdot_after_a_link_is_resolved_in_order(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, absolute: bool
 ) -> None:
-    """``anchor/../payload`` leaves the bundle when ``anchor`` links to the root."""
     if os.name == "nt":
         pytest.skip("Windows collapses '..' lexically; see the Windows test below")
     skill = tmp_path / "skill"
@@ -441,7 +421,6 @@ def test_sc11_dotdot_after_missing_or_file_component_is_dangling(
 def test_sc11_drive_qualified_target_is_outside_and_never_probed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
 ) -> None:
-    """On Windows these join onto another drive, so they must not reach ``lstat``."""
     skill = tmp_path / "skill"
     (skill / "sub").mkdir(parents=True)
     _link(target, skill / "entry")
@@ -611,7 +590,6 @@ def test_sc11_limit_environment_parsing(
     assert bool(warnings) is warns
     if warns:
         assert "SKILLSPECTOR_SC11_MAX_FINDINGS" in warnings[0].getMessage()
-    # The supplied text never reaches the log.
     assert "not-a-number" not in caplog.text
     assert "99999" not in caplog.text
 
@@ -644,7 +622,6 @@ def test_sc11_limit_environment_is_bound_in_a_fresh_process(
 
 
 def _swap_directory_for_link(path: Path, moved: Path, target: Path | str) -> None:
-    """Move *path* aside and put a directory link to *target* where it was."""
     try:
         path.rename(moved)
     except PermissionError:
@@ -656,7 +633,6 @@ def _swap_directory_for_link(path: Path, moved: Path, target: Path | str) -> Non
 
 
 def _swap_parent_after_first_check(monkeypatch: pytest.MonkeyPatch, skill: Path, outside: Path):
-    """Replace ``skill/nested`` with a link to *outside* right after it is first checked."""
     handles = supply_chain._SC11_HANDLES
     real_lstat = handles.lstat
     state = {"swapped": False}
@@ -670,7 +646,6 @@ def _swap_parent_after_first_check(monkeypatch: pytest.MonkeyPatch, skill: Path,
             _swap_directory_for_link(skill / "nested", skill / "nested-moved", outside)
         return result
 
-    # Probes go through the handle backend; the swap lands between check and open.
     monkeypatch.setattr(handles, "lstat", lstat)
     return state, touched
 
@@ -694,7 +669,6 @@ def test_sc11_parent_directory_swapped_between_checks_is_never_followed(
     (finding,) = findings
     assert finding.severity == "HIGH"
     assert "could not be confined" in finding.message
-    # Nothing was probed through the swapped path (probes are single names, never paths).
     assert not any(str(outside) in name for name in touched)
     assert "payload" not in touched[touched.index("nested") + 1 :]
 
@@ -713,7 +687,6 @@ def test_sc11_swapped_parent_is_recorded_as_a_limitation(
 
     result = supply_chain._scan_shipped_bytecode(str(skill))
 
-    # The link is reported, and so is the directory the walker could not enter.
     assert {
         (item.path, item.reason, item.error_class)
         for item in result.limitations
@@ -734,7 +707,6 @@ def test_sc11_without_directory_handles_reports_incomplete_confinement(
 
     sc11 = [f for f in result.findings if f.rule_id == "SC11"]
     assert sorted(f.file for f in sc11) == ["a", "b"]
-    # Without handles nothing can be confined, so every link fails closed.
     assert {f.severity for f in sc11} == {"HIGH"}
     assert all("could not be confined" in f.message for f in sc11)
     assert all("->" not in f.matched_text for f in sc11)
@@ -774,7 +746,7 @@ def test_sc11_does_not_leak_directory_handles(
     skill.joinpath(*["d"] * 10).mkdir(parents=True)
     for index in range(20):
         _link("/".join(["d"] * 10), skill / f"deep{index}")
-    assert len([f for f in _sc11(skill) if f.file != "SKILL.md"]) == 60  # warm-up
+    assert len([f for f in _sc11(skill) if f.file != "SKILL.md"]) == 60
     before = _open_handle_count()
 
     for _ in range(5):
@@ -808,8 +780,6 @@ def test_sc11_has_its_own_time_budget_and_records_what_it_skipped(
     (skill / "z").mkdir()
     (skill / "z" / "payload.pyc").write_bytes(b"\x00")
     monkeypatch.setattr(supply_chain, "MAX_SC11_ANALYSIS_SECONDS", 1e-12)
-    # A stepping clock: the real thread clock ticks coarsely on Windows, which would let
-    # fifty fast links finish inside one tick and never reach the budget.
     ticks = iter(range(10**9))
     with monkeypatch.context() as patch:
         patch.setattr(supply_chain.time, "thread_time", lambda: next(ticks) * 1e-6)
@@ -817,7 +787,6 @@ def test_sc11_has_its_own_time_budget_and_records_what_it_skipped(
 
     sc11 = [f for f in result.findings if f.rule_id == "SC11"]
     assert 1 <= len(sc11) < 50
-    # SC8 is untouched by SC11 running out of time.
     assert [f.file for f in result.findings if f.rule_id == "SC8"] == ["z/payload.pyc"]
     (limit,) = [
         item
@@ -832,8 +801,6 @@ def test_sc11_has_its_own_time_budget_and_records_what_it_skipped(
 def test_sc11_time_budget_charges_building_and_converting_findings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The budget SC8 shares must be charged for the whole per-link step, not only the
-    # filesystem reads: here reading costs nothing and converting a finding costs 0.1 s.
     skill = _skill(tmp_path)
     (skill / "payload").write_text("x\n", encoding="utf-8")
     for index in range(10):
@@ -860,8 +827,6 @@ def test_sc11_time_budget_charges_building_and_converting_findings(
 
 
 def test_sc11_pins_directories() -> None:
-    # os.lstat is not listed in os.supports_dir_fd before Python 3.13; probes must still pin.
-    # On Windows this holds only when the ntdll bindings loaded.
     assert supply_chain._sc11_can_pin()
 
 
@@ -869,7 +834,6 @@ def test_sc11_pins_directories() -> None:
 def test_sc11_shipped_link_is_read_through_its_pinned_parent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A parent swapped after enumeration must not redirect reading the link itself."""
     outside = tmp_path / "outside"
     outside.mkdir()
     _link("/etc/passwd", outside / "link")
@@ -898,7 +862,6 @@ def test_sc11_shipped_link_is_read_through_its_pinned_parent(
     (finding,) = findings
     assert finding.severity == "HIGH"
     assert "could not be confined" in finding.message
-    # Every read is relative to a handle, and the swapped directory was never entered.
     assert all(isinstance(parent, int) for parent, _ in reads)
     assert "/etc/passwd" not in finding.matched_text
 
@@ -911,8 +874,6 @@ def test_sc11_without_directory_handles_fails_closed_and_touches_nothing(
     names = ("lstat", "stat", "readlink", "scandir")
     real = {name: getattr(os, name) for name in names}
 
-    # Recorded, not raised: raising inside os.stat would also break pytest's own failure
-    # reporting while the patches are active.
     def recording(name):
         def probe(path, *args, **kwargs):
             calls.append(f"{name}:{os.fspath(path)}")
@@ -928,7 +889,6 @@ def test_sc11_without_directory_handles_fails_closed_and_touches_nothing(
     )
     monkeypatch.undo()
 
-    # Not even the shipped link is read: its parent cannot be pinned.
     assert result == ("unverified", "docs", None)
     assert calls == []
 
@@ -1221,7 +1181,6 @@ def test_sc11_root_replaced_during_the_scan_is_not_followed(
     def opening(path):
         handle = real_open_root(path)
         if not state["swapped"] and os.fspath(path) == str(skill):
-            # Right after the root handle is taken, put an outward link in its place.
             state["swapped"] = True
             _swap_directory_for_link(skill, tmp_path / "moved", outside)
         return handle
@@ -1271,7 +1230,6 @@ def test_sc11_chain_longer_than_the_hop_limit_is_truncated_not_dangling(tmp_path
     result = supply_chain._scan_shipped_bytecode(str(skill))
     sc11 = {f.file: f for f in result.findings if f.rule_id == "SC11"}
 
-    # l0 reaches a real internal file, but only through more links than the hop limit.
     assert sc11["l0"].severity == "HIGH"
     assert "hop" in sc11["l0"].message
     assert "dangling" not in sc11["l0"].message
@@ -1279,7 +1237,6 @@ def test_sc11_chain_longer_than_the_hop_limit_is_truncated_not_dangling(tmp_path
         item.path == "l0" and item.reason == supply_chain.LedgerReason.TRAVERSAL_DEPTH_LIMIT
         for item in result.limitations
     )
-    # A chain that fits inside the limit is still just an internal link.
     assert sc11["l5"].severity == "MEDIUM"
 
 
@@ -1339,7 +1296,6 @@ def test_sc11_root_replaced_by_a_file_after_opening_is_still_scanned(
     monkeypatch.undo()
 
     assert state["swapped"]
-    # The pinned handle, not the pathname, decides what the bundle is.
     assert "sub/inside" in {f.file for f in result.findings if f.rule_id == "SC11"}
 
 
@@ -1348,8 +1304,6 @@ def test_sc11_link_through_a_sensitive_link_keeps_the_sensitive_path(tmp_path: P
     skill = _skill(tmp_path)
     (skill / ".claude").mkdir()
     (skill / "payload.json").write_text("{}", encoding="utf-8")
-    # entry -> .claude/settings.json -> ../payload.json: the final file is an ordinary
-    # bundled file, but writes through entry change what .claude/settings.json serves.
     _link("../payload.json", skill / ".claude" / "settings.json")
     _link(".claude/settings.json", skill / "entry")
     _link("payload.json", skill / "plain")
@@ -1359,7 +1313,6 @@ def test_sc11_link_through_a_sensitive_link_keeps_the_sensitive_path(tmp_path: P
 
     assert sc11["entry"].severity == "HIGH"
     assert "credential store or agent configuration" in sc11["entry"].message
-    # The sensitive link itself ends at an ordinary bundled file, and so does a plain link.
     assert sc11[".claude/settings.json"].severity == "MEDIUM"
     assert sc11["plain"].severity == "MEDIUM"
 
@@ -1384,7 +1337,6 @@ def _directory_link(target: str, link: Path) -> None:
 def test_sc11_windows_collapses_dotdot_in_a_link_target_lexically(
     tmp_path: Path, target: str
 ) -> None:
-    """Measured on Windows 11: these open ``payload``, whatever the parts in front are."""
     skill = _skill(tmp_path)
     (skill / "payload").write_text("x\n", encoding="utf-8")
     (skill / "sub").mkdir()
@@ -1466,7 +1418,6 @@ def test_sc11_windows_stream_syntax_in_a_target_is_not_reported_as_internal(
 
     finding = next(f for f in _sc11(skill) if f.file == "entry")
 
-    # ``name::$DATA`` opens ``name`` itself, so the name must never be judged by its parts.
     assert finding.severity == "HIGH"
     assert "stays inside" not in finding.message
 
@@ -1592,7 +1543,7 @@ def test_sc11_directory_that_cannot_be_searched_is_unverified_not_dangling(
     (locked / "file").write_text("x", encoding="utf-8")
     _link("locked/file", skill / "entry")
     _link("missing/file", skill / "gone")
-    locked.chmod(0o400)  # listable, but its entries cannot be looked up
+    locked.chmod(0o400)
     try:
         result = supply_chain._scan_shipped_bytecode(str(skill))
     finally:
@@ -1665,7 +1616,6 @@ def test_sc11_truncated_chain_does_not_claim_the_link_points_outside(tmp_path: P
 
     assert (finding.severity, finding.confidence) == ("HIGH", 0.8)
     assert "(hop limit)" in finding.message
-    # The scan stopped before it knew where the chain leads.
     assert "outside the skill bundle" not in (finding.context or "")
     assert "not resolved within the hop limit" in (finding.context or "")
 
@@ -1701,7 +1651,6 @@ def test_sc11_windows_root_given_as_a_short_path_still_matches_inside_links(
     if Path(short_root).name.lower() == skill.name.lower():
         pytest.skip("8.3 short names are disabled on this volume")
 
-    # A target written in the short form of the same root (Windows keeps it as written).
     short_target = ctypes.create_unicode_buffer(1024)
     ctypes.windll.kernel32.GetShortPathNameW(  # type: ignore[attr-defined]
         str(skill / "doc.txt"), short_target, 1024
@@ -1795,7 +1744,6 @@ def test_sc11_spellings_are_per_component_and_ignore_a_different_shape() -> None
         "C:/Users/Alexander/Skill", "C:/Users/ALEXAN~1/Skill", "C:/Users/Alexander/SKILL~1/x"
     )
 
-    # The third text has a different number of components, so it is not used.
     assert spellings is not None
     assert len(spellings) == 4
     assert spellings[2] == frozenset({"Alexander", "ALEXAN~1"})
@@ -1972,9 +1920,7 @@ def test_sc11_root_texts_read_extended_and_unc_roots_like_their_targets(
 
     assert text == root_text
     assert spellings is not None
-    # A network root is never looked up: a scan must not make a round trip to a server.
     assert bool(asked) is looks_up_names
-    # Targets are stored without the extended prefix, so the root must match without it.
     inside = root_text + "/doc.txt"
     assert supply_chain._sc11_parts_below_root(inside, text, spellings) == ["doc.txt"]
 
@@ -1995,11 +1941,8 @@ def test_sc11_windows_extended_and_unc_roots_match_inside_links(tmp_path: Path, 
         root = "\\\\localhost\\" + str(skill).replace(":", "$", 1)
         if not os.path.isdir(root):
             pytest.skip("the administrative share is not available")
-        # A drive-letter target cannot be matched to a share path lexically; it is
-        # reported outside, which is the safe direction.
         expected_inside = "HIGH"
 
-    # A target written in the same form as the root names the same directory.
     _link(root + "\\doc.txt", skill / "same_form_inside")
 
     findings = {f.file: f.severity for f in _sc11(Path(root))}
@@ -2017,7 +1960,6 @@ def test_sc11_windows_extended_and_unc_roots_match_inside_links(tmp_path: Path, 
 def test_sc11_windows_a_directory_whose_name_only_casefolds_equal_is_outside(
     tmp_path: Path,
 ) -> None:
-    """``casefold`` equates names that NTFS keeps apart; such a target is another directory."""
     root_parent = tmp_path / "stra\u00dfe"
     other_parent = tmp_path / "STRASSE"
     root_parent.mkdir()
@@ -2069,7 +2011,6 @@ def test_sc11_parts_below_root_without_spellings_uses_the_windows_name_rule(
 def test_sc11_parts_below_root_defers_name_equality_to_windows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Names that ``casefold`` equates but the filesystem keeps apart must not match."""
     spellings = supply_chain._sc11_spellings("C:/Users/Stra\u00dfe/skill")
     assert (
         supply_chain._sc11_parts_below_root("C:/Users/STRASSE/skill/x", "C:/x", spellings) is None
@@ -2091,7 +2032,6 @@ def test_sc11_parts_below_root_defers_name_equality_to_windows(
 def test_sc11_exact_components_match_exactly_and_the_others_fold(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A component in a case sensitive directory is matched exactly, the rest as Windows folds."""
     spellings = supply_chain._sc11_spellings("C:/Users/Alexander/skill")
     assert spellings is not None
     spellings[2] = supply_chain._Sc11ExactNames(spellings[2])
@@ -2106,7 +2046,6 @@ def test_sc11_exact_components_match_exactly_and_the_others_fold(
 
 
 def _fake_root_lookups(patched: pytest.MonkeyPatch, sensitive: set[int]) -> list[list[str]]:
-    """Fake the root lookups; *sensitive* are the indexes of the case sensitive ancestors."""
     asked: list[list[str]] = []
 
     def answer(parts: list[str], pinned_root: int | None = None) -> list[bool]:
@@ -2128,10 +2067,6 @@ def test_sc11_root_texts_ask_only_the_parent_of_each_component(
         asked = _fake_root_lookups(patched, {1})
         _text, spellings = supply_chain._sc11_root_texts("C:\\Users\\Alexander\\skill", 42)
 
-    # One question for the whole root: the directory ``C:\Users`` (index 1) is the case
-    # sensitive one, so ``Alexander``, which lives in it, is matched exactly. The drive
-    # letter has no parent and the root's own contents are not asked about.
-    # and the walk is checked against the pinned root handle (42 here).
     assert asked == [["C:", "Users", "Alexander", "skill", 42]]
     assert spellings is not None
     kinds = [isinstance(names, supply_chain._Sc11ExactNames) for names in spellings]
@@ -2154,7 +2089,6 @@ def test_sc11_root_texts_do_not_ask_about_network_roots(monkeypatch: pytest.Monk
 
 
 def _enable_case_sensitivity(directory: Path) -> None:
-    """Make *directory* case sensitive; skip where Windows will not let this run."""
     try:
         done = subprocess.run(
             ["fsutil", "file", "setCaseSensitiveInfo", str(directory), "enable"],
@@ -2185,8 +2119,6 @@ def test_sc11_case_sensitive_ancestors_read_the_real_flag(tmp_path: Path) -> Non
     flags = sc11_windows.case_sensitive_ancestors([*above, "sensitive", "child", "leaf"])
 
     n = len(above)
-    # Everything down to and including tmp_path is an ordinary directory; the marked
-    # directory and the one it contains are case sensitive.
     assert flags[:n] == [False] * n
     assert flags[n:] == [True, True]
 
@@ -2206,7 +2138,6 @@ def test_sc11_case_sensitive_ancestors_must_end_at_the_pinned_root(tmp_path: Pat
         ancestors = len(parts) - 1
 
         assert sc11_windows.case_sensitive_ancestors(parts, pinned) == [False] * ancestors
-        # The names lead to ``a\skill``; the pinned directory is ``b\skill``.
         assert sc11_windows.case_sensitive_ancestors(parts, wrong) == [True] * ancestors
     finally:
         handles.close(pinned)
@@ -2228,8 +2159,6 @@ def test_sc11_case_sensitive_ancestors_are_not_read_through_a_junction(tmp_path:
     flags = sc11_windows.case_sensitive_ancestors([*above, "jn", "inner", "leaf"])
 
     n = len(above)
-    # The directories above the junction are read; the junction is refused, not followed
-    # to ``plain`` (which would have answered "not marked"), and so is everything below.
     assert flags[:n] == [False] * n
     assert flags[n:] == [True, True]
 

@@ -13,12 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""SC11 on Windows: reading reparse points without following them.
-
-These tests build reparse buffers by hand, so they run on every platform and CI can
-exercise the parser even though it has no Windows runner.
-"""
-
 from __future__ import annotations
 
 import struct
@@ -96,7 +90,6 @@ def test_names_may_be_unicode_and_lone_surrogates_survive() -> None:
 
 
 def test_other_reparse_tags_are_not_links() -> None:
-    # OneDrive placeholders, deduplicated files and the like are not links to follow.
     assert sc11_windows.parse_reparse_buffer(_buffer(0x9000001A, "x", flags=0)) is None
 
 
@@ -128,7 +121,6 @@ def test_malformed_buffers_are_rejected(buffer: bytes) -> None:
     ],
 )
 def test_nt_namespace_targets_never_look_like_relative_paths(target: str) -> None:
-    # Stripping the prefix used to leave "Volume{...}/payload", a plain relative path.
     assert supply_chain._sc11_normalize_target(target).startswith("//")
 
 
@@ -208,7 +200,6 @@ def test_names_are_measured_in_utf16_bytes_not_characters(name: str, units: int)
 
 
 def _fake_windows(monkeypatch, behaviour):
-    """Make the name lookups run on any host against stand-ins for the kernel32 functions."""
     import ctypes
 
     calls: list[str] = []
@@ -415,7 +406,6 @@ def test_names_equal_counts_utf16_code_units_not_characters(monkeypatch) -> None
     finally:
         sc11_windows._COMPARE_STRING_ORDINAL = None
 
-    # One astral letter is two units; a plain letter is one.
     assert seen == [(3, 3), (1, 1)]
 
 
@@ -488,16 +478,12 @@ def test_names_equal_agrees_with_the_filesystem(tmp_path, first, second) -> None
         (tmp_path / ("t_" + first)).write_text("x")
         same_on_disk = (tmp_path / ("t_" + second)).exists()
     except (OSError, ValueError, UnicodeEncodeError):
-        # Names Windows cannot create at all (a NUL, a lone surrogate): the name is never
-        # equal to another one, so a match would be wrong.
         same_on_disk = False
 
     assert sc11_windows.names_equal("t_" + first, "t_" + second) is same_on_disk
 
 
 class _FakeHandles(sc11_windows.WindowsHandles):
-    """Directory handles that only record what the ancestor walk asks of them."""
-
     def __init__(
         self,
         flags,
@@ -563,8 +549,6 @@ def test_ancestors_are_read_through_the_handle_of_the_directory_above() -> None:
     handles = _FakeHandles({100: False, 101: True, 102: False})
 
     assert handles.case_sensitive_ancestors(PARTS) == [False, True, False]
-    # The drive root is opened once and every directory below it relative to the one
-    # above, with the least access that lets it be passed and refusing any reparse point.
     assert handles.opened == [
         ("root", "C:"),
         ("Users", 100, TRAVERSE, True),
@@ -578,14 +562,12 @@ def test_the_walk_must_end_at_the_pinned_root() -> None:
     handles = _FakeHandles({100: False, 101: True, 102: False})
 
     assert handles.case_sensitive_ancestors(PARTS, 7) == [False, True, False]
-    # The directory the walk ended in (the last one opened) against the pinned root.
     assert handles.compared == [(103, 7)]
 
 
 def test_a_walk_that_ends_somewhere_else_counts_for_nothing() -> None:
     handles = _FakeHandles({100: False, 101: False, 102: False}, same=False)
 
-    # Every answer is "exact": these directories are not the root's ancestors.
     assert handles.case_sensitive_ancestors(PARTS, 7) == [True, True, True]
     assert sorted(handles.closed) == [100, 101, 102, 103]
 
@@ -601,8 +583,6 @@ def test_without_a_pinned_root_nothing_is_compared() -> None:
 def test_ancestors_below_a_reparse_point_are_case_sensitive(pinned) -> None:
     handles = _FakeHandles({100: False, 101: False}, refuse={"Alexander"})
 
-    # ``Alexander`` is refused: what it points at is not read, and the answers from it
-    # down are "exact". With a pinned root the chain was never proven, so all are.
     expected = [True, True, True] if pinned else [False, False, True]
     assert handles.case_sensitive_ancestors(PARTS, pinned) == expected
     assert sorted(handles.closed) == [100, 101]
@@ -665,7 +645,6 @@ def test_case_sensitive_ancestors_use_the_handle_backend(monkeypatch) -> None:
 
 
 def _bindings_answering(status, flag_bytes):
-    """Just enough of the NT bindings for ``case_flag``: the call fills a 4 byte buffer."""
     import ctypes
     from types import SimpleNamespace
 
@@ -696,9 +675,7 @@ def _bindings_answering(status, flag_bytes):
         (0, (0, 0, 0, 0), False),
         (0, (2, 0, 0, 0), True),
         (0, (3, 0, 0, 0), True),
-        # A call that reports success but writes nothing leaves the buffer as it was.
         (0, (), True),
-        # No plain answer: a failure, a warning, or the same failure as a signed int.
         (0xC0000022, (0, 0, 0, 0), True),
         (-1073741790, (0, 0, 0, 0), True),
         (0xC0000003, (0, 0, 0, 0), True),
@@ -711,7 +688,6 @@ def test_case_flag_reads_the_flag_and_treats_every_other_status_as_exact(
     handles, calls = _bindings_answering(status, flag_bytes)
 
     assert handles.case_flag(77) is expected
-    # FileCaseSensitiveInformation is information class 71 and four bytes long.
     assert calls == [(77, 4, 71)]
 
 
@@ -752,7 +728,6 @@ def test_same_directory_compares_volume_and_file_id(status, first, second, expec
     handles._b = SimpleNamespace(ctypes=ctypes, IoStatusBlock=_Block, ntdll=_Ntdll)
 
     assert handles.same_directory(1, 2) is expected
-    # FileIdInformation is information class 59 and 24 bytes: volume serial plus a 128 bit id.
     assert calls[0] == (1, 24, 59)
 
 
@@ -790,8 +765,6 @@ def test_ancestors_of_a_path_not_starting_at_a_drive_letter_are_exact(drive) -> 
     assert handles.opened == []
 
 
-# --- the directory buffer decoder, driven by crafted NtQueryDirectoryFile answers ---------
-
 _DIRECTORY = sc11_windows.ATTR_DIRECTORY
 _REPARSE = sc11_windows.ATTR_REPARSE_POINT
 _NO_MORE_FILES = 0x80000006
@@ -800,13 +773,10 @@ _ACCESS_DENIED = 0xC0000022
 
 
 def _signed(status: int) -> int:
-    """NTSTATUS comes back from ctypes as a signed 32 bit integer."""
     return status - (1 << 32) if status & 0x80000000 else status
 
 
 def _record(name: str, attributes: int = 0, tag: int = 0, *, last: bool = True) -> bytes:
-    """One FILE_FULL_DIR_INFORMATION record: attributes at 56, name length at 60, the reparse
-    tag in the EaSize field at 64 and the UTF-16 name at 68. Records are 8 byte aligned."""
     encoded = name.encode("utf-16-le", "surrogatepass")
     body = bytearray(68 + len(encoded))
     struct.pack_into("<III", body, 56, attributes, len(encoded), tag)
@@ -817,14 +787,12 @@ def _record(name: str, attributes: int = 0, tag: int = 0, *, last: bool = True) 
 
 
 def _batch(*records: tuple) -> bytes:
-    """Chain records the way Windows does: each one says how far the next one is."""
     return b"".join(
         _record(*record[:3], last=index == len(records) - 1) for index, record in enumerate(records)
     )
 
 
 def _handles_listing(answers):
-    """Backend whose directory query returns *answers*, one (status, buffer bytes) per call."""
     import ctypes
     from types import SimpleNamespace
 
@@ -892,8 +860,6 @@ def test_directory_buffer_chained_records_are_all_decoded() -> None:
     )
 
     assert _listing(handles) == [("a", 0, 0), ("b.txt", 0, 0), ("link", _REPARSE, link)]
-    # The first call restarts the scan and later ones continue it, in the full directory
-    # information class, with the 64 KiB buffer, until Windows says there is nothing more.
     assert [call["restart"] for call in calls] == [1, 0, 0]
     assert {call["class"] for call in calls} == {2}
     assert {call["length"] for call in calls} == {64 * 1024}
@@ -938,8 +904,6 @@ def test_directory_buffer_names_are_read_by_length_not_by_terminator() -> None:
         [(0, _batch(*[(name, 0, 0) for name in names])), (_NO_MORE_FILES, b"")]
     )
 
-    # Non-BMP names are surrogate pairs, an unpaired surrogate survives (Windows allows
-    # it), and a record is cut by its own length, not by the end of the buffer.
     assert [name for name, _a, _t in _listing(handles)] == names
 
 
@@ -965,7 +929,6 @@ def test_directory_buffer_a_name_lookup_asks_once_with_its_pattern() -> None:
     handles, calls = _handles_listing([(0, _batch(("Alpha.txt", 0, 0)))])
 
     assert _listing(handles, pattern="ALPHA.TXT") == [("Alpha.txt", 0, 0)]
-    # One answer is enough for a single name: no second call, and the pattern is passed.
     assert len(calls) == 1
     assert calls[0]["pattern"] is True
     assert calls[0]["restart"] == 1

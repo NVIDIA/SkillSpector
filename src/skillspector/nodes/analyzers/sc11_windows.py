@@ -13,16 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Windows support for SC11: read links through directory handles, never by path.
-
-POSIX resolves a shipped link with ``dir_fd`` relative calls. Windows has no
-``dir_fd``, so this module speaks to the NT layer directly: every component is opened
-relative to the handle of its parent with ``FILE_OPEN_REPARSE_POINT``, which returns a
-link itself instead of following it. Everything that parses bytes is a pure function so
-it can be tested on any platform; the handle operations load ``ctypes`` bindings only
-on Windows.
-"""
-
 from __future__ import annotations
 
 import errno
@@ -41,36 +31,25 @@ IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 SYMLINK_FLAG_RELATIVE = 0x00000001
 LINK_TAGS = (IO_REPARSE_TAG_SYMLINK, IO_REPARSE_TAG_MOUNT_POINT)
 
-_HEADER = struct.Struct("<IHH")  # reparse tag, data length, reserved
-_NAME_FIELDS = struct.Struct("<HHHH")  # substitute offset/length, print offset/length
+_HEADER = struct.Struct("<IHH")
+_NAME_FIELDS = struct.Struct("<HHHH")
 _FLAGS = struct.Struct("<I")
 
 
 @dataclass(frozen=True)
 class StatResult:
-    """The part of ``os.stat_result`` that link resolution reads."""
-
     st_mode: int
 
 
 @dataclass(frozen=True)
 class ReparseTarget:
-    """A symbolic link or junction target exactly as stored in the reparse point."""
-
-    kind: str  # "symlink" or "junction"
+    kind: str
     substitute: str
     print_name: str
     relative: bool
 
 
 def parse_reparse_buffer(buffer: bytes) -> ReparseTarget | None:
-    """Parse a ``REPARSE_DATA_BUFFER`` returned by ``FSCTL_GET_REPARSE_POINT``.
-
-    Returns ``None`` for reparse points that are not symbolic links or junctions
-    (cloud placeholders, deduplicated files, ...). Raises ``ValueError`` when the
-    buffer is truncated or its offsets point outside it, so a hostile or damaged
-    link is reported as unverified instead of being half-read.
-    """
     if len(buffer) < _HEADER.size:
         raise ValueError("truncated reparse buffer")
     tag, data_length, _reserved = _HEADER.unpack_from(buffer, 0)
@@ -112,18 +91,10 @@ def parse_reparse_buffer(buffer: bytes) -> ReparseTarget | None:
     )
 
 
-# Characters that change how NT parses a single relative name: ``\`` and ``/`` split it
-# into components, ``:`` selects an alternate data stream (``a::$DATA`` opens ``a``), and
-# the rest are wildcards or reserved. A component holding one is never opened.
 _FORBIDDEN_COMPONENT = frozenset('\\/:*?"<>|')
 
 
 def check_component(name: str) -> str:
-    """Return *name* if it is one plain path component, else raise ``OSError``.
-
-    A name NT would parse (a separator, a wildcard, a stream) cannot be the name of an
-    entry, so the error is "no such entry" and a link to it is dangling.
-    """
     if (
         not name
         or name in (".", "..")
@@ -134,16 +105,10 @@ def check_component(name: str) -> str:
 
 
 def encode_name(name: str) -> bytes:
-    """*name* as NT counts it: UTF-16 code units, two bytes each.
-
-    A character outside the basic plane is two units, so ``len(name) * 2`` would cut
-    the name short. A lone surrogate is a valid NTFS name and is kept as it is.
-    """
     return name.encode("utf-16-le", "surrogatepass")
 
 
 def nt_path(path: str | os.PathLike[str]) -> str:
-    """The NT object-manager spelling of an absolute Windows path."""
     text = ntpath.abspath(os.fspath(path))
     if text.startswith("\\\\?\\UNC\\"):
         return "\\??\\UNC\\" + text[8:]
@@ -155,7 +120,6 @@ def nt_path(path: str | os.PathLike[str]) -> str:
 
 
 def _path_name_call(function: str, path: str) -> str:
-    """Run a kernel32 path-name function on *path*; *path* itself if that is not possible."""
     try:
         import ctypes
         from ctypes import wintypes
@@ -167,25 +131,12 @@ def _path_name_call(function: str, path: str) -> str:
         buffer = ctypes.create_unicode_buffer(size)
         written = call(path, buffer, size)
         return buffer.value if 0 < written < size else path
-    except Exception:  # noqa: BLE001 - a name lookup must never abort a scan
+    except Exception:  # noqa: BLE001
         _LOG.debug("%s failed for the scan root", function, exc_info=True)
         return path
 
 
 def expand_short_names(path: str) -> str:
-    """*path* with any 8.3 short names spelled out, or *path* itself if that is not possible.
-
-    Windows keeps a link target as its creator wrote it, so a scan root handed in as
-    ``C:\\Users\\RUNNER~1\\...`` never matches a target written in the long form.
-    Windows reads the names along the path to do this. It takes the path by name, so
-    a link among the root's own ancestors is traversed, as for any path. Only names are
-    used, but a swapped ancestor can add a spelling taken from another directory or hide
-    one. This is a known limit; the lookup that decides how names are folded does not
-    work this way (see ``case_sensitive_ancestors``).
-    A path without ``~`` is returned as it is, without asking Windows, and nothing
-    here may raise: a failed lookup leaves the root as it was, which only costs a
-    false "outside" report.
-    """
     if os.name != "nt" or "~" not in path or "\0" in path:
         return path
     return _path_name_call("GetLongPathNameW", path)
@@ -196,12 +147,10 @@ _COMPARE_UNAVAILABLE = False
 
 
 def _utf16_units(text: str) -> int:
-    """The length of *text* in UTF-16 code units, which is what the Windows API counts."""
     return len(text.encode("utf-16-le", "surrogatepass")) // 2
 
 
 def _compare_string_ordinal() -> object:
-    """kernel32's ``CompareStringOrdinal``, loaded once. May raise off Windows."""
     global _COMPARE_STRING_ORDINAL
     if _COMPARE_STRING_ORDINAL is None:
         import ctypes
@@ -221,19 +170,6 @@ def _compare_string_ordinal() -> object:
 
 
 def names_equal(first: str, second: str) -> bool:
-    """Whether Windows treats two file names as the same name.
-
-    NTFS folds case with its own upcase table, which is neither ``str.casefold`` nor
-    ``str.upper``. Measured: ``\u00df`` and ``ss``, ``\u00b5`` and ``\u03bc``, ``\u017f`` and ``s``, and
-    letters outside the basic plane are different names on NTFS but equal under
-    ``casefold``, and a match on that basis would take another directory for the root.
-    Windows is asked instead; off Windows, or if the call fails, only identical names are
-    equal, which can only cost a false "outside".
-
-    This table is right only where names are case insensitive; callers ask
-    ``case_sensitive_ancestors`` for the directories that are not. Not detected: the
-    rules of a non-Windows file server, which the local table does not describe.
-    """
     if first == second:
         return True
     global _COMPARE_UNAVAILABLE
@@ -241,29 +177,20 @@ def names_equal(first: str, second: str) -> bool:
         return False
     try:
         function = _compare_string_ordinal()
-    except Exception:  # noqa: BLE001 - a name comparison must never abort a scan
+    except Exception:  # noqa: BLE001
         _LOG.debug("CompareStringOrdinal is not available", exc_info=True)
         _COMPARE_UNAVAILABLE = True
         return False
     try:
-        # The counts are UTF-16 code units, not characters: a letter outside the basic
-        # plane is two units, and counting characters would drop the end of the name.
         return bool(
             function(first, _utf16_units(first), second, _utf16_units(second), True) == 2  # type: ignore[operator]
         )
-    except Exception:  # noqa: BLE001 - a name comparison must never abort a scan
+    except Exception:  # noqa: BLE001
         _LOG.debug("name comparison failed", exc_info=True)
         return False
 
 
 def short_names(path: str) -> str:
-    """*path* with every component in its 8.3 short form, or *path* itself if not possible.
-
-    Used only on the scan root, to learn the short spelling of each of its own
-    components so that a link target written with short names still matches the root.
-    Like ``expand_short_names`` it takes the path by name, so it has the same limit.
-    Nothing here may raise.
-    """
     if os.name != "nt" or "\0" in path:
         return path
     return _path_name_call("GetShortPathNameW", path)
@@ -275,28 +202,6 @@ _DRIVE_REMOTE = 4
 
 
 def case_sensitive_ancestors(parts: Sequence[str], pinned_root: int | None = None) -> list[bool]:
-    """Whether each ancestor directory of a path is case sensitive, read through handles.
-
-    *parts* are the components of an absolute path, drive first (``["C:", "Users",
-    "skill"]``). The result has one entry per directory above the last component, in
-    order: ``["C:\\", "C:\\Users"]`` here. Entry ``i`` says how names inside
-    ``parts[: i + 1]`` are compared, so it decides how component ``i + 1`` is matched.
-
-    NTFS can mark a single directory case sensitive (``fsutil file
-    setCaseSensitiveInfo``), and there ``skill`` and ``SKILL`` are two directories.
-
-    With *pinned_root*, the handle of the scan root, the walk must end at that very
-    directory (same volume and file id); otherwise it read some other directory that the
-    names happen to lead to, and nothing it learned counts.
-
-    ``False`` means Windows answered that the directory is not marked. ``True`` is every
-    other outcome: the answer says it is marked, or it could not be learned (a directory
-    that cannot be opened, an API that does not load, another status such as FAT or an
-    old build, a network drive whose server may follow other rules, a reparse point in
-    the way, a walk that does not end at the pinned root). Names are then compared
-    exactly, which can only cost a false "outside".
-    Off Windows nothing is marked, because POSIX matching is exact already. Never raises.
-    """
     count = max(0, len(parts) - 1)
     if os.name != "nt":
         return [False] * count
@@ -307,14 +212,14 @@ def case_sensitive_ancestors(parts: Sequence[str], pinned_root: int | None = Non
 
 
 _STATUS_ERRNO = {
-    0xC0000034: errno.ENOENT,  # object name not found
-    0xC000003A: errno.ENOENT,  # object path not found
-    0xC0000033: errno.ENOENT,  # object name invalid
-    0xC0000103: errno.ENOTDIR,  # not a directory
-    0xC00000BA: errno.EISDIR,  # is a directory
-    0xC0000022: errno.EACCES,  # access denied
-    0xC0000043: errno.EBUSY,  # sharing violation
-    0xC0000056: errno.ENOENT,  # delete pending
+    0xC0000034: errno.ENOENT,
+    0xC000003A: errno.ENOENT,
+    0xC0000033: errno.ENOENT,
+    0xC0000103: errno.ENOTDIR,
+    0xC00000BA: errno.EISDIR,
+    0xC0000022: errno.EACCES,
+    0xC0000043: errno.EBUSY,
+    0xC0000056: errno.ENOENT,
 }
 
 
@@ -345,8 +250,6 @@ _REPARSE_BUFFER_SIZE = 16 * 1024
 
 
 class _Bindings:
-    """ctypes declarations for the handful of NT calls used here (Windows only)."""
-
     def __init__(self) -> None:
         import ctypes
         from ctypes import wintypes
@@ -447,8 +350,6 @@ class _Bindings:
 
 
 class _Entry:
-    """A directory entry as the walker reads it, taken from the pinned directory."""
-
     __slots__ = ("attributes", "name", "tag")
 
     def __init__(self, name: str, attributes: int, tag: int) -> None:
@@ -457,7 +358,6 @@ class _Entry:
         self.tag = tag
 
     def is_symlink(self) -> bool:
-        # Symbolic links and junctions both count: the walker never enters either.
         return bool(self.attributes & ATTR_REPARSE_POINT) and self.tag in LINK_TAGS
 
     def is_dir(self, *, follow_symlinks: bool = True) -> bool:
@@ -484,15 +384,9 @@ class _Scanner:
 
 
 class WindowsHandles:
-    """Directory handles for SC11 on Windows; mirrors the POSIX calls it replaces.
-
-    Handles are plain integers so the scanner can carry them like file descriptors.
-    """
-
     def __init__(self) -> None:
         self._b = _Bindings()
 
-    # -- opening ---------------------------------------------------------------------
     def _open(
         self,
         name: str,
@@ -539,7 +433,6 @@ class WindowsHandles:
         return int(handle.value or 0)
 
     def open_root(self, path: str | os.PathLike[str]) -> int:
-        """Open the skill root by name, once. A root that is itself a link is followed."""
         return self._open(
             nt_path(path),
             None,
@@ -556,12 +449,6 @@ class WindowsHandles:
         access: int = _FILE_LIST_DIRECTORY | _FILE_TRAVERSE,
         any_reparse: bool = False,
     ) -> int:
-        """Open directory *name* below *parent*; a link or non-directory is refused.
-
-        With *any_reparse* every reparse point is refused, not only symbolic links and
-        junctions: another kind (a name surrogate from a filter driver) can also send a
-        path somewhere else.
-        """
         handle = self._open(
             check_component(name),
             parent,
@@ -578,7 +465,6 @@ class WindowsHandles:
         return handle
 
     def open_drive_root(self, drive: str) -> int:
-        """Open the root directory of a drive such as ``C:``."""
         return self._open(
             nt_path(drive + "\\"),
             None,
@@ -588,17 +474,10 @@ class WindowsHandles:
         )
 
     def drive_is_remote(self, drive: str) -> bool:
-        """Whether the drive is a network drive."""
         function = self._b.kernel32.GetDriveTypeW
         return bool(function(drive + "\\") == _DRIVE_REMOTE)
 
     def case_flag(self, handle: int) -> bool:
-        """Whether names inside the open directory are compared case sensitively.
-
-        The buffer starts as all ones, so a call that reports success without filling it
-        reads as "case sensitive". Only an answer of exactly zero means "not marked".
-        ``True`` also when Windows gives no plain answer, so that unknown means exact.
-        """
         b = self._b
         ctypes = b.ctypes
         buffer = (ctypes.c_ubyte * 4)(0xFF, 0xFF, 0xFF, 0xFF)
@@ -616,7 +495,6 @@ class WindowsHandles:
         return bool(flags != 0)
 
     def file_id(self, handle: int) -> bytes | None:
-        """Volume serial number and 128 bit file id of an open file; ``None`` if unknown."""
         b = self._b
         ctypes = b.ctypes
         buffer = (ctypes.c_ubyte * 24)()
@@ -625,8 +503,6 @@ class WindowsHandles:
             handle, ctypes.byref(status_block), buffer, 24, _FILE_ID_INFORMATION
         )
         identity = bytes(buffer)
-        # A success that wrote nothing leaves zeros, and two such answers would compare
-        # equal; a volume serial or file id of all zeros or all ones is not an identity.
         if status != 0 or not any(identity[:8]) or not any(identity[8:]):
             return None
         if identity[:8] == b"\xff" * 8 or identity[8:] == b"\xff" * 16:
@@ -634,27 +510,18 @@ class WindowsHandles:
         return identity
 
     def same_directory(self, first: int, second: int) -> bool:
-        """Whether two open handles are the same file on the same volume."""
         identity = self.file_id(first)
         return bool(identity is not None and identity == self.file_id(second))
 
     def case_sensitive_ancestors(
         self, parts: Sequence[str], pinned_root: int | None = None
     ) -> list[bool]:
-        """See the module function. Every directory is opened relative to the one above.
-
-        Nothing is reopened by pathname, and any reparse point on the way is refused
-        instead of followed, so a directory swapped for a link cannot send the lookup
-        to another place. The walk ends by opening the scan root itself the same way
-        and, when *pinned_root* is given, comparing it with that handle: a directory
-        swapped for a plain directory is not the root's ancestor either.
-        """
         count = max(0, len(parts) - 1)
         unknown = [True] * count
         if count == 0:
             return unknown
         if not (len(parts[0]) == 2 and parts[0][0].isalpha() and parts[0][1] == ":"):
-            return unknown  # not a drive letter: the walk would start from the wrong place
+            return unknown
         flags = list(unknown)
         handle: int | None = None
         verified = pinned_root is None
@@ -672,10 +539,9 @@ class WindowsHandles:
                     self.close(previous)
                 except Exception:  # noqa: BLE001
                     _LOG.debug("closing a directory handle failed", exc_info=True)
-            # ``handle`` is now the scan root itself, opened through its ancestors.
             if pinned_root is not None:
                 verified = self.same_directory(handle, pinned_root)
-        except Exception:  # noqa: BLE001 - a lookup must never abort a scan
+        except Exception:  # noqa: BLE001
             _LOG.debug("case sensitivity lookup stopped at an ancestor", exc_info=True)
             verified = pinned_root is None
         finally:
@@ -700,7 +566,6 @@ class WindowsHandles:
     def close(self, handle: int) -> None:
         self._b.kernel32.CloseHandle(handle)
 
-    # -- reading ---------------------------------------------------------------------
     def _attribute_tag(self, handle: int) -> tuple[int, int]:
         b = self._b
         ctypes = b.ctypes
@@ -719,7 +584,6 @@ class WindowsHandles:
         return attributes, tag
 
     def lstat(self, parent: int, name: str) -> StatResult:
-        """Classify *name* below *parent* without following it (``st_mode`` only)."""
         handle = self._open(check_component(name), parent, access=0, options=0)
         try:
             attributes, tag = self._attribute_tag(handle)
@@ -732,7 +596,6 @@ class WindowsHandles:
         return StatResult(stat.S_IFREG | 0o666)
 
     def readlink(self, parent: int, name: str) -> str:
-        """The stored target of the link *name*, exactly as written in the reparse point."""
         b = self._b
         ctypes = b.ctypes
         handle = self._open(check_component(name), parent, access=0, options=0)
@@ -760,13 +623,7 @@ class WindowsHandles:
         return target.substitute
 
     def real_name(self, parent: int, name: str) -> str:
-        """The name *name* has on disk, so a short (8.3) or differently cased spelling
-        cannot hide a sensitive path from the lexical checks."""
         check_component(name)
-        # A directory query keeps its search pattern on the file object, and a duplicated
-        # handle shares that object. The query therefore runs on a directory object of
-        # its own, reopened relative to the pinned parent (an empty name is the parent
-        # itself, so no name is resolved again), and leaves the parent's listing alone.
         fresh = self._open("", parent, access=_FILE_LIST_DIRECTORY, options=_FILE_DIRECTORY_FILE)
         try:
             for entry in self._query(fresh, pattern=name):
@@ -828,7 +685,6 @@ class WindowsHandles:
 
 
 def load() -> WindowsHandles | None:
-    """The Windows handle backend, or ``None`` where it cannot be used."""
     if os.name != "nt":
         return None
     try:
