@@ -4281,6 +4281,13 @@ def test_real_binary_structure_is_not_instruction_noise(
             _assert_opaque_archive_member(
                 result, target, reason=LedgerReason.BINARY_TEXT_PROJECTION_LIMIT.value
             )
+            assert any(
+                event.get("path") == target
+                and event.get("phase") == "cache"
+                and event.get("reason_code") == LedgerReason.BINARY_TEXT_PROJECTION_LIMIT
+                and event.get("outcome") == LedgerOutcome.PARTIAL
+                for event in result["inspection_ledger"]
+            )
         assert result["risk_recommendation"] == "CAUTION"
         assert result["analysis_completeness"]["is_complete"] is False
         assert any(
