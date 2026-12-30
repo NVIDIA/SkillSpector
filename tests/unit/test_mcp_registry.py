@@ -3,10 +3,15 @@
 
 """Tests for the MCP Registry owner and posture checks."""
 
+import http.server
 import json
 import os
 import subprocess
 import sys
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from io import BufferedReader
 from pathlib import Path
 from typing import Any
@@ -1063,3 +1068,263 @@ def test_comparison_surfaces_unmodeled_same_version_changes(field: str, value: o
     assert result["changed"] == []
     assert result["unmodeled_changes"] == [{"name": "safe/example", "version": server["version"]}]
     assert result["unchanged_count"] == 0
+
+
+@contextmanager
+def _loopback_registry(
+    respond: Callable[[http.server.BaseHTTPRequestHandler, int], None],
+) -> Iterator[tuple[str, list[int]]]:
+    requests = [0]
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+        def do_GET(self) -> None:
+            requests[0] += 1
+            try:
+                respond(self, requests[0])
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}/v0.1/servers", requests
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _send_json_page(
+    handler: http.server.BaseHTTPRequestHandler,
+    payload: dict[str, Any],
+    *,
+    send_content_length: bool = True,
+) -> bytes:
+    raw = json.dumps(payload).encode("utf-8")
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/json")
+    if send_content_length:
+        handler.send_header("Content-Length", str(len(raw)))
+    else:
+        handler.send_header("Connection", "close")
+    handler.end_headers()
+    handler.wfile.write(raw)
+    return raw
+
+
+def test_paginated_registry_streams_normal_multipage_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pages = [
+        {
+            "servers": [{"server": pinned_server(name="page/one")}],
+            "metadata": {"nextCursor": "cursor-2"},
+        },
+        {
+            "servers": [{"server": pinned_server(name="page/two")}],
+            "metadata": {"nextCursor": "cursor-3"},
+        },
+        {
+            "servers": [{"server": pinned_server(name="page/three")}],
+            "metadata": {"count": 3},
+        },
+    ]
+
+    def respond(handler: http.server.BaseHTTPRequestHandler, idx: int) -> None:
+        _send_json_page(handler, pages[idx - 1])
+
+    with _loopback_registry(respond) as (url, requests):
+        monkeypatch.setattr(mcp_registry, "REGISTRY_URL", url)
+        report = scan_registry(url)
+
+    assert requests == [3]
+    assert report["server_count"] == 3
+    assert [server["snapshot"]["name"] for server in report["servers"]] == [
+        "page/one",
+        "page/two",
+        "page/three",
+    ]
+
+
+def test_paginated_registry_bounds_page_count_before_fetching_extra_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def respond(handler: http.server.BaseHTTPRequestHandler, idx: int) -> None:
+        meta = {"nextCursor": f"cursor-{idx}"} if idx < 5 else {}
+        _send_json_page(
+            handler,
+            {"servers": [{"server": {"name": f"page/{idx}"}}], "metadata": meta},
+        )
+
+    with _loopback_registry(respond) as (url, requests):
+        monkeypatch.setattr(mcp_registry, "MAX_REGISTRY_PAGES", 2)
+        with pytest.raises(ValueError, match="exceeds 2 pages"):
+            mcp_registry._load_paginated_registry(url)
+    assert requests == [2]
+
+    def two_exact_pages(handler: http.server.BaseHTTPRequestHandler, idx: int) -> None:
+        meta = {"nextCursor": "cursor-2"} if idx == 1 else {}
+        _send_json_page(
+            handler,
+            {"servers": [{"server": {"name": f"exact/{idx}"}}], "metadata": meta},
+        )
+
+    with _loopback_registry(two_exact_pages) as (url, requests):
+        monkeypatch.setattr(mcp_registry, "MAX_REGISTRY_PAGES", 2)
+        payload = mcp_registry._load_paginated_registry(url)
+    assert requests == [2]
+    assert [entry["server"]["name"] for entry in payload["servers"]] == ["exact/1", "exact/2"]
+
+
+def test_paginated_registry_bounds_running_record_count_during_fetch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def respond(handler: http.server.BaseHTTPRequestHandler, idx: int) -> None:
+        # Each pinned_server contributes 3 records: 1 server + 1 package + 1 remote.
+        meta = {"nextCursor": f"cursor-{idx}"} if idx < 5 else {}
+        _send_json_page(
+            handler,
+            {"servers": [{"server": pinned_server(name=f"srv/{idx}")}], "metadata": meta},
+        )
+
+    with _loopback_registry(respond) as (url, requests):
+        monkeypatch.setattr(mcp_registry, "MAX_REGISTRY_RECORDS", 5)
+        with pytest.raises(ValueError, match="exceeds 5 records"):
+            mcp_registry._load_paginated_registry(url)
+    assert requests == [2]
+
+    def two_pages(handler: http.server.BaseHTTPRequestHandler, idx: int) -> None:
+        meta = {"nextCursor": "cursor-2"} if idx == 1 else {}
+        _send_json_page(
+            handler,
+            {"servers": [{"server": pinned_server(name=f"srv/{idx}")}], "metadata": meta},
+        )
+
+    with _loopback_registry(two_pages) as (url, requests):
+        monkeypatch.setattr(mcp_registry, "MAX_REGISTRY_RECORDS", 6)
+        payload = mcp_registry._load_paginated_registry(url)
+    assert requests == [2]
+    assert len(payload["servers"]) == 2
+
+
+def test_paginated_registry_rejects_oversized_content_length_before_reading(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page_one = json.dumps(
+        {"servers": [{"server": {"name": "page/one"}}], "metadata": {"nextCursor": "c2"}}
+    ).encode("utf-8")
+    page_two = json.dumps({"servers": [{"server": {"name": "page/two"}}], "metadata": {}}).encode(
+        "utf-8"
+    )
+    parsed_calls = 0
+    original_loads = mcp_registry.json.loads
+
+    def tracking_loads(text: str, *args: Any, **kwargs: Any) -> Any:
+        nonlocal parsed_calls
+        parsed_calls += 1
+        return original_loads(text, *args, **kwargs)
+
+    def respond(handler: http.server.BaseHTTPRequestHandler, idx: int) -> None:
+        raw = page_one if idx == 1 else page_two
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(raw)))
+        handler.end_headers()
+        handler.wfile.write(raw)
+
+    with _loopback_registry(respond) as (url, requests):
+        monkeypatch.setattr(mcp_registry.json, "loads", tracking_loads)
+        monkeypatch.setattr(mcp_registry, "MAX_REGISTRY_BYTES", len(page_one) + len(page_two) - 1)
+        with pytest.raises(ValueError, match="exceeds .* bytes"):
+            mcp_registry._load_paginated_registry(url)
+    assert requests == [2]
+    assert parsed_calls == 1
+
+
+def test_paginated_registry_bounds_cumulative_stream_bytes_without_content_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page_one = json.dumps(
+        {"servers": [{"server": {"name": "page/one"}}], "metadata": {"nextCursor": "c2"}}
+    ).encode("utf-8")
+    chunks_sent_page_two = 0
+
+    def respond(handler: http.server.BaseHTTPRequestHandler, idx: int) -> None:
+        nonlocal chunks_sent_page_two
+        if idx == 1:
+            _send_json_page(
+                handler,
+                {"servers": [{"server": {"name": "page/one"}}], "metadata": {"nextCursor": "c2"}},
+                send_content_length=False,
+            )
+            return
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        prefix = b'{"servers": [{"server": {"name": "page/two", "description": "'
+        handler.wfile.write(prefix)
+        handler.wfile.flush()
+        for _ in range(50):
+            handler.wfile.write(b"a" * 64)
+            handler.wfile.flush()
+            chunks_sent_page_two += 1
+            time.sleep(0.005)
+        handler.wfile.write(b'"}}], "metadata": {}}')
+
+    with _loopback_registry(respond) as (url, requests):
+        monkeypatch.setattr(mcp_registry, "MAX_REGISTRY_BYTES", len(page_one) + 128)
+        with pytest.raises(ValueError, match="exceeds .* bytes"):
+            mcp_registry._load_paginated_registry(url)
+    assert requests == [2]
+    assert chunks_sent_page_two < 50
+
+
+def test_paginated_registry_enforces_total_wall_clock_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def respond(handler: http.server.BaseHTTPRequestHandler, idx: int) -> None:
+        time.sleep(0.08)
+        meta = {"nextCursor": f"cursor-{idx}"} if idx < 5 else {}
+        _send_json_page(
+            handler,
+            {"servers": [{"server": {"name": f"slow/{idx}"}}], "metadata": meta},
+        )
+
+    with _loopback_registry(respond) as (url, requests):
+        monkeypatch.setattr(mcp_registry, "MAX_REGISTRY_SECONDS", 0.15)
+        with pytest.raises(ValueError, match="time budget"):
+            mcp_registry._load_paginated_registry(url)
+    assert requests[0] < 5
+
+
+def test_paginated_registry_enforces_wall_clock_budget_during_slow_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chunks_sent = 0
+
+    def respond(handler: http.server.BaseHTTPRequestHandler, idx: int) -> None:
+        nonlocal chunks_sent
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        handler.wfile.write(b'{"servers": [{"server": {"name": "slow/stream", "description": "')
+        handler.wfile.flush()
+        for _ in range(20):
+            time.sleep(0.04)
+            handler.wfile.write(b"x")
+            handler.wfile.flush()
+            chunks_sent += 1
+        handler.wfile.write(b'"}}], "metadata": {}}')
+
+    with _loopback_registry(respond) as (url, _requests):
+        monkeypatch.setattr(mcp_registry, "MAX_REGISTRY_SECONDS", 0.15)
+        with pytest.raises(ValueError, match="time budget"):
+            mcp_registry._load_paginated_registry(url)
+    assert chunks_sent < 20
