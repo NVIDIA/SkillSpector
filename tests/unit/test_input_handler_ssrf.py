@@ -62,6 +62,10 @@ class TestPrivateIPDetection:
 class TestGitCloneSSRF:
     """Git clone validates URLs against allowlist and SSRF."""
 
+    @pytest.fixture(autouse=True)
+    def _no_link_listing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(InputHandler, "_committed_links", lambda *_args: {})
+
     def test_internal_git_url_blocked(self) -> None:
         handler = InputHandler()
         with pytest.raises(ValueError, match="not in the allowed hosts"):

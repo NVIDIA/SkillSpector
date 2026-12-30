@@ -35,6 +35,7 @@ private-IP check, and zip extraction is guarded against zip-slip.
 
 from __future__ import annotations
 
+import io
 import ipaddress
 import os
 import re
@@ -43,6 +44,8 @@ import socket
 import struct
 import subprocess
 import tempfile
+import threading
+import unicodedata
 import zipfile
 from dataclasses import dataclass
 from errno import ELOOP, ENOENT, ENOTDIR
@@ -111,6 +114,7 @@ INGEST_MAX_TREE_ENTRIES = 10_000
 # Wall-clock bound for local post-ingest inspection and extraction.  A shared
 # transitive deadline may reduce this further.
 INGEST_MAX_SECONDS = 60.0
+MAX_GIT_LINK_TARGET_BYTES = 4096
 
 _ZIP_EOCD_SIGNATURE = b"PK\x05\x06"
 _ZIP64_EOCD_SIGNATURE = b"PK\x06\x06"
@@ -761,6 +765,31 @@ def selected_source_identity_for_input(
     return None
 
 
+def _loose_name(path: str) -> str:
+    folded = unicodedata.normalize("NFD", unicodedata.normalize("NFD", path).casefold())
+    return "/".join(part.rstrip(". ") or part for part in folded.split("/"))
+
+
+def _has_colliding_names(paths: list[str]) -> bool:
+    directories: set[str] = set()
+    loose_names: set[str] = set()
+    for path in paths:
+        if path in directories or len(path) > INGEST_MAX_ZIP_PATH_BYTES:
+            return True
+        name = path
+        while name and name not in directories:
+            loose = _loose_name(name)
+            if loose in loose_names:
+                return True
+            loose_names.add(loose)
+            if len(loose_names) > INGEST_MAX_TREE_ENTRIES:
+                return True
+            if name != path:
+                directories.add(name)
+            name = name.rpartition("/")[0]
+    return False
+
+
 class InputHandler:
     """
     Handles input resolution for different source types.
@@ -776,6 +805,7 @@ class InputHandler:
         self._transitive_budget = transitive_budget
         self.primary_file_path: str | None = None
         self.primary_file_parent_path: str | None = None
+        self.git_links: dict[str, str | None] = {}
 
     def resolve(self, input_path: str) -> tuple[Path, str]:
         """
@@ -799,6 +829,7 @@ class InputHandler:
         url_candidate = input_path.strip()
         self.primary_file_path = None
         self.primary_file_parent_path = None
+        self.git_links = {}
 
         git_target = self._github_tree_target(url_candidate)
         if git_target is not None:
@@ -810,6 +841,7 @@ class InputHandler:
                 target.relative_to(clone_root)
                 if not target.is_dir() or target.is_symlink():
                     raise ValueError("Git URL subdirectory does not exist or is not a directory")
+                self.git_links = self._links_below(clone_root, target, self.git_links)
                 return target, "git"
             except (OSError, ValueError):
                 # No caller receives the resolver after a failed selection, so it
@@ -1352,6 +1384,7 @@ class InputHandler:
                 final_measurement = self._bounded_tree_measurement(clone_dir, deadline)
             self._record_bytes(final_measurement.total_bytes)
             self._record_artifacts(final_measurement.entries)
+            self.git_links = self._committed_links(git_argv, git_env, clone_dir, deadline)
         except (IngestLimitExceededError, TransitiveIngestTruncatedError, ValueError):
             self._terminate_git_process(process)
             shutil.rmtree(clone_dir, ignore_errors=True)
@@ -1374,6 +1407,122 @@ class InputHandler:
             shutil.rmtree(clone_dir, ignore_errors=True)
             raise
         return clone_dir
+
+    def _committed_links(
+        self,
+        git_argv: list[str],
+        git_env: dict[str, str] | None,
+        clone_dir: Path,
+        deadline: float,
+    ) -> dict[str, str | None]:
+        command = [*git_argv, f"--git-dir={clone_dir / '.git'}"]
+
+        def run(*args: str, data: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+            try:
+                return subprocess.run(
+                    [*command, *args],
+                    input=data,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=max(1.0, deadline - monotonic()),
+                    check=False,
+                    shell=False,
+                    **({"env": git_env} if git_env is not None else {}),
+                )
+            except subprocess.TimeoutExpired as exc:
+                self._check_deadline(deadline, "git")
+                raise IngestLimitExceededError("Git ingest exceeded its time limit") from exc
+
+        head = run("rev-parse", "--quiet", "--verify", "HEAD")
+        if head.returncode == 1:
+            return {}
+        if head.returncode != 0:
+            raise ValueError("Failed to list repository links")
+        listing = self._list_tree(command, git_env, deadline)
+        entries: list[tuple[str, bytes, int]] = []
+        paths: list[str] = []
+        for record in listing.split(b"\0"):
+            header, _, name = record.partition(b"\t")
+            fields = header.split()
+            if not fields:
+                continue
+            path = name.decode("utf-8", errors="surrogateescape")
+            paths.append(path)
+            if fields[0] == b"120000":
+                entries.append((path, fields[2], int(fields[3])))
+        if entries and _has_colliding_names(paths):
+            return {path: None for path, _, _ in entries}
+        wanted = sorted({oid for _, oid, size in entries if 0 < size <= MAX_GIT_LINK_TARGET_BYTES})
+        targets: dict[bytes, str | None] = {}
+        if wanted:
+            batch = run("cat-file", "--batch", data=b"".join(oid + b"\n" for oid in wanted))
+            if batch.returncode != 0:
+                raise ValueError("Failed to list repository links")
+            stream = io.BytesIO(batch.stdout)
+            for oid in wanted:
+                fields = stream.readline().split()
+                if len(fields) != 3:
+                    raise ValueError("Failed to list repository links")
+                body = stream.read(int(fields[2]))
+                stream.read(1)
+                target = body.split(b"\0", 1)[0].decode("utf-8", errors="surrogateescape")
+                targets[oid] = target or None
+        return {path: targets.get(oid) for path, oid, _ in entries}
+
+    def _list_tree(
+        self, command: list[str], git_env: dict[str, str] | None, deadline: float
+    ) -> bytes:
+        process = subprocess.Popen(
+            [*command, "ls-tree", "-r", "-z", "-l", "--full-tree", "HEAD"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            shell=False,
+            **({"env": git_env} if git_env is not None else {}),
+        )
+        stream = cast(BinaryIO, process.stdout)
+        watchdog = threading.Timer(max(1.0, deadline - monotonic()), process.kill)
+        watchdog.daemon = True
+        watchdog.start()
+        listing = bytearray()
+        records = 0
+        try:
+            while chunk := stream.read(65536):
+                listing += chunk
+                records += chunk.count(0)
+                if records > INGEST_MAX_TREE_ENTRIES or len(listing) > INGEST_MAX_BYTES:
+                    if self._transitive_budget is not None:
+                        self._truncate("entry_budget_exhausted", "git")
+                    raise IngestLimitExceededError(
+                        "Git tree exceeded ingest entry cap: "
+                        f"> INGEST_MAX_TREE_ENTRIES ({INGEST_MAX_TREE_ENTRIES})"
+                    )
+            return_code = process.wait()
+        finally:
+            watchdog.cancel()
+            self._terminate_git_process(process)
+            stream.close()
+        self._check_deadline(deadline, "git")
+        if return_code != 0:
+            raise ValueError("Failed to list repository links")
+        return bytes(listing)
+
+    @staticmethod
+    def _links_below(
+        clone_root: Path, target: Path, links: dict[str, str | None]
+    ) -> dict[str, str | None]:
+        depth = len(target.relative_to(clone_root).parts)
+        selected: dict[str, str | None] = {}
+        for path, link_text in links.items():
+            parts = path.split("/")
+            if len(parts) <= depth:
+                continue
+            try:
+                below = os.path.samefile(clone_root.joinpath(*parts[:depth]), target)
+            except OSError:
+                below = False
+            if below:
+                selected["/".join(parts[depth:])] = link_text
+        return selected
 
     @staticmethod
     def _terminate_git_process(process: subprocess.Popen[bytes] | None) -> None:

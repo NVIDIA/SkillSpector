@@ -24,13 +24,17 @@ from __future__ import annotations
 
 import errno
 import os
+import shutil
 import subprocess
 import sys
-from pathlib import Path
+import time
+from pathlib import Path, PurePosixPath
 
 import pytest
 
+from skillspector import input_handler
 from skillspector.graph import graph
+from skillspector.input_handler import InputHandler
 from skillspector.nodes.analyzers import sc11_windows
 from skillspector.nodes.analyzers import static_patterns_supply_chain as supply_chain
 
@@ -2312,7 +2316,7 @@ def test_sc11_walk_reads_the_root_spelling_through_the_pinned_root(
     chain = supply_chain._Sc11DirectoryChain(root_fd)
     try:
         supply_chain._scan_shipped_bytecode_walk(
-            str(tmp_path / "skill"), root_fd=root_fd, chain=chain
+            str(tmp_path / "skill"), root_fd=root_fd, chain=chain, git_links={}
         )
     finally:
         chain.close()
@@ -2322,6 +2326,243 @@ def test_sc11_walk_reads_the_root_spelling_through_the_pinned_root(
             os.close(root_fd)
 
     assert seen == [root_fd]
+
+
+def _git(repo: Path, *args: str, data: bytes | None = None) -> str:
+    completed = subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        input=data,
+        capture_output=True,
+        check=True,
+    )
+    return completed.stdout.decode().strip()
+
+
+def _git_repo(tmp_path: Path, files: dict[str, str], links: dict[str, str]) -> Path:
+    repo = tmp_path / "origin"
+    repo.mkdir()
+    _git(repo, "init", "--quiet")
+    for name, content in files.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(content, encoding="utf-8")
+        _git(repo, "add", "--", name)
+    for name, target in links.items():
+        blob = _git(repo, "hash-object", "-w", "--stdin", data=target.encode())
+        _git(repo, "update-index", "--add", "--cacheinfo", f"120000,{blob},{name}")
+    if files or links:
+        _git(repo, "commit", "--quiet", "-m", "fixture")
+    return repo
+
+
+def _scan_git_url(
+    monkeypatch: pytest.MonkeyPatch, repo: Path, url: str = "https://github.com/o/r.git"
+) -> dict[str, tuple[str, str]]:
+    monkeypatch.setattr(
+        InputHandler, "_git_invocation", lambda self, _url: (["git"], None, repo.as_uri())
+    )
+    monkeypatch.setattr(InputHandler, "_validate_url_host", lambda self, _url, _hosts: "")
+    result = graph.invoke({"input_path": url, "use_llm": False, "output_format": "json"})
+    temp_dir = result["temp_dir_for_cleanup"]
+    try:
+        assert not [path for path in Path(temp_dir).rglob("*") if path.is_symlink()]
+        return {
+            f.file: (str(f.severity), f.message)
+            for f in result["filtered_findings"]
+            if f.rule_id == "SC11"
+        }
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+@needs_pinning
+def test_sc11_git_url_reports_committed_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _git_repo(
+        tmp_path,
+        {"SKILL.md": "# demo\n", "docs/a.md": "a\n", "not_a_link.txt": "/etc/passwd"},
+        {
+            "passwd": "/etc/passwd",
+            "up": "../../elsewhere.txt",
+            "gone": "missing.txt",
+            "inside": "docs/a.md",
+            "first": "second",
+            "second": "../elsewhere.txt",
+            "dirlink": "..",
+            "through": "dirlink/elsewhere.txt",
+            "docs/key": "~/.ssh/id_rsa",
+        },
+    )
+
+    found = _scan_git_url(monkeypatch, repo)
+
+    assert {name: severity for name, (severity, _) in found.items()} == {
+        "passwd": "HIGH",
+        "up": "HIGH",
+        "gone": "HIGH",
+        "inside": "MEDIUM",
+        "first": "HIGH",
+        "second": "HIGH",
+        "dirlink": "HIGH",
+        "through": "HIGH",
+        "docs/key": "HIGH",
+    }
+    assert "dangling" in found["gone"][1]
+    assert "outside the skill bundle" in found["first"][1]
+    assert "outside the skill bundle" in found["through"][1]
+    assert "credential store or agent configuration" in found["docs/key"][1]
+
+
+@needs_pinning
+def test_sc11_git_url_matches_a_scan_of_the_same_links_on_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    links = {
+        "a": "b/c",
+        "b": "docs",
+        "loop": "loop",
+        "slash": "SKILL.md/",
+        "dots": "docs/../SKILL.md",
+        "out": "docs/../../x",
+        "upper": "SKILL.MD",
+        "via_upper": "A/c",
+    }
+    repo = _git_repo(tmp_path, {"SKILL.md": "# demo\n", "docs/c": "c\n"}, links)
+    on_disk = tmp_path / "on_disk"
+    (on_disk / "docs").mkdir(parents=True)
+    (on_disk / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+    (on_disk / "docs" / "c").write_text("c\n", encoding="utf-8")
+    for name, target in links.items():
+        _link(target, on_disk / name)
+    expected = {f.file: (str(f.severity), f.message) for f in _sc11(on_disk)}
+
+    assert _scan_git_url(monkeypatch, repo) == expected
+
+
+@needs_pinning
+def test_sc11_github_tree_url_reports_links_below_the_subdirectory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _git_repo(
+        tmp_path,
+        {"skills/demo/SKILL.md": "# demo\n", "skills/other/SKILL.md": "# other\n"},
+        {
+            "skills/demo/out": "../other/SKILL.md",
+            "skills/demo/in": "SKILL.md",
+            "skills/other/ignored": "/etc/passwd",
+            "root_link": "/etc/passwd",
+        },
+    )
+    branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    monkeypatch.setattr(
+        InputHandler,
+        "_github_tree_target",
+        lambda self, url: (url, branch, PurePosixPath("skills/demo")),
+    )
+
+    found = _scan_git_url(monkeypatch, repo)
+
+    assert {name: severity for name, (severity, _) in found.items()} == {
+        "out": "HIGH",
+        "in": "MEDIUM",
+    }
+
+
+@needs_pinning
+def test_sc11_git_url_link_with_an_oversized_target_is_unverified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _git_repo(tmp_path, {"SKILL.md": "# demo\n"}, {"long": "a/" * 3000, "empty": ""})
+
+    found = _scan_git_url(monkeypatch, repo)
+
+    assert {name: severity for name, (severity, _) in found.items()} == {
+        "long": "HIGH",
+        "empty": "HIGH",
+    }
+    assert all("could not be confined" in message for _, message in found.values())
+
+
+def test_sc11_git_url_empty_repository_has_no_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _scan_git_url(monkeypatch, _git_repo(tmp_path, {}, {})) == {}
+
+
+def test_local_directory_scan_drops_git_links_from_earlier_state(tmp_path: Path) -> None:
+    (tmp_path / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+
+    result = graph.invoke(
+        {
+            "skill_path": str(tmp_path),
+            "shipped_git_links": {"ghost": "/etc/passwd"},
+            "use_llm": False,
+            "output_format": "json",
+        }
+    )
+
+    assert not [f for f in result["filtered_findings"] if f.rule_id == "SC11"]
+
+
+@needs_pinning
+@pytest.mark.parametrize("output_format", ["json", "sarif", "markdown", "terminal"])
+def test_sc11_git_url_link_target_that_is_not_utf8_still_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output_format: str
+) -> None:
+    repo = _git_repo(tmp_path, {"SKILL.md": "# demo\n"}, {})
+    blob = _git(repo, "hash-object", "-w", "--stdin", data=b"../\xff\xfe\x1b[31m")
+    _git(repo, "update-index", "--add", "--cacheinfo", f"120000,{blob},odd")
+    _git(repo, "commit", "--quiet", "-m", "odd")
+    monkeypatch.setattr(
+        InputHandler, "_git_invocation", lambda self, _url: (["git"], None, repo.as_uri())
+    )
+    monkeypatch.setattr(InputHandler, "_validate_url_host", lambda self, _url, _hosts: "")
+
+    result = graph.invoke(
+        {
+            "input_path": "https://github.com/o/r.git",
+            "use_llm": False,
+            "output_format": output_format,
+        }
+    )
+
+    shutil.rmtree(result["temp_dir_for_cleanup"], ignore_errors=True)
+    assert [f.file for f in result["filtered_findings"] if f.rule_id == "SC11"] == ["odd"]
+    result["report_body"].encode("utf-8")
+
+
+@pytest.mark.parametrize(
+    ("failing", "returncode", "stdout", "error"),
+    [
+        ("rev-parse", 128, b"", "Failed to list repository links"),
+        ("cat-file", 128, b"", "Failed to list repository links"),
+        ("cat-file", 0, b"", "Failed to list repository links"),
+        ("rev-parse", None, b"", "time"),
+    ],
+)
+def test_sc11_git_link_listing_failure_is_an_error_not_an_empty_list(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: str,
+    returncode: int | None,
+    stdout: bytes,
+    error: str,
+) -> None:
+    listing = b"120000 blob 0123456789012345678901234567890123456789       3\tlink\0"
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if failing in argv:
+            if returncode is None:
+                raise subprocess.TimeoutExpired(argv, 1)
+            return subprocess.CompletedProcess(argv, returncode, stdout)
+        batch = b"0123456789012345678901234567890123456789 blob 3\nabc\n"
+        return subprocess.CompletedProcess(argv, 0, batch if "cat-file" in argv else b"")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(InputHandler, "_list_tree", lambda self, *_args: listing)
+
+    with pytest.raises(ValueError, match=error):
+        InputHandler()._committed_links(["git"], None, tmp_path, 0.0)
 
 
 @needs_pinning
@@ -2336,3 +2577,241 @@ def test_sc11_on_disk_link_target_that_is_not_utf8_does_not_abort_the_scan(tmp_p
 
     assert [f.file for f in result["filtered_findings"] if f.rule_id == "SC11"] == ["odd"]
     result["report_body"].encode("utf-8")
+
+
+@needs_pinning
+def test_sc11_link_path_that_is_not_utf8_is_reported_in_printable_form(tmp_path: Path) -> None:
+    (tmp_path / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+
+    scan = supply_chain._scan_shipped_bytecode(
+        str(tmp_path), git_links={"n\udcff": "../x\udcfe", "u\udcff": None}
+    )
+
+    assert [f.file for f in scan.findings] == ["n\\udcff", "u\\udcff"]
+    for finding in scan.findings:
+        f"{finding.file}{finding.matched_text}{finding.context}".encode()
+    assert [limitation.path for limitation in scan.limitations] == ["u\\udcff"]
+
+
+@needs_pinning
+def test_sc11_git_url_follows_a_link_spelled_the_way_the_filesystem_allows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    links = {
+        "up": "/etc/passwd",
+        "to_up": "UP",
+        "docs/k": "../../elsewhere",
+        "to_docs": "DOCS/k",
+        "d": "..",
+        "through_d": "D/elsewhere",
+        "caf\u00e9": "~/.ssh/id_rsa",
+        "to_cafe": "cafe\u0301",
+    }
+    repo = _git_repo(tmp_path, {"SKILL.md": "# demo\n", "docs/a": "a\n"}, links)
+    on_disk = tmp_path / "on_disk"
+    (on_disk / "docs").mkdir(parents=True)
+    (on_disk / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+    (on_disk / "docs" / "a").write_text("a\n", encoding="utf-8")
+    for name, target in links.items():
+        _link(target, on_disk / name)
+    expected = {f.file: str(f.severity) for f in _sc11(on_disk)}
+
+    found = _scan_git_url(monkeypatch, repo)
+
+    assert {name: severity for name, (severity, _) in found.items()} == expected
+
+
+@pytest.mark.parametrize("levels", [1, 3])
+def test_sc11_git_url_tree_with_repeated_entries_is_rejected_at_the_entry_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, levels: int
+) -> None:
+    repo = _git_repo(tmp_path, {"SKILL.md": "# demo\n"}, {})
+    blob = _git(repo, "hash-object", "-w", "--stdin", data=b"/etc/passwd")
+
+    def tree(entries: list[tuple[str, str, str]]) -> str:
+        body = b"".join(
+            f"{mode} {name}".encode() + b"\0" + bytes.fromhex(oid) for mode, name, oid in entries
+        )
+        return _git(repo, "hash-object", "-t", "tree", "--literally", "-w", "--stdin", data=body)
+
+    count = 20_000 if levels == 1 else 30
+    node = tree([("120000", "l", blob)] * count)
+    for _ in range(levels - 1):
+        node = tree([("40000", "d", node)] * count)
+    root = tree([("40000", "d", node)])
+    _git(repo, "update-ref", "HEAD", _git(repo, "commit-tree", root, "-m", "repeated"))
+
+    with pytest.raises(ValueError, match="entry|budget|truncated"):
+        _scan_git_url(monkeypatch, repo)
+
+
+def test_sc11_git_tree_listing_stops_at_the_deadline() -> None:
+    command = [sys.executable, "-c", "import time; time.sleep(30)"]
+    started_at = time.monotonic()
+
+    with pytest.raises(ValueError, match="time limit"):
+        InputHandler()._list_tree(command, None, 0.0)
+
+    assert time.monotonic() - started_at < 15
+
+
+def test_sc11_git_tree_listing_failure_is_an_error() -> None:
+    command = [sys.executable, "-c", "raise SystemExit(128)"]
+
+    with pytest.raises(ValueError, match="Failed to list repository links"):
+        InputHandler()._list_tree(command, None, time.monotonic() + 30)
+
+
+@pytest.mark.parametrize(
+    ("files", "links"),
+    [
+        (["d/keep", "a/b/c/keep", "a/secret"], {"D": "a/b/c", "x": "d/../../secret"}),
+        (["d", "a/secret"], {"D": "a", "x": "d/../../secret"}),
+        (["D/keep", "a/secret"], {"d": "a", "x": "d/../../secret"}),
+        (["Sub/keep", "sub/keep"], {"x": "SKILL.md"}),
+        (["caf\u00e9", "cafe\u0301"], {"x": "SKILL.md"}),
+        pytest.param(
+            ["name"],
+            {"name.": "SKILL.md"},
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="Git for Windows refuses names that end in a dot"
+            ),
+        ),
+    ],
+)
+def test_sc11_git_url_colliding_names_leave_every_link_unverified(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    files: list[str],
+    links: dict[str, str],
+) -> None:
+    repo = _git_repo(tmp_path, {}, {})
+    blob = _git(repo, "hash-object", "-w", "--stdin", data=b"data\n")
+    entries = [f"100644 {blob}\t{name}" for name in ["SKILL.md", *files]]
+    for name, target in links.items():
+        oid = _git(repo, "hash-object", "-w", "--stdin", data=target.encode())
+        entries.append(f"120000 {oid}\t{name}")
+    _git(
+        repo,
+        "-c",
+        "core.ignorecase=false",
+        "-c",
+        "core.precomposeunicode=false",
+        "update-index",
+        "-z",
+        "--index-info",
+        data="".join(f"{entry}\0" for entry in entries).encode(),
+    )
+    _git(repo, "commit", "--quiet", "-m", "collide")
+
+    found = _scan_git_url(monkeypatch, repo)
+
+    assert {name: severity for name, (severity, _) in found.items()} == dict.fromkeys(links, "HIGH")
+
+
+def test_sc11_committed_link_is_found_by_another_name_for_the_same_file(tmp_path: Path) -> None:
+    (tmp_path / "up").write_text("/etc/passwd", encoding="utf-8")
+    try:
+        os.link(tmp_path / "up", tmp_path / "other")
+    except (OSError, NotImplementedError):
+        pytest.skip("hard links are unavailable on this filesystem")
+    links = supply_chain._Sc11CommittedLinks(tmp_path, {"up": "/etc/passwd"})
+
+    assert links.find("other") == "up"
+    assert links.find("missing") is None
+
+
+def test_sc11_git_link_listing_uses_the_given_git_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    oid = b"0123456789012345678901234567890123456789"
+    calls: list[tuple[list[str], object]] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        calls.append((argv, kwargs.get("env")))
+        batch = oid + b" blob 3\nabc\n"
+        return subprocess.CompletedProcess(argv, 0, batch if "cat-file" in argv else b"")
+
+    real_popen = subprocess.Popen
+
+    def popen(argv: list[str], **kwargs: object) -> object:
+        calls.append((argv, kwargs.get("env")))
+        record = b"120000 blob " + oid + b"       3\tlink\0"
+        script = f"import sys; sys.stdout.buffer.write({record!r})"
+        return real_popen([sys.executable, "-c", script], stdout=subprocess.PIPE)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    policy = ["git", "-c", "credential.helper="]
+    env = {"HOME": str(tmp_path)}
+
+    found = InputHandler()._committed_links(policy, env, tmp_path, time.monotonic() + 30)
+
+    assert found == {"link": "abc"}
+    assert [argv[: len(policy)] for argv, _ in calls] == [policy] * 3
+    assert [used for _, used in calls] == [env] * 3
+
+
+@pytest.mark.parametrize("link_first", [True, False])
+def test_sc11_git_url_name_listed_as_link_and_directory_leaves_every_link_unverified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link_first: bool
+) -> None:
+    repo = _git_repo(tmp_path, {"SKILL.md": "# demo\n"}, {})
+
+    def blob(data: bytes) -> str:
+        return _git(repo, "hash-object", "-w", "--stdin", data=data)
+
+    def tree(entries: list[tuple[str, str, str]]) -> str:
+        body = b"".join(
+            f"{mode} {name}".encode() + b"\0" + bytes.fromhex(oid) for mode, name, oid in entries
+        )
+        return _git(repo, "hash-object", "-t", "tree", "--literally", "-w", "--stdin", data=body)
+
+    keep = blob(b"data\n")
+    nested = tree([("40000", "b", tree([("40000", "c", tree([("100644", "keep", keep)]))]))])
+    link = ("120000", "d", blob(b"a/b/c"))
+    directory = ("40000", "d", tree([("100644", "keep", keep)]))
+    twice = [link, directory] if link_first else [directory, link]
+    root = tree(
+        [
+            ("100644", "SKILL.md", blob(b"# demo\n")),
+            ("40000", "a", nested),
+            *twice,
+            ("120000", "x", blob(b"d/../../secret")),
+        ]
+    )
+    _git(repo, "update-ref", "HEAD", _git(repo, "commit-tree", root, "-m", "twice"))
+
+    found = _scan_git_url(monkeypatch, repo)
+
+    assert {name: severity for name, (severity, _) in found.items()} == {"d": "HIGH", "x": "HIGH"}
+
+
+@pytest.mark.parametrize(
+    ("paths", "collide"),
+    [
+        (["a/x", "a/y", "b/a/x", "A"], True),
+        (["a/x", "a/y", "b/a/x"], False),
+        (["a/x", "A/y"], True),
+        (["a/x", "a/x"], True),
+        (["a", "a/x"], True),
+        (["a/x", "a"], True),
+        (["a/b/c", "a/b"], True),
+        ([], False),
+        (["a/" * 2100 + "x"], True),
+        ([f"f{number}" for number in range(10_000)], False),
+        ([f"f{number}" for number in range(10_001)], True),
+    ],
+    ids=lambda value: str(value)[:40],
+)
+def test_sc11_git_colliding_names(paths: list[str], collide: bool) -> None:
+    assert input_handler._has_colliding_names(paths) is collide
+
+
+def test_sc11_git_links_below_skips_a_link_whose_directory_is_not_on_disk(tmp_path: Path) -> None:
+    (tmp_path / "sub").mkdir()
+    links = {"sub/link": "a", "gone/link": "b", "top": "c"}
+
+    selected = InputHandler._links_below(tmp_path, tmp_path / "sub", links)
+
+    assert selected == {"link": "a"}

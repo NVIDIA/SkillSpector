@@ -67,6 +67,7 @@ def resolve_input(state: SkillspectorState) -> dict[str, object]:
             temp_dir = handler.temp_dir_for_cleanup()
             update: dict[str, object] = {
                 "skill_path": str(resolved),
+                "shipped_git_links": handler.git_links,
                 "input_origin": input_origin(input_path, source_type),
                 "primary_file_path": handler.primary_file_path,
                 "primary_file_parent_path": handler.primary_file_parent_path,
@@ -117,6 +118,7 @@ def resolve_input(state: SkillspectorState) -> dict[str, object]:
             resolved = validate_local_input_path(Path(skill_path))
             return {
                 "skill_path": str(resolved),
+                "shipped_git_links": None,
                 "input_origin": input_origin(skill_path, "directory"),
                 "primary_file_path": None,
                 "selected_source_identity": resolved.name or None,
@@ -127,6 +129,7 @@ def resolve_input(state: SkillspectorState) -> dict[str, object]:
             logger.warning("Could not resolve skill_path: %s", e)
             return {
                 "skill_path": None,
+                "shipped_git_links": None,
                 "input_origin": None,
                 "primary_file_path": None,
                 "selected_source_identity": None,
@@ -136,6 +139,7 @@ def resolve_input(state: SkillspectorState) -> dict[str, object]:
 
     return {
         "skill_path": None,
+        "shipped_git_links": None,
         "input_origin": None,
         "primary_file_path": None,
         "selected_source_identity": None,

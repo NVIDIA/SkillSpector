@@ -4286,6 +4286,30 @@ def _sc11_can_pin() -> bool:
     return _SC11_CAN_PIN
 
 
+class _Sc11CommittedLinks:
+    def __init__(self, root: Path, targets: Mapping[str, str | None]) -> None:
+        self.targets = targets
+        self._root = root
+        self._by_identity: dict[tuple[int, int], str] = {}
+        for path in targets:
+            identity = self._identity(path)
+            if identity is not None:
+                self._by_identity[identity] = path
+
+    def _identity(self, path: str) -> tuple[int, int] | None:
+        try:
+            status = os.lstat(self._root / path)
+        except (OSError, ValueError):
+            return None
+        return status.st_dev, status.st_ino
+
+    def find(self, path: str) -> str | None:
+        if path in self.targets:
+            return path
+        identity = self._identity(path)
+        return None if identity is None else self._by_identity.get(identity)
+
+
 class _Sc11Probe:
     """Probe the components below the skill root without leaving it.
 
@@ -4295,7 +4319,14 @@ class _Sc11Probe:
     Only used where handles exist (``_sc11_can_pin``).
     """
 
-    def __init__(self, root: Path, parents: list[str], root_fd: int | None = None) -> None:
+    def __init__(
+        self,
+        root: Path,
+        parents: list[str],
+        root_fd: int | None = None,
+        links: _Sc11CommittedLinks | None = None,
+    ) -> None:
+        self._links = links
         self._fds: list[int] = []
         self.walked: list[str] = []
         try:
@@ -4306,11 +4337,24 @@ class _Sc11Probe:
             self.close()
             raise _Sc11UnverifiedError from exc
 
+    def _committed(self, name: str) -> str | None:
+        if self._links is None:
+            return None
+        return self._links.find("/".join([*self.walked, name]))
+
     def lstat(self, name: str) -> _Sc11Stat:
+        if self._committed(name) is not None:
+            return os.stat_result((stat.S_IFLNK, 0, 0, 0, 0, 0, 0, 0, 0, 0))
         return _SC11_HANDLES.lstat(self._fds[-1], name)
 
     def readlink(self, name: str) -> str:
-        return _SC11_HANDLES.readlink(self._fds[-1], name)
+        path = self._committed(name)
+        if path is None or self._links is None:
+            return _SC11_HANDLES.readlink(self._fds[-1], name)
+        target = self._links.targets[path]
+        if target is None:
+            raise OSError(errno.EINVAL, "link target could not be read")
+        return target
 
     def canonical(self, name: str) -> str:
         """The name as stored on disk; only differs where names are matched loosely."""
@@ -4420,6 +4464,7 @@ def _sc11_classify_link(
     pinned: bool | None = None,
     root_fd: int | None = None,
     root_spellings: list[frozenset[str]] | None = None,
+    links: _Sc11CommittedLinks | None = None,
 ) -> tuple[str, str, str | None]:
     """Classify a link as ``outside``, ``internal``, ``dangling`` or ``unverified``.
 
@@ -4440,7 +4485,7 @@ def _sc11_classify_link(
     if not (_sc11_can_pin() if pinned is None else pinned):
         return "unverified", "/".join(parents) or ".", raw_target
     try:
-        probe = _Sc11Probe(root, parents, root_fd)
+        probe = _Sc11Probe(root, parents, root_fd, links)
     except _Sc11UnverifiedError:
         return "unverified", "/".join(parents) or ".", raw_target
     target = raw_target
@@ -4646,6 +4691,7 @@ def _scan_shipped_bytecode(
     *,
     timeout_seconds: float | None = None,
     max_findings: int | None = None,
+    git_links: Mapping[str, str | None] | None = None,
 ) -> _ShippedBytecodeScanResult:
     """Open the skill root once, then walk it through that single handle.
 
@@ -4668,6 +4714,7 @@ def _scan_shipped_bytecode(
             max_findings=max_findings,
             root_fd=root_fd,
             chain=chain,
+            git_links=git_links or {},
         )
     finally:
         if chain is not None:
@@ -4683,6 +4730,7 @@ def _scan_shipped_bytecode_walk(
     max_findings: int | None = None,
     root_fd: int | None = None,
     chain: _Sc11DirectoryChain | None,
+    git_links: Mapping[str, str | None],
 ) -> _ShippedBytecodeScanResult:
     """Discover shipped bytecode with deterministic aggregate resource bounds.
 
@@ -4878,6 +4926,7 @@ def _scan_shipped_bytecode_walk(
                 pinned=pinned_traversal,
                 root_fd=root_fd,
                 root_spellings=root_spellings,
+                links=committed_links,
             )
         except OSError as exc:
             # The entry is known to be a shipped link even though it could not be read.
@@ -4964,7 +5013,9 @@ def _scan_shipped_bytecode_walk(
                 "Agent approval prompts may show the link path rather than its "
                 "destination. "
                 + (
-                    "A directory on its path changed, or was too deep to pin, while the "
+                    "Where the link leads is unknown; nothing outside the bundle was accessed."
+                    if read_failed
+                    else "A directory on its path changed, or was too deep to pin, while the "
                     "link was resolved; nothing outside the bundle was accessed."
                     if kind == "unverified"
                     else "The link was not resolved within the hop limit, so where it leads "
@@ -4977,6 +5028,12 @@ def _scan_shipped_bytecode_walk(
             )[:500],
         )
         link_findings.append(analyzer_finding_to_finding(analyzer_finding))
+
+    committed_links = _Sc11CommittedLinks(root, git_links) if git_links else None
+    for relative_path in sorted(git_links):
+        if runtime_exhausted(""):
+            break
+        add_symlink_finding(relative_path, root / relative_path)
 
     while (stack or links_stack) and not stop_scan:
         if stack:
@@ -5555,6 +5612,7 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
             skill_path,
             timeout_seconds=transitive_remaining_seconds(state),
             max_findings=max(0, MAX_FINDING_OUTPUT_RECORDS - len(findings)),
+            git_links=state.get("shipped_git_links"),
         )
         bytecode_findings = bytecode_scan.findings
         findings.extend(bytecode_findings)
