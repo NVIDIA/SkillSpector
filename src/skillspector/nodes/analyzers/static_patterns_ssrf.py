@@ -40,6 +40,8 @@ SSRF1_ENDPOINT_PATTERNS = [
     (r"169\.254\.169\.254", 0.9),  # AWS / GCP / Azure / OpenStack IMDS
     (r"metadata\.google\.internal", 0.9),
     (r"100\.100\.100\.200", 0.85),  # Alibaba Cloud
+    (r"169\.254\.0\.23", 0.85),  # Tencent Cloud
+    (r"metadata\.tencentyun\.com", 0.9),  # Tencent Cloud
     (r"fd00:ec2::254", 0.85),  # AWS IMDS over IPv6
 ]
 SSRF1_PROSE_PATTERNS = [
