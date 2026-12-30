@@ -492,6 +492,20 @@ _OPTION_COMMAND_HOST_PATTERNS = {
     for pattern in _OPTION_COMMAND_PREFIXES
 }
 _OPTION_SHELL_FENCE_LANGUAGES = frozenset({"sh", "bash", "shell", "powershell", "pwsh", "ps1"})
+# Fenced JS/TS in Markdown gets the same host-language template ownership as a
+# plain script file, keyed by the parser dialect each info string denotes.
+_FENCED_JAVASCRIPT_DIALECTS = {
+    "js": "javascript",
+    "javascript": "javascript",
+    "mjs": "javascript",
+    "cjs": "javascript",
+    "jsx": "javascript",
+    "ts": "typescript",
+    "typescript": "typescript",
+    "mts": "typescript",
+    "cts": "typescript",
+    "tsx": "tsx",
+}
 
 # TM1: Tool Parameter Abuse — dangerous parameter values
 DIRECT_SHELL_TRUE_PATTERNS: tuple[tuple[str, float], ...] = (
@@ -15901,6 +15915,40 @@ def _has_bounded_parse_exhaustion(
             powershell = _fenced_powershell_source(
                 content, powershell_blocks, check_runtime, unresolved_executables
             )
+        if complete_context:
+            # A closed JS/TS fence is host-language source, so its template
+            # literals are not shell backtick substitution. Ownership must be
+            # proven by the same bounded parse a plain script file gets: a
+            # fence whose templates reach a shell execution surface stays
+            # partial, and an unproven fragment keeps the shell reading.
+            # Finding production still reads the raw document.
+            projected = None
+            for start, end, language in document_fences:
+                dialect = _FENCED_JAVASCRIPT_DIALECTS.get(language)
+                if dialect is None or end >= len(content):
+                    continue
+                section = original_document[start:end]
+                if "`" not in section:
+                    continue
+                check_runtime()
+                ownership = _JavaScriptTemplateOwnership(section, check_runtime, dialect)
+                spans = ownership._owned_spans()
+                if spans is None:
+                    if not ownership._parse_failures:
+                        diagnostic = ownership.unresolved_execution_diagnostic()
+                        if diagnostic is not None:
+                            return diagnostic.shifted(start)
+                    continue
+                if projected is None:
+                    projected = list(content)
+                starts, ends = spans
+                for span_start, span_end in zip(starts, ends, strict=True):
+                    check_runtime()
+                    for position in range(start + span_start, start + span_end):
+                        if projected[position] not in "\r\n":
+                            projected[position] = " "
+            if projected is not None:
+                content = "".join(projected)
     if unresolved_executables:
         return StaticParserDiagnostic(
             ParserCause.RUNTIME_DEPENDENT,
