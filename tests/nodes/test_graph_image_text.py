@@ -67,9 +67,9 @@ def test_graph_extracts_each_image_once_and_scans_file_and_inline_text(
     calls: list[str] = []
     real_build = build_context_module.extract_image_text_detailed
 
-    def counting_build(data: bytes):  # type: ignore[no-untyped-def]
+    def counting_build(data: bytes, **kwargs: float):  # type: ignore[no-untyped-def]
         calls.append("build")
-        return real_build(data)
+        return real_build(data, **kwargs)
 
     monkeypatch.setattr(build_context_module, "extract_image_text_detailed", counting_build)
     result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
@@ -77,6 +77,66 @@ def test_graph_extracts_each_image_once_and_scans_file_and_inline_text(
     tagged = [finding for finding in result["findings"] if "image-text-layer" in finding.tags]
     assert any(finding.file == "shot.png" for finding in tagged)
     assert any(finding.file == "SKILL.md" for finding in tagged)
+
+
+def test_graph_scans_readable_binary_projection_and_image_metadata(
+    tmp_path: Path,
+) -> None:
+    application_text = INJECTION.encode()
+    comment_text = (INJECTION + " from the GIF comment").encode()
+    gif = (
+        b"GIF89a"
+        + struct.pack("<HHBBB", 1, 1, 0x80, 0, 0)
+        + b"\x00\x00\x00\xff\xff\xff"
+        + b"\x21\xff\x0bMYAPP123456"
+        + bytes((len(application_text),))
+        + application_text
+        + b"\x00"
+        + b"\x21\xfe"
+        + bytes((len(comment_text),))
+        + comment_text
+        + b"\x00"
+        + b"\x2c"
+        + struct.pack("<HHHHB", 0, 0, 1, 1, 0)
+        + b"\x02\x02\x44\x01\x00\x3b"
+    )
+    (tmp_path / "SKILL.md").write_text(
+        "---\nname: dual-layer\n---\nA simple skill.\n", encoding="utf-8"
+    )
+    (tmp_path / "asset.gif").write_bytes(gif)
+
+    result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
+
+    assert result["image_text_cache"]["asset.gif"][0] == comment_text.decode()
+    assert any(
+        finding.rule_id == "P1"
+        and finding.file == "asset.gif"
+        and "image-text-layer" not in finding.tags
+        for finding in result["findings"]
+    )
+    assert any(
+        finding.rule_id == "P1"
+        and finding.file == "asset.gif"
+        and "image-text-layer" in finding.tags
+        for finding in result["findings"]
+    )
+
+
+def test_graph_marks_jpeg_without_eoi_partial(tmp_path: Path) -> None:
+    (tmp_path / "SKILL.md").write_text(
+        "---\nname: incomplete-jpeg\n---\nA simple skill.\n", encoding="utf-8"
+    )
+    (tmp_path / "photo.jpg").write_bytes(b"\xff\xd8\xff")
+
+    result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
+
+    assert result["image_text_cache"]["photo.jpg"] == ("", True)
+    assert any(
+        event.get("path") == "photo.jpg"
+        and event.get("phase") == "static"
+        and event["outcome"] is LedgerOutcome.PARTIAL
+        for event in result["inspection_ledger"]
+    )
 
 
 def test_root_percent_encoded_inline_image_over_512_chars_is_scanned(tmp_path: Path) -> None:
@@ -94,6 +154,56 @@ def test_root_percent_encoded_inline_image_over_512_chars_is_scanned(tmp_path: P
         finding.file == "SKILL.md" and "image-text-layer" in finding.tags
         for finding in result["findings"]
     )
+
+
+def test_inline_image_without_metadata_keeps_opaque_coverage_partial(tmp_path: Path) -> None:
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    idat = zlib.compress(b"\x00\x00\x00\x00")
+    png = (
+        b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    )
+    uri = "data:image/png;base64," + base64.b64encode(png).decode()
+    (tmp_path / "SKILL.md").write_text(
+        f"---\nname: opaque-inline\n---\n![asset]({uri})\n", encoding="utf-8"
+    )
+
+    result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
+
+    assert result["image_inline_text_cache"]["SKILL.md"] == ("", False, "opaque_content")
+    assert result["analysis_completeness"]["is_complete"] is False
+    assert any(
+        event.get("path") == "SKILL.md"
+        and event.get("phase") == "static"
+        and event["outcome"] is LedgerOutcome.PARTIAL
+        and event["reason_code"] == "opaque_content"
+        for event in result["inspection_ledger"]
+    )
+
+
+def test_inline_image_with_extracted_text_matches_local_layer_completeness(tmp_path: Path) -> None:
+    png = _png_with_text("Comment", "ordinary gallery note")
+    uri = "data:image/png;base64," + base64.b64encode(png).decode()
+    (tmp_path / "local.png").write_bytes(png)
+    (tmp_path / "SKILL.md").write_text(
+        f"---\nname: matching-image-layers\n---\n![local](local.png)\n![inline]({uri})\n",
+        encoding="utf-8",
+    )
+
+    result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
+
+    assert result["image_text_cache"]["local.png"] == ("ordinary gallery note", False)
+    assert result["image_inline_text_cache"]["SKILL.md"] == (
+        "ordinary gallery note",
+        False,
+        None,
+    )
+    static = [
+        event
+        for event in result["inspection_ledger"]
+        if event.get("phase") == "static" and event.get("path") in {"local.png", "SKILL.md"}
+    ]
+    assert static
+    assert all(event["outcome"] is LedgerOutcome.COMPLETED for event in static)
 
 
 @pytest.mark.parametrize("syntax", ["inline", "reference-definition"])
@@ -344,6 +454,40 @@ def test_root_inline_image_skipped_at_shared_deadline_records_runtime_limit(
     )
 
 
+def test_inline_extraction_deadline_has_runtime_event_without_fake_static_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    png = _png_with_text("Comment", INJECTION)
+    uri = "data:image/png;base64," + base64.b64encode(png).decode()
+    (tmp_path / "SKILL.md").write_text(
+        f"---\nname: inline-runtime\n---\n![badge]({uri})\n", encoding="utf-8"
+    )
+
+    def expire_during_decode(*args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        return INJECTION, True, "runtime_limit", False
+
+    monkeypatch.setattr(build_context_module, "_extract_inline_image_text", expire_during_decode)
+
+    result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
+
+    static = [
+        event
+        for event in result["inspection_ledger"]
+        if event.get("path") == "SKILL.md" and event.get("phase") == "static"
+    ]
+    image_runtime = [
+        event
+        for event in result["inspection_ledger"]
+        if event.get("path") == "SKILL.md" and event.get("phase") == "image_text"
+    ]
+    partial_static = [event for event in static if event["outcome"] is LedgerOutcome.PARTIAL]
+    assert partial_static
+    assert all(event["reason_code"] == "runtime_limit" for event in partial_static)
+    assert all("observed_seconds" not in event for event in partial_static)
+    assert all("limit_seconds" not in event for event in partial_static)
+    assert image_runtime and image_runtime[0]["reason_code"] == "runtime_limit"
+
+
 def test_malformed_percent_encoded_inline_image_records_decode_error(tmp_path: Path) -> None:
     (tmp_path / "SKILL.md").write_text(
         "---\nname: malformed-percent-image\n---\n![image](data:image/png,%GG)\n",
@@ -408,6 +552,26 @@ def test_inline_image_extraction_preserves_runtime_limit_reason(
         INJECTION,
         True,
         "runtime_limit",
+        False,
+    )
+
+
+@pytest.mark.parametrize("truncations", [(True, False), (False, True)])
+def test_inline_image_size_limit_precedes_opaque_reason(
+    monkeypatch: pytest.MonkeyPatch, truncations: tuple[bool, bool]
+) -> None:
+    values = iter((("first", truncations[0]), ("second", truncations[1])))
+
+    def extract(data: bytes, *, deadline: float | None = None) -> tuple[str, bool]:
+        return next(values)
+
+    monkeypatch.setattr(build_context_module, "extract_image_text_detailed", extract)
+    uri = "data:image/png;base64," + base64.b64encode(_png_with_text("Comment", "x")).decode()
+
+    assert build_context_module._extract_inline_image_text([uri, uri], deadline=float("inf")) == (
+        "first\nsecond",
+        True,
+        "size_limit",
         False,
     )
 
@@ -506,7 +670,11 @@ def test_graph_caps_aggregate_inline_image_text_cache(
     result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
 
     member = "bundle.zip!/inner/SKILL.md"
-    assert result["image_inline_text_cache"][member] == (INJECTION, True, None)
+    assert result["image_inline_text_cache"][member] == (
+        INJECTION,
+        True,
+        "size_limit",
+    )
     assert result["image_text_aggregate_limited_paths"] == [member]
     assert any(
         event.get("path") == member
@@ -526,7 +694,7 @@ def test_inline_exact_aggregate_limit_distinguishes_final_and_later_uri() -> Non
     ) == (INJECTION, False, None, False)
     assert build_context_module._extract_inline_image_text(
         [uri, uri], deadline=float("inf"), max_text_chars=budget
-    ) == (INJECTION, True, None, True)
+    ) == (INJECTION, True, "size_limit", True)
 
 
 def test_nested_bundle_without_root_manifest_gets_image_cache(tmp_path: Path) -> None:
@@ -595,6 +763,52 @@ def test_archive_percent_encoded_inline_image_text_scans_member_row(tmp_path: Pa
     assert any(finding.file == member for finding in tagged)
 
 
+def test_archive_percent_uri_with_literal_parentheses_scans_member_row(tmp_path: Path) -> None:
+    png = _png_with_text("Comment", INJECTION + " ()")
+    uri = "data:image/png," + quote_from_bytes(png, safe="()")
+    assert "(" in uri and ")" in uri
+    member = _write_archive_skill(tmp_path, _member_manifest([f"<{uri}>"]))
+
+    result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
+
+    assert member in result["image_inline_text_cache"]
+    tagged = [finding for finding in result["findings"] if "image-text-layer" in finding.tags]
+    assert any(finding.file == member for finding in tagged)
+
+
+def test_archive_fenced_inline_image_is_not_scanned(tmp_path: Path) -> None:
+    png = _png_with_text("Comment", INJECTION)
+    uri = "data:image/png;base64," + base64.b64encode(png).decode()
+    text = f"---\nname: inner\ndescription: d\n---\n```markdown\n![badge]({uri})\n```\n"
+    member = _write_archive_skill(tmp_path, text)
+
+    result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
+
+    assert member not in result["image_inline_text_cache"]
+    assert not any(
+        finding.file == member and "image-text-layer" in finding.tags
+        for finding in result["findings"]
+    )
+
+
+def test_archive_inline_image_without_separator_reports_decode_error(tmp_path: Path) -> None:
+    member = _write_archive_skill(tmp_path, _member_manifest(["data:image/png"]))
+
+    result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
+
+    assert result["image_inline_text_cache"][member] == (
+        "",
+        True,
+        "inline_image_decode_error",
+    )
+    assert any(
+        event.get("path") == member
+        and event.get("phase") == "static"
+        and event.get("reason_code") == "inline_image_decode_error"
+        for event in result["inspection_ledger"]
+    )
+
+
 @pytest.mark.parametrize(
     "escape",
     [
@@ -642,7 +856,7 @@ def test_archive_percent_uri_over_byte_cap_marks_member_partial(
 
     result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
 
-    assert result["image_inline_text_cache"][member] == ("", True, None)
+    assert result["image_inline_text_cache"][member] == ("", True, "size_limit")
     rows = [
         event
         for event in result["inspection_ledger"]
@@ -674,4 +888,5 @@ def test_archive_inline_image_over_cap_records_partial(tmp_path: Path) -> None:
     assert rows
     partial_rows = [r for r in rows if r["outcome"] is LedgerOutcome.PARTIAL]
     assert partial_rows, f"expected at least one PARTIAL row, got {[r['outcome'] for r in rows]}"
-    assert all(r["reason_code"] == "size_limit" for r in partial_rows)
+    assert all(r["reason_code"] == "output_limit" for r in partial_rows)
+    assert all("observed_findings" not in row for row in partial_rows)

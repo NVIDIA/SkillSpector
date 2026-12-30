@@ -309,6 +309,7 @@ class SkillspectorState(TypedDict, total=False):
     image_text_cache: dict[str, tuple[str, bool]]
     image_inline_text_cache: dict[str, tuple[str, bool, str | None]]
     image_text_aggregate_limited_paths: list[str]
+    image_text_runtime_limited_paths: list[str]
     # Retained for compatibility with the persisted workflow-state schema.
     ast_cache: dict[str, str]
     # Key for the process-local parsed-AST cache.  The ASTs themselves stay

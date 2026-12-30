@@ -145,6 +145,29 @@ def test_non_image_targets_are_excluded() -> None:
     assert truncated is False
 
 
+def test_raw_reference_candidate_limit_is_not_a_second_image_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("skillspector.references.MAX_RAW_REFERENCE_CANDIDATES", 1)
+    source = (
+        "[first](https://example.invalid/first.md)\n[second](https://example.invalid/second.md)"
+    )
+
+    resolution = resolve_bundle_references_with_metadata(
+        Path("."),
+        source_path="SKILL.md",
+        source_text=source,
+        known_paths=["SKILL.md"],
+        clock=time.monotonic,
+        deadline=float("inf"),
+    )
+    inventory, truncated = _inventory(source, "SKILL.md", ["SKILL.md"])
+
+    assert "raw_candidates" in resolution.limitations
+    assert inventory == {"local_images": [], "remote_images": [], "inline_images": []}
+    assert truncated is False
+
+
 def test_expired_deadline_truncates_markdown_parsing() -> None:
     # Records apply cheaply even on an expired budget; the markdown
     # re-scan is what stops and reports truncation.
@@ -208,13 +231,86 @@ def test_exact_entry_cap_with_duplicate_reference_is_complete() -> None:
 
 def test_oversized_inline_image_destination_marks_inventory_partial() -> None:
     uri = "data:image/png;base64," + "A" * 1_000_000
-    inventory, truncated = _inventory(f"![large]({uri})", "SKILL.md", ["SKILL.md"])
+    limitations: set[str] = set()
+    inventory, truncated = collect_image_inventory(
+        f"![large]({uri})",
+        "SKILL.md",
+        ["SKILL.md"],
+        [],
+        clock=time.monotonic,
+        deadline=float("inf"),
+        limitations=limitations,
+    )
 
     assert inventory["inline_images"] == []
     assert truncated is True
-    events = image_inventory_ledger_events(inventory, "SKILL.md", truncated)
+    events = image_inventory_ledger_events(inventory, "SKILL.md", truncated, limitations)
     assert events[0]["outcome"] is LedgerOutcome.PARTIAL
+    assert events[0]["reason_code"] is LedgerReason.SIZE_LIMIT
+    assert "observed_records" not in events[0]
+    assert "limit_records" not in events[0]
+
+
+def test_inline_image_destination_without_separator_reports_decode_error() -> None:
+    limitations: set[str] = set()
+    inventory, truncated = collect_image_inventory(
+        "![broken](data:image/png)",
+        "SKILL.md",
+        ["SKILL.md"],
+        [],
+        clock=time.monotonic,
+        deadline=float("inf"),
+        limitations=limitations,
+    )
+
+    events = image_inventory_ledger_events(inventory, "SKILL.md", truncated, limitations)
+
+    assert inventory["inline_images"] == []
+    assert truncated is True
+    assert events[-1]["reason_code"] is LedgerReason.INLINE_IMAGE_DECODE_ERROR
+
+
+def test_inline_image_count_limit_reports_its_own_record_metrics() -> None:
+    source = "\n".join(f"![image{i}](data:image/png;base64,AAAA)" for i in range(9))
+    limitations: set[str] = set()
+    inventory, truncated = collect_image_inventory(
+        source,
+        "SKILL.md",
+        ["SKILL.md"],
+        [],
+        clock=time.monotonic,
+        deadline=float("inf"),
+        limitations=limitations,
+    )
+
+    events = image_inventory_ledger_events(inventory, "SKILL.md", truncated, limitations)
+
+    assert len(inventory["inline_images"]) == 8
     assert events[0]["reason_code"] is LedgerReason.OUTPUT_LIMIT
+    assert events[0]["observed_records"] == 9
+    assert events[0]["limit_records"] == 8
+
+
+def test_local_image_inventory_cap_applies_to_resolved_records() -> None:
+    known = ["SKILL.md", *(f"images/{index}.png" for index in range(1025))]
+    records = [_record(path) for path in known[1:]]
+    limitations: set[str] = set()
+    inventory, truncated = collect_image_inventory(
+        "",
+        "SKILL.md",
+        known,
+        records,
+        clock=time.monotonic,
+        deadline=float("inf"),
+        limitations=limitations,
+    )
+
+    events = image_inventory_ledger_events(inventory, "SKILL.md", truncated, limitations)
+
+    assert len(inventory["local_images"]) == 1024
+    assert events[-1]["reason_code"] is LedgerReason.OUTPUT_LIMIT
+    assert events[-1]["observed_records"] == 1025
+    assert events[-1]["limit_records"] == 1024
 
 
 def test_image_inventory_ledger_events_carry_no_verdicts() -> None:

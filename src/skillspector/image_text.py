@@ -26,8 +26,10 @@ flow in ``build_context`` and ``nested_artifacts``.
 from __future__ import annotations
 
 import codecs
+import re
 import struct
 import zlib
+from time import monotonic
 from typing import Final
 
 IMAGE_SUFFIXES: Final[frozenset[str]] = frozenset(
@@ -55,6 +57,7 @@ _MAX_SUB_BLOCKS: Final = 16_384
 # benign 16 MiB frame needs ~66k full-size sub-blocks, while a crafted
 # walk of one-byte blocks stops at 2,000,000 (~0.4 s) and reports it.
 _MAX_GIF_SUB_BLOCKS: Final = 2_000_000
+_PRINTABLE_ASCII_BYTES_RE = re.compile(rb"[\x20-\x7e]*")
 
 _IFD_TYPE_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 7: 1}
 
@@ -190,7 +193,15 @@ def _png_text(data: bytes) -> tuple[str, bool]:
     return "\n".join(part for part in parts if part), truncated
 
 
-def _ifd_field(data: bytes, order: str, ifd_offset: int, tag: int) -> tuple[bytes | None, bool]:
+def _ifd_field(
+    data: bytes,
+    order: str,
+    ifd_offset: int,
+    tag: int,
+    *,
+    expected_type: int | None = None,
+    expected_count: int | None = None,
+) -> tuple[bytes | None, bool]:
     """Return ``(value bytes, capped)`` for one TIFF IFD entry.
 
     Oversized fields yield their bounded prefix with ``capped`` set
@@ -209,6 +220,10 @@ def _ifd_field(data: bytes, order: str, ifd_offset: int, tag: int) -> tuple[byte
         entry_tag, field_type, field_count = struct.unpack(order + "HHI", data[entry : entry + 8])
         if entry_tag != tag:
             continue
+        if (expected_type is not None and field_type != expected_type) or (
+            expected_count is not None and field_count != expected_count
+        ):
+            return None, True
         size = _IFD_TYPE_SIZES.get(field_type, 0)
         if not size:
             return None, True
@@ -270,7 +285,9 @@ def _exif_user_comment(tiff: bytes) -> tuple[str, bool]:
     if struct.unpack(order + "H", tiff[2:4])[0] != 42:
         return "", True
     ifd_offset = struct.unpack(order + "I", tiff[4:8])[0]
-    pointer, truncated = _ifd_field(tiff, order, ifd_offset, 0x8769)
+    pointer, truncated = _ifd_field(
+        tiff, order, ifd_offset, 0x8769, expected_type=4, expected_count=1
+    )
     parts: list[str] = []
     # ImageDescription and XPComment live in IFD0 (exiftool EXIF table;
     # Windows writes XPComment there), so they read without the ExifIFD
@@ -280,8 +297,10 @@ def _exif_user_comment(tiff: bytes) -> tuple[str, bool]:
         truncated = truncated or capped
         if text:
             parts.append(text)
-    if pointer is None or len(pointer) != 4:
+    if pointer is None:
         return "\n".join(parts), truncated
+    if len(pointer) != 4:
+        return "\n".join(parts), True
     exif_offset = struct.unpack(order + "I", pointer)[0]
     text, capped = _exif_text_field(tiff, order, exif_offset, 0x9286)
     truncated = truncated or capped
@@ -290,12 +309,18 @@ def _exif_user_comment(tiff: bytes) -> tuple[str, bool]:
     return "\n".join(parts), truncated
 
 
-def _jpeg_text(data: bytes) -> tuple[str, bool]:
+def _jpeg_text(data: bytes, *, deadline: float | None = None) -> tuple[str, bool]:
     parts: list[str] = []
     total = 0
     truncated = False
+    saw_eoi = False
     offset = 2
+    iterations = 0
     while True:
+        if deadline is not None and iterations % 1024 == 0 and monotonic() >= deadline:
+            truncated = True
+            break
+        iterations += 1
         if offset + 2 > len(data):
             # Truncated tail: bytes remain but no marker fits.
             truncated = truncated or offset < len(data)
@@ -313,8 +338,11 @@ def _jpeg_text(data: bytes) -> tuple[str, bool]:
             continue
         marker = data[offset + 1]
         if marker == 0xD9:
+            saw_eoi = True
+            if offset + 2 != len(data):
+                truncated = True
             break
-        if marker == 0xD8 or 0xD0 <= marker <= 0xD7:
+        if marker in (0x01, 0xD8) or 0xD0 <= marker <= 0xD7:
             offset += 2
             continue
         if marker == 0x00:
@@ -327,9 +355,57 @@ def _jpeg_text(data: bytes) -> tuple[str, bool]:
             offset += 1
             continue
         if marker == 0xDA:
-            # Scan data follows without length prefix; COM segments past
-            # this point (progressive scans) are a documented gap.
-            break
+            if offset + 4 > len(data):
+                truncated = True
+                break
+            length = int.from_bytes(data[offset + 2 : offset + 4], "big")
+            if length < 2 or offset + 2 + length > len(data):
+                truncated = True
+                break
+            offset += 2 + length
+            # Entropy-coded bytes escape 0xFF as FF00. Restart markers are
+            # standalone; any other unstuffed marker returns to segment mode,
+            # where later scans and COM/EXIF segments remain discoverable.
+            scan_iterations = 0
+            while offset < len(data):
+                if deadline is not None and scan_iterations % 1024 == 0 and monotonic() >= deadline:
+                    truncated = True
+                    offset = len(data)
+                    break
+                scan_iterations += 1
+                marker_offset = data.find(b"\xff", offset)
+                if marker_offset < 0:
+                    truncated = True
+                    offset = len(data)
+                    break
+                marker_end = marker_offset
+                fill_iterations = 0
+                while marker_end < len(data) and data[marker_end] == 0xFF:
+                    if (
+                        deadline is not None
+                        and fill_iterations % 1024 == 0
+                        and monotonic() >= deadline
+                    ):
+                        truncated = True
+                        offset = len(data)
+                        break
+                    fill_iterations += 1
+                    marker_end += 1
+                if truncated:
+                    break
+                if marker_end >= len(data):
+                    truncated = True
+                    offset = len(data)
+                    break
+                scan_marker = data[marker_end]
+                if scan_marker == 0x00 or 0xD0 <= scan_marker <= 0xD7:
+                    offset = marker_end + 1
+                    continue
+                offset = marker_offset
+                break
+            if truncated:
+                break
+            continue
         if offset + 4 > len(data):
             truncated = True
             break
@@ -348,6 +424,8 @@ def _jpeg_text(data: bytes) -> tuple[str, bool]:
             total, lost = _collect(parts, total, text)
             truncated = truncated or capped or lost
         offset += 2 + length
+    if not saw_eoi:
+        truncated = True
     return "\n".join(part for part in parts if part), truncated
 
 
@@ -420,6 +498,7 @@ def _gif_text(data: bytes) -> tuple[str, bool]:
         offset += 3 * (2 ** ((packed & 0x07) + 1))
     budget = _MAX_GIF_SUB_BLOCKS
     saw_trailer = False
+    saw_block = False
     while True:
         if offset >= len(data):
             truncated = True
@@ -434,6 +513,7 @@ def _gif_text(data: bytes) -> tuple[str, bool]:
                 break
             label = data[offset + 1]
             offset += 2
+            saw_block = True
             if label == 0xFE:
                 comment, offset, capped = _read_sub_blocks(data, offset)
                 truncated = truncated or capped
@@ -448,6 +528,7 @@ def _gif_text(data: bytes) -> tuple[str, bool]:
                 break
             packed = data[offset + 9]
             offset += 10
+            saw_block = True
             if packed & 0x80:
                 offset += 3 * (2 ** ((packed & 0x07) + 1))
             if offset >= len(data):
@@ -457,8 +538,16 @@ def _gif_text(data: bytes) -> tuple[str, bool]:
             offset, capped, budget = _skip_sub_blocks(data, offset, budget)
             truncated = truncated or capped
         else:
-            # Unknown block byte before the trailer: the rest of the
-            # container is unread, so say so rather than reporting clean.
+            # A GIF signature alone is not enough to classify a lookalike as
+            # an image. Preserve passive-file behavior when its first block
+            # byte is invalid; once a real block was recognized, an invalid
+            # following byte means the remainder was not inspected.
+            if (
+                not saw_block
+                and not parts
+                and _PRINTABLE_ASCII_BYTES_RE.fullmatch(data, offset) is not None
+            ):
+                return "", False
             truncated = True
             break
     if not saw_trailer:
@@ -466,7 +555,7 @@ def _gif_text(data: bytes) -> tuple[str, bool]:
     return "\n".join(part for part in parts if part), truncated
 
 
-def extract_image_text_detailed(data: bytes) -> tuple[str, bool]:
+def extract_image_text_detailed(data: bytes, *, deadline: float | None = None) -> tuple[str, bool]:
     """Return ``(text, truncated)`` for PNG/JPEG/GIF bytes.
 
     Only metadata text chunks are read; pixels are never decoded (no
@@ -479,7 +568,7 @@ def extract_image_text_detailed(data: bytes) -> tuple[str, bool]:
         if data.startswith(_PNG_SIGNATURE):
             return _png_text(data)
         if data.startswith(b"\xff\xd8\xff"):
-            return _jpeg_text(data)
+            return _jpeg_text(data, deadline=deadline)
         if data.startswith((b"GIF87a", b"GIF89a")):
             return _gif_text(data)
         return "", False

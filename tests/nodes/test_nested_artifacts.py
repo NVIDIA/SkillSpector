@@ -3633,28 +3633,41 @@ def test_nested_inline_uri_normalizes_only_bounded_match_portions(
         nested_artifacts, "_normalize_markdown_destination", record_normalized_candidate
     )
     candidate = r"data\:image/png;base64,AAAA"
-    uris, truncated = nested_artifacts._extract_data_image_uris("x" * 100_000 + candidate)
+    uris, truncated = nested_artifacts._extract_data_image_uris(f"![badge]({candidate})")
 
     assert uris == ["data:image/png;base64,AAAA"]
     assert truncated is False
-    assert seen == [len(r"data\:image/"), len(candidate)]
+    assert seen == [len(candidate)]
 
 
 def test_nested_inline_uri_rejects_nonterminating_hex_reference() -> None:
     invalid = "&#x64ata:image/png;base64,AAAA"
     valid = "data:image/png;base64,AAAA"
-    uris, truncated = nested_artifacts._extract_data_image_uris("\n".join([invalid] * 9 + [valid]))
+    text = "\n".join([f"![invalid]({invalid})" for _ in range(9)] + [f"![valid]({valid})"])
+    uris, truncated = nested_artifacts._extract_data_image_uris(text)
 
     assert uris == [valid]
     assert truncated is False
 
 
 def test_nested_inline_uri_caps_raw_candidate_matches() -> None:
-    invalid = "&#x64ata:image/png;base64,AAAA"
     valid = "data:image/png;base64,AAAA"
+    text = "\n".join(
+        f"![candidate{i}]({valid})"
+        for i in range(nested_artifacts._MAX_INLINE_IMAGE_CANDIDATE_MATCHES + 1)
+    )
+    uris, truncated = nested_artifacts._extract_data_image_uris(text)
+
+    assert len(uris) == nested_artifacts._MAX_INLINE_IMAGES
+    assert truncated is True
+
+
+def test_nested_inline_uri_without_separator_is_decode_error() -> None:
+    limitations: set[str] = set()
     uris, truncated = nested_artifacts._extract_data_image_uris(
-        "\n".join([invalid] * (nested_artifacts._MAX_INLINE_IMAGE_CANDIDATE_MATCHES + 1) + [valid])
+        "![badge](data:image/png)", limitations=limitations
     )
 
     assert uris == []
     assert truncated is True
+    assert limitations == {"inline_image_invalid"}

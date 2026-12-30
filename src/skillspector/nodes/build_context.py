@@ -2843,8 +2843,9 @@ def _extract_inline_image_text(
     reason: str | None = None
     text_limit = max(0, max_text_chars)
     if uris and text_limit == 0:
-        return "", True, None, True
+        return "", True, LedgerReason.SIZE_LIMIT.value, True
     aggregate_limited = False
+    has_empty_text_layer = False
     for uri in uris:
         if total_chars >= text_limit:
             truncated = True
@@ -2869,7 +2870,8 @@ def _extract_inline_image_text(
         except ValueError:
             reason = LedgerReason.INLINE_IMAGE_DECODE_ERROR.value
             continue
-        text, capped = extract_image_text_detailed(inline_raw)
+        text, capped = extract_image_text_detailed(inline_raw, deadline=deadline)
+        has_empty_text_layer = has_empty_text_layer or (not text and not capped)
         deadline_expired = monotonic() >= deadline
         truncated = truncated or capped or deadline_expired
         if deadline_expired:
@@ -2888,6 +2890,13 @@ def _extract_inline_image_text(
                 truncated = True
                 aggregate_limited = True
                 break
+    if reason != LedgerReason.RUNTIME_LIMIT.value:
+        if truncated:
+            reason = LedgerReason.SIZE_LIMIT.value
+        elif reason != LedgerReason.INLINE_IMAGE_DECODE_ERROR.value and has_empty_text_layer:
+            # Metadata text is scanned, but the inline image's pixels and
+            # unrecognized binary layers remain outside this analyzer.
+            reason = LedgerReason.OPAQUE_CONTENT.value
     return "\n".join(parts), truncated, reason, aggregate_limited
 
 
@@ -3249,6 +3258,7 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
         "inline_images": [],
     }
     image_inventory_events: list[InspectionLedgerEvent] = []
+    image_inventory_limitations: set[str] = set()
     image_text_cache: dict[str, tuple[str, bool]] = {}
     image_inline_text_cache: dict[str, tuple[str, bool, str | None]] = {}
     image_text_chars_remaining = MAX_IMAGE_TEXT_TOTAL_CHARS
@@ -3260,13 +3270,15 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
             image_text_cache[path] = ("", True)
             image_text_aggregate_limited_paths.add(path)
             return
-        text, truncated = extract_image_text_detailed(raw)
+        text, truncated = extract_image_text_detailed(raw, deadline=processing_deadline)
         if len(text) > image_text_chars_remaining:
             text = text[:image_text_chars_remaining]
             truncated = True
             image_text_aggregate_limited_paths.add(path)
         image_text_cache[path] = (text, truncated)
         image_text_chars_remaining -= len(text)
+        if monotonic() >= processing_deadline:
+            _image_runtime_limit_row(path)
 
     # Whether the image inventory could be built: it needs the primary text.
     # Container scans and nested manifests have no cached primary file, but
@@ -3281,9 +3293,10 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
             references,
             clock=monotonic,
             deadline=processing_deadline,
+            limitations=image_inventory_limitations,
         )
         image_inventory_events = image_inventory_ledger_events(
-            image_inventory, primary_path, inventory_truncated
+            image_inventory, primary_path, inventory_truncated, image_inventory_limitations
         )
 
     # Extract-once image text: one bounded pass per image here, so the
@@ -3354,6 +3367,8 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
         if inline_aggregate_limited and primary_path is not None:
             image_text_aggregate_limited_paths.add(primary_path)
         image_text_chars_remaining -= len(inline_text)
+        if inline_reason == LedgerReason.RUNTIME_LIMIT.value and primary_path is not None:
+            _image_runtime_limit_row(primary_path)
         if primary_path is not None and (inline_text or inline_truncated or inline_reason):
             image_inline_text_cache[primary_path] = (
                 inline_text,
@@ -3710,7 +3725,23 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
         if aggregate_limited:
             image_text_aggregate_limited_paths.add(member_path)
         image_text_chars_remaining -= len(text)
-        truncated = truncated or member_path in nested.inline_data_images_truncated
+        if member_path in nested.inline_data_images_truncated:
+            truncated = True
+            limitations = nested.inline_data_images_limitations.get(member_path, set())
+            if reason in {None, LedgerReason.OPAQUE_CONTENT.value}:
+                reason = (
+                    LedgerReason.RUNTIME_LIMIT.value
+                    if "runtime" in limitations
+                    else LedgerReason.SIZE_LIMIT.value
+                    if "inline_image_size" in limitations
+                    else LedgerReason.OUTPUT_LIMIT.value
+                    if {"inline_images", "raw_candidates"} & limitations
+                    else LedgerReason.INLINE_IMAGE_DECODE_ERROR.value
+                    if "inline_image_invalid" in limitations
+                    else LedgerReason.SIZE_LIMIT.value
+                )
+        if reason == LedgerReason.RUNTIME_LIMIT.value:
+            _image_runtime_limit_row(member_path)
         if text or truncated or reason:
             image_inline_text_cache[member_path] = (text, truncated, reason)
     artifact_inventory.extend(
@@ -4318,6 +4349,7 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
     result["image_text_cache"] = image_text_cache
     result["image_inline_text_cache"] = image_inline_text_cache
     result["image_text_aggregate_limited_paths"] = sorted(image_text_aggregate_limited_paths)
+    result["image_text_runtime_limited_paths"] = sorted(image_runtime_limited_paths)
 
     if structured.context is not None:
         result["structured_skill_context"] = structured.context

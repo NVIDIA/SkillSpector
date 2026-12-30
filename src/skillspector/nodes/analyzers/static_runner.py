@@ -5189,6 +5189,12 @@ def run_static_patterns_with_ledger(
         if isinstance(raw_aggregate_limited, (list, tuple, set))
         else set()
     )
+    raw_image_runtime_limited = state.get("image_text_runtime_limited_paths", [])
+    image_runtime_limited_paths = (
+        {str(path) for path in raw_image_runtime_limited}
+        if isinstance(raw_image_runtime_limited, (list, tuple, set))
+        else set()
+    )
 
     for path in components:
         if path in container_paths:
@@ -5283,7 +5289,11 @@ def run_static_patterns_with_ledger(
                     phase="static",
                     analyzer_id=analyzer_id,
                     path=path,
-                    reason=LedgerReason.SIZE_LIMIT,
+                    reason=(
+                        LedgerReason.RUNTIME_LIMIT
+                        if path in image_runtime_limited_paths
+                        else LedgerReason.SIZE_LIMIT
+                    ),
                 )
             else:
                 referenced = bool(artifact.get("referenced"))
@@ -5302,7 +5312,14 @@ def run_static_patterns_with_ledger(
                     ),
                 )
         elif path not in container_paths:
-            content = image_scan_content if image_scan_content is not None else file_cache.get(path)
+            readable_binary = bool(artifact.get("readable_binary"))
+            content = (
+                file_cache.get(path)
+                if readable_binary
+                else image_scan_content
+                if image_scan_content is not None
+                else file_cache.get(path)
+            )
             if content is None:
                 event = ledger_event(
                     outcome=LedgerOutcome.FAILED,
@@ -5385,7 +5402,7 @@ def run_static_patterns_with_ledger(
                             python_ast=python_ast,
                             source_classification=source_classification
                             or PythonSourceClassification.NON_PYTHON,
-                            readable_binary=bool(artifact.get("readable_binary")),
+                            readable_binary=readable_binary,
                             source_cache=source_cache,
                             python_import_bounds=python_import_bounds,
                         )
@@ -5541,14 +5558,53 @@ def run_static_patterns_with_ledger(
                 ):
                     resource_limit = LedgerReason.PRIVILEGE_PARSER_ERROR
                 findings.extend(path_findings)
-                if image_scan_content is not None:
+                inline_error_class: str | None = None
+                if image_scan_content is not None and not readable_binary:
                     _tag_image_text_findings(path_findings)
+                if image_scan_content is not None and readable_binary:
+                    image_budget = MAX_FINDINGS_PER_ANALYZER - len(findings)
+                    image_remaining = transitive_remaining_seconds(cast(SkillspectorState, state))
+                    try:
+                        if image_budget <= 0 or (
+                            image_remaining is not None and image_remaining <= 0
+                        ):
+                            image_limit = (
+                                LedgerReason.OUTPUT_LIMIT
+                                if image_budget <= 0
+                                else LedgerReason.RUNTIME_LIMIT
+                            )
+                            image_metrics: dict[str, int | float] = {}
+                            image_findings: list[Finding] = []
+                        else:
+                            image_findings, image_limit, image_metrics = _scan_all_views_detailed(
+                                path,
+                                image_scan_content,
+                                pattern_modules,
+                                python_ast_cache_key,
+                                max_findings=min(MAX_FINDINGS_PER_ARTIFACT, image_budget),
+                                timeout_seconds=image_remaining,
+                                started_at=time.monotonic(),
+                                python_ast=None,
+                            )
+                        _tag_image_text_findings(image_findings)
+                        findings.extend(image_findings)
+                        path_findings.extend(image_findings)
+                        if image_limit is not None and resource_limit is None:
+                            resource_limit = image_limit
+                            resource_metrics = image_metrics
+                    except Exception as exc:
+                        logger.warning(
+                            "%s: image metadata scan error on %s: %s",
+                            analyzer_id,
+                            path,
+                            exc,
+                        )
+                        inline_error_class = type(exc).__name__
                 # Inline data:-URI text folds into this row: a second row would
                 # share the SKILL.md work id and fail ledger accounting, so
                 # the inline outcome merges here (PARTIAL if either side is
                 # partial, emitted ids from both) and no inline row is added.
                 size_content = content
-                inline_error_class: str | None = None
                 # A decode failure has no text to scan but still loses a
                 # layer, so its reason must fold into this row too.
                 inline_reason: LedgerReason | None = inline_scan_reason
@@ -5630,7 +5686,9 @@ def run_static_patterns_with_ledger(
                 partial_reason = (
                     resource_limit
                     or (
-                        LedgerReason.SIZE_LIMIT
+                        LedgerReason.RUNTIME_LIMIT
+                        if path in image_runtime_limited_paths
+                        else LedgerReason.SIZE_LIMIT
                         if oversized_python or image_scan_truncated
                         else None
                     )
@@ -5671,18 +5729,21 @@ def run_static_patterns_with_ledger(
                     observed_characters=observed_characters,
                     limit_characters=limit_characters,
                     observed_findings=(
-                        int(resource_metrics.get("observed_findings", len(path_findings)))
+                        int(resource_metrics["observed_findings"])
                         if partial_reason is LedgerReason.OUTPUT_LIMIT
+                        and "observed_findings" in resource_metrics
                         else None
                     ),
                     limit_findings=(
-                        int(resource_metrics.get("limit_findings", MAX_FINDINGS_PER_ARTIFACT))
+                        int(resource_metrics["limit_findings"])
                         if partial_reason is LedgerReason.OUTPUT_LIMIT
+                        and "limit_findings" in resource_metrics
                         else None
                     ),
                     observed_seconds=(
                         float(resource_metrics.get("observed_seconds", 0.0))
                         if partial_reason is LedgerReason.RUNTIME_LIMIT
+                        and path not in image_runtime_limited_paths
                         else None
                     ),
                     limit_seconds=(
@@ -5692,6 +5753,7 @@ def run_static_patterns_with_ledger(
                             )
                         )
                         if partial_reason is LedgerReason.RUNTIME_LIMIT
+                        and path not in image_runtime_limited_paths
                         else None
                     ),
                 )

@@ -996,6 +996,7 @@ def collect_image_inventory(
     *,
     clock: Callable[[], float],
     deadline: float,
+    limitations: set[str] | None = None,
 ) -> tuple[dict[str, list[str]], bool]:
     """Inventory per-skill image references, reporting truncation.
 
@@ -1019,6 +1020,13 @@ def collect_image_inventory(
     remote: set[str] = set()
     inline: list[str] = []
     truncated = False
+
+    def mark_limit(reason: str) -> None:
+        nonlocal truncated
+        truncated = True
+        if limitations is not None:
+            limitations.add(reason)
+
     for record in records:
         if record.get("reference_kind") != ReferenceKind.MARKDOWN_IMAGE:
             continue
@@ -1030,31 +1038,47 @@ def collect_image_inventory(
             and target in known
             and PurePosixPath(target).suffix.lower() in IMAGE_SUFFIXES
         ):
+            if target in local:
+                continue
+            if len(local) + len(remote) + len(inline) >= _MAX_IMAGE_INVENTORY_ENTRIES:
+                mark_limit("inventory_entries")
+                continue
             local.add(target)
     for path in known_paths:
         if PurePosixPath(path).suffix.lower() not in IMAGE_SUFFIXES or path in local:
             continue
         if len(local) + len(remote) + len(inline) >= _MAX_IMAGE_INVENTORY_ENTRIES:
-            truncated = True
+            mark_limit("inventory_entries")
             break
         local.add(path)
     bounded_lines: list[str] = []
     for line_number, line in enumerate(StringIO(source_text)):
-        if line_number >= _MAX_IMAGE_INVENTORY_LINES or clock() >= deadline:
-            truncated = True
+        if line_number >= _MAX_IMAGE_INVENTORY_LINES:
+            mark_limit("inventory_lines")
+            break
+        if clock() >= deadline:
+            mark_limit("runtime")
             break
         bounded_lines.append(line)
     candidates, candidate_limitations = _candidate_strings(
         "".join(bounded_lines), deadline=deadline, clock=clock
     )
+    # Raw candidate limits are emitted by reference resolution for this same
+    # source. Re-emitting them as an image output limit changes the public
+    # budget-limit contract without adding coverage information.
     if set(candidate_limitations) & {
         "inline_image_size",
         "inline_image_markdown",
         "input_bytes",
-        "raw_candidates",
         "runtime",
     }:
-        truncated = True
+        for reason in set(candidate_limitations) & {
+            "inline_image_size",
+            "inline_image_markdown",
+            "input_bytes",
+            "runtime",
+        }:
+            mark_limit(reason)
     for raw, _line, _column, _evidence, kind, _is_data_field in candidates:
         if kind is not ReferenceKind.MARKDOWN_IMAGE:
             continue
@@ -1062,25 +1086,26 @@ def collect_image_inventory(
         if not raw:
             continue
         if raw.lower().startswith("data:"):
-            if (
-                raw.lower().startswith("data:image/")
-                and "," in raw
-                and len(raw) <= _MAX_INLINE_IMAGE_BYTES
-                and len(inline) < _MAX_INLINE_IMAGES
-            ):
+            if raw.lower().startswith("data:image/") and "," in raw:
+                if len(raw) > _MAX_INLINE_IMAGE_BYTES:
+                    mark_limit("inline_image_size")
+                    continue
+                if len(inline) >= _MAX_INLINE_IMAGES:
+                    mark_limit("inline_images")
+                    continue
                 if len(local) + len(remote) + len(inline) >= _MAX_IMAGE_INVENTORY_ENTRIES:
-                    truncated = True
+                    mark_limit("inventory_entries")
                 else:
                     inline.append(raw)
             else:
-                truncated = True
+                mark_limit("inline_image_invalid")
             continue
         if _REMOTE_IMAGE_PREFIX.match(raw) is None:
             continue
         origin = _remote_origin(raw)
         if origin is not None and origin not in remote:
             if len(local) + len(remote) + len(inline) >= _MAX_IMAGE_INVENTORY_ENTRIES:
-                truncated = True
+                mark_limit("inventory_entries")
                 continue
             remote.add(origin)
     return (
@@ -1097,6 +1122,7 @@ def image_inventory_ledger_events(
     image_inventory: Mapping[str, list[str]],
     source_path: str,
     truncated: bool = False,
+    limitations: set[str] | None = None,
 ) -> list[InspectionLedgerEvent]:
     """Surface image presence in the ledger with COMPLETED rows and no verdicts.
 
@@ -1130,15 +1156,47 @@ def image_inventory_ledger_events(
             )
         )
     if truncated:
+        causes = limitations or set()
+        if "runtime" in causes:
+            reason = LedgerReason.RUNTIME_LIMIT
+        elif "inline_image_size" in causes:
+            reason = LedgerReason.SIZE_LIMIT
+        elif {
+            "inventory_entries",
+            "inventory_lines",
+            "inline_images",
+            "raw_candidates",
+        } & causes:
+            reason = LedgerReason.OUTPUT_LIMIT
+        elif "inline_image_invalid" in causes:
+            reason = LedgerReason.INLINE_IMAGE_DECODE_ERROR
+        else:
+            reason = LedgerReason.OUTPUT_LIMIT
+        metrics: dict[str, int] = {}
+        if "inventory_entries" in causes:
+            metrics = {
+                "observed_records": min(
+                    _MAX_IMAGE_INVENTORY_ENTRIES + 1,
+                    len(local_images)
+                    + len(remote_images)
+                    + len(image_inventory.get("inline_images", []))
+                    + 1,
+                ),
+                "limit_records": _MAX_IMAGE_INVENTORY_ENTRIES,
+            }
+        elif "inline_images" in causes:
+            metrics = {
+                "observed_records": _MAX_INLINE_IMAGES + 1,
+                "limit_records": _MAX_INLINE_IMAGES,
+            }
         events.append(
             ledger_event(
                 outcome=LedgerOutcome.PARTIAL,
                 record_type=LedgerRecordType.SYSTEM,
                 phase="image_inventory",
                 path=source_path,
-                reason=LedgerReason.OUTPUT_LIMIT,
-                observed_records=len(local_images) + len(remote_images),
-                limit_records=_MAX_IMAGE_INVENTORY_ENTRIES,
+                reason=reason,
+                **metrics,
             )
         )
     return events

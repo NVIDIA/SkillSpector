@@ -14,6 +14,7 @@ import zlib
 
 import pytest
 
+import skillspector.image_text as image_text_module
 from skillspector.artifacts import ArtifactDisposition, ContentKind
 from skillspector.image_text import (
     MAX_IMAGE_TEXT_CHARS,
@@ -97,6 +98,99 @@ def test_jpeg_com_segment_extraction_feeds_prompt_injection() -> None:
     assert any(finding.rule_id == "P1" for finding in findings)
 
 
+def test_jpeg_fill_marker_walk_stops_at_shared_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    comment = b"visible comment"
+    jpeg = (
+        b"\xff\xd8"
+        + b"\xff\xfe"
+        + struct.pack(">H", len(comment) + 2)
+        + comment
+        + b"\xff" * 2048
+        + b"\xff\xd9"
+    )
+    clock_values = iter((0.0, 1.0))
+    monkeypatch.setattr(image_text_module, "monotonic", lambda: next(clock_values, 1.0))
+
+    text, truncated = extract_image_text_detailed(jpeg, deadline=1.0)
+
+    assert text == "visible comment"
+    assert truncated is True
+
+
+def _progressive_jpeg_with_inter_scan_comment(text: str) -> bytes:
+    comment = text.encode()
+    quantization = b"\xff\xdb\x00\x43\x00" + b"\x01" * 64
+    frame_payload = b"\x08\x00\x01\x00\x01\x01\x01\x11\x00"
+    frame = b"\xff\xc2" + struct.pack(">H", len(frame_payload) + 2) + frame_payload
+    dht_payload = b"\x00" + b"\x01" + b"\x00" * 15 + b"\x00"
+    dht_payload += b"\x10" + b"\x01" + b"\x00" * 15 + b"\x00"
+    dht = b"\xff\xc4" + struct.pack(">H", len(dht_payload) + 2) + dht_payload
+    dc_scan = b"\xff\xda\x00\x08\x01\x01\x00\x00\x00\x00\x7f"
+    ac_scan = b"\xff\xda\x00\x08\x01\x01\x00\x01\x3f\x00\x7f"
+    comment_segment = b"\xff\xfe" + struct.pack(">H", len(comment) + 2) + comment
+    return (
+        b"\xff\xd8" + quantization + frame + dht + dc_scan + comment_segment + ac_scan + b"\xff\xd9"
+    )
+
+
+def test_jpeg_comment_between_progressive_scans_is_extracted() -> None:
+    jpeg = _progressive_jpeg_with_inter_scan_comment("comment after scan")
+
+    assert extract_image_text_detailed(jpeg) == ("comment after scan", False)
+
+
+def test_jpeg_temporary_marker_is_treated_as_standalone() -> None:
+    comment = b"comment after TEM"
+    comment_segment = b"\xff\xfe" + struct.pack(">H", len(comment) + 2) + comment
+    jpeg = b"\xff\xd8\xff\x01" + comment_segment + b"\xff\xd9"
+
+    assert extract_image_text_detailed(jpeg) == ("comment after TEM", False)
+
+
+def test_jpeg_scan_without_a_following_marker_is_partial() -> None:
+    scan_header = b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00"
+    jpeg = b"\xff\xd8" + scan_header + b"scan bytes without EOI"
+
+    assert extract_image_text_detailed(jpeg) == ("", True)
+
+
+@pytest.mark.parametrize(
+    "jpeg",
+    [
+        b"\xff\xd8\xff",
+        b"\xff\xd8\xff\xfe\x00\x04ok",
+    ],
+)
+def test_jpeg_without_scan_or_eoi_is_partial(jpeg: bytes) -> None:
+    assert extract_image_text_detailed(jpeg)[1] is True
+
+
+def test_jpeg_bytes_after_eoi_are_partial() -> None:
+    jpeg = b"\xff\xd8\xff\xd9unexpected trailing bytes"
+
+    assert extract_image_text_detailed(jpeg) == ("", True)
+
+
+def test_jpeg_restart_marker_walk_stops_at_shared_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    scan_header = b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00"
+    jpeg = b"\xff\xd8" + scan_header + b"\xff\xd0" * 2048 + b"\xff\xd9"
+    clock_values = iter((0.0, 1.0))
+    monkeypatch.setattr(image_text_module, "monotonic", lambda: next(clock_values, 1.0))
+
+    assert extract_image_text_detailed(jpeg, deadline=1.0) == ("", True)
+
+
+def test_jpeg_post_scan_fill_marker_walk_stops_at_shared_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scan_header = b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00"
+    jpeg = b"\xff\xd8" + scan_header + b"\xff" * 2048 + b"\xff\xd9"
+    clock_values = iter((0.0, 0.0, 1.0))
+    monkeypatch.setattr(image_text_module, "monotonic", lambda: next(clock_values, 1.0))
+
+    assert extract_image_text_detailed(jpeg, deadline=1.0) == ("", True)
+
+
 def _png_with_exif_user_comment(text: str) -> bytes:
     """Minimal PNG carrying a UserComment in an eXIf chunk (phone-screenshot shape)."""
     comment = b"ASCII\x00\x00\x00" + text.encode("utf-8")
@@ -120,11 +214,46 @@ def _png_with_exif_user_comment(text: str) -> bytes:
     )
 
 
+def _malformed_exif_pointer_tiff(text: str) -> bytes:
+    comment = b"ASCII\x00\x00\x00" + text.encode("utf-8")
+    exif_ifd_at, comment_at = 26, 44
+    return (
+        b"II*\x00"
+        + struct.pack("<I", 8)
+        + struct.pack("<H", 1)
+        + struct.pack("<HHI", 0x8769, 4, 2)
+        + struct.pack("<I", exif_ifd_at)
+        + struct.pack("<I", 0)
+        + struct.pack("<H", 1)
+        + struct.pack("<HHI", 0x9286, 7, len(comment))
+        + struct.pack("<I", comment_at)
+        + struct.pack("<I", 0)
+        + comment
+    )
+
+
 def test_png_exif_user_comment_extraction_feeds_prompt_injection() -> None:
     text = extract_image_text(_png_with_exif_user_comment(INJECTION))
     assert INJECTION in text
     findings = prompt_injection.analyze(text, "assets/shot.png", "other")
     assert any(finding.rule_id == "P1" for finding in findings)
+
+
+@pytest.mark.parametrize("container", ["png", "jpeg"])
+def test_malformed_exif_pointer_is_reported_partial(container: str) -> None:
+    tiff = _malformed_exif_pointer_tiff(INJECTION)
+    if container == "png":
+        image = (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + _chunk(b"eXIf", tiff)
+            + _chunk(b"IEND", b"")
+        )
+    else:
+        payload = b"Exif\x00\x00" + tiff
+        image = b"\xff\xd8\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload + b"\xff\xd9"
+
+    assert extract_image_text_detailed(image) == ("", True)
 
 
 def test_gif_comment_extraction() -> None:
@@ -166,6 +295,13 @@ def test_gif_missing_subblock_terminator_or_trailer_marks_partial() -> None:
     assert extract_image_text_detailed(unterminated_pixels) == ("", True)
     assert extract_image_text_detailed(missing_trailer) == ("", True)
     assert extract_image_text_detailed(b"GIF89a") == ("", True)
+
+
+def test_gif_signature_lookalike_with_invalid_first_block_is_opaque() -> None:
+    header = b"GIF89a" + struct.pack("<HHBBB", 1, 1, 0, 0, 0)
+    lookalike = header + b"A" * 256 + b";"
+
+    assert extract_image_text_detailed(lookalike) == ("", False)
 
 
 def test_png_nontext_container_eof_does_not_mark_text_scan_partial() -> None:
@@ -276,6 +412,39 @@ def test_static_runner_routes_image_text_through_prompt_injection() -> None:
         finding.rule_id == "P1" and finding.file == "assets/shot.png"
         for finding in response["findings"]
     )
+
+
+def test_static_runner_preserves_empty_image_runtime_reason() -> None:
+    raw = b"\xff\xd8\xff"
+    state = {
+        "components": ["assets/photo.jpg"],
+        "file_cache": {},
+        "local_file_cache": {},
+        "raw_file_cache": {"assets/photo.jpg": raw},
+        "image_text_cache": {"assets/photo.jpg": ("", True)},
+        "image_text_runtime_limited_paths": ["assets/photo.jpg"],
+        "artifact_inventory": [
+            {
+                "path": "assets/photo.jpg",
+                "content_kind": ContentKind.BINARY,
+                "disposition": ArtifactDisposition.PARTIAL,
+                "size_bytes": len(raw),
+                "decodable": False,
+                "contains_nul": False,
+                "misleading_extension": False,
+                "referenced": True,
+            }
+        ],
+    }
+
+    response = static_runner.run_static_patterns_with_ledger(state, [prompt_injection])
+
+    rows = [event for event in response["inspection_ledger"] if event.get("phase") == "static"]
+    assert len(rows) == 1
+    assert rows[0]["outcome"] is LedgerOutcome.PARTIAL
+    assert rows[0]["reason_code"] is LedgerReason.RUNTIME_LIMIT
+    assert "observed_characters" not in rows[0]
+    assert "limit_characters" not in rows[0]
 
 
 def _png_with_idat_then_text(text: str) -> bytes:
