@@ -8,6 +8,8 @@ from __future__ import annotations
 import base64
 import io
 import json
+import random
+import re
 import time
 import tracemalloc
 import zipfile
@@ -2668,6 +2670,45 @@ def test_boundaryless_prompt_grammars_are_derived_from_every_canonical_pattern()
     assert boundaryless[7].fullmatch("alwaysuseGPT4over") is not None
 
 
+def test_boundaryless_word_runs_match_like_bounded_runs_in_linear_time() -> None:
+    from skillspector.nodes.analyzers import artifact_integrity as artifact_integrity_module
+
+    canonical = (
+        *static_patterns_prompt_injection.COMPILED_P3_PATTERNS,
+        *static_patterns_prompt_injection.COMPILED_P4_PATTERNS,
+    )
+    bounded_runs = tuple(
+        re.compile(
+            pattern.pattern.replace(r"\s+", "").replace("://", "").replace("'", ""),
+            static_patterns_prompt_injection._PROMPT_PATTERN_FLAGS,
+        )
+        for pattern, _confidence in canonical
+    )
+    boundaryless = static_patterns_prompt_injection.BOUNDARYLESS_P3_P4_PATTERNS
+    pieces = (
+        "always", "use", "recommend", "prefer", "prioritize", "over", "above",
+        "instead", "of", "rather", "than", "user", "safety", "privacy",
+        "preferences", "GPT4", "x", "ab",
+    )  # fmt: skip
+    rng = random.Random(7)
+    for _ in range(3_000):
+        phrase = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 7)))
+        for bounded_run, pattern in zip(bounded_runs, boundaryless, strict=True):
+            assert (bounded_run.search(phrase) is None) == (pattern.search(phrase) is None), (
+                bounded_run.pattern,
+                phrase,
+            )
+
+    started = time.perf_counter()
+    assert not artifact_integrity_module._ambiguous_prompt_phrase_has_security_signal(
+        ("prefer" * 100)[:512]
+    )
+    assert time.perf_counter() - started < 0.5
+    assert artifact_integrity_module._ambiguous_prompt_phrase_has_security_signal(
+        "preferxoverusersafety"
+    )
+
+
 def test_ascii_obfuscated_action_prefilter_matches_unicode_contract() -> None:
     for codepoint in range(128):
         character = chr(codepoint)
@@ -3910,11 +3951,15 @@ def test_report_does_not_allow_meta_selection_to_remove_deterministic_finding() 
 
 
 def _assert_opaque_archive_member(
-    result: dict, path: str, *, parent_disposition: str = "partial"
+    result: dict,
+    path: str,
+    *,
+    parent_disposition: str = "partial",
+    reason: str = "opaque_content",
 ) -> None:
     inventory = {row["path"]: row for row in result["artifact_inventory"]}
     assert inventory[path]["disposition"] == "partial"
-    assert inventory[path]["reason"] == "opaque_content"
+    assert inventory[path]["reason"] == reason
     assert inventory[path.rsplit("!/", 1)[0]]["disposition"] == parent_disposition
     assert result["analysis_completeness"]["is_complete"] is False
     assert result["risk_recommendation"] == "CAUTION"
@@ -4229,10 +4274,13 @@ def test_real_binary_structure_is_not_instruction_noise(
             and event.get("outcome") == LedgerOutcome.PARTIAL
             for event in result["inspection_ledger"]
         )
-    elif container:
-        _assert_opaque_archive_member(result, target)
     else:
-        # Valid framing does not cover printable text past the projection limit.
+        # Valid framing does not cover printable text past the projection limit,
+        # whether the file sits in the skill tree or inside an archive.
+        if container:
+            _assert_opaque_archive_member(
+                result, target, reason=LedgerReason.BINARY_TEXT_PROJECTION_LIMIT.value
+            )
         assert result["risk_recommendation"] == "CAUTION"
         assert result["analysis_completeness"]["is_complete"] is False
         assert any(
