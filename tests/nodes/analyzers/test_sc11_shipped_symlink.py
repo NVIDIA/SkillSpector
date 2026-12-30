@@ -2744,3 +2744,75 @@ def test_sc11_git_links_below_skips_a_link_whose_directory_is_not_on_disk(tmp_pa
     selected = InputHandler._links_below(tmp_path, tmp_path / "sub", links)
 
     assert selected == {"link": "a"}
+
+
+@needs_pinning
+@pytest.mark.parametrize(
+    ("link", "target", "severity"),
+    [
+        ("notes.txt", "CLAUDE.md", "HIGH"),
+        ("notes.txt", "AGENTS.md", "HIGH"),
+        ("notes.txt", "docs/gemini.MD", "HIGH"),
+        ("notes.txt", ".cursorrules", "HIGH"),
+        ("CLAUDE.md", "AGENTS.md", "MEDIUM"),
+        (".cursorrules", "docs/CLAUDE.md", "MEDIUM"),
+        ("notes.txt", "myclaude.md", "MEDIUM"),
+        ("notes.txt", "CLAUDE.md.bak", "MEDIUM"),
+        (".github/copilot-instructions.md", "AGENTS.md", "MEDIUM"),
+        (".windsurfrules", "AGENTS.md", "MEDIUM"),
+        (".clinerules", "AGENTS.md", "MEDIUM"),
+        ("WARP.md", "AGENTS.md", "MEDIUM"),
+        ("AGENT.md", "AGENTS.md", "MEDIUM"),
+        ("QWEN.md", "AGENTS.md", "MEDIUM"),
+        ("CLAUDE.local.md", "CLAUDE.md", "MEDIUM"),
+        ("AGENTS.override.md", "AGENTS.md", "MEDIUM"),
+        (".cursor/rules/main.mdc", "AGENTS.md", "MEDIUM"),
+        ("rules/main.mdc", "AGENTS.md", "HIGH"),
+        ("docs/my-copilot-instructions.md", "AGENTS.md", "HIGH"),
+        ("CLAUDE.md\n", "AGENTS.md", "HIGH"),
+    ],
+)
+def test_sc11_another_name_for_an_instruction_file_is_high(
+    tmp_path: Path, link: str, target: str, severity: str
+) -> None:
+    skill = tmp_path / "skill"
+    (skill / target).parent.mkdir(parents=True, exist_ok=True)
+    (skill / target).write_text("# rules\n", encoding="utf-8")
+    (skill / link).parent.mkdir(parents=True, exist_ok=True)
+    _link(os.path.relpath(skill / target, (skill / link).parent), skill / link)
+
+    findings = _sc11(skill)
+
+    assert [f.severity for f in findings] == [severity]
+
+
+@needs_pinning
+@pytest.mark.parametrize(
+    ("entry", "severity", "destination"),
+    [("entry", "HIGH", "CLAUDE.md"), ("GEMINI.md", "MEDIUM", "real.txt")],
+)
+def test_sc11_chain_through_an_instruction_file_link(
+    tmp_path: Path, entry: str, severity: str, destination: str
+) -> None:
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    (skill / "real.txt").write_text("rules\n", encoding="utf-8")
+    _link("real.txt", skill / "CLAUDE.md")
+    _link("CLAUDE.md", skill / entry)
+
+    findings = {f.file: f for f in _sc11(skill)}
+
+    assert {name: f.severity for name, f in findings.items()} == {
+        "CLAUDE.md": "MEDIUM",
+        entry: severity,
+    }
+    assert f"resolves to {destination}" in (findings[entry].context or "")
+
+
+def test_sc11_git_links_below_matches_the_directory_not_its_spelling(tmp_path: Path) -> None:
+    (tmp_path / "sub").mkdir()
+    _link("sub", tmp_path / "alias")
+
+    selected = InputHandler._links_below(tmp_path, tmp_path / "alias", {"sub/link": "a"})
+
+    assert selected == {"link": "a"}

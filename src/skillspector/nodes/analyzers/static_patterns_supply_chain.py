@@ -4370,6 +4370,27 @@ def _sc11_printable(text: str) -> str:
     return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
 
 
+_SC11_INSTRUCTION_FILE = re.compile(
+    r"(?:^|/)(?:(?:CLAUDE|AGENTS|GEMINI)\.md|\.cursorrules)$", re.IGNORECASE
+)
+
+
+_SC11_INSTRUCTION_ALIAS = re.compile(
+    r"(?:^|/)(?:(?:CLAUDE(?:\.local)?|AGENTS?|AGENTS\.override|GEMINI|QWEN|WARP"
+    r"|copilot-instructions)\.md|\.(?:cursorrules|windsurfrules|clinerules)"
+    r"|\.cursor/rules/[^/]+\.mdc)\Z",
+    re.IGNORECASE,
+)
+
+
+def _sc11_is_sensitive(link_rel: str, target_path: str) -> bool:
+    if _SC11_SENSITIVE_TARGET.search(target_path):
+        return True
+    return bool(_SC11_INSTRUCTION_FILE.search(target_path)) and not (
+        _SC11_INSTRUCTION_ALIAS.search(link_rel)
+    )
+
+
 def _sc11_classify_link(
     root: Path,
     root_text: str,
@@ -4393,7 +4414,7 @@ def _sc11_classify_link(
         if target is None:
             target = probe.readlink(posixpath.basename(link_rel))
         kind, evidence = _sc11_resolve(
-            probe, root_text, _sc11_native_target(target), root_spellings
+            probe, root_text, _sc11_native_target(target), root_spellings, link_rel
         )
         return kind, evidence, target
     except _Sc11UnverifiedError:
@@ -4444,6 +4465,7 @@ def _sc11_resolve(
     root_text: str,
     target: str,
     root_spellings: list[frozenset[str]] | None = None,
+    link_rel: str = "",
 ) -> tuple[str, str]:
     pending: list[str] = []
     at_file = False
@@ -4504,7 +4526,7 @@ def _sc11_resolve(
             if stat.S_ISLNK(mode):
                 if sensitive_hop is None:
                     hop_path = "/".join([*probe.walked, part])
-                    if _SC11_SENSITIVE_TARGET.search(hop_path):
+                    if _sc11_is_sensitive(link_rel, hop_path):
                         sensitive_hop = hop_path
                 hops += 1
                 if hops >= max(1, MAX_SC11_LINK_HOPS):
@@ -4798,7 +4820,7 @@ def _scan_shipped_bytecode_walk(
             )
         inside = kind not in ("outside", "unverified", "truncated")
         dangling = kind == "dangling"
-        sensitive = bool(_SC11_SENSITIVE_TARGET.search(evidence))
+        sensitive = _sc11_is_sensitive(relative_path, evidence)
         if sensitive:
             severity, confidence = Severity.HIGH, 0.95
             why = "link target names a credential store or agent configuration path"
