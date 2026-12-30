@@ -1946,3 +1946,53 @@ def test_whole_array_retains_unproven_appends_and_preexisting_indices(bindings: 
     diag = tm.bounded_parse_diagnostic(source, lambda: None, file_type="shell")
     assert diag is not None and source[diag.start : diag.end] == raw
     assert not any(f.matched_text == raw for f in tm.analyze(source, "run.sh", "shell"))
+
+
+@pytest.mark.parametrize(
+    ("method", "route"),
+    [
+        ("POST", "/command"),
+        ("GET", "/env"),
+        ("POST", "/builtin"),
+        ("POST", "/exec"),
+        ("DELETE", "/api/v1/command"),
+    ],
+)
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_wrapped_http_route_inline_code_span_is_not_parsed_as_shell_wrapper(
+    method: str, route: str, newline: str
+) -> None:
+    source = (
+        f"Both `/mcp` and `{method}{newline}  {route}` "
+        f'(`application/json` `{{ "verb", "arguments" }}`) validate requests.{newline}'
+    )
+    projected = tm._markdown_shell_text(source, lambda: None)
+    assert len(projected) == len(source)
+    assert tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown") is None
+
+
+@pytest.mark.parametrize(
+    "wrapper_path",
+    ["/bin/command", "/usr/bin/command", "/usr/bin/env", "command", "builtin"],
+)
+def test_unwrapped_shell_wrapper_paths_still_fail_closed_on_parenthesis(
+    wrapper_path: str,
+) -> None:
+    source = f"{wrapper_path} (`application/json`) validate requests.\n"
+    diag = tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown")
+    assert diag is not None
+    assert diag.cause is ParserCause.BOUNDARY_UNRESOLVED
+    assert diag.check is ParserCheck.COMMAND_WORD_BOUNDARY
+
+
+def test_wrapped_inline_code_span_with_chained_command_still_reports_parse_limit() -> None:
+    source = 'Send `POST\n  /command; sh -c "$CMD"` to the bridge.\n'
+    diag = tm.bounded_parse_diagnostic(source, lambda: None, file_type="markdown")
+    assert diag is not None
+    assert diag.cause is ParserCause.RUNTIME_DEPENDENT
+
+
+def test_wrapped_inline_code_span_with_destructive_command_still_reports_tm1() -> None:
+    source = "Send `POST\n  rm -rf /` to the bridge.\n"
+    findings = [f for f in tm.analyze(source, "SKILL.md", "markdown") if f.rule_id == "TM1"]
+    assert findings

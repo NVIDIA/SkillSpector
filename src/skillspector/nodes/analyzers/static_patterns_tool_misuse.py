@@ -11273,6 +11273,9 @@ _OBJECT_TEMPLATE = re.compile(rf"\{{ *{_OBJECT_MEMBER}(?: *, *{_OBJECT_MEMBER})*
 _HTTP_JSON_RESPONSE_PREFIX = re.compile(
     r"\breturns?[ \t]+(?:true[ \t]+)?HTTP[ \t]+(`+)[1-5][0-9]{2}\1[ \t]+plus[ \t]+`+\Z"
 )
+_WRAPPED_HTTP_ROUTE = re.compile(
+    r"(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)[ \t]*\r?\n[ \t]*/[A-Za-z0-9._~/@+-]+"
+)
 
 
 def _documented_clause_start(content: str, start: int, end: int) -> bool:
@@ -11599,6 +11602,18 @@ def _markdown_shell_text(
             output[close_start:close_end] = " " * (close_end - close_start)
             if _documented_clause_start(content, end, close_start):
                 output[close_start - 1] = " "
+            if (
+                close_start - end <= 256
+                and "\n" in content[end:close_start]
+                and _WRAPPED_HTTP_ROUTE.fullmatch(content, end, close_start) is not None
+            ):
+                # CommonMark folds a soft line break inside an inline code span to a
+                # single space. Keep a wrapped HTTP method + route (such as
+                # `POST\n  /command`) on one logical line so its continuation path
+                # is not misparsed as a standalone shell wrapper clause.
+                for mark in range(end, close_start):
+                    if content[mark] in "\r\n":
+                        output[mark] = " "
             if (
                 content.startswith("{", end)
                 and close_start - end <= 512
