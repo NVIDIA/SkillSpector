@@ -1076,7 +1076,14 @@ def test_recursive_incomplete_hidden_discovery_preserves_existing_output(
     invoke.assert_not_called()
     if output_before is not None:
         assert result.exit_code == 2, result.output
-        assert "Cannot verify --output is separate from skill inputs" in result.output
+        # A known hardlink alias is rejected by helper preflight before
+        # discovery; unrelated existing outputs still fail closed on discovery.
+        expected_error = (
+            "--output points to the input file"
+            if destination == "input-alias"
+            else "Cannot verify --output is separate from skill inputs"
+        )
+        assert expected_error in result.output
         assert _protected_input_snapshot(output) == output_before
         scan_skill.assert_not_called()
     else:

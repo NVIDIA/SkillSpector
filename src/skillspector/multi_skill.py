@@ -416,8 +416,9 @@ def _structured_candidate_entries(
     skill_dir: Path,
     *,
     budget: _DetectionBudget,
+    all_regular_files: bool = False,
 ) -> Iterator[tuple[str, os.DirEntry[str]]]:
-    """Walk eligible structured inputs under shared no-follow metadata bounds."""
+    """Walk bounded, no-follow inputs; alias checks also include ordinary helpers."""
     stack: list[tuple[Path, PurePosixPath, int]] = [(skill_dir, PurePosixPath("."), 0)]
 
     while stack:
@@ -446,7 +447,9 @@ def _structured_candidate_entries(
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     if entry.name in _SKIP_DIRS or (
-                        entry.name.startswith(".") and entry.name != ".aisop"
+                        entry.name.startswith(".")
+                        and entry.name != ".aisop"
+                        and not all_regular_files
                     ):
                         continue
                     child_directories.append((path, relative, depth + 1))
@@ -457,9 +460,10 @@ def _structured_candidate_entries(
                 raise _read_error("multi_skill_structured_entry") from exc
 
             relative_path = relative.as_posix()
-            if not _is_candidate(relative_path):
+            if _is_candidate(relative_path):
+                budget.consume_structured_candidate()
+            elif not all_regular_files:
                 continue
-            budget.consume_structured_candidate()
             yield relative_path, entry
 
         # Reversed push makes the next visited directory lexically smallest.
@@ -508,7 +512,7 @@ def _structured_candidate_cache(
     return candidates, raw_cache
 
 
-def is_skill_input_alias(directory: Path, output: Path) -> bool:
+def is_skill_input_alias(directory: Path, output: Path, *, include_helpers: bool = False) -> bool:
     """Compare output identity with bounded skill inputs without parsing them."""
     started_at = time.monotonic()
     budget = _DetectionBudget(
@@ -521,7 +525,13 @@ def is_skill_input_alias(directory: Path, output: Path) -> bool:
         manifest = _manifest_file(directory)
         if manifest is not None and os.path.samestat(manifest.stat(), output_stat):
             return True
-        for _, entry in _structured_candidate_entries(directory, budget=budget):
+        for _, entry in _structured_candidate_entries(
+            # Symlink destinations remain the no-follow writer's responsibility;
+            # preserve its diagnostic rather than treating their targets as helpers.
+            directory,
+            budget=budget,
+            all_regular_files=include_helpers and not output.is_symlink(),
+        ):
             if os.path.samestat(entry.stat(follow_symlinks=False), output_stat):
                 return True
         budget.check_runtime()
