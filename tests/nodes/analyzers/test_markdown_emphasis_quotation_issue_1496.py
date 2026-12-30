@@ -50,6 +50,35 @@ def test_emphasis_wrapped_quotation_completes_static_analysis(line: str) -> None
     )
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        # A command word inside the quotation (``del``) must not keep a
+        # short file partial, even without a long prose tail.
+        'El título es *"Informe del mes"* y sigue.',
+        'El título es **"Informe del mes"** y sigue.',
+        'El título es _"Informe del mes"_ y sigue.',
+    ],
+)
+def test_command_word_inside_quotation_completes_short_file(line: str) -> None:
+    source = "---\nname: demo\ndescription: Demo skill.\n---\n\n# Demo\n\n" + line + "\n"
+    assert tm.has_bounded_parse_exhaustion(source, lambda: None, file_type="markdown") is False
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": ["SKILL.md"], "file_cache": {"SKILL.md": source}}, [tm]
+    )
+    row = result["inspection_ledger"][0]
+    assert row["outcome"] is LedgerOutcome.COMPLETED
+
+
+def test_rm_inside_quotation_with_long_prose_tail_completes() -> None:
+    source = _document('*"please rm the old entry"* The skill asks.')
+    assert tm.has_bounded_parse_exhaustion(source, lambda: None, file_type="markdown") is False
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": ["SKILL.md"], "file_cache": {"SKILL.md": source}}, [tm]
+    )
+    assert result["inspection_ledger"][0]["outcome"] is LedgerOutcome.COMPLETED
+
+
 def test_issue_reproducer_reaches_completed_ledger_outcome() -> None:
     source = _document('*"Is this right?"* The skill asks.')
     result = static_runner.run_static_patterns_with_ledger(
