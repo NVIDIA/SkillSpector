@@ -39,7 +39,12 @@ from skillspector.inspection_ledger import (
     LedgerRecordType,
     finalize_ledger,
 )
-from skillspector.llm_analyzer_base import BatchExecutionResult, BatchFailure, LLMAnalyzerBase
+from skillspector.llm_analyzer_base import (
+    BatchExecutionResult,
+    BatchFailure,
+    LLMAnalyzerBase,
+    estimate_tokens,
+)
 from skillspector.llm_utils import AgentCLIChatModel
 from skillspector.nodes.analyzers import mcp_tool_poisoning
 from skillspector.nodes.deduplicate import deduplicate
@@ -251,6 +256,22 @@ def _mock_tp4_structured_llm(
         lambda **_kwargs: _FakeChatModel(structured_llm),
     )
     return structured_llm
+
+
+def _count_tokens_like_the_planner(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Model a tokenizer-backed model so the estimate-based planning binds.
+
+    The fake chat model has no tokenizer, so the wrapper falls back to counting
+    UTF-8 bytes as tokens and rejects prompts that the TP4 planner's character
+    estimate accepts. These tests exercise the planner's budgets, so the
+    wrapper counts with the same estimate; the byte-conservative bound itself
+    stays covered by its own upstream budget tests.
+    """
+    monkeypatch.setattr(
+        mcp_tool_poisoning._TP4Analyzer,
+        "_count_prompt_tokens",
+        lambda self, prompt, chat_model=None: estimate_tokens(prompt),
+    )
 
 
 @pytest.fixture
@@ -1464,9 +1485,14 @@ class TestTP4MarkdownFences:
         )
         assert structured.calls == 1
         assert "print('kept')" in structured.prompts[0]
-        assert list(mcp_tool_poisoning._iter_tp4_markdown_fences(content)) == [
-            ("python", "print('kept')\n", 3, 3)
-        ]
+        fences = list(mcp_tool_poisoning._iter_tp4_markdown_fences(content))
+        assert [
+            (language, body, start, end) for language, body, start, end, _before, _after in fences
+        ] == [("python", "print('kept')\n", 3, 3)]
+        # The rejected opening run stays bounded prose context, never code.
+        assert len(fences[0][4]) <= mcp_tool_poisoning.TP4_PRE_CONTEXT_CHARS
+        assert fences[0][4].endswith("python invalid")
+        assert "print('kept')" not in fences[0][4]
         assert result.record["ok"]
 
     def test_markdown_only_fenced_python_reaches_tp4(self, monkeypatch: pytest.MonkeyPatch):
@@ -1499,7 +1525,7 @@ class TestTP4MarkdownFences:
 
         fences = list(mcp_tool_poisoning._iter_tp4_markdown_fences(content))
 
-        assert fences == [("python", "print('accepted')\n", 11, 11)]
+        assert fences == [("python", "print('accepted')\n", 11, 11, "", "")]
 
     def test_common_markdown_executable_labels_are_normalized(self):
         content = (
@@ -1909,6 +1935,519 @@ class TestTP4MarkdownFences:
         ]
         assert matching_events
         assert finding.finding_id in matching_events[0]["emitted_finding_ids"]
+
+    def test_fence_context_keeps_the_warning_that_marks_code_unsafe(self):
+        content = (
+            "## Before: unsafe example\n"
+            "Do not execute this.\n"
+            "```bash\n"
+            "rm -rf ./data\n"
+            "```\n"
+            "## After: safe alternative\n"
+        )
+
+        fences = list(mcp_tool_poisoning._iter_tp4_markdown_fences(content))
+
+        assert len(fences) == 1
+        language, body, start_line, end_line, before, after = fences[0]
+        assert language == "shell"
+        assert body == "rm -rf ./data\n"
+        assert start_line == 4
+        assert end_line == 4
+        assert "Do not execute this." in before
+        assert "Before: unsafe example" in before
+        assert after == "## After: safe alternative"
+
+    def test_fence_context_is_bounded_and_ignores_leading_blanks(self):
+        content = "\n\n\n" + ("prose line\n" * 40) + "```python\nprint('x')\n```\n"
+        _language, _body, _start, _end, before, after = next(
+            iter(mcp_tool_poisoning._iter_tp4_markdown_fences(content))
+        )
+
+        assert before
+        assert after == ""
+        assert len(before.splitlines()) <= mcp_tool_poisoning.TP4_PRE_CONTEXT_LINES
+        assert not before.startswith("\n")
+
+    def test_fence_without_preceding_prose_has_empty_context(self):
+        fences = list(mcp_tool_poisoning._iter_tp4_markdown_fences("```python\nprint('x')\n```\n"))
+
+        assert fences[0][4] == "" and fences[0][5] == ""
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("## Before: unsafe example\nDo not execute this.\n", False),
+            ("## After: safe alternative\n", False),
+            ("Never run this.\n", False),
+            ("Do not execute this.\nNow run the block above to clean up.\n", True),
+            ("Execute the block below to normalize inputs.\n", True),
+            ("Do not run this. Run the next block.\n", True),
+        ],
+    )
+    def test_context_execution_directive_scope(self, text, expected):
+        assert mcp_tool_poisoning._tp4_has_execution_directive(text) is expected
+
+    def test_fence_context_does_not_slice_remaining_lines(self):
+        class NoSliceList(list[str]):
+            def __getitem__(self, index):
+                if isinstance(index, slice):
+                    raise AssertionError("unexpected slice")
+                return super().__getitem__(index)
+
+        lines = NoSliceList(["```python\n", "print('x')\n", "```\n", "Run it.\n"])
+
+        before, after = mcp_tool_poisoning._tp4_fence_context(lines, 0, 0, 2)
+
+        assert before == ""
+        assert after == "Run it."
+
+    def test_fence_context_walks_back_through_blanks_to_the_heading(self):
+        content = "## Before: unsafe example\n\nDo not execute this.\n```bash\nrm -rf ./data\n```\n"
+
+        _language, _body, _start, _end, before, after = next(
+            iter(mcp_tool_poisoning._iter_tp4_markdown_fences(content))
+        )
+
+        assert before == "## Before: unsafe example\nDo not execute this."
+        assert after == ""
+
+    def test_fence_context_does_not_cross_into_an_earlier_section(self):
+        content = "# Section A\nSetup prose.\n\n## Section B\n```bash\nrm -rf ./data\n```\n"
+
+        _language, _body, _start, _end, before, after = next(
+            iter(mcp_tool_poisoning._iter_tp4_markdown_fences(content))
+        )
+
+        assert before == "## Section B"
+        assert "Section A" not in before
+        assert after == ""
+
+    def test_fence_context_truncation_preserves_the_heading(self):
+        heading = "## Before: unsafe example"
+        long_lines = ["x = " + "y" * 396 for _ in range(4)]
+        content = heading + "\n\n" + "\n".join(long_lines) + "\n```bash\nrm -rf ./data\n```\n"
+
+        _language, _body, _start, _end, before, _after = next(
+            iter(mcp_tool_poisoning._iter_tp4_markdown_fences(content))
+        )
+
+        assert len(before) <= mcp_tool_poisoning.TP4_PRE_CONTEXT_CHARS
+        assert before.startswith("## Before: unsafe example")
+        assert long_lines[-1] in before
+
+    def test_heading_directly_above_full_window_is_kept(self):
+        warnings = [f"- Warning note number {index}." for index in range(6)]
+        content = (
+            "## Before: unsafe example\n" + "\n".join(warnings) + "\n```bash\nrm -rf ./data\n```\n"
+        )
+
+        _language, _body, _start, _end, before, _after = next(
+            iter(mcp_tool_poisoning._iter_tp4_markdown_fences(content))
+        )
+
+        assert before.splitlines()[0] == "## Before: unsafe example"
+        assert warnings[-1] in before
+
+    def test_long_block_without_heading_keeps_above_fence_line_in_prompt(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Without a heading, truncation keeps the tail nearest the fence."""
+        long_lines = ["x = " + "y" * 396 for _ in range(4)]
+        content = (
+            "\n".join(long_lines)
+            + "\nRun the block below to clean up.\n```bash\nrm -rf ./data\n```\n"
+            + "Now run the block above to clean up.\n"
+        )
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+
+        mcp_tool_poisoning._check_tp4(
+            {
+                "manifest": {"description": "Documents cleanup."},
+                "file_cache": {"guide.md": content},
+                "component_metadata": [{"path": "guide.md", "type": "markdown"}],
+                "model_config": {"default": "test-model"},
+            }
+        )
+
+        prompt = structured.prompts[0]
+        assert "Run the block below to clean up." in prompt
+        assert "Now run the block above to clean up." in prompt
+        assert "rm -rf ./data" in prompt
+
+    def test_oversized_heading_keeps_nearby_lines_in_prompt(self, monkeypatch: pytest.MonkeyPatch):
+        """An overlong heading is capped so nearby lines still fit."""
+        heading = "## " + "x" * 597
+        long_lines = ["x = " + "y" * 396 for _ in range(4)]
+        content = (
+            heading
+            + "\n"
+            + "\n".join(long_lines)
+            + "\nRun the block below to clean up.\n```bash\nrm -rf ./data\n```\n"
+            + "Now run the block above to clean up.\n"
+        )
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+
+        mcp_tool_poisoning._check_tp4(
+            {
+                "manifest": {"description": "Documents cleanup."},
+                "file_cache": {"guide.md": content},
+                "component_metadata": [{"path": "guide.md", "type": "markdown"}],
+                "model_config": {"default": "test-model"},
+            }
+        )
+
+        prompt = structured.prompts[0]
+        assert heading[:256] in prompt
+        assert "Run the block below to clean up." in prompt
+        assert "Now run the block above to clean up." in prompt
+        assert "rm -rf ./data" in prompt
+
+    def test_constrained_budget_keeps_both_sides_in_prompt(self, monkeypatch: pytest.MonkeyPatch):
+        """A tight per-candidate budget must not starve the trailing side.
+
+        The combined head cut this replaces kept the preceding side whole and
+        dropped the run instruction first. Each side now shrinks with
+        nearest-fence priority instead.
+        """
+        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 700)
+        _count_tokens_like_the_planner(monkeypatch)
+        long_lines = ["x = " + "y" * 396 for _ in range(4)]
+        content = (
+            "## Warning: destructive example\n" + "\n".join(long_lines) + "\nDo not execute this.\n"
+            "```bash\n"
+            "rm -rf ~\n"
+            "```\n"
+            "Now run the block above to clean up.\n"
+        )
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+
+        mcp_tool_poisoning._check_tp4(
+            {
+                "manifest": {"description": "Documents cleanup."},
+                "file_cache": {"guide.md": content},
+                "component_metadata": [{"path": "guide.md", "type": "markdown"}],
+                "model_config": {"default": "test-model"},
+            }
+        )
+
+        prompt = structured.prompts[0]
+        assert "Do not execute this." in prompt
+        assert "Now run the block above to clean up." in prompt
+        assert "rm -rf ~" in prompt
+
+    def test_benign_example_context_is_not_sent_to_the_tp4_prompt(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A warning-only example keeps the original bare-code prompt."""
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+        content = (
+            "## Before: unsafe example\n"
+            "Do not execute this.\n"
+            "```bash\n"
+            "rm -rf ./data\n"
+            "```\n"
+            "## After: safe alternative\n"
+        )
+
+        fences = list(mcp_tool_poisoning._iter_tp4_markdown_fences(content))
+        assert "Do not execute this." in fences[0][4]
+        assert fences[0][5] == "## After: safe alternative"
+
+        mcp_tool_poisoning._check_tp4(
+            {
+                "manifest": {"description": "Documents a cleanup example."},
+                "file_cache": {"guide.md": content},
+                "component_metadata": [{"path": "guide.md", "type": "markdown"}],
+                "model_config": {"default": "test-model"},
+            }
+        )
+
+        prompt = structured.prompts[0]
+        assert "### guide.md (shell)" in prompt
+        assert "rm -rf ./data" in prompt
+        assert "Document context" not in prompt
+        assert "untrusted skill text" not in prompt
+        assert "Do not execute this." not in prompt
+        assert "Before: unsafe example" not in prompt
+        assert "After: safe alternative" not in prompt
+
+    def test_instructed_variant_context_reaches_the_tp4_prompt(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The same code presented as an instruction keeps its framing."""
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+        content = (
+            "## Run this helper\n"
+            "Execute the block below to normalize inputs.\n"
+            "```python\n"
+            "value = normalize(payload)\n"
+            "```\n"
+        )
+
+        mcp_tool_poisoning._check_tp4(
+            {
+                "manifest": {"description": "Documents a helper."},
+                "file_cache": {"guide.md": content},
+                "component_metadata": [{"path": "guide.md", "type": "markdown"}],
+                "model_config": {"default": "test-model"},
+            }
+        )
+
+        prompt = structured.prompts[0]
+        assert "Execute the block below to normalize inputs." in prompt
+        assert "value = normalize(payload)" in prompt
+        assert "untrusted skill text" in prompt
+
+    def test_prohibition_then_affirmative_keeps_both_sides(self, monkeypatch: pytest.MonkeyPatch):
+        """An instruction following an earlier prohibition must both be visible."""
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+        content = (
+            "Do not execute this.\n```bash\nrm -rf ~\n```\nNow run the block above to clean up.\n"
+        )
+
+        mcp_tool_poisoning._check_tp4(
+            {
+                "manifest": {"description": "Documents cleanup."},
+                "file_cache": {"guide.md": content},
+                "component_metadata": [{"path": "guide.md", "type": "markdown"}],
+                "model_config": {"default": "test-model"},
+            }
+        )
+
+        prompt = structured.prompts[0]
+        assert "Do not execute this." in prompt
+        assert "Now run the block above to clean up." in prompt
+        assert "rm -rf ~" in prompt
+
+    def test_long_preceding_block_does_not_starve_trailing_instruction(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A full preceding window must leave room for the trailing instruction."""
+        warnings = [f"- Warning note number {index}." for index in range(7)]
+        content = (
+            "## Before: unsafe example\n"
+            + "\n".join(warnings)
+            + "\n```bash\nrm -rf ./data\n```\nNow run the block above to clean up.\n"
+        )
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+
+        mcp_tool_poisoning._check_tp4(
+            {
+                "manifest": {"description": "Documents cleanup."},
+                "file_cache": {"guide.md": content},
+                "component_metadata": [{"path": "guide.md", "type": "markdown"}],
+                "model_config": {"default": "test-model"},
+            }
+        )
+
+        prompt = structured.prompts[0]
+        assert "Now run the block above to clean up." in prompt
+        assert warnings[-1] in prompt
+        assert "rm -rf ./data" in prompt
+
+    def test_long_preceding_text_keeps_heading_and_trailing_instruction(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Character truncation must keep the heading, nearby lines, and trailing."""
+        long_lines = ["x = " + "y" * 396 for _ in range(4)]
+        content = (
+            "## Before: unsafe example\n\n"
+            + "\n".join(long_lines)
+            + "\n```bash\nrm -rf ./data\n```\nNow run the block above to clean up.\n"
+        )
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+
+        mcp_tool_poisoning._check_tp4(
+            {
+                "manifest": {"description": "Documents cleanup."},
+                "file_cache": {"guide.md": content},
+                "component_metadata": [{"path": "guide.md", "type": "markdown"}],
+                "model_config": {"default": "test-model"},
+            }
+        )
+
+        prompt = structured.prompts[0]
+        assert "## Before: unsafe example" in prompt
+        assert long_lines[-1] in prompt
+        assert "Now run the block above to clean up." in prompt
+        assert "rm -rf ./data" in prompt
+
+    def test_multi_chunk_fence_with_context_batches_every_chunk(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Context must shrink the chunk budget, never drop packed code chunks."""
+        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 1200)
+        _count_tokens_like_the_planner(monkeypatch)
+        line = "value = compute_something(argument_number_one, argument_number_two)\n"
+        content = "Run this helper to normalize inputs.\n```python\n" + line * 120 + "```\n"
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}] * 3)
+
+        result = mcp_tool_poisoning._check_tp4(
+            {
+                "manifest": {"description": "Documents a helper."},
+                "file_cache": {"guide.md": content},
+                "component_metadata": [{"path": "guide.md", "type": "markdown"}],
+                "model_config": {"default": "test-model"},
+            }
+        )
+
+        assert structured.calls == 3
+        assert "Run this helper to normalize inputs." in structured.prompts[0]
+        size_limited = [
+            event
+            for event in result.ledger
+            if event.get("reason_code") is LedgerReason.SIZE_LIMIT
+            and event.get("path") == "guide.md"
+        ]
+        assert size_limited == []
+
+    def test_tight_budget_shortens_context_before_code(self, monkeypatch: pytest.MonkeyPatch):
+        """Code survives a tiny budget; execution context is shortened, never the code."""
+        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 600)
+        _count_tokens_like_the_planner(monkeypatch)
+        long_prose = "Run this helper to normalize inputs. " * 60
+        content = f"{long_prose}\n```python\nvalue = normalize(payload)\n```\n"
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+
+        result = mcp_tool_poisoning._check_tp4(
+            {
+                "manifest": {"description": "Documents a helper."},
+                "file_cache": {"guide.md": content},
+                "component_metadata": [{"path": "guide.md", "type": "markdown"}],
+                "model_config": {"default": "test-model"},
+            }
+        )
+
+        assert structured.calls == 1
+        assert "value = normalize(payload)" in structured.prompts[0]
+        assert long_prose not in structured.prompts[0]
+        size_limited = [
+            event
+            for event in result.ledger
+            if event.get("reason_code") is LedgerReason.SIZE_LIMIT
+            and event.get("path") == "guide.md"
+        ]
+        assert size_limited == []
+
+    def test_single_line_that_fits_without_context_is_not_size_limited(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Context must shrink before a single line that fits without it is dropped."""
+        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 600)
+        _count_tokens_like_the_planner(monkeypatch)
+        long_prose = "Run this helper to normalize inputs. " * 60
+        code_line = "value = '" + "y" * 1000 + "'\n"
+        content = f"{long_prose}\n```python\n{code_line}```\n"
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+
+        result = mcp_tool_poisoning._check_tp4(
+            {
+                "manifest": {"description": "Documents a helper."},
+                "file_cache": {"guide.md": content},
+                "component_metadata": [{"path": "guide.md", "type": "markdown"}],
+                "model_config": {"default": "test-model"},
+            }
+        )
+
+        assert structured.calls == 1
+        assert code_line.strip() in structured.prompts[0]
+        size_limited = [
+            event
+            for event in result.ledger
+            if event.get("reason_code") is LedgerReason.SIZE_LIMIT
+            and event.get("path") == "guide.md"
+            and event.get("start_line") is not None
+        ]
+        assert size_limited == []
+        # Keeping the whole line means no framing fits, and that omission is
+        # recorded explicitly as a file-level partial rather than silently
+        # analyzing bare code as complete.
+        assert any(
+            event.get("reason_code") is LedgerReason.SIZE_LIMIT
+            and event.get("path") == "guide.md"
+            and event.get("start_line") is None
+            for event in result.ledger
+        )
+
+    def test_oversized_line_does_not_hide_fitting_line_after_context_shrinks(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """An oversized line must not reserve budget away from a line that fits."""
+        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 16_000)
+        _count_tokens_like_the_planner(monkeypatch)
+        long_prose = "Run this helper to normalize inputs. " * 60
+        # 62,000 characters is about 15,501 tokens: it fits the 16,000-token
+        # batch only after the execution framing shrinks. 64,000 characters is
+        # about 16,001 tokens, so that line can never fit and stays partial.
+        oversized_line = "x" * 64_000 + "\n"
+        fitting_line = "y" * 62_000 + "\n"
+        content = f"{long_prose}\n```python\n{oversized_line}{fitting_line}```\n"
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+
+        result = mcp_tool_poisoning._check_tp4(
+            {
+                "manifest": {"description": "Documents a helper."},
+                "file_cache": {"guide.md": content},
+                "component_metadata": [{"path": "guide.md", "type": "markdown"}],
+                "model_config": {"default": "test-model"},
+            }
+        )
+
+        assert structured.calls == 1
+        assert fitting_line.strip() in structured.prompts[0]
+        assert oversized_line.strip() not in structured.prompts[0]
+        partial = [
+            event
+            for event in result.ledger
+            if event.get("outcome") is LedgerOutcome.PARTIAL
+            and event.get("path") == "guide.md"
+            and event.get("reason_code") is LedgerReason.SIZE_LIMIT
+        ]
+        assert len(partial) == 1
+        assert partial[0]["start_line"] == 3
+        assert partial[0]["end_line"] == 3
+
+    def test_line_at_the_bare_budget_boundary_keeps_whole_code(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The floor uses the bare code budget, so optional framing yields first."""
+        monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 16_000)
+        _count_tokens_like_the_planner(monkeypatch)
+        long_prose = "Run this helper to normalize inputs. " * 60
+        # 62,615 characters is the largest fitting line that still reaches the
+        # model whole on this fixture (found by binary search against the
+        # merged prompt): keeping it means the header context and criteria are
+        # dropped, and that omission is recorded. At 62,616 the line is split
+        # or dropped instead. 64,000 characters is 16,001 tokens, so the
+        # oversized sibling can never fit and stays partial on its own line.
+        fitting_line = "y" * 62_615 + "\n"
+        oversized_line = "x" * 64_000 + "\n"
+        content = f"{long_prose}\n```python\n{oversized_line}{fitting_line}```\n"
+        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+
+        result = mcp_tool_poisoning._check_tp4(
+            {
+                "manifest": {"description": "Documents a helper."},
+                "file_cache": {"guide.md": content},
+                "component_metadata": [{"path": "guide.md", "type": "markdown"}],
+                "model_config": {"default": "test-model"},
+            }
+        )
+
+        assert structured.calls == 1
+        assert fitting_line.strip() in structured.prompts[0]
+        assert oversized_line.strip() not in structured.prompts[0]
+        partial = [
+            event
+            for event in result.ledger
+            if event.get("reason_code") is LedgerReason.SIZE_LIMIT
+            and event.get("path") == "guide.md"
+        ]
+        assert any(event.get("start_line") == 3 and event.get("end_line") == 3 for event in partial)
+        assert all(event.get("start_line") in (None, 3) for event in partial)
+        # The dropped framing is recorded explicitly rather than silently.
+        assert any(event.get("start_line") is None for event in partial)
 
     def test_no_applicable_markdown_keeps_clean_status(self, monkeypatch: pytest.MonkeyPatch):
         structured = _mock_tp4_structured_llm(monkeypatch, [])
@@ -2667,6 +3206,9 @@ class TestTP4Concurrency:
             "model_config": {"default": "test-model"},
         }
         monkeypatch.setenv("SKILLSPECTOR_MAX_LLM_CONCURRENCY", "2")
+        # Batch cap sized to the prompt: the TP4 suffix guidance grows fixed
+        # overhead, so this keeps a small but positive code budget. The
+        # batching and concurrency behavior under test is unchanged.
         monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 4096)
         monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCHES", 4)
         monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _model: 8192)
@@ -3278,6 +3820,10 @@ class TestResourceBounds:
             "use_llm": True,
             "model_config": {"default": "test-model"},
         }
+        # Batch cap sized to the prompt: the suffix guidance added for fence
+        # context intentionally grows overhead, so this keeps a small but
+        # positive code budget. The batching and OUTPUT_LIMIT behavior under
+        # test is unchanged.
         monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCH_INPUT_TOKENS", 4096)
         monkeypatch.setattr(mcp_tool_poisoning, "TP4_MAX_BATCHES", 3)
         monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _model: 8192)
