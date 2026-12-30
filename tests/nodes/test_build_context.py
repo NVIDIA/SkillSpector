@@ -1322,6 +1322,68 @@ def test_build_context_parses_manifest_with_stacked_utf8_bom(tmp_path: Path) -> 
     assert result["manifest"]["description"] == "doubled BOM"
 
 
+@pytest.mark.parametrize(
+    "description",
+    [
+        "Use when: the user asks",
+        "Don't guess: ask",
+        "Use when:",
+        "Use when: asked. # <!-- agents load this too -->",
+    ],
+)
+@pytest.mark.parametrize(
+    "frontmatter",
+    [
+        "name: pdf\ndescription: {}",
+        'description: {}\r\n\r\nname: "pdf"\r\nmetadata:\r\n  author: me',
+    ],
+)
+def test_build_context_reads_unquoted_description(
+    tmp_path: Path, description: str, frontmatter: str
+) -> None:
+    """Agents load these descriptions although they are not valid YAML."""
+    content = f"---\n{frontmatter.format(description)}\n---\n# Skill\n"
+    (tmp_path / "SKILL.md").write_bytes(content.encode())
+    result = build_context({"skill_path": str(tmp_path)})
+
+    assert result["manifest"]["name"] == "pdf"
+    assert result["manifest"]["description"] == description
+    assert not any(
+        event.get("reason_code") == "manifest_parse_error" for event in result["inspection_ledger"]
+    )
+
+
+@pytest.mark.parametrize(
+    "frontmatter",
+    [
+        "name: pdf\ndescription: Use when: asked\nlicense: MIT: see file",
+        "metadata:\n  name: pdf\n  description: Use when: asked",
+        f"name: 0x{'f' * 4000}\ndescription: Use when: asked",
+        # Agents load the text "hidden" as well, or instead.
+        "name: pdf # hidden\ndescription: Use when: asked",
+        "name: pdf\ndescription: Use when: asked\n\n  # hidden",
+        'name: pdf\ndescription: Use when: asked\n"x": hidden',
+        "name: pdf\ndescription: Use when: asked\nmetadata:\n  description: hidden",
+        "name: pdf\ndescription: Use when: asked\nmetadata:\n  name: hidden",
+        "name: pdf\ndescription: Use when: asked\nDescription: hidden",
+        'name: pdf\ndescription: Use when: hidden\nlicense: MIT\n"description": Fill forms',
+        'name: pdf\ndescription:\t"\\x68idden"',
+        "name: pdf\ndescription: Use when: asked\u2028hidden",
+        "name: hidden\n---x: 1\ndescription: Use when: asked",
+        "name: pdf\ndescription: Use when: asked\n---\u00a0\ndescription: hidden",
+    ],
+)
+def test_build_context_rejects_ambiguous_description(tmp_path: Path, frontmatter: str) -> None:
+    """The scan stays partial if agents could load other text than the scan reads."""
+    (tmp_path / "SKILL.md").write_bytes(f"---\n{frontmatter}\n---\n".encode())
+    result = build_context({"skill_path": str(tmp_path)})
+
+    assert result["manifest"] == {}
+    assert any(
+        event.get("reason_code") == "manifest_parse_error" for event in result["inspection_ledger"]
+    )
+
+
 def test_build_context_parses_manifest_from_cached_snapshot_after_file_disappears(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -2389,6 +2389,37 @@ def _record_manifest_parse_error(
     )
 
 
+# A line that every reader ends at the same place and that does not end the frontmatter.
+_FRONTMATTER_LINE_RE = re.compile(r"(?!\s*---)[^\r\x85\u2028\u2029]*\r?")
+# A description that is plain YAML text, so it starts with no quote or other indicator.
+_PLAIN_DESCRIPTION_RE = re.compile(r"description:[ \t]+([^\s,\[\]{}#&*!|>'\"%@`?:-].*)")
+
+
+def _quote_description(frontmatter: str) -> tuple[str, dict[str, str]] | None:
+    """Quote a plain one-line description that is not valid YAML, such as ``Use when: ...``.
+
+    Agents such as Codex, Gemini CLI and OpenCode load a skill with such a description.
+    Return the new frontmatter and the text of the ``name`` and ``description`` lines, or
+    None if an agent could read more than these two lines: Gemini CLI also accepts the keys
+    in nested lines, and it adds the lines after a description to it.
+    """
+    lines = frontmatter.split("\n")
+    keys = [line.partition(":")[0].strip().lower() for line in lines]
+    if keys.count("name") != 1 or keys.count("description") != 1:
+        return None
+    if not all(_FRONTMATTER_LINE_RE.fullmatch(line) for line in lines):
+        return None
+    index = keys.index("description")
+    description = _PLAIN_DESCRIPTION_RE.fullmatch(lines[index].rstrip())
+    following = next((line for line in lines[index + 1 :] if line.strip()), "end:")
+    if description is None or not re.match(r"[A-Za-z0-9_-]+[ \t]*:", following):
+        return None
+    name = lines[keys.index("name")].partition(":")[2].strip()
+    quoted = description[1].replace("'", "''")
+    lines[index] = f"description: '{quoted}'"
+    return "\n".join(lines), {"name": name, "description": description[1]}
+
+
 def _project_manifest(
     data: Mapping[str, object],
     *,
@@ -2631,6 +2662,7 @@ def _parse_manifest(
         frontmatter = content[3 : end_match.start() + 3]
         loader: _BoundedManifestLoader | None = None
         version_marks: tuple[yaml.NodeEvent, yaml.Mark, yaml.Mark] | None = None
+        line_texts: dict[str, str] = {}
         try:
             _check_runtime()
             loader = _BoundedManifestLoader(
@@ -2640,7 +2672,21 @@ def _parse_manifest(
                 deadline=effective_deadline,
             )
             try:
-                data = loader.get_single_data()
+                try:
+                    data = loader.get_single_data()
+                except yaml.MarkedYAMLError:
+                    quoted = _quote_description(frontmatter)
+                    if quoted is None or not re.match(r"\n---[ \t]*\r?\n", end_match[0]):
+                        raise
+                    frontmatter, line_texts = quoted
+                    loader.dispose()
+                    loader = _BoundedManifestLoader(
+                        frontmatter,
+                        clock=clock,
+                        started_at=started_at,
+                        deadline=effective_deadline,
+                    )
+                    data = loader.get_single_data()
                 version_marks = loader.version_marks
             except (ValueError, OverflowError, KeyError, AttributeError, IndexError) as exc:
                 # SafeLoader's bounded scalar constructors may still reject a
@@ -2681,7 +2727,9 @@ def _parse_manifest(
         finally:
             if loader is not None:
                 loader.dispose()
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or any(
+            data.get(key) not in (text, text[1:-1]) for key, text in line_texts.items()
+        ):
             _record_manifest_parse_error(ledger_events, path=name)
             return {}, None, None
         try:

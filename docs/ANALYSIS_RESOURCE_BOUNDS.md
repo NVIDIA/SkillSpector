@@ -100,8 +100,11 @@ Only a bounded primary `SKILL.md` frontmatter prefix is eligible for YAML parsin
 The closing frontmatter delimiter must be present inside the bounded prefix. Node, depth, projected
 output, and time limits are checked before the bounded document is accepted. YAML aliases are
 charged for each projected occurrence, so a compact alias graph cannot amplify the returned
-manifest past these limits. A malformed or incomplete claimed frontmatter leaves the manifest
-empty, marks the primary artifact `partial`, and records an allowlisted parse error or limit reason.
+manifest past these limits. If YAML rejects the frontmatter only because of a plain one-line
+description, such as `description: Use when: ...`, and an agent could read no other line as the name
+or description, the description is quoted and parsed once more within the same limits, because agents
+load such skills. Any other malformed or incomplete claimed frontmatter leaves the manifest empty,
+marks the primary artifact `partial`, and records an allowlisted parse error or limit reason.
 
 ## JSON quote ownership
 
