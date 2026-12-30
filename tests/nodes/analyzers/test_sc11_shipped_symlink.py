@@ -30,6 +30,7 @@ from pathlib import Path
 
 import pytest
 
+from skillspector.graph import graph
 from skillspector.nodes.analyzers import sc11_windows
 from skillspector.nodes.analyzers import static_patterns_supply_chain as supply_chain
 
@@ -2321,3 +2322,17 @@ def test_sc11_walk_reads_the_root_spelling_through_the_pinned_root(
             os.close(root_fd)
 
     assert seen == [root_fd]
+
+
+@needs_pinning
+def test_sc11_on_disk_link_target_that_is_not_utf8_does_not_abort_the_scan(tmp_path: Path) -> None:
+    (tmp_path / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+    try:
+        os.symlink(b"../\xff\xfe", os.fsencode(tmp_path / "odd"))
+    except (OSError, NotImplementedError, UnicodeError):
+        pytest.skip("this platform cannot store a link target that is not UTF-8")
+
+    result = graph.invoke({"input_path": str(tmp_path), "use_llm": False, "output_format": "json"})
+
+    assert [f.file for f in result["filtered_findings"] if f.rule_id == "SC11"] == ["odd"]
+    result["report_body"].encode("utf-8")

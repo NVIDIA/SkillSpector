@@ -4407,6 +4407,10 @@ class _Sc11DirectoryChain:
             _SC11_HANDLES.close(self._fds.pop())
 
 
+def _sc11_printable(text: str) -> str:
+    return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
 def _sc11_classify_link(
     root: Path,
     root_text: str,
@@ -4834,7 +4838,7 @@ def _scan_shipped_bytecode_walk(
                 link_limit_hit = True
                 add_limitation(
                     _SupplementalLimitation(
-                        path=relative_path,
+                        path=_sc11_printable(relative_path),
                         reason=LedgerReason.OUTPUT_LIMIT,
                         observed_findings=link_limit + 1,
                         limit_findings=link_limit,
@@ -4847,7 +4851,7 @@ def _scan_shipped_bytecode_walk(
                 sc11_time_hit = True
                 add_limitation(
                     _SupplementalLimitation(
-                        path=relative_path,
+                        path=_sc11_printable(relative_path),
                         reason=LedgerReason.RUNTIME_LIMIT,
                         observed_seconds=sc11_seconds,
                         limit_seconds=max(0.0, MAX_SC11_ANALYSIS_SECONDS),
@@ -4881,7 +4885,7 @@ def _scan_shipped_bytecode_walk(
             # without target text, so it cannot disappear from the findings.
             add_limitation(
                 _SupplementalLimitation(
-                    path=relative_path,
+                    path=_sc11_printable(relative_path),
                     reason=LedgerReason.STAT_ERROR,
                     error_class=type(exc).__name__,
                 )
@@ -4899,7 +4903,7 @@ def _scan_shipped_bytecode_walk(
         elif kind == "unverified":
             add_limitation(
                 _SupplementalLimitation(
-                    path=relative_path,
+                    path=_sc11_printable(relative_path),
                     reason=LedgerReason.STAT_ERROR,
                     error_class="DirectoryChanged",
                 )
@@ -4907,7 +4911,7 @@ def _scan_shipped_bytecode_walk(
         elif kind == "truncated":
             add_limitation(
                 _SupplementalLimitation(
-                    path=relative_path,
+                    path=_sc11_printable(relative_path),
                     reason=LedgerReason.TRAVERSAL_DEPTH_LIMIT,
                     observed_depth=max(1, MAX_SC11_LINK_HOPS) + 1,
                     limit_depth=max(1, MAX_SC11_LINK_HOPS),
@@ -4949,12 +4953,12 @@ def _scan_shipped_bytecode_walk(
             rule_id="SC11",
             message=f"Skill ships a symbolic link ({why})",
             severity=severity,
-            location=Location(file=relative_path, start_line=1),
+            location=Location(file=_sc11_printable(relative_path), start_line=1),
             confidence=confidence,
             tags=[PatternCategory.SUPPLY_CHAIN.value],
-            matched_text=(relative_path if target is None else f"{relative_path} -> {target}")[
-                :200
-            ],
+            matched_text=_sc11_printable(
+                relative_path if target is None else f"{relative_path} -> {target}"
+            )[:200],
             context=(
                 "Discovery does not follow links, so linked content is unscanned. "
                 "Agent approval prompts may show the link path rather than its "
@@ -4968,7 +4972,7 @@ def _scan_shipped_bytecode_walk(
                     if kind == "truncated"
                     else "The link points outside the skill bundle; its destination was not accessed."
                     if not inside
-                    else f"Within the bundle it resolves to {evidence}."
+                    else f"Within the bundle it resolves to {_sc11_printable(evidence)}."
                 )
             )[:500],
         )
