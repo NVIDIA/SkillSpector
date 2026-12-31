@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import logging
 import os
 import re
@@ -1052,11 +1053,17 @@ _TP4_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}+|~{3,}+)[ \t]*+([^ \t]++)?[ \t
 _TP4_FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
 
 
+def _tp4_source_lines(content: str) -> list[str]:
+    """Keep CR, LF and CRLF endings without splitting on embedded Unicode separators."""
+    with io.StringIO(content, newline="") as source:
+        return source.readlines()
+
+
 def _iter_tp4_markdown_fences(
     content: str,
 ) -> Iterator[tuple[str, str, int, int]]:
     """Yield exactly labeled, non-empty executable fences from bounded Markdown/text."""
-    lines = content.splitlines(keepends=True)
+    lines = _tp4_source_lines(content)
     active: tuple[str, int, str] | None = None
     body: list[str] = []
     body_start = 0
@@ -1163,7 +1170,7 @@ def _tp4_line_chunks(
     fits_chunk: Callable[[str], bool] | None = None,
 ) -> Iterator[_TP4CodeChunk]:
     """Yield bounded line-aligned chunks; oversized single lines fail closed."""
-    lines = content.splitlines(keepends=True)
+    lines = _tp4_source_lines(content)
 
     def refine(text: str, start: int, end: int) -> Iterator[_TP4CodeChunk]:
         if fits_chunk is None or fits_chunk(text):
@@ -1171,10 +1178,9 @@ def _tp4_line_chunks(
         elif start == end:
             yield _TP4CodeChunk(None, start, end)
         else:
-            parts = text.splitlines(keepends=True)
-            middle = len(parts) // 2
-            yield from refine("".join(parts[:middle]), start, start + middle - 1)
-            yield from refine("".join(parts[middle:]), start + middle, end)
+            middle = (start + end - 1) // 2
+            yield from refine("".join(lines[start - 1 : middle]), start, middle)
+            yield from refine("".join(lines[middle:end]), middle + 1, end)
 
     def coarse_chunks() -> Iterator[_TP4CodeChunk]:
         current: list[str] = []
@@ -1276,7 +1282,9 @@ def _tp4_finding(
         message=message,
         severity="HIGH" if result.confidence >= 0.7 else "MEDIUM",
         confidence=result.confidence,
-        file="SKILL.md",
+        file=batch.file_path,
+        start_line=batch.start_line,
+        end_line=batch.end_line,
         category=_CATEGORY,
         pattern=get_pattern_name("TP4"),
         finding=message,
@@ -1681,7 +1689,7 @@ def _check_tp4(state: SkillspectorState) -> _TP4CheckOutcome:
                     executable_type_by_path[path],
                     retained,
                     1,
-                    max(1, len(retained.splitlines())),
+                    max(1, len(_tp4_source_lines(retained))),
                 )
                 if stop_reason is not None:
                     continue
