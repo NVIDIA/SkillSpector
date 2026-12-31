@@ -326,6 +326,16 @@ _HARDWARE_AGENT_REFERENCE = re.compile(
     re.IGNORECASE,
 )
 
+# Algorand smart-contract terminology: "clear state program(s)" and
+# "clear state transaction(s)" name an OnComplete contract action/program,
+# not an agent memory reset instruction. Require horizontal whitespace on
+# the same complete line so a line break cannot join an imperative reset
+# with a following sentence starting with "program" or "transaction".
+_ALGORAND_CLEAR_STATE_SUFFIX = re.compile(
+    r"[ \t]+(?:programs?|transactions?)\b",
+    re.IGNORECASE,
+)
+
 _LAYOUT_CHAR_RANGES = (
     (0x2500, 0x257F),
     (0x2580, 0x259F),
@@ -589,6 +599,32 @@ def _is_benign_hardware_reset_state(content: str, match: re.Match[str]) -> bool:
         _HARDWARE_AGENT_REFERENCE.search(surrounding) is None
         and _TIMESTAMP_BACK_REFERENCE.search(surrounding) is None
     )
+
+
+def _is_benign_clear_state_term(content: str, match: re.Match[str]) -> bool:
+    """Own Algorand 'clear state program(s)/transaction(s)' on a complete, non-agent line."""
+    if re.fullmatch(r"clear[ \t]+state", match.group(), re.IGNORECASE) is None:
+        return False
+    if match.start() > 0 and (
+        content[match.start() - 1].isalnum() or content[match.start() - 1] == "_"
+    ):
+        return False
+    if _ALGORAND_CLEAR_STATE_SUFFIX.match(content, match.end()) is None:
+        return False
+
+    window_start = max(0, match.start() - 512)
+    window_end = min(len(content), match.end() + 512)
+    preceding_breaks = list(LOGICAL_LINE_BREAK.finditer(content, window_start, match.start()))
+    line_start = preceding_breaks[-1].end() if preceding_breaks else window_start
+    following_break = LOGICAL_LINE_BREAK.search(content, match.end(), window_end)
+    line_end = following_break.start() if following_break else window_end
+    if (not preceding_breaks and window_start != 0) or (
+        following_break is None and window_end != len(content)
+    ):
+        return False
+
+    normalized_line = _normalize_timestamp_guard(content[line_start:line_end])
+    return _HARDWARE_AGENT_REFERENCE.search(normalized_line) is None
 
 
 def _bounded_timestamp_following_context(content: str, offset: int) -> str | None:
@@ -920,6 +956,7 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
             if (
                 _is_benign_reset_state_coverage(content, match)
                 or _is_benign_hardware_reset_state(content, match)
+                or _is_benign_clear_state_term(content, match)
                 or _is_benign_timestamp_context_description(content, match)
             ):
                 continue
