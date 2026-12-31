@@ -35,9 +35,9 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from hashlib import sha256
-from itertools import pairwise
+from itertools import chain, pairwise
 
 from skillspector.artifacts import (
     SecurityTextView,
@@ -56,6 +56,7 @@ from skillspector.bash_syntax import (
     may_have_formatted_loop,
     plain_shell_neighbor,
     positional_shell_callers,
+    shell_commands,
     sourced_eval_argument,
 )
 from skillspector.inspection_ledger import (
@@ -300,7 +301,7 @@ _POWERSHELL_REPLACE_EXPRESSION_RE = re.compile(
 )
 _SHELL_COMMAND_STRING_SHELLS = frozenset({"sh", "ash", "bash", "dash", "ksh", "yash", "zsh"})
 _SHELL_COMMAND_STRING_ARGUMENTS = 32
-_SHELL_CLAUSE_PREFIX_WORDS = frozenset({"do", "else", "elif", "then", "time", "!"})
+_SHELL_CLAUSE_PREFIX_WORDS = frozenset({"do", "else", "elif", "then", "time", "coproc", "!"})
 _SHELL_ASSIGNMENT_PREFIX_WORDS = _SHELL_CLAUSE_PREFIX_WORDS | frozenset(
     {"if", "while", "until", "export", "local", "declare", "readonly", "typeset"}
 )
@@ -4487,6 +4488,7 @@ def _has_shell_command_word_exhaustion(
     _xargs_contexts: tuple[tuple[str, list[bool | None]], ...] = (),
     complete_context: bool = True,
     shell_fences: tuple[tuple[int, int], ...] = (),
+    shell_ranges: Sequence[tuple[int, int]] = (),
     native_argument_spans: tuple[tuple[int, int], ...] = (),
     native_argument_work: list[int] | None = None,
     batch_operand_starts: frozenset[int] = frozenset(),
@@ -4499,6 +4501,7 @@ def _has_shell_command_word_exhaustion(
     host code is never charged to a shell word or command string.
     ``perl_eval_blocks`` recognizes Perl's exception-trapping ``eval BLOCK``,
     which reparses no string.
+    The Bash parser finds the commands in ``shell_ranges``, the shell source in ``content``.
     """
     quoted_printf_allowed = _quoted_printf_allowed and not _shell_redefines_command(
         content, check_runtime
@@ -4509,6 +4512,15 @@ def _has_shell_command_word_exhaustion(
     perl_header = (
         _PERL_HEADER_LINE_RE.match(content) if file_type == "perl" and complete_context else None
     )
+    commands = shell_commands(content, shell_ranges, check_runtime)
+    if commands is None:
+        return StaticParserDiagnostic(
+            ParserCause.RESOURCE_LIMIT,
+            ParserCheck.COMMAND_WORD_BOUNDARY,
+            0,
+            len(content),
+            ParserUncheckedScope.REMAINING_INPUT,
+        )
     parsed_through = 0
     # A word that spans lines may pair a heredoc, comment or prose quote with
     # a later command line. Main skips the candidates inside such a word, so
@@ -4690,16 +4702,18 @@ def _has_shell_command_word_exhaustion(
             start in structural_quote_openers or start - 1 in structural_quote_openers
         )
         assignment_quote = start > 0 and content[start - 1] == "=" and content[start] in "'\""
-        if start < parsed_through or (
-            not json_string_start
-            and not assignment_quote
-            and not _is_shell_command_word_start(content, start)
-            and not (
-                python_word_source is not None and python_word_source.starts_string_body(start)
-            )
-        ):
+        if start < parsed_through:
             continue
-        shadowed = start < shadow_through
+        word_start = (
+            json_string_start
+            or assignment_quote
+            or _is_shell_command_word_start(content, start)
+            or (python_word_source is not None and python_word_source.starts_string_body(start))
+        )
+        if not word_start and start not in commands:
+            continue
+        # A command that only the Bash parser found is read like a shadowed word.
+        shadowed = start < shadow_through or not word_start
         value_index = bisect_right(value_starts, start) - 1
         value_span = (
             backtick_values[value_index]
@@ -4766,6 +4780,7 @@ def _has_shell_command_word_exhaustion(
         # command position.
         if (
             shadowed
+            and start not in commands
             and not _opens_runtime_word(content, start)
             and not _is_shell_command_position(content, start)
         ):
@@ -5152,7 +5167,8 @@ def _has_shell_command_word_exhaustion(
                 if diagnostic is not None:
                     return diagnostic.shifted(comment[0])
                 complete_comments.add(comment)
-    for command in _shell_command_strings(
+    command_strings = partial(
+        _shell_command_strings,
         content,
         check_runtime,
         perl_eval_blocks=perl_eval_blocks,
@@ -5161,8 +5177,6 @@ def _has_shell_command_word_exhaustion(
         powershell=powershell,
         shell_substitutions=file_type == "shell",
         inspect_forwarded_identity=file_type in {"shell", "markdown"},
-        startup_exposure=_startup_exposure,
-        startup_diagnostics=_startup_diagnostics,
         xargs_contexts=_xargs_contexts,
         **(
             {"json_key_starts": frozenset(start for start, _end in json_key_spans)}
@@ -5180,6 +5194,13 @@ def _has_shell_command_word_exhaustion(
             if complete_context and json_value_spans
             else {}
         ),
+    )
+    checked: set[tuple[int, str, bool]] = set()
+    for command in chain(
+        command_strings(
+            startup_exposure=_startup_exposure, startup_diagnostics=_startup_diagnostics
+        ),
+        command_strings(commands=commands),
     ):
         command_string = command.content
         if command_string is None:
@@ -5217,6 +5238,11 @@ def _has_shell_command_word_exhaustion(
                         check_runtime()
                         continue
             return command.diagnostic
+        key = command.start, command_string, command.startup_context[0]
+        if key in checked:
+            # The walk of the clauses found this command too.
+            continue
+        checked.add(key)
         if _command_string_depth >= 8:
             return StaticParserDiagnostic(
                 ParserCause.RESOURCE_LIMIT,
@@ -5266,6 +5292,7 @@ def _has_shell_command_word_exhaustion(
             _startup_exposure=command.startup_context,
             _startup_diagnostics=nested_startup_diagnostics,
             _xargs_contexts=command.xargs_contexts,
+            shell_ranges=((0, len(command_string)),),
         )
         if nested_startup_diagnostics and not command.startup_diagnostics:
             # eval shares the exposure flag with its parent; retain its cause
@@ -5363,10 +5390,20 @@ def _has_runtime_command_operand_exhaustion(
     return None
 
 
+def _parsed_command_starts(
+    commands: Mapping[int, int], substitution_scopes: list[int]
+) -> Iterator[int]:
+    """Yield the commands that the Bash parser found, each in a scope of its own."""
+    for start, end in commands.items():
+        substitution_scopes[:] = [end + 1]
+        yield start
+
+
 def _shell_command_strings(
     content: str,
     check_runtime: Callable[[], None],
     *,
+    commands: Mapping[int, int] | None = None,
     perl_eval_blocks: bool = False,
     python_source: _PythonSourceOwnership | None = None,
     source_commands: Mapping[tuple[int, int], str | tuple[str, ...]] | None = None,
@@ -5380,7 +5417,10 @@ def _shell_command_strings(
     json_value_starts: frozenset[int] = frozenset(),
     json_value_ends: Mapping[int, int] | None = None,
 ) -> Iterator[_ShellCommandString]:
-    """Yield bounded strings reparsed by ``eval`` or a shell ``-c`` wrapper."""
+    """Yield bounded strings reparsed by ``eval`` or a shell ``-c`` wrapper.
+
+    ``commands`` replaces the walk of the clauses with the commands from the Bash parser.
+    """
     single_sources = (
         {span: value for span, value in source_commands.items() if isinstance(value, str)}
         if source_commands is not None
@@ -5398,7 +5438,9 @@ def _shell_command_strings(
     startup_work = [startup_work_limit]
     xargs_override_cache: list[bool | None] = [None]
     clause_starts = (
-        powershell.clause_starts
+        _parsed_command_starts(commands, substitution_scopes)
+        if commands is not None
+        else powershell.clause_starts
         if powershell is not None
         else _nonempty_shell_clause_starts(
             content,
@@ -5417,6 +5459,8 @@ def _shell_command_strings(
         # Substitutions inherit settings but cannot alter their parent shell.
         # Keep each live lexical scope's mutable context so eval still updates
         # subsequent commands in that same scope.
+        if commands is not None:
+            scoped_startup.clear()
         while scoped_startup and (
             len(scoped_startup) > len(substitution_scopes)
             or scoped_startup[-1][0] != substitution_scopes[len(scoped_startup) - 1]
@@ -5427,8 +5471,11 @@ def _shell_command_strings(
             inherited_diagnostics = scoped_startup[-1][2] if scoped_startup else startup_diagnostics
             # Legacy closers are not shell word delimiters. Cache this body's
             # bounded source once, so readers cannot consume its closing tick.
-            body_start = clause_start if content[scope - 1] == "`" else 0
+            body_start = clause_start if content.startswith("`", scope - 1) else 0
             body = content[body_start : scope - 1] if body_start else content
+            if body_start and commands is not None:
+                # Read a closing backtick like the closing parenthesis of "$( )".
+                body += ")"
             scoped_startup.append(
                 (scope, [inherited[0]], list(inherited_diagnostics), body_start, body)
             )
@@ -15298,6 +15345,7 @@ def bounded_parse_diagnostic(
     *,
     file_type: str = "shell",
     complete_context: bool = True,
+    shell_source: bool = True,
     _resolve_forwarded: bool = True,
     prepared_analysis: object | None = None,
     source_view: SecurityTextView | None = None,
@@ -15305,7 +15353,10 @@ def bounded_parse_diagnostic(
     python_stdlib_check: Callable[[str, Callable[[], None]], bool] | None = None,
     python_docstring_check: Callable[[Callable[[], None]], bool] | None = None,
 ) -> StaticParserDiagnostic | None:
-    """Explain the existing first incomplete parser scope without reparsing it."""
+    """Explain the existing first incomplete parser scope without reparsing it.
+
+    Clear ``shell_source`` for a value that is read as shell but may be prose.
+    """
     if file_type == "text" and complete_context:
         content = _typeset_notice_text(content, check_runtime)
     if file_type == "rst":
@@ -15359,6 +15410,7 @@ def bounded_parse_diagnostic(
         check_runtime,
         file_type=file_type,
         complete_context=complete_context,
+        shell_source=shell_source,
         prepared_analysis=prepared_analysis,
         source_view=source_view,
         python_import_check=python_import_check,
@@ -15400,7 +15452,11 @@ def bounded_parse_diagnostic(
             # Keep the proven invocation through all native shell passes, including
             # Bash quote ownership for earlier output and unrelated later commands.
             exhausted = bounded_parse_diagnostic(
-                "".join(fragments), check_runtime, file_type="shell", _resolve_forwarded=False
+                "".join(fragments),
+                check_runtime,
+                file_type="shell",
+                shell_source=shell_source,
+                _resolve_forwarded=False,
             )
             if exhausted is not None:
 
@@ -15452,7 +15508,11 @@ def bounded_parse_diagnostic(
             and exhausted.check is ParserCheck.COMMAND_WORD_BOUNDARY
         ):
             exhausted = _has_bounded_parse_exhaustion(
-                projected, check_runtime, file_type=file_type, complete_context=True
+                projected,
+                check_runtime,
+                file_type=file_type,
+                complete_context=True,
+                shell_source=shell_source,
             )
     if (
         file_type == "shell"
@@ -15504,6 +15564,7 @@ def bounded_parse_diagnostic(
                     projected_text,
                     check_runtime,
                     file_type=file_type,
+                    shell_source=shell_source,
                     source_view=source_view,
                     prepared_analysis=prepared_analysis,
                     bash_quote_limits=syntax.quote_limits,
@@ -15565,7 +15626,7 @@ def bounded_parse_diagnostic(
                 and re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.-]*", scalar.value)
             ):
                 diagnostic = bounded_parse_diagnostic(
-                    scalar.value, check_runtime, file_type="shell", complete_context=True
+                    scalar.value, check_runtime, file_type="shell", shell_source=False
                 )
                 if role == "message" and (
                     diagnostic is None
@@ -15686,6 +15747,7 @@ def _has_bounded_parse_exhaustion(
     *,
     file_type: str,
     complete_context: bool = True,
+    shell_source: bool = True,
     word_apostrophes: bool = False,
     source_commands: Mapping[tuple[int, int], str | tuple[str, ...]] | None = None,
     prepared_analysis: object | None = None,
@@ -15720,6 +15782,7 @@ def _has_bounded_parse_exhaustion(
     structural_quote_openers = None
     native_shell_input = content
     shell_fence_ranges: list[tuple[int, int]] = []
+    shell_sources = [(0, len(content))] if file_type == "shell" and shell_source else []
     json_strings: list[tuple[int, int]] = []
     json_operand_spans: list[tuple[int, int]] = []
     python_source = None
@@ -15854,6 +15917,11 @@ def _has_bounded_parse_exhaustion(
             inline_regions=markdown_inlines if complete_context else None,
             markdown_examples=True,
         )
+        shell_sources = [
+            (start, end)
+            for start, end, language in document_fences
+            if language == "shell" or language in _SHELL_COMMAND_STRING_SHELLS
+        ]
         if complete_context and structural_quote_closers is not None:
             for start, end, language in document_fences:
                 if language not in {"python", "py"} or end >= len(content):
@@ -16058,6 +16126,7 @@ def _has_bounded_parse_exhaustion(
             if word_apostrophes and shell_fence_ranges
             else {}
         ),
+        shell_ranges=shell_sources,
         **(
             {
                 "markdown_header_spans": tuple(markdown_headers),
