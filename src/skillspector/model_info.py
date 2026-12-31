@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from skillspector.constants import DEFAULT_CONTEXT_LENGTH, MAX_INPUT_TOKENS_PCT
 from skillspector.logging_config import get_logger
-from skillspector.providers import get_metadata_provider
+from skillspector.providers import get_model_config_provider
 
 logger = get_logger(__name__)
 
@@ -32,11 +32,12 @@ logger = get_logger(__name__)
 def _resolve_context_length(model_label: str) -> int:
     """Return the context window size for *model_label*.
 
-    Delegates to the configured provider chain; falls back to
-    :data:`DEFAULT_CONTEXT_LENGTH` with a warning when no provider knows
-    about the model.
+    Delegates to the provider that builds the chat model, which is the
+    OpenAI fallback when the configured provider has no credentials; falls
+    back to :data:`DEFAULT_CONTEXT_LENGTH` with a warning when that provider
+    does not know the model.
     """
-    ctx = get_metadata_provider().get_context_length(model_label)
+    ctx = get_model_config_provider().get_context_length(model_label)
     if ctx is not None:
         logger.debug("Resolved %r context length: %d", model_label, ctx)
         return ctx
@@ -65,7 +66,7 @@ def get_max_output_tokens(model: str) -> int:
     ctx = _resolve_context_length(model)
     pct_budget = int(ctx * (1 - MAX_INPUT_TOKENS_PCT))
 
-    cap = get_metadata_provider().get_max_output_tokens(model)
+    cap = get_model_config_provider().get_max_output_tokens(model)
     if cap is not None:
         return min(pct_budget, cap)
     return pct_budget
