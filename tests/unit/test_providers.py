@@ -540,6 +540,8 @@ class TestOpenAIProvider:
             "gpt-6-sol",
             "gpt-6-luna",
             "gpt-6.1-sol",
+            "gpt-6.2-astra",
+            "gpt-6.3-astra",
         ):
             assert provider.get_context_length(model) == 1_050_000
             assert provider.get_max_output_tokens(model) == 128_000
@@ -623,12 +625,28 @@ class TestModelRegistryFiles:
 
         # Budgets the root registry must keep in step with the bundled YAML,
         # since an override replaces that file instead of merging with it.
-        assert provider.get_context_length("gpt-5.6-sol") == 1_050_000
-        assert provider.get_max_output_tokens("gpt-5.6-sol") == 128_000
+        assert provider.get_context_length("gpt-5.2") == 400_000
+        assert provider.get_max_output_tokens("gpt-5.2") == 128_000
+        for model in (
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.3-astra",
+        ):
+            assert provider.get_context_length(model) == 1_050_000
+            assert provider.get_max_output_tokens(model) == 128_000
 
         # Same replacement rule from the other side: a bundled-only model has
         # no budget at all while the override is in force.
-        assert provider.get_context_length("gpt-6-astra") is None
+        assert provider.get_context_length("gpt-5.4") is None
+        assert provider.get_max_output_tokens("gpt-5.4") is None
 
 
 class TestAnthropicProvider:

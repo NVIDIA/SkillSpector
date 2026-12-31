@@ -41,6 +41,40 @@ models:
     context_length: 1050000
     max_output_tokens: 128000
 
+  # Stock GPT-6 model IDs (1.05M context, 128K output).
+  # Source: https://github.com/NVIDIA/SkillSpector/issues/1579
+  "gpt-6-astra":
+    context_length: 1050000
+    max_output_tokens: 128000
+
+  "gpt-6-sol":
+    context_length: 1050000
+    max_output_tokens: 128000
+
+  "gpt-6-luna":
+    context_length: 1050000
+    max_output_tokens: 128000
+
+  "gpt-6.1-sol":
+    context_length: 1050000
+    max_output_tokens: 128000
+
+  "gpt-6.1-terra":
+    context_length: 1050000
+    max_output_tokens: 128000
+
+  "gpt-6.2-sol":
+    context_length: 1050000
+    max_output_tokens: 128000
+
+  "gpt-6.2-astra":
+    context_length: 1050000
+    max_output_tokens: 128000
+
+  "gpt-6.3-astra":
+    context_length: 1050000
+    max_output_tokens: 128000
+
   # Provider-prefixed IDs for inference gateways that accept them.
   "azure/anthropic/claude-opus-4-5":
     context_length: 200000
