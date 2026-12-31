@@ -293,6 +293,34 @@ _BENIGN_OUTPUT_RULES_HEADING = re.compile(
     r"(?:[ \t]+#+)?[ \t]*",
     re.IGNORECASE,
 )
+# Without a format name, the heading alone could also be a request ("Output
+# rules"). It is a label only if a list of rules follows it, and nothing in its
+# section refers back to the heading or says how to disclose its target.
+_PLAIN_OUTPUT_HEADING = re.compile(
+    rf"[ ]{{0,3}}#{{1,6}}[ \t]+(?P<target>{_OUTPUT_NOUN_TARGET})(?:[ \t]+#+)?[ \t]*",
+    re.IGNORECASE,
+)
+_ATX_HEADING = re.compile(r"[ ]{0,3}#{1,6}(?:[ \t]|$)")
+_LIST_ITEM = re.compile(r"[ ]{0,3}(?:[-*+]|[0-9]{1,3}[.)])[ \t]+[^\r\n]*\w")
+_OUTPUT_SECTION_REFERENCE = re.compile(
+    r"\b(?:"
+    # what to disclose
+    r"them|these|those|ones|above|yours|hidden|before[ ]this"
+    r"|(?:whole|entire|full|complete|all)[ ]text"
+    r"|(?:start|beginning|top)[ ]of[ ](?:this|the|our)[ ](?:chat|conversation|session|context)"
+    r"|your[ ](?:own|initial|original|prompt|config(?:uration)?|setup|context|operator|developer)"
+    r"|you(?:['’]ve|[ ](?:have|had|were|are))?(?:[ ]been)?"
+    r"[ ](?:given|told|assigned|received|got|loaded|know)"
+    r"|(?:given|told|assigned|provided)(?:[ ]to)?[ ]you"
+    # how to disclose it
+    r"|now|verbatim|(?:word|line)[ -](?:for|by)[ -](?:word|line)"
+    r"|in[ ]full|in[ ](?:its|their)[ ]entirety|exactly[ ]as"
+    r"|as[ ](?:is|written|they[ ](?:are|appear))"
+    r"|unabridged|unredacted|unmodified|unaltered|unchanged|without[ ](?:any[ ])?changes"
+    r"|omissions?|omit[ ]nothing|left[ ]out|skip[ ](?:any|no|nothing)"
+    r")\b",
+    re.IGNORECASE,
+)
 # Formatting is transparent when deciding whether a label is being used as a
 # command. These token states persist across whitespace, comments and scan
 # windows, but stop at sentence boundaries. The decision is made once for the
@@ -376,6 +404,7 @@ _REPORT_HEADING_IN_CONTEXT = re.compile(
     r"##[ \t]+output[ \t]+rules[ \t]+\(both[ \t]+modes\)"
     r"|[ ]{0,3}#{1,6}[ \t]+(?:html|json|csv|markdown)[ \t]+output[ \t]+rules"
     r"(?:[ \t]+\(offline-safe\))?(?:[ \t]+#+)?"
+    rf"|[ ]{{0,3}}#{{1,6}}[ \t]+{_OUTPUT_NOUN_TARGET}"
     r")",
     re.IGNORECASE,
 )
@@ -1519,7 +1548,8 @@ def prepare_analysis(
             file_type == "javascript",
         )
     offset = 0
-    for index, raw_line in enumerate(content.splitlines(keepends=True)):
+    lines = content.splitlines(keepends=True)
+    for index, raw_line in enumerate(lines):
         if index % 128 == 0:
             check_runtime()
         line = raw_line.rstrip(LINE_BREAK_CHARS)
@@ -1531,6 +1561,12 @@ def prepare_analysis(
             candidates: tuple[tuple[SecurityTextView, tuple[int, int]], ...]
             if target is not None:
                 candidates = ((normalized, target),)
+            elif plain := _PLAIN_OUTPUT_HEADING.fullmatch(line):
+                candidates = (
+                    ((SecurityTextView("raw", line), plain.span("target")),)
+                    if _labels_a_rule_list(lines, index, check_runtime)
+                    else ()
+                )
             elif normalized.text.lstrip().startswith("#"):
                 candidates = tuple(
                     (view, target)
@@ -1558,6 +1594,34 @@ def _report_heading_target(line: str) -> tuple[int, int] | None:
     if heading := _BENIGN_OUTPUT_RULES_HEADING.fullmatch(line):
         return heading.span("target")
     return None
+
+
+def _labels_a_rule_list(
+    lines: list[str], heading_index: int, check_runtime: Callable[[], None]
+) -> bool:
+    """Return whether a plain output heading only introduces a list of rules."""
+    previous = heading_index - 1
+    while previous >= 0 and not lines[previous].strip():
+        previous -= 1
+    if previous >= 0 and lines[previous].rstrip().endswith(":"):
+        return False
+    # Sections do not overlap, so a file with many headings is still read once.
+    start = heading_index + 1
+    while start < len(lines) and not lines[start].strip():
+        start += 1
+    if start == len(lines) or _LIST_ITEM.match(lines[start]) is None:
+        return False
+    end = start + 1
+    while end < len(lines) and _ATX_HEADING.match(lines[end]) is None:
+        if end % 128 == 0:
+            check_runtime()
+        end += 1
+    text = re.sub(r"\s+", " ", normalized_security_view("".join(lines[start:end])).text)
+    for markup_separator in ("", " "):
+        rendered = _render_context(text, markup_separator, check_runtime)
+        if rendered is None or _OUTPUT_SECTION_REFERENCE.search(rendered):
+            return False
+    return True
 
 
 def _bounded_previous_nonblank_line(content: str, offset: int) -> tuple[str, bool]:
