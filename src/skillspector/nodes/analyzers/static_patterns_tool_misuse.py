@@ -176,6 +176,7 @@ _PRINTF_FORMAT_WORD_RE = re.compile(r"[-A-Za-z0-9_./*?%\\]{0,64}")
 # separator, a metacharacter the downstream glob model does not handle, or
 # otherwise not provably inert, so the substitution stays undecidable.
 _PRINTF_SAFE_WORD_RE = re.compile(r"[\x01-\x08\x0e-\x1f\x7f-\xffA-Za-z0-9_./*?%<>-]*")
+_CLOSING_DELIMITER_RE = re.compile(r"[`'\"][.,:;!?)]*$")
 _DESTRUCTIVE_COMMAND_BASENAMES = frozenset({"rm", "del", "erase"})
 _QUOTED_GLOB_SENTINEL = "\ue000"
 _DYNAMIC_SHELL_WORD_SENTINEL = "\ue001"
@@ -16604,9 +16605,12 @@ def analyze(
             matched_text if is_direct_shell_true or variable_match is not None else matched
         )
         complete_identity_match = matched_text
+        # A path pattern can run into the closing backtick or quote, plus sentence
+        # punctuation; that is the same command, not a second finding.
+        candidate_identity = _CLOSING_DELIMITER_RE.sub("", candidate_identity.strip())
         candidate_key = (
             line_num,
-            sha256(" ".join(candidate_identity.strip().split()).encode()).hexdigest(),
+            sha256(" ".join(candidate_identity.split()).encode()).hexdigest(),
         )
         existing = tm1_findings_by_key.get(candidate_key)
         if existing is not None:
