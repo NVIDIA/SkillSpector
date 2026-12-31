@@ -30,6 +30,7 @@ from skillspector.artifacts import (
     ArtifactDisposition,
     ArtifactRecord,
     ContentKind,
+    ReferenceKind,
     classify_artifact,
     has_dex_magic,
     has_tar_header,
@@ -53,6 +54,12 @@ from skillspector.python_ast import (
     PythonSourceClassification,
     classify_python_source,
 )
+from skillspector.references import (
+    _MAX_INLINE_IMAGE_BYTES,
+    _MAX_INLINE_IMAGES,
+    _candidate_strings,
+    _normalize_markdown_destination,
+)
 from skillspector.resource_limits import bounded_capacity
 
 ARCHIVE_MAX_DEPTH = 3
@@ -69,6 +76,7 @@ ARCHIVE_MAX_COMPRESSION_RATIO = 100
 ARCHIVE_MAX_SECONDS = 5.0
 ARCHIVE_MAX_METADATA_DEPTH = 32
 ARCHIVE_MAX_VIRTUAL_PATH_BYTES = 65535
+_MAX_INLINE_IMAGE_CANDIDATE_MATCHES = 1024
 
 PYTHON_ZIPAPP_SUFFIXES = frozenset({".pyz", ".pyzw"})
 _ZIP_SIGNATURES = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
@@ -133,6 +141,67 @@ _EXPECTED_SUFFIXES: dict[str, frozenset[str]] = {
 }
 
 
+def _extract_data_image_uris(
+    text: str,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    deadline: float = float("inf"),
+    limitations: set[str] | None = None,
+) -> tuple[list[str], bool]:
+    """Extract bounded active Markdown image data URIs from one text member.
+
+    Reuse the root reference parser so fenced code, inline code, frontmatter,
+    and HTML contexts follow the same inventory rules. This also supports
+    balanced literal parentheses in percent-encoded URL payloads. Candidate,
+    URI byte, and per-member image-count limits remain bounded.
+    """
+    uris: list[str] = []
+    candidates, candidate_limitations = _candidate_strings(text, deadline=deadline, clock=clock)
+    limit_causes = set(candidate_limitations) & {
+        "inline_image_size",
+        "inline_image_markdown",
+        "raw_candidates",
+        "runtime",
+    }
+    if limitations is not None:
+        limitations.update(limit_causes)
+    truncated = bool(limit_causes)
+    raw_matches = 0
+    for raw, _line, _column, _evidence, kind, _is_data_field in candidates:
+        if kind is not ReferenceKind.MARKDOWN_IMAGE:
+            continue
+        uri = _normalize_markdown_destination(raw)
+        if not uri.lower().startswith("data:image/"):
+            continue
+        raw_matches += 1
+        if raw_matches > _MAX_INLINE_IMAGE_CANDIDATE_MATCHES:
+            if limitations is not None:
+                limitations.add("raw_candidates")
+            return uris, True
+        header, separator, _payload = uri.partition(",")
+        if not separator:
+            if limitations is not None:
+                limitations.add("inline_image_invalid")
+            truncated = True
+            continue
+        if len(header) - len("data:image/") > 256:
+            if limitations is not None:
+                limitations.add("inline_image_size")
+            truncated = True
+            continue
+        if len(uri) > _MAX_INLINE_IMAGE_BYTES:
+            if limitations is not None:
+                limitations.add("inline_image_size")
+            truncated = True
+            continue
+        if len(uris) >= _MAX_INLINE_IMAGES:
+            if limitations is not None:
+                limitations.add("inline_images")
+            return uris, True
+        uris.append(uri)
+    return uris, truncated
+
+
 _OFFICE_CONTENT_TYPES_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
 _OFFICE_RELATIONSHIPS_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 _OFFICE_RELATIONSHIP_PREFIXES = (
@@ -186,6 +255,11 @@ class NestedInspectionResult:
     disk_container_events: list[InspectionLedgerEvent] = field(default_factory=list)
     _active_disk_path: str | None = None
     uncompressed_bytes: int = 0
+    # Inline data:image/ URIs keyed by the member virtual path that carries
+    # them (provenance), plus members whose URI list hit the root's bounds.
+    inline_data_images: dict[str, list[str]] = field(default_factory=dict)
+    inline_data_images_truncated: set[str] = field(default_factory=set)
+    inline_data_images_limitations: dict[str, set[str]] = field(default_factory=dict)
     # Exceptions can target a top-level container before a virtual artifact row
     # exists. Preserve their canonical disposition so build_context can apply
     # the same accounting to the outer bundle inventory.
@@ -1102,6 +1176,23 @@ def _record_member(
     result.components.append(virtual_path)
     result.file_cache[virtual_path] = data.decode("utf-8", errors="replace")
     result.raw_file_cache[virtual_path] = data
+    # Inline URIs from text members only; containers and binaries are never
+    # folded by the runner. Same 8-per-source / 1 MB caps as the root manifest.
+    if virtual_type != "binary" and nested_type is None:
+        inline_limitations: set[str] = set()
+        uris, header_truncated = _extract_data_image_uris(
+            result.file_cache[virtual_path],
+            clock=budget.clock,
+            deadline=budget.deadline,
+            limitations=inline_limitations,
+        )
+        kept = [uri for uri in uris if len(uri) <= _MAX_INLINE_IMAGE_BYTES][:_MAX_INLINE_IMAGES]
+        truncated_inline = header_truncated or len(kept) != len(uris)
+        if kept or truncated_inline:
+            result.inline_data_images[virtual_path] = kept
+        if truncated_inline:
+            result.inline_data_images_truncated.add(virtual_path)
+            result.inline_data_images_limitations[virtual_path] = inline_limitations
     result.python_source_classifications[virtual_path] = source_classification
     result.artifact_inventory.append(classify_artifact(virtual_path, data))
     if not complete_content:

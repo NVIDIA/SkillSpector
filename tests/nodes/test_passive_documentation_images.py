@@ -4,6 +4,7 @@
 """Real native graph controls for passive-role admission and retained findings."""
 
 import json
+import os
 
 import pytest
 
@@ -16,7 +17,21 @@ from tests.test_passive_jpeg import _jpeg
     "suffix,payload", [("png", _VALID_PASSIVE_PNG), ("jpg", _jpeg()), ("bmp", _VALID_PASSIVE_BMP)]
 )
 @pytest.mark.parametrize(
-    "role", ["caption", "rendered", "quoted", "mixed", "trailing", "executable"]
+    "role",
+    [
+        "caption",
+        "rendered",
+        "quoted",
+        "mixed",
+        "trailing",
+        pytest.param(
+            "executable",
+            marks=pytest.mark.skipif(
+                os.name != "posix",
+                reason="Windows chmod does not set POSIX executable permission bits",
+            ),
+        ),
+    ],
 )
 def test_native_graph_keeps_image_coverage_separate_from_reference_findings(
     tmp_path, suffix: str, payload: bytes, role: str
