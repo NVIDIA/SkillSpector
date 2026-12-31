@@ -9,6 +9,8 @@
 [![Paper: arXiv 2612.38115](https://img.shields.io/badge/Paper-arXiv%3A2612.38115-B31B1B?logo=arxiv&logoColor=white)](https://arxiv.org/abs/2612.38115)
 [![Python: 3.12–3.15](https://img.shields.io/badge/Python-3.12%E2%80%933.15-8250DF)](#python-installation-notes)
 
+> **Language:** This documentation is in English · Bahasa Indonesia version [here](README.id.md)
+
 ## Overview
 
 AI agent skills (used by Claude Code, Codex CLI, Gemini CLI, etc.) execute with implicit trust and minimal vetting. In the 31,132-skill analyzed subset of the research dataset, **26.1% of skills contain vulnerabilities** and **5.2% show likely malicious intent**.
