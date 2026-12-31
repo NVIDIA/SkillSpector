@@ -330,18 +330,102 @@ def test_secure_open_traverses_search_only_ancestors(tmp_path: Path) -> None:
 def test_resolve_file_rejects_platform_without_safe_open_support(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Scanning must fail closed when neither secure-open implementation is available."""
+    """Scanning must fail closed when no secure-open implementation is available."""
     source = tmp_path / "SKILL.md"
     source.write_text("# Skill", encoding="utf-8")
     handler = InputHandler()
     try:
         monkeypatch.setattr("skillspector.input_handler._HAS_SECURE_DIR_FD", False)
         monkeypatch.setattr("skillspector.input_handler._IS_WINDOWS", False)
+        monkeypatch.setattr("skillspector.input_handler._IS_MACOS", False)
         with pytest.raises(ValueError, match="Secure no-follow file opens are unavailable"):
             handler.resolve(str(source))
         assert handler.temp_dir_for_cleanup() is None
     finally:
         handler.cleanup()
+
+
+def _use_macos_libc_open_at(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Take the macOS path for Python builds whose ``os.open`` lacks ``dir_fd``."""
+    monkeypatch.setattr("skillspector.input_handler._HAS_SECURE_DIR_FD", False)
+    monkeypatch.setattr("skillspector.input_handler._IS_WINDOWS", False)
+    monkeypatch.setattr("skillspector.input_handler._IS_MACOS", True)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="libc openat is a POSIX interface")
+def test_resolve_file_without_dir_fd_reads_through_macos_libc_open_at(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """macOS builds without ``dir_fd`` opens still read an ordinary file."""
+    source = tmp_path / "SKILL.md"
+    source.write_text("# Skill", encoding="utf-8")
+    _use_macos_libc_open_at(monkeypatch)
+    handler = InputHandler()
+    try:
+        resolved, source_type = handler.resolve(str(source))
+        assert source_type == "file"
+        assert (resolved / "SKILL.md").read_text(encoding="utf-8") == "# Skill"
+    finally:
+        handler.cleanup()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="libc openat is a POSIX interface")
+def test_macos_libc_open_at_rejects_symlinked_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = tmp_path / "external_secret.md"
+    secret.write_text("AWS_SECRET=hunter2", encoding="utf-8")
+    symlink = tmp_path / "SKILL.md"
+    try:
+        symlink.symlink_to(secret)
+    except OSError:
+        pytest.skip("symlinks are not supported on this filesystem")
+    _use_macos_libc_open_at(monkeypatch)
+
+    with pytest.raises(ValueError, match="Could not safely open"):
+        _open_regular_file_no_follow(symlink)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="libc openat is a POSIX interface")
+def test_macos_libc_open_at_rejects_parent_replaced_after_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The traversal itself refuses a parent that became a symlink after the pre-check."""
+    external_dir = tmp_path / "external"
+    external_dir.mkdir()
+    (external_dir / "SKILL.md").write_text("AWS_SECRET=hunter2", encoding="utf-8")
+    swapped_parent = tmp_path / "skill"
+    try:
+        swapped_parent.symlink_to(external_dir, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks are not supported on this filesystem")
+    _use_macos_libc_open_at(monkeypatch)
+    monkeypatch.setattr("skillspector.input_handler._has_symlinked_parent", lambda _path: False)
+
+    with pytest.raises(ValueError, match="Could not safely open"):
+        _open_regular_file_no_follow(swapped_parent / "SKILL.md")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="libc openat is a POSIX interface")
+def test_macos_libc_open_at_reports_missing_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_macos_libc_open_at(monkeypatch)
+
+    with pytest.raises(FileNotFoundError, match="File not found"):
+        _open_regular_file_no_follow(tmp_path / "missing.md")
+
+
+def test_macos_without_libc_open_at_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "SKILL.md"
+    source.write_text("# Skill", encoding="utf-8")
+    _use_macos_libc_open_at(monkeypatch)
+    monkeypatch.setattr("skillspector.input_handler._macos_libc_open_at", lambda: None)
+
+    with pytest.raises(ValueError, match="Secure no-follow file opens are unavailable"):
+        _open_regular_file_no_follow(source)
 
 
 def test_windows_no_follow_open_reads_verified_regular_file(
