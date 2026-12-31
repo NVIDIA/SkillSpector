@@ -10,6 +10,7 @@
 * fix(static): match the P2 hidden-comment, P5 recipe and TM1 SQL-construction rules in linear time, so a few kilobytes of repeated heads and anchors no longer exhaust their matching limit and drop later findings behind partial coverage
 * fix(static): check letter-spaced P3/P4 phrases, the PE3 OAuth result suffix and SC2 trusted hosts in linear time, so a crafted letter-spaced phrase, long trailing whitespace or a long dotted run can no longer stall a scan in these untimed checks
 * fix(static): recognize literal Markdown fence examples without hiding unresolved commands in neighboring code spans
+* feat(static): add Windows commands to TM1 and PE2: deleting a drive root, `Windows`, `Users`, `Program Files` or the current user's profile with `rd`/`rmdir /s` or `del`/`erase` (`/s`, `/q` or `/f`), and elevation with `runas /user:<administrator|admin|system>`
 * fix(bh3): report a bundled settings `sandbox` block that turns the sandbox off, turns off filesystem isolation or names commands to run outside it (#1203)
 * fix(e1): report outbound uploads made with Ruby (`Net::HTTP.post`, `Net::HTTP::Post.new`, HTTParty/RestClient/Faraday `post`/`put`) and Go (`http.Post`, `http.PostForm`, `client.Post("https://...")`, `http.NewRequest` with POST/PUT/PATCH) HTTP clients as External Transmission; read-only `get` requests are not reported
 * fix(sc1): stop reporting the requirement ranges recorded inside `package-lock.json` and `npm-shrinkwrap.json` as unpinned dependencies; the lockfile pins every install, and `package.json` ranges are still reported (#1104)

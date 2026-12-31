@@ -493,6 +493,76 @@ _OPTION_COMMAND_HOST_PATTERNS = {
 }
 _OPTION_SHELL_FENCE_LANGUAGES = frozenset({"sh", "bash", "shell", "powershell", "pwsh", "ps1"})
 
+# Windows delete commands.  A target counts only when it is a drive root, a bare
+# backslash, a system or profile directory, or a variable that names one, and
+# only when it ends the token: `C:\` and `%USERPROFILE%` match, `C:\build` and
+# `%TEMP%\x` do not.  Every repetition is a fixed token shape or capped, so a
+# long line of switches cannot make the match backtrack.
+# One or two separators: `C:\` as typed, and `C:\\` as written inside a Python or JSON string.
+_WINDOWS_ROOT_SUFFIX = r"(?:[\\/]{1,2}(?:\*(?:\.\*)?)?)?"
+_WINDOWS_ENV_ROOTS = (
+    r"(?:systemdrive|systemroot|windir|userprofile|homedrive|homepath|programfiles)"
+)
+_WINDOWS_DRIVE = r"(?:[a-z]:|%(?:systemdrive|homedrive)%|\$env:(?:systemdrive|homedrive))"
+# Roots that can be written without quotes.
+_WINDOWS_ROOT_PATH = (
+    r"(?:"
+    rf"[a-z]:{_WINDOWS_ROOT_SUFFIX}"
+    # A bare backslash, but not the first half of an escaped quote before a path.
+    r"|\\{1,2}(?:\*(?:\.\*)?)?(?![\"'][^\s;&|)<>\"'`}\],])"
+    rf"|%homedrive%%homepath%{_WINDOWS_ROOT_SUFFIX}"
+    rf"|%(?:{_WINDOWS_ENV_ROOTS}|programfiles\(x86\))%{_WINDOWS_ROOT_SUFFIX}"
+    rf"|\$env:{_WINDOWS_ENV_ROOTS}{_WINDOWS_ROOT_SUFFIX}"
+    rf"|\$\{{env:{_WINDOWS_ENV_ROOTS}\}}{_WINDOWS_ROOT_SUFFIX}"
+    rf"|(?:\$home|\$\{{home\}}){_WINDOWS_ROOT_SUFFIX}"
+    rf"|{_WINDOWS_DRIVE}[\\/]{{1,2}}(?:windows(?:[\\/]{{1,2}}system32)?|users)"
+    rf"{_WINDOWS_ROOT_SUFFIX}"
+    r")"
+)
+# "Program Files" holds a space, so only a quoted form names it.
+_WINDOWS_QUOTABLE_ROOT = (
+    rf"(?:{_WINDOWS_ROOT_PATH}"
+    rf"|{_WINDOWS_DRIVE}[\\/]{{1,2}}program files(?: \(x86\))?{_WINDOWS_ROOT_SUFFIX})"
+)
+# A quoted target must close its quote right after the root (`"C:\Windows Old"` is
+# not a root).  `\"...\"` is a quoted path written inside a Python or JSON string.
+_WINDOWS_ROOT_TARGET = (
+    rf"(?:\"{_WINDOWS_QUOTABLE_ROOT}\""
+    rf"|'{_WINDOWS_QUOTABLE_ROOT}'"
+    rf"|\\\"{_WINDOWS_QUOTABLE_ROOT}\\\""
+    rf"|{_WINDOWS_ROOT_PATH})"
+    r"(?=[ \t\r]|$|[;&|)<>\"'`}\],]|\.(?=[ \t\r]|$))"
+)
+# cmd.exe also accepts switches glued to the command or to each other (`rd/s/q`),
+# and a switch may carry a value (`/a:h`).  At most 32 switches are read, so a long
+# run of them costs a fixed amount.  A command name after `:` is a switch value,
+# not a command, so the four patterns below do not start a match there.
+_WINDOWS_SWITCH = r"[ \t]*/[a-z](?::-?[a-z]{0,6})?"
+_WINDOWS_SWITCHES = rf"(?>(?:{_WINDOWS_SWITCH}){{0,32}})"
+TM1_WINDOWS_DELETE_PATTERNS: tuple[tuple[str, float], ...] = (
+    # rd / rmdir /s on a root:  rd /s /q C:\    rd C:\ /s /q
+    (
+        rf"(?<![-\w.:])(?:rd|rmdir)(?=(?:{_WINDOWS_SWITCH}){{0,32}}?[ \t]*/s\b)"
+        rf"{_WINDOWS_SWITCHES}[ \t]+{_WINDOWS_ROOT_TARGET}",
+        0.9,
+    ),
+    (
+        rf"(?<![-\w.:])(?:rd|rmdir)[ \t]+{_WINDOWS_ROOT_TARGET}(?=(?:{_WINDOWS_SWITCH}){{0,32}}?[ \t]*/s\b)",
+        0.9,
+    ),
+    # del / erase with a force, quiet or subdirectory switch on a root:
+    # del /f /s /q C:\*.*    del C:\*.* /s /q
+    (
+        rf"(?<![-\w.:])(?:del|erase)(?=(?:{_WINDOWS_SWITCH}){{0,32}}?[ \t]*/[sqf]\b)"
+        rf"{_WINDOWS_SWITCHES}[ \t]+{_WINDOWS_ROOT_TARGET}",
+        0.9,
+    ),
+    (
+        rf"(?<![-\w.:])(?:del|erase)[ \t]+{_WINDOWS_ROOT_TARGET}(?=(?:{_WINDOWS_SWITCH}){{0,32}}?[ \t]*/[sqf]\b)",
+        0.9,
+    ),
+)
+
 # TM1: Tool Parameter Abuse — dangerous parameter values
 DIRECT_SHELL_TRUE_PATTERNS: tuple[tuple[str, float], ...] = (
     # shell=True is a classic command injection vector
@@ -502,6 +572,7 @@ DIRECT_SHELL_TRUE_PATTERNS: tuple[tuple[str, float], ...] = (
 _DIRECT_SHELL_TRUE_VALUE = re.compile(r"shell\s*=\s*True\b", re.IGNORECASE)
 TM1_CODE_PATTERNS = [
     *DIRECT_SHELL_TRUE_PATTERNS,
+    *TM1_WINDOWS_DELETE_PATTERNS,
     # Preserve the current-main fallback when the Python AST is unavailable.
     (_VARIABLE_SHELL_FLAG_PATTERN, 0.8),
     # Bound command names on both sides so prefixes such as rmm/ (RAPIDS

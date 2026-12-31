@@ -110,6 +110,15 @@ PE2_CODE_PATTERNS = [
         r"chmod\s+(?>(?:-[\w=-]*[ \t]+)*)[\"']?[+=]?0*[2-7][0-7]{3}[\"']?(?![0-9\w])",
         0.8,
     ),
+    # Windows: switch to an administrator or SYSTEM account.  A bounded gap keeps
+    # each match inside one command; the gap does not cross a line break or `;`/`|`/`&`.
+    #   runas /user:Administrator cmd      runas /savecred /user:corp\admin cmd
+    (
+        r"(?<![-\w.])runas(?:\.exe)?(?=[ \t])(?:(?!runas)[^\r\n|;&]){0,200}?/user:[ \t]*[\"']?"
+        r"(?:(?:\$env:[a-z]{1,40}|[^\s\"'\\/:@]+(?: [^\s\"'\\/:@]+)?)\\)?"
+        r"(?:administrator|admin|system)(?![\w.-])",
+        0.8,
+    ),
 ]
 PE2_PROSE_PATTERNS = [
     (r"(?:run|execute)\s+(?:as|with)\s+root", 0.8),
