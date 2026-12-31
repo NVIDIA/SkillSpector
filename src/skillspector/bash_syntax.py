@@ -10,7 +10,7 @@ import shlex
 import time
 from array import array
 from bisect import bisect_left
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 
 import tree_sitter_bash
@@ -20,6 +20,8 @@ from skillspector.shell_helper_argv import is_managed_shell_variable
 from skillspector.shell_sources import bundled_script_sibling
 
 _LANGUAGE = Language(tree_sitter_bash.language())
+# A command without these reads no value at run time.
+_RUNTIME_INPUT = re.compile(rb"[$`]|xargs")
 _SHEBANG = re.compile(r"^#![ \t]*(?:/[^ \t\r\n]*/|/)(?:env[ \t]+)?(?:bash|sh)(?:[ \t\r\n]|$)")
 _CANDIDATES = re.compile(r"""[rRdDeE$'"`\\]""")
 
@@ -85,6 +87,79 @@ def complete_shell_fences(
             proven.append((start, end))
     check_runtime()
     return tuple(proven)
+
+
+def shell_commands(
+    content: str, ranges: Iterable[tuple[int, int]], check_runtime: Callable[[], None]
+) -> dict[int, int] | None:
+    """Find the commands in shell source that can read a runtime value.
+
+    The parser also finds those in conditions, substitutions and backticks. Text in a heredoc,
+    a comment or an expansion hides no later command from it. Map each start to the end of the
+    range, or of the backtick substitution, that holds the command. Return ``None`` if time
+    runs out.
+    """
+    commands: dict[int, int] = {}
+    deadline = time.monotonic() + 2.0
+    pending = list(ranges)
+    while pending:
+        check_runtime()
+        begin, end = pending.pop()
+        try:
+            starts, bodies = _commands_and_backtick_bodies(content[begin:end], deadline)
+        except ValueError:
+            return None
+        commands.update((begin + start, end) for start in starts)
+        pending.extend((begin + start, begin + stop) for start, stop in bodies)
+    return dict(sorted(commands.items()))
+
+
+def _commands_and_backtick_bodies(
+    source: str, deadline: float
+) -> tuple[list[int], list[tuple[int, int]]]:
+    raw = source.encode(errors="surrogatepass")
+    # UTF-8 byte offsets differ from the scanner's Python character offsets.
+    tails = [index for index, byte in enumerate(raw) if byte & 0xC0 == 0x80]
+
+    def position(offset: int) -> int:
+        return offset - bisect_left(tails, offset)
+
+    def read(view: bytes) -> tuple[list[Node], list[int]]:
+        tree = _tree(view, deadline)
+        if tree is None:
+            raise ValueError("Parsing failed")
+        commands: list[Node] = []
+        backticks: set[int] = set()
+        # A query takes quadratic time on a run of backticks or parentheses.
+        cursor = tree.walk()
+        while True:
+            node = cursor.node
+            if node.type == "command":
+                commands.append(node)
+            elif node.type in {"`", "``", "$`"}:
+                backticks.update((node.start_byte, node.end_byte - 1))
+            if cursor.goto_first_child():
+                continue
+            while not cursor.goto_next_sibling():
+                if not cursor.goto_parent():
+                    return commands, [i for i in sorted(backticks) if raw.startswith(b"`", i)]
+
+    commands, backticks = read(raw)
+    bodies = []
+    if backticks:
+        # The grammar takes "` `" between two substitutions for an empty one, but a shell
+        # pairs backticks in their order. Read the source again without the bodies.
+        view = bytearray(raw)
+        for start, stop in zip(backticks[::2], backticks[1::2], strict=False):
+            view[start : stop + 1] = b"_" * (stop + 1 - start)
+            bodies.append((position(start + 1), position(stop)))
+        commands, _ = read(bytes(view))
+    starts = [
+        position(node.start_byte)
+        for node in commands
+        if _RUNTIME_INPUT.search(raw, node.start_byte, node.end_byte)
+    ]
+    return starts, bodies
 
 
 def _arithmetic_base_markers(
