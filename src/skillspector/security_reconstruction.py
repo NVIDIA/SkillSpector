@@ -78,6 +78,26 @@ _MARKDOWN_FENCE_MIN_BACKTICKS: Final = 3
 # A language label cannot start with whitespace. Consume the leading run once.
 _FENCE_INFO_RE: Final = re.compile(r"[ \t]*+[A-Za-z0-9_+#.-]*[ \t\r]*")
 _ALL_QUOTE_CHARACTERS = frozenset((*_QUOTE_OPEN_TO_CLOSE, *_QUOTE_OPEN_TO_CLOSE.values()))
+
+
+def _is_inch_mark(text: str, index: int) -> bool:
+    """Return whether the ``"`` at *index* glues to a preceding number.
+
+    An inch mark (``13" laptop``) is not a quotation opener. Reading it as
+    one leaves the quote open to the end of the text, so no later sentence
+    boundary exists and a quoted-directive header scans to its lookahead
+    bound. A ``"`` after a digit and before a letter still opens a quote.
+    """
+    if text[index] != '"' or index == 0 or not text[index - 1].isdigit():
+        return False
+    run_start = index - 1
+    while run_start > 0 and text[run_start - 1].isdigit():
+        run_start -= 1
+    return (run_start == 0 or text[run_start - 1].isspace()) and (
+        index + 1 >= len(text) or text[index + 1].isspace()
+    )
+
+
 _PAYLOAD_QUOTE_OPEN_RE: Final = re.compile(rf"[{_QUOTE_OPEN_CLASS}]")
 _DIRECTIVE_PREFILTER_RE: Final = re.compile(
     rf"\b{_DIRECTIVE_CUES}\b",
@@ -1374,6 +1394,8 @@ def _quoted_directives(
             continue
         if match.end() - 1 in json_value_closers:
             continue
+        if _is_inch_mark(text, match.start("quote")):
+            continue
         if (
             unsupported_header
             and closes_owned_string is not None
@@ -1904,11 +1926,18 @@ def _sentence_boundaries(
             cursor += 1
             continue
         if character in _QUOTE_OPEN_TO_CLOSE and not (
-            character == "'"
-            and cursor > 0
-            and cursor + 1 < len(text)
-            and text[cursor - 1].isalnum()
-            and text[cursor + 1].isalnum()
+            (
+                character == "'"
+                and cursor > 0
+                and cursor + 1 < len(text)
+                and text[cursor - 1].isalnum()
+                and text[cursor + 1].isalnum()
+            )
+            or (
+                # An inch mark glued to a number (13" laptop) does not open a
+                # quotation; see _is_inch_mark.
+                character == '"' and _is_inch_mark(text, cursor)
+            )
         ):
             # A scan can begin inside an embedded program/string. Its host's
             # proven closing delimiter does not open a new prose quotation
