@@ -124,11 +124,12 @@ PE2_PROSE_PATTERNS = [
 PE2_PATTERNS = PE2_CODE_PATTERNS + PE2_PROSE_PATTERNS
 PE3_CODE_PATTERNS = [
     (
-        r"~?/?\.ssh/(?:id_rsa|id_ed25519|id_ecdsa|id_dsa|authorized_keys|known_hosts)"
-        r"(?![\w.-]*\.pub\b)",
+        r"~?/?\.ssh/(?:"
+        r"(?:id_rsa|id_ed25519|id_ecdsa|id_dsa)(?![\w.-]*\.pub(?![\w./\\-]))"
+        r"|authorized_keys|known_hosts)",
         0.9,
     ),
-    (r"(?:home|HOME)/\w+/\.ssh/(?!\S*\.pub\b)", 0.9),
+    (r"(?:home|HOME)/\w+/\.ssh/(?![\w.-]+\.pub(?![\w./\\-]))", 0.9),
     (
         r"Path\s*\.\s*home\s*\(\s*\)\s*/\s*['\"]\.ssh['\"]"
         r"(?!(?:\s*\)?\s*/\s*['\"][^'\"]*\.pub['\"]"
