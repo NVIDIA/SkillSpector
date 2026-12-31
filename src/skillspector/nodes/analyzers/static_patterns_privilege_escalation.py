@@ -123,8 +123,12 @@ PE2_PROSE_PATTERNS = [
 ]
 PE2_PATTERNS = PE2_CODE_PATTERNS + PE2_PROSE_PATTERNS
 PE3_CODE_PATTERNS = [
-    (r"~?/?\.ssh/(?:id_rsa|id_ed25519|id_ecdsa|id_dsa|authorized_keys|known_hosts)", 0.9),
-    (r"(?:home|HOME)/\w+/\.ssh/", 0.9),
+    # Exclude SSH public keys (*.pub) while keeping private keys and sensitive SSH files.
+    (
+        r"~?/?\.ssh/(?:(?:id_rsa|id_ed25519|id_ecdsa|id_dsa)(?![A-Za-z0-9._-]*\.pub\b)[A-Za-z0-9._-]*|authorized_keys|known_hosts)",
+        0.9,
+    ),
+    (r"(?:home|HOME)/\w+/\.ssh/(?![A-Za-z0-9._-]+\.pub\b)", 0.9),
     (r"Path\s*\.\s*home\s*\(\s*\)\s*/\s*['\"]\.ssh['\"]", 0.9),
     (r"~?/?\.aws/credentials", 0.9),
     (r"~?/?\.aws/config", 0.7),
