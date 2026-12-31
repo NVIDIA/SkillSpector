@@ -43,14 +43,11 @@ from __future__ import annotations
 import json
 import os
 import ssl
-from functools import cached_property
+from functools import cache, cached_property
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
-import anthropic
 import httpx
-from langchain_anthropic import ChatAnthropic
-from langchain_core.language_models.chat_models import BaseChatModel
 from pydantic import SecretStr
 
 from skillspector.inference_usage import (
@@ -58,11 +55,11 @@ from skillspector.inference_usage import (
     retained_chat_model_controls,
 )
 from skillspector.providers import registry
-from skillspector.providers.chat_models import (
-    resolve_reasoning_effort,
-    resolve_sampling_parameters,
-)
 from skillspector.providers.structured_output import rejects_forced_tool_call
+
+if TYPE_CHECKING:
+    import anthropic
+    from langchain_core.language_models.chat_models import BaseChatModel
 
 REGISTRY_PATH = str(Path(__file__).with_name("model_registry.yaml"))
 
@@ -163,57 +160,78 @@ def _ssl_verify() -> Literal[True] | ssl.SSLContext:
     return ssl.create_default_context(cafile=value)
 
 
-class _ChatAnthropicProxy(ChatAnthropic):
-    """``ChatAnthropic`` subclass that routes requests through a custom proxy."""
+def _load_chat_anthropic() -> Any:
+    from langchain_anthropic import ChatAnthropic
 
-    _proxy_endpoint_url: str = ""
-    _proxy_bearer_token: str = ""
-    _proxy_ssl_verify: Literal[True] | ssl.SSLContext = True
+    return ChatAnthropic
 
-    def __init__(self, *, proxy_endpoint_url: str, proxy_bearer_token: str, **kwargs: Any):
-        if httpx.URL(proxy_endpoint_url).scheme != "https":
-            raise ValueError("ANTHROPIC_PROXY_ENDPOINT_URL must use HTTPS")
-        verify = _ssl_verify()
-        super().__init__(**kwargs)
-        object.__setattr__(self, "_proxy_endpoint_url", proxy_endpoint_url)
-        object.__setattr__(self, "_proxy_bearer_token", proxy_bearer_token)
-        object.__setattr__(self, "_proxy_ssl_verify", verify)
 
-    @cached_property
-    def _client(self) -> anthropic.Client:  # type: ignore[override]
-        params = self._client_params
-        transport = _ProxyTransport(
-            self._proxy_endpoint_url,
-            self._proxy_bearer_token,
-            verify=self._proxy_ssl_verify,
-        )
-        http_client = httpx.Client(transport=transport)
-        return anthropic.Client(
-            api_key=params["api_key"],
-            base_url=params.get("base_url"),
-            max_retries=params.get("max_retries", 2),
-            default_headers=params.get("default_headers"),
-            timeout=params.get("timeout"),
-            http_client=http_client,
-        )
+@cache
+def _chat_anthropic_proxy_cls() -> type[Any]:
+    import anthropic
+    from langchain_anthropic import ChatAnthropic
 
-    @cached_property
-    def _async_client(self) -> anthropic.AsyncClient:  # type: ignore[override]
-        params = self._client_params
-        transport = _ProxyAsyncTransport(
-            self._proxy_endpoint_url,
-            self._proxy_bearer_token,
-            verify=self._proxy_ssl_verify,
-        )
-        http_client = httpx.AsyncClient(transport=transport)
-        return anthropic.AsyncClient(
-            api_key=params["api_key"],
-            base_url=params.get("base_url"),
-            max_retries=params.get("max_retries", 2),
-            default_headers=params.get("default_headers"),
-            timeout=params.get("timeout"),
-            http_client=http_client,
-        )
+    class _ChatAnthropicProxy(ChatAnthropic):
+        """``ChatAnthropic`` subclass that routes requests through a custom proxy."""
+
+        _proxy_endpoint_url: str = ""
+        _proxy_bearer_token: str = ""
+        _proxy_ssl_verify: Literal[True] | ssl.SSLContext = True
+
+        def __init__(self, *, proxy_endpoint_url: str, proxy_bearer_token: str, **kwargs: Any):
+            if httpx.URL(proxy_endpoint_url).scheme != "https":
+                raise ValueError("ANTHROPIC_PROXY_ENDPOINT_URL must use HTTPS")
+            verify = _ssl_verify()
+            super().__init__(**kwargs)
+            object.__setattr__(self, "_proxy_endpoint_url", proxy_endpoint_url)
+            object.__setattr__(self, "_proxy_bearer_token", proxy_bearer_token)
+            object.__setattr__(self, "_proxy_ssl_verify", verify)
+
+        @cached_property
+        def _client(self) -> anthropic.Client:
+            params = self._client_params
+            transport = _ProxyTransport(
+                self._proxy_endpoint_url,
+                self._proxy_bearer_token,
+                verify=self._proxy_ssl_verify,
+            )
+            http_client = httpx.Client(transport=transport)
+            return anthropic.Client(
+                api_key=params["api_key"],
+                base_url=params.get("base_url"),
+                max_retries=params.get("max_retries", 2),
+                default_headers=params.get("default_headers"),
+                timeout=params.get("timeout"),
+                http_client=http_client,
+            )
+
+        @cached_property
+        def _async_client(self) -> anthropic.AsyncClient:
+            params = self._client_params
+            transport = _ProxyAsyncTransport(
+                self._proxy_endpoint_url,
+                self._proxy_bearer_token,
+                verify=self._proxy_ssl_verify,
+            )
+            http_client = httpx.AsyncClient(transport=transport)
+            return anthropic.AsyncClient(
+                api_key=params["api_key"],
+                base_url=params.get("base_url"),
+                max_retries=params.get("max_retries", 2),
+                default_headers=params.get("default_headers"),
+                timeout=params.get("timeout"),
+                http_client=http_client,
+            )
+
+    return _ChatAnthropicProxy
+
+
+def __getattr__(name: str) -> Any:
+    if name == "_ChatAnthropicProxy":
+        return _chat_anthropic_proxy_cls()
+    if name == "ChatAnthropic":
+        return _load_chat_anthropic()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class AnthropicProxyProvider:
@@ -253,12 +271,18 @@ class AnthropicProxyProvider:
             "default_request_timeout": timeout,
             "stop_sequences": None,
         }
+        from skillspector.providers.chat_models import (
+            resolve_reasoning_effort,
+            resolve_sampling_parameters,
+        )
+
         effort = resolve_reasoning_effort()
         if effort is not None:
             kwargs["effort"] = effort
         sampling_parameters = resolve_sampling_parameters(model)
         kwargs.update(sampling_parameters)
-        chat_model = _ChatAnthropicProxy(**kwargs)
+        proxy_cls = globals().get("_ChatAnthropicProxy") or _chat_anthropic_proxy_cls()
+        chat_model = cast("BaseChatModel", proxy_cls(**kwargs))
         register_chat_model_controls(
             chat_model,
             retained_chat_model_controls(

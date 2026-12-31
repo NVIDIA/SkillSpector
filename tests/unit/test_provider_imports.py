@@ -48,7 +48,22 @@ def _run_python(code: str, *, provider: str) -> subprocess.CompletedProcess[str]
     )
 
 
-@pytest.mark.parametrize("provider", ["nv_build", ""])
+@pytest.mark.parametrize(
+    "provider",
+    [
+        "nv_build",
+        "",
+        "openai",
+        "anthropic",
+        "anthropic_proxy",
+        "bedrock",
+        "gemini",
+        "azure_openai",
+        "openai_compatible",
+        "ollama",
+        "minimax",
+    ],
+)
 def test_metadata_import_does_not_load_chat_client_stack(provider: str) -> None:
     result = _run_python(
         "import sys\n"
@@ -62,8 +77,14 @@ def test_metadata_import_does_not_load_chat_client_stack(provider: str) -> None:
         "        'skillspector.providers.chat_models',\n"
         "        'langchain_openai',\n"
         "        'langchain_anthropic',\n"
+        "        'langchain_aws',\n"
         "        'openai',\n"
         "        'anthropic',\n"
+        "        'boto3',\n"
+        "        'botocore',\n"
+        "        'google.auth',\n"
+        "        'tiktoken',\n"
+        "        'tiktoken_ext',\n"
         "    )\n"
         "    if name in sys.modules\n"
         "]\n"

@@ -23,16 +23,13 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-
-from langchain_core.language_models.chat_models import BaseChatModel
+from typing import TYPE_CHECKING
 
 from skillspector.providers import registry
-from skillspector.providers.chat_models import (
-    UnsupportedControlError,
-    create_openai_compatible_chat_model,
-    resolve_reasoning_effort,
-)
-from skillspector.providers.minimax.chat_model import MiniMaxChatOpenAI
+from skillspector.providers._controls import resolve_reasoning_effort
+
+if TYPE_CHECKING:
+    from langchain_core.language_models.chat_models import BaseChatModel
 
 MINIMAX_GLOBAL_BASE_URL = "https://api.minimax.io/v1"
 MINIMAX_CN_BASE_URL = "https://api.minimaxi.com/v1"
@@ -77,6 +74,12 @@ class MiniMaxProvider:
         timeout: float | None = 120,
     ) -> BaseChatModel | None:
         """Create a chat model for the selected MiniMax endpoint."""
+        from skillspector.providers.chat_models import (
+            UnsupportedControlError,
+            create_openai_compatible_chat_model,
+        )
+        from skillspector.providers.minimax.chat_model import MiniMaxChatOpenAI
+
         effort = resolve_reasoning_effort()
         allowed_efforts = ("low", "medium", "high", "xhigh", "max")
         if model == "MiniMax-M3.1-Flash" and effort and effort not in allowed_efforts:

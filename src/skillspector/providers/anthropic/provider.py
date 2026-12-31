@@ -31,12 +31,10 @@ API (unlike ``anthropic_proxy``, which targets Vertex raw-predict).
 from __future__ import annotations
 
 import os
-from functools import cached_property
+from functools import cache, cached_property
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
-from langchain_anthropic import ChatAnthropic
-from langchain_core.language_models.chat_models import BaseChatModel
 from pydantic import SecretStr
 
 from skillspector.inference_usage import (
@@ -44,11 +42,10 @@ from skillspector.inference_usage import (
     retained_chat_model_controls,
 )
 from skillspector.providers import registry
-from skillspector.providers.chat_models import (
-    resolve_reasoning_effort,
-    resolve_sampling_parameters,
-)
 from skillspector.providers.structured_output import rejects_forced_tool_call
+
+if TYPE_CHECKING:
+    from langchain_core.language_models.chat_models import BaseChatModel
 
 # Default endpoint; overridden by ``ANTHROPIC_BASE_URL`` when set.
 ANTHROPIC_BASE_URL = "https://api.anthropic.com"
@@ -60,14 +57,34 @@ def _use_bearer_auth() -> bool:
     return os.environ.get("ANTHROPIC_AUTH_SCHEME", "").strip().lower() == "bearer"
 
 
-class _ChatAnthropicBearer(ChatAnthropic):
-    """Sends the credential as ``Authorization: Bearer`` instead of ``x-api-key``."""
+def _load_chat_anthropic() -> Any:
+    from langchain_anthropic import ChatAnthropic
 
-    @cached_property
-    def _client_params(self) -> dict[str, Any]:
-        params = super()._client_params
-        params["auth_token"] = params.pop("api_key")
-        return params
+    return ChatAnthropic
+
+
+@cache
+def _chat_anthropic_bearer_cls() -> type[Any]:
+    from langchain_anthropic import ChatAnthropic
+
+    class _ChatAnthropicBearer(ChatAnthropic):
+        """Sends the credential as ``Authorization: Bearer`` instead of ``x-api-key``."""
+
+        @cached_property
+        def _client_params(self) -> dict[str, Any]:
+            params = super()._client_params
+            params["auth_token"] = params.pop("api_key")
+            return params
+
+    return _ChatAnthropicBearer
+
+
+def __getattr__(name: str) -> Any:
+    if name == "ChatAnthropic":
+        return _load_chat_anthropic()
+    if name == "_ChatAnthropicBearer":
+        return _chat_anthropic_bearer_cls()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class AnthropicProvider:
@@ -108,6 +125,11 @@ class AnthropicProvider:
             "timeout": timeout,
             "stop": None,
         }
+        from skillspector.providers.chat_models import (
+            resolve_reasoning_effort,
+            resolve_sampling_parameters,
+        )
+
         effort = resolve_reasoning_effort()
         if effort is not None:
             kwargs["effort"] = effort
@@ -117,8 +139,11 @@ class AnthropicProvider:
             model, native_anthropic=endpoint.rstrip("/") == ANTHROPIC_BASE_URL
         )
         kwargs.update(sampling_parameters)
-        chat_model_cls = _ChatAnthropicBearer if _use_bearer_auth() else ChatAnthropic
-        chat_model = chat_model_cls(**kwargs)
+        if _use_bearer_auth():
+            chat_model_cls = globals().get("_ChatAnthropicBearer") or _chat_anthropic_bearer_cls()
+        else:
+            chat_model_cls = globals().get("ChatAnthropic") or _load_chat_anthropic()
+        chat_model = cast("BaseChatModel", chat_model_cls(**kwargs))
         register_chat_model_controls(
             chat_model,
             retained_chat_model_controls(

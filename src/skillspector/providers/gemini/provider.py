@@ -36,17 +36,24 @@ import os
 import re
 import threading
 from collections.abc import Callable, Mapping
+from functools import cache
 from pathlib import Path
 from time import monotonic
-from typing import ClassVar
-
-import google.auth
-from google.auth.exceptions import DefaultCredentialsError, RefreshError
-from google.auth.transport.requests import Request
-from langchain_core.language_models.chat_models import BaseChatModel
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from skillspector.providers import registry
-from skillspector.providers.chat_models import create_openai_compatible_chat_model
+
+if TYPE_CHECKING:
+    import google.auth
+    from google.auth.transport.requests import Request
+    from langchain_core.language_models.chat_models import BaseChatModel
+
+
+def _load_create_openai_compatible_chat_model() -> Any:
+    from skillspector.providers.chat_models import create_openai_compatible_chat_model
+
+    return create_openai_compatible_chat_model
+
 
 REGISTRY_PATH = str(Path(__file__).with_name("model_registry.yaml"))
 
@@ -119,36 +126,51 @@ def _remaining_seconds(deadline: float | None) -> float | None:
     return remaining
 
 
-class _BoundedRequest(Request):
-    """Google-auth request transport capped by a shared deadline."""
+@cache
+def _bounded_request_cls() -> type[Any]:
+    from google.auth.transport.requests import Request
 
-    def __init__(self, deadline: float | None) -> None:
-        super().__init__()
-        self._deadline = deadline
+    class _BoundedRequest(Request):
+        """Google-auth request transport capped by a shared deadline."""
 
-    def __call__(
-        self,
-        url: str,
-        method: str = "GET",
-        body: bytes | None = None,
-        headers: Mapping[str, str] | None = None,
-        timeout: float | None = 120,
-        **kwargs: object,
-    ) -> object:
-        remaining = _remaining_seconds(self._deadline)
-        request_timeout = (
-            timeout
-            if remaining is None
-            else remaining
-            if timeout is None
-            else min(timeout, remaining)
-        )
-        return super().__call__(url, method, body, headers, request_timeout, **kwargs)
+        def __init__(self, deadline: float | None) -> None:
+            super().__init__()
+            self._deadline = deadline
+
+        def __call__(
+            self,
+            url: str,
+            method: str = "GET",
+            body: bytes | None = None,
+            headers: Mapping[str, str] | None = None,
+            timeout: float | None = 120,
+            **kwargs: object,
+        ) -> object:
+            remaining = _remaining_seconds(self._deadline)
+            request_timeout = (
+                timeout
+                if remaining is None
+                else remaining
+                if timeout is None
+                else min(timeout, remaining)
+            )
+            return super().__call__(url, method, body, headers, request_timeout, **kwargs)
+
+    return _BoundedRequest
 
 
-def _bounded_request(deadline: float | None) -> _BoundedRequest:
+def _bounded_request(deadline: float | None) -> Any:
     """Build one ADC request transport that caps HTTP timeouts at *deadline*."""
-    return _BoundedRequest(deadline)
+    request_cls = globals().get("_BoundedRequest") or _bounded_request_cls()
+    return request_cls(deadline)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "_BoundedRequest":
+        return _bounded_request_cls()
+    if name == "create_openai_compatible_chat_model":
+        return _load_create_openai_compatible_chat_model()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _run_auth_operation[T](deadline: float | None, operation: Callable[[], T]) -> T:
@@ -195,6 +217,8 @@ def _discover_default_credentials(
     deadline: float | None, request: Request
 ) -> tuple[google.auth.credentials.Credentials, str | None]:
     """Run ADC discovery without exposing a late result."""
+    import google.auth
+
     return _run_auth_operation(
         deadline,
         lambda: google.auth.default(
@@ -205,6 +229,8 @@ def _discover_default_credentials(
 
 def _get_credentials(deadline: float | None) -> str:
     # ponytail: cache ADC credentials and refresh under a lock only when invalid/expired
+    from google.auth.exceptions import DefaultCredentialsError, RefreshError
+
     global _CACHED_CREDENTIALS
     creds = _CACHED_CREDENTIALS
     if creds is not None and getattr(creds, "valid", False):
@@ -298,7 +324,11 @@ class GeminiProvider:
             default_headers["x-goog-user-project"] = quota_project
 
         remaining = _remaining_seconds(deadline)
-        chat_model = create_openai_compatible_chat_model(
+        create_model = (
+            globals().get("create_openai_compatible_chat_model")
+            or _load_create_openai_compatible_chat_model()
+        )
+        chat_model = create_model(
             model=wire_model,
             credentials=credentials,
             max_tokens=max_tokens,
@@ -306,7 +336,7 @@ class GeminiProvider:
             default_headers=default_headers,
         )
         _remaining_seconds(deadline)
-        return chat_model
+        return cast("BaseChatModel | None", chat_model)
 
     def get_context_length(self, model: str) -> int | None:
         bare_model = model.removeprefix("google/")
