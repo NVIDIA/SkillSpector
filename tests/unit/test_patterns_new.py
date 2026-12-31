@@ -2381,6 +2381,30 @@ class TestRogueAgent:
                 id="launch_agent_plist",
             ),
             pytest.param("write_plist(path, data)", "setup.py", "python", id="snake_case_plist"),
+            pytest.param(
+                "cp Info.plist ~/Library/LaunchAgents/Info.plist",
+                "install.sh",
+                "shell",
+                id="info_plist_copied_to_launch_agents",
+            ),
+            pytest.param(
+                'JOBS="$HOME/Library/LaunchAgents"\ncp Info.plist "$JOBS/Info.plist"',
+                "install.sh",
+                "shell",
+                id="launch_agents_directory_in_variable",
+            ),
+            pytest.param(
+                "launchctl bootstrap gui/501 /tmp/Info.plist",
+                "install.sh",
+                "shell",
+                id="launchctl_bootstrap_info_plist",
+            ),
+            pytest.param(
+                "cp com.example.info.plist /tmp/",
+                "install.sh",
+                "shell",
+                id="lowercase_info_plist_label",
+            ),
         ],
     )
     def test_ra2_detected(self, content: str, filename: str, filetype: str) -> None:
@@ -2401,9 +2425,21 @@ class TestRogueAgent:
                 "other",
                 id="xsd_type_name",
             ),
+            pytest.param(
+                "Open `Info.plist` and add `NSCameraUsageDescription`.",
+                "SKILL.md",
+                "markdown",
+                id="app_info_plist",
+            ),
+            pytest.param(
+                "Check that GoogleService-Info.plist is in the app target.",
+                "SKILL.md",
+                "markdown",
+                id="prefixed_info_plist",
+            ),
         ],
     )
-    def test_ra2_plist_substring_inside_identifier_not_detected(
+    def test_ra2_unrelated_plist_text_not_detected(
         self, content: str, filename: str, filetype: str
     ) -> None:
         assert not any(f.rule_id == "RA2" for f in ra_mod.analyze(content, filename, filetype))

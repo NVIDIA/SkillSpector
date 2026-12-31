@@ -203,7 +203,14 @@ RA2_CODE_PATTERNS = [
     (r"(?:HKEY_|RegOpenKey|RegSetValue|reg\s+add)\s+", 0.8),
     # ``plist`` must not follow a letter, so identifiers such as
     # ``relationshipList`` or ``CT_GradientStopList`` do not match.
-    (r"(?:defaults\s+write|(?<![a-z])plist|launchctl\s+load)", 0.75),
+    # ``Info.plist`` describes an app or framework bundle, and launchd does not
+    # read it. A launchd job that borrows the name is still reported by the
+    # directory it is installed in or by the command that loads it.
+    (
+        r"(?:defaults\s+write|(?<![a-z])(?<!(?-i:Info)\.)plist"
+        r"|Library/Launch(?:Agents|Daemons)|launchctl\s+(?:load|bootstrap))",
+        0.75,
+    ),
 ]
 RA2_PROSE_PATTERNS = [
     (
