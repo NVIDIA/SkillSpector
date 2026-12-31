@@ -90,6 +90,17 @@ models:
   "gpt-6.1-sol":
     context_length: 1050000
     max_output_tokens: 128000
+  # GPT-6.2 Sol and GPT-6.1 Terra (verified 2026-12-09 against
+  # developers.openai.com/api/docs/models/gpt-6.2-sol and
+  # developers.openai.com/api/docs/models/gpt-6.1-terra; OpenAI's named
+  # replacements for gpt-5 and gpt-5-mini on the deprecations page):
+  # 1.05M context, 128K output.
+  "gpt-6.2-sol":
+    context_length: 1050000
+    max_output_tokens: 128000
+  "gpt-6.1-terra":
+    context_length: 1050000
+    max_output_tokens: 128000
 
   "gemini-3.5-flash":
     context_length: 1048576
