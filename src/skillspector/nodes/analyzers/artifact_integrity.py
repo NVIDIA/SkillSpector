@@ -47,6 +47,7 @@ from .static_patterns_prompt_injection import (
     BOUNDARYLESS_P3_P4_PATTERNS,
     COMPILED_P3_PATTERNS,
     COMPILED_P4_PATTERNS,
+    is_emoji_zwj,
 )
 from .static_runner import MAX_FINDINGS_PER_ANALYZER, MAX_FINDINGS_PER_ARTIFACT
 
@@ -942,9 +943,10 @@ def _text_signals(
         if index % _RUNTIME_CHECK_INTERVAL_CHARS == 0:
             budget.check_runtime()
         category = unicodedata.category(character)
-        if character == "\u00ad" or (
-            category in {"Cf", "Cc"} and character not in _ALLOWED_FORMAT_CHARACTERS
-        ):
+        if (
+            character == "\u00ad"
+            or (category in {"Cf", "Cc"} and character not in _ALLOWED_FORMAT_CHARACTERS)
+        ) and not is_emoji_zwj(content, index):
             ignored_characters += 1
 
         if character == "\x00" and first_nul_line is None:
