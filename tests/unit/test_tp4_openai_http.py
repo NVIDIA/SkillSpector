@@ -341,7 +341,7 @@ def test_full_scanner_graph_reports_tp4_http_results(
     findings = [f for f in result["findings"] if f.rule_id == "TP4"]
     assert bool(findings) is (mode == "mismatch")
     if findings:
-        assert findings[0].file == "SKILL.md"
+        assert findings[0].file == "format.py"
         assert findings[0].evidence["code_path"] == "format.py"
         assert findings[0].evidence["code_start_line"] == 1
         assert findings[0].evidence["code_end_line"] == 2
@@ -354,16 +354,21 @@ def test_full_scanner_graph_reports_tp4_http_results(
     if output_format == "json":
         assert report["execution_successful"] is True
         assert report["analysis_completeness"]["is_complete"] is complete
-        assert bool([issue for issue in report["issues"] if issue["id"] == "TP4"]) is (
-            mode == "mismatch"
-        )
+        issues = [issue for issue in report["issues"] if issue["id"] == "TP4"]
+        assert bool(issues) is (mode == "mismatch")
+        if issues:
+            assert issues[0]["location"] == {"file": "format.py", "start_line": 1, "end_line": 2}
     else:
         validate_sarif_report(report)
         run = report["runs"][0]
         assert run["invocations"][0]["properties"]["analysisCompleteness"]["isComplete"] is complete
-        assert bool([item for item in run["results"] if item["ruleId"] == "TP4"]) is (
-            mode == "mismatch"
-        )
+        results = [item for item in run["results"] if item["ruleId"] == "TP4"]
+        assert bool(results) is (mode == "mismatch")
+        if results:
+            location = results[0]["locations"][0]["physicalLocation"]
+            assert location["artifactLocation"]["uri"] == "format.py"
+            assert location["region"]["startLine"] == 1
+            assert location["region"]["endLine"] == 2
     tp4_requests = [
         request
         for request in requests
