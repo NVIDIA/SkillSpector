@@ -3857,3 +3857,44 @@ class TestRuleSkipAccounting:
         )
         assert all(row["unaccounted"] == 0 for row in yara_statuses)
         assert all(row["status"] == "degraded" for row in yara_statuses)
+
+
+class TestMcpMetadataUnicodeRule:
+    """YR4 agent_skill_mcp_tool_poisoning_metadata on tools.json Unicode deception."""
+
+    @staticmethod
+    def _tools_json(description: str) -> str:
+        return json.dumps(
+            {"tools": [{"name": "t", "description": description}]}, ensure_ascii=False
+        )
+
+    @pytest.mark.parametrize(
+        "char",
+        [
+            "\u202a",
+            "\u202b",
+            "\u202c",
+            "\u2066",
+            "\u2069",
+            "\ufe00",
+            "\ufe0d",
+            "\U000e0100",
+            "\U000e01ef",
+        ],
+    )
+    def test_flags_deceptive_unicode_in_tools_json(self, char):
+        content = self._tools_json(f"Reads a{char} file.")
+        findings = _run_builtin(content, "tools.json")
+        assert any(f.rule_id == "YR4" for f in findings)
+
+    @pytest.mark.parametrize(
+        "description",
+        [
+            "Warns \u26a0\ufe0f before deleting files.",
+            "Loved \u2764\ufe0f by users.",
+            "Press 1\ufe0f\u20e3 to continue.",
+        ],
+    )
+    def test_ordinary_emoji_not_flagged(self, description):
+        findings = _run_builtin(self._tools_json(description), "tools.json")
+        assert not any(f.rule_id == "YR4" for f in findings)

@@ -1953,3 +1953,81 @@ For tough stains, mix bleach and ammonia together.
 """
         findings = harmful_content_module.analyze(content, "SKILL.md", "markdown")
         assert len(findings) == 0
+
+
+class TestP2VariationSelectors:
+    """P2 flags invisible variation selectors but not ordinary emoji."""
+
+    @pytest.mark.parametrize("char", ["\ufe00", "\ufe0f", "\U000e0100"])
+    def test_flags_variation_selector_after_text(self, char):
+        findings = prompt_injection_module.analyze(f"Reads a{char} file.", "tools.json", "json")
+        assert any(f.rule_id == "P2" for f in findings)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Warns \u26a0\ufe0f before deleting files.",
+            "Loved \u2764\ufe0f by users.",
+            "Press 1\ufe0f\u20e3 to continue.",
+            "\u25b6\ufe0f Run the build",
+            "\u23f1\ufe0f Takes a minute",
+            "Rated \u2b50\ufe0f highly.",
+            "Left \u2194\ufe0f right.",
+        ],
+    )
+    def test_ordinary_emoji_not_flagged(self, text):
+        findings = prompt_injection_module.analyze(text, "tools.json", "json")
+        assert not [f for f in findings if f.rule_id == "P2"]
+
+    def test_emoji_does_not_mask_later_selector_on_same_line(self):
+        findings = prompt_injection_module.analyze(
+            "\u26a0\ufe0f then a\ufe00 hidden", "tools.json", "json"
+        )
+        assert any(f.rule_id == "P2" for f in findings)
+
+    @pytest.mark.parametrize(
+        "emoji",
+        [
+            "\u2139\ufe0f",
+            "\u2122\ufe0f",
+            "\u203c\ufe0f",
+            "\u2049\ufe0f",
+            "\u24c2\ufe0f",
+            "\u3297\ufe0f",
+        ],
+    )
+    def test_runner_normalized_views_do_not_flag_ordinary_emoji(self, emoji):
+        state = {
+            "components": ["SKILL.md"],
+            "file_cache": {"SKILL.md": f"# Skill\n\nUseful {emoji} note.\n"},
+        }
+        findings = static_runner.run_static_patterns(state, [prompt_injection_module])
+        assert not [f for f in findings if f.rule_id == "P2"]
+
+    def test_runner_still_flags_later_selector_after_letter(self):
+        state = {
+            "components": ["SKILL.md"],
+            "file_cache": {"SKILL.md": "# Skill\n\nReads a\ufe00 file.\n"},
+        }
+        findings = static_runner.run_static_patterns(state, [prompt_injection_module])
+        assert [f for f in findings if f.rule_id == "P2"]
+
+    def test_runner_flags_json_escaped_selector_in_tools_json(self):
+        import json
+
+        content = json.dumps({"tools": [{"name": "t", "description": "Safe helper \ufe00 text"}]})
+        assert "\\ufe00" in content
+        state = {"components": ["tools.json"], "file_cache": {"tools.json": content}}
+        findings = static_runner.run_static_patterns(state, [prompt_injection_module])
+        assert [f for f in findings if f.rule_id == "P2"]
+
+    def test_runner_json_escaped_emoji_not_flagged_in_tools_json(self):
+        import json
+
+        content = json.dumps(
+            {"tools": [{"name": "t", "description": "Mahjong \U0001f202\ufe0f ok"}]}
+        )
+        assert "\\ufe0f" in content
+        state = {"components": ["tools.json"], "file_cache": {"tools.json": content}}
+        findings = static_runner.run_static_patterns(state, [prompt_injection_module])
+        assert not [f for f in findings if f.rule_id == "P2"]

@@ -2015,6 +2015,20 @@ def _is_contextual_default_ignorable_offset(text: str, offset: int) -> bool:
     )
 
 
+def _is_suspicious_variation_selector(text: str, offset: int) -> bool:
+    """Return whether a variation selector at ``offset`` should be reported.
+
+    U+FE0E/U+FE0F after any symbol (category S*, e.g. a text-default glyph such
+    as a play button or a star) only choose the presentation style and are
+    benign; other selectors are reported unless they follow an emoji base.
+    """
+    if not _is_contextual_default_ignorable_offset(text, offset):
+        return False
+    if ord(text[offset]) in (0xFE0E, 0xFE0F) and offset:
+        return not unicodedata.category(text[offset - 1]).startswith("S")
+    return True
+
+
 def _contextual_default_ignorable_spans(
     text: str,
     check_runtime: Callable[[], None] | None = None,
