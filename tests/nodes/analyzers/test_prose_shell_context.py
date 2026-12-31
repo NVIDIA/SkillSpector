@@ -1231,3 +1231,39 @@ def test_yaml_scalar_and_python_fence_keep_executable_values() -> None:
     assert tm.bounded_parse_diagnostic(
         script + '\n```sh\nsh -c "$CMD"\n```\n', lambda: None, file_type="markdown"
     )
+
+
+def test_french_elisions_in_markdown_prose_do_not_open_shell_quotes() -> None:
+    skill = (
+        "---\n"
+        "name: x\n"
+        "description: Livre du code.\n"
+        "---\n\n"
+        "# Notes\n\n"
+        "- Rapport d'abord : montre ce que tu vas committer/fusionner, agis après le OK.\n"
+        '> Sur `backend/securite` : `git add <fichiers>` → `git commit -m "Backend : '
+        'durcissement sécurité (…)"` (auteur `alice`, zéro trailer) → `git checkout main` '
+        '→ `git merge --no-ff backend/securite -m "Fusion …"`.\n'
+        "> Puis : `git log -1 --format='%an <%ae> — %s'` pour confirmer l'auteur et "
+        "l'absence de trailer. Build vert.\n"
+        "- C'est qu'il n'y a jusqu'ici s'il m'en t'en j'ai lorsqu'on puisqu'on.\n"
+    )
+    result = static_runner.run_static_patterns_with_ledger(
+        {"components": ["SKILL.md"], "file_cache": {"SKILL.md": skill}}, [tm]
+    )
+    assert result["findings"] == []
+    assert result["inspection_ledger"][0]["outcome"] is LedgerOutcome.COMPLETED
+    assert tm.bounded_parse_diagnostic(skill, lambda: None, file_type="markdown") is None
+
+
+@pytest.mark.parametrize(
+    "command_line",
+    [
+        "echo l'x'\n",
+        "echo d'foo' && rm -rf /\n",
+        "sh -c l'x' \"$CMD\"\n",
+    ],
+)
+def test_shell_quotes_after_elision_like_prefix_stay_quotes(command_line: str) -> None:
+    projected = tm._markdown_shell_text(command_line, lambda: None, word_apostrophes=True)
+    assert projected.count("'") == command_line.count("'")
