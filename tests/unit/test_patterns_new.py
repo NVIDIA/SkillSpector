@@ -392,6 +392,35 @@ class TestExcessiveAgency:
         findings = ea_mod.analyze(content, "SKILL.md", "markdown")
         assert any(finding.rule_id == "EA5" for finding in findings)
 
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "llama-cli -m llama-3.1-8b-q4_k_m.gguf -f notes.txt",
+            "llama-cli --model mistral-7b-instruct.gguf",
+            "llama-cli --model=mistral-7b.GGUF",
+            "llama-cli -m ./models/llama-3.gguf",
+        ],
+    )
+    def test_ea5_local_gguf_model_file_is_not_flagged(self, command: str) -> None:
+        content = f"```bash\n{command}\n```"
+        findings = ea_mod.analyze(content, "SKILL.md", "markdown")
+        assert not any(finding.rule_id == "EA5" for finding in findings)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "llama-cli -m llama-3.gguf --model gpt-5",
+            "llama-cli -m llama-3.gguf && aider --model claude-3-7-sonnet",
+            "llama-cli -m llama-3.gguf-hosted",
+            "claude -p 'Review' -m local.gguf",
+            "codex exec 'Fix' -m local.gguf",
+        ],
+    )
+    def test_ea5_gguf_does_not_hide_hosted_model_selection(self, command: str) -> None:
+        content = f"```bash\n{command}\n```"
+        findings = ea_mod.analyze(content, "SKILL.md", "markdown")
+        assert any(finding.rule_id == "EA5" for finding in findings)
+
 
 # ── Output Handling (OH1–OH3) ──────────────────────────────────────────
 
