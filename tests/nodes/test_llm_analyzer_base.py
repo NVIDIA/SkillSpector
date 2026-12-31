@@ -97,6 +97,7 @@ from skillspector.llm_utils import (
     AgentCLIChatModel,
     StructuredOutputParseError,
     _StructuredAgentCLIModel,
+    flatten_prompt_input,
     run_async,
 )
 from skillspector.models import Finding
@@ -804,7 +805,7 @@ class TestProviderRetryOutcomes:
             "capped.py": iter([_StructuredResponseValidationError()] * 3 + [provider_error]),
         }
 
-        def fail(batch: Batch, _prompt: str) -> None:
+        def fail(batch: Batch, _prompt: str, _messages: object = None) -> None:
             raise next(sequences[batch.file_path])
 
         analyzer = LLMAnalyzerBase(base_prompt="test", model="nvidia/openai/gpt-oss-120b")
@@ -2603,9 +2604,9 @@ class TestARunBatches:
 
         num_batches = 100
 
-        async def _delayed_ainvoke(prompt: str) -> LLMAnalysisResult:
+        async def _delayed_ainvoke(prompt: object) -> LLMAnalysisResult:
             await asyncio.sleep(random.uniform(0.001, 0.02))
-            for line in prompt.splitlines():
+            for line in flatten_prompt_input(prompt).splitlines():  # type: ignore[arg-type]
                 if line.startswith("## File: "):
                     filename = line.removeprefix("## File: ").strip()
                     idx = int(filename.removesuffix(".py").removeprefix("file_"))
@@ -2646,8 +2647,8 @@ class TestARunBatches:
     async def test_failed_batch_does_not_abort_the_others(self) -> None:
         """A transient failure costs only its own batch, not the whole fan-out."""
 
-        async def _flaky_ainvoke(prompt: str) -> LLMAnalysisResult:
-            if "b.py" in prompt:
+        async def _flaky_ainvoke(prompt: object) -> LLMAnalysisResult:
+            if "b.py" in flatten_prompt_input(prompt):  # type: ignore[arg-type]
                 raise RuntimeError("429 Too Many Requests")
             return LLMAnalysisResult(findings=[])
 
@@ -4479,6 +4480,7 @@ def _plain_recovery_analyzer(monkeypatch, answer, *, model="custom/vendor-model-
     requests = []
 
     def respond(_runnable, prompt):
+        prompt = flatten_prompt_input(prompt)
         field = prompt.rsplit("Requested field: ", 1)[1].split(".", 1)[0]
         identity = json.loads(
             prompt.rsplit("Item and already established fields: ", 1)[1].splitlines()[0]
@@ -4496,7 +4498,7 @@ def _plain_recovery_analyzer(monkeypatch, answer, *, model="custom/vendor-model-
     async def arespond(runnable, prompt):
         return respond(runnable, prompt)
 
-    def malformed(_batch, _prompt):
+    def malformed(_batch, _prompt, _messages=None):
         cause = StructuredOutputParseError(
             "Completed prose",
             issue=ResponseIssue.INVALID_JSON,
@@ -4504,8 +4506,8 @@ def _plain_recovery_analyzer(monkeypatch, answer, *, model="custom/vendor-model-
         )
         raise _StructuredResponseValidationError(cause.issue) from cause
 
-    async def amalformed(batch, prompt):
-        return malformed(batch, prompt)
+    async def amalformed(batch, prompt, messages=None):
+        return malformed(batch, prompt, messages)
 
     async def asleep(_delay):
         pass
@@ -4690,7 +4692,7 @@ def test_plain_recovery_changed_repair_uses_only_original_assessment(monkeypatch
     analyzer, _ = _plain_recovery_analyzer(monkeypatch, _recovery_answers)
     original = '{"findings": [{"rule_id": "TEST-1" "severity": "HIGH"}]}'
 
-    def initial(_batch, _prompt):
+    def initial(_batch, _prompt, _messages=None):
         cause = StructuredOutputParseError(
             "punctuation", repair_text=original, recovery_text=original
         )
