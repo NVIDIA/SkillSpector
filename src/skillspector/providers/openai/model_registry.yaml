@@ -90,6 +90,14 @@ models:
   "gpt-6.1-sol":
     context_length: 1050000
     max_output_tokens: 128000
+  # GPT-6.2 and GPT-6.3 Astra (1.05M context, 128K output).
+  # Source: https://github.com/NVIDIA/SkillSpector/issues/1579
+  "gpt-6.2-astra":
+    context_length: 1050000
+    max_output_tokens: 128000
+  "gpt-6.3-astra":
+    context_length: 1050000
+    max_output_tokens: 128000
 
   "gemini-3.5-flash":
     context_length: 1048576

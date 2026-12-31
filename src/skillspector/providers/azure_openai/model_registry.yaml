@@ -90,3 +90,18 @@ models:
   "gpt-6.1-sol":
     context_length: 1050000
     max_output_tokens: 128000
+  # GPT-6.1 Terra, GPT-6.2 Sol and Astra, and GPT-6.3 Astra use the OpenAI
+  # budgets when the deployment name matches (1.05M context, 128K output).
+  # Source: https://github.com/NVIDIA/SkillSpector/issues/1579
+  "gpt-6.1-terra":
+    context_length: 1050000
+    max_output_tokens: 128000
+  "gpt-6.2-sol":
+    context_length: 1050000
+    max_output_tokens: 128000
+  "gpt-6.2-astra":
+    context_length: 1050000
+    max_output_tokens: 128000
+  "gpt-6.3-astra":
+    context_length: 1050000
+    max_output_tokens: 128000
