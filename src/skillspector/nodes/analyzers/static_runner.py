@@ -1782,6 +1782,24 @@ class _StaticScanMetrics(dict[str, int | float]):
     pattern_limits: tuple[_StaticResourceLimitError, ...] = ()
 
 
+_JAVASCRIPT_FAMILY_SOURCE_TYPES = {
+    "jsx": "javascript",
+    "tsx": "tsx",
+    "mts": "typescript",
+    "cts": "typescript",
+}
+
+
+def _structured_source_type(path: str, file_type: str) -> str:
+    """Return the grammar type for structural string ownership proof."""
+    if file_type != "other":
+        return file_type
+    basename = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if "." not in basename:
+        return file_type
+    return _JAVASCRIPT_FAMILY_SOURCE_TYPES.get(basename.rsplit(".", 1)[-1], file_type)
+
+
 def _parser_source_type(path: str, file_type: str, module: object) -> str:
     # Finding applicability keeps its established inventory type.
     if file_type != "other":
@@ -1794,12 +1812,7 @@ def _parser_source_type(path: str, file_type: str, module: object) -> str:
         and getattr(module, "USES_BATCH_SOURCE_TYPE", False) is True
     ):
         return "batch"
-    return {
-        "jsx": "javascript",
-        "tsx": "tsx",
-        "mts": "typescript",
-        "cts": "typescript",
-    }.get(lower_path.rsplit(".", 1)[-1], file_type)
+    return _structured_source_type(path, file_type)
 
 
 def _bounded_parser_incomplete(
@@ -3405,7 +3418,7 @@ def _scan_declared_marker_views(
         if file_type == "python"
         else StructuredStringClosers(
             content,
-            file_type,
+            _structured_source_type(path, file_type),
             check_runtime,
             shell_quote_closers=shell_quote_closers if file_type == "shell" else None,
         )

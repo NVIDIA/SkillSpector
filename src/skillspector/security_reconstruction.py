@@ -1214,15 +1214,18 @@ class StructuredStringClosers:
             return set()
         if self._file_type == "shell" and self._shell_quote_closers is not None:
             return self._shell_quote_closers()
-        if self._file_type == "javascript":
-            program = parse_javascript_source(content, self._check_runtime)
+        if self._file_type in {"javascript", "typescript", "tsx"}:
+            program = parse_javascript_source(content, self._check_runtime, dialect=self._file_type)
             if program is None:
                 return set()
-            return {
-                program.span(node)[1] - 1
-                for node in program.nodes
-                if node.type in {"string", "template_string"}
-            }
+            closers: set[int] = set()
+            for node in program.nodes:
+                if node.type not in {"string", "template_string"}:
+                    continue
+                start, end = program.span(node)
+                if end > start and content[start] in "'\"`" and content[end - 1] == content[start]:
+                    closers.add(end - 1)
+            return closers
         if self._file_type == "json":
 
             def reject_constant(value: str) -> None:
