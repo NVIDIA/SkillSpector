@@ -2635,8 +2635,8 @@ def test_build_context_image_inventory_and_text_cache(tmp_path: Path) -> None:
     assert truncated is False
 
 
-def test_inline_url_encoded_badge_does_not_force_partial(tmp_path: Path) -> None:
-    """RFC 2397 percent-escaped payloads decode; percent signs are not base64."""
+def test_inline_url_encoded_badge_preserves_opaque_coverage(tmp_path: Path) -> None:
+    """Percent-escaped SVG decodes, but unsupported image text stays opaque."""
     (tmp_path / "SKILL.md").write_text(
         "---\nname: badge\ndescription: d\n---\n\n"
         "![badge](data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3C%2Fsvg%3E)\n",
@@ -2646,7 +2646,11 @@ def test_inline_url_encoded_badge_does_not_force_partial(tmp_path: Path) -> None
     result = build_context({"skill_path": str(tmp_path)})
 
     assert result["image_inventory"]["inline_images"]
-    assert "SKILL.md" not in result["image_inline_text_cache"]
+    assert result["image_inline_text_cache"]["SKILL.md"] == (
+        "",
+        False,
+        LedgerReason.OPAQUE_CONTENT.value,
+    )
 
 
 def test_inline_base64_decode_failure_records_reason(tmp_path: Path) -> None:
