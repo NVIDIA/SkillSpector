@@ -294,6 +294,10 @@ def _is_model_switch_command(command: str) -> bool:
             value = tokens[index + 1]
         elif token.startswith(("-m=", "--model=")):
             value = token.split("=", 1)[1]
+        # A .gguf value is a local weights file (llama.cpp and similar), not a
+        # hosted model, so it selects no external provider.
+        if value and value.lower().endswith(".gguf"):
+            continue
         if value and _EA5_MODEL_VALUE.match(value):
             return True
     return False
