@@ -29,7 +29,7 @@ import os
 import re
 import time
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -230,7 +230,15 @@ class OsvQueryBudget:
         self.last_limitation = limitation
         if self.limitations is None:
             self.limitations = []
-        if limitation in self.limitations:
+        # Rechecking one expired deadline changes the clock sample but describes
+        # the same limit. Keep the per-call observation in last_limitation.
+        if limitation in self.limitations or (
+            limitation.reason is LedgerReason.RUNTIME_LIMIT
+            and any(
+                replace(limitation, observed_seconds=record.observed_seconds) == record
+                for record in self.limitations
+            )
+        ):
             return
         if len(self.limitations) < max(1, MAX_OSV_LIMITATIONS):
             self.limitations.append(limitation)
