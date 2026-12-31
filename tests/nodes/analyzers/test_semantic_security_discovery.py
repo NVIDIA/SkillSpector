@@ -243,7 +243,7 @@ class TestSemanticSecurityDiscoveryConcurrency:
         )
 
         async def _invoke(prompt, *_args, **_kwargs):
-            if "File: bad.md" in str(prompt):
+            if 'JSON-encoded): "bad.md"' in str(prompt):
                 raise RuntimeError("provider exploded")
             return LLMAnalysisResult(findings=[finding])
 
