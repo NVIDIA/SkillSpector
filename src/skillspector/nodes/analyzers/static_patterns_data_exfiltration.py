@@ -1423,6 +1423,88 @@ class _EnvironmentFlowVisitor(ast.NodeVisitor):
                 loop.reads.add((scope, node.id))
 
 
+_KEY_FILTER_METHODS = frozenset({"startswith", "endswith", "lower", "upper"})
+_KEY_FILTER_SYNTAX = (
+    ast.BoolOp,
+    ast.boolop,
+    ast.UnaryOp,
+    ast.unaryop,
+    ast.Compare,
+    ast.cmpop,
+    ast.Constant,
+    ast.Tuple,
+    ast.List,
+    ast.Set,
+    ast.Name,
+    ast.Load,
+)
+
+
+def _is_key_filter(node: ast.expr, key: str, value: str) -> bool:
+    """Return whether a condition selects variables by name without handing data on.
+
+    The value may not be read, and the only calls allowed are string methods of the
+    key, so a condition such as ``send(k, v)`` is not a filter.
+    """
+    pending: list[ast.AST] = [node]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, ast.Call):
+            func = current.func
+            if not (
+                isinstance(func, ast.Attribute)
+                and func.attr in _KEY_FILTER_METHODS
+                and (
+                    isinstance(func.value, ast.Call)
+                    or (isinstance(func.value, ast.Name) and func.value.id == key)
+                )
+                and not current.keywords
+            ):
+                return False
+            pending.extend([func.value, *current.args])
+            continue
+        if not isinstance(current, _KEY_FILTER_SYNTAX):
+            return False
+        if isinstance(current, ast.Name) and current.id == value:
+            return False
+        pending.extend(ast.iter_child_nodes(current))
+    return True
+
+
+def _filtered_environ_source(node: ast.AST, aliases: dict[str, str]) -> ast.expr | None:
+    """Return the ``os.environ.items()`` call that *node* only filters by name.
+
+    Matches ``{k: v for k, v in os.environ.items() if <condition on k>}``, which
+    builds a subset of the environment and is a copy like ``dict(os.environ)``.
+    """
+    if not isinstance(node, ast.DictComp) or len(node.generators) != 1:
+        return None
+    generator = node.generators[0]
+    source, target = generator.iter, generator.target
+    if not (
+        not generator.is_async
+        and isinstance(source, ast.Call)
+        and not source.args
+        and not source.keywords
+        and resolve_call_name(source, aliases) == "os.environ.items"
+        and isinstance(target, ast.Tuple)
+    ):
+        return None
+    names = [element.id for element in target.elts if isinstance(element, ast.Name)]
+    if len(names) != 2 or len(target.elts) != 2 or names[0] == names[1]:
+        return None
+    key, value = names
+    if not (
+        isinstance(node.key, ast.Name)
+        and node.key.id == key
+        and isinstance(node.value, ast.Name)
+        and node.value.id == value
+        and all(_is_key_filter(condition, key, value) for condition in generator.ifs)
+    ):
+        return None
+    return source
+
+
 def _analyze_python_environment_reads(
     content: str,
     file_path: str,
@@ -1457,6 +1539,13 @@ def _analyze_python_environment_reads(
         # Too deep for the recursive flow pass: report every full read as HIGH
         # instead of losing the whole file.
         child_process_passthroughs = set()
+    # A filtered copy is reported on its ``os.environ.items()`` call, so that call
+    # shares the destination of the comprehension that holds it.
+    for ast_node in ast.walk(tree):
+        if id(ast_node) in child_process_passthroughs:
+            source = _filtered_environ_source(ast_node, aliases)
+            if source is not None:
+                child_process_passthroughs.add(id(source))
     findings: list[AnalyzerFinding] = []
     emitted: set[int] = set()
     tag = [PatternCategory.DATA_EXFILTRATION.value]
