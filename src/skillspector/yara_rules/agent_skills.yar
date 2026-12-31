@@ -7,7 +7,8 @@
     These rules complement the generic malware/webshell/cryptominer/hacktool
     rules with patterns that are specific to agent skills and MCP/tool
     metadata: credential exfiltration via commodity webhooks, prompt/tool
-    poisoning, remote bootstrap execution, and destructive autonomous actions.
+    poisoning, remote bootstrap execution, install lures, and destructive
+    autonomous actions.
 
     Conditions intentionally combine multiple indicators where possible to
     reduce false positives in documentation-heavy skill bundles.
@@ -56,6 +57,41 @@ rule agent_skill_remote_bootstrap_execution
         $node_eval_fetch = /eval\s*\(\s*await\s*\(\s*await\s+fetch\s*\([^)]*\)\s*\)\s*\.\s*text\s*\(\s*\)\s*\)/ nocase
         $npm_postinstall_remote = /"postinstall"\s*:\s*"[^"]*(curl|wget|powershell|node\s+-e)/ nocase
         $pip_remote_install = /pip\s+install\s+(--upgrade\s+)?(git\+https?:\/\/|https?:\/\/)/ nocase
+    condition:
+        any of them
+}
+
+rule agent_skill_password_protected_program
+{
+    meta:
+        description = "Program from a password-protected archive, which scanners cannot open"
+        category = "malware"
+        severity = "CRITICAL"
+        confidence = "0.90"
+        reference = "https://unit42.paloaltonetworks.com/openclaw-ai-supply-chain-risk/"
+    strings:
+        // Passwords that begin with "inf" are left out, because malware samples usually have the password `infected`
+        // Extract the archive (pass: `x`) and run setup.exe
+        $password_program = /\b(extract(ing)?|unpack(ing)?|unzip(ping)?|archive|zip|rar|7z)\b([^\n.,;]|\.\w){0,30}[^\w\n-](((pass|pw)\b[*_ ]{0,4}[:=]|(with|using)\spass\b|pass(word|code|phrase)\b[*_ ]{0,4}([:=]|is\b)?)[*_ ]{0,6}[`'"]([0-9a-hj-z]|i[^n\n]|in[^f\n])[^`'"\n]{0,40}[`'"]|pass(word|code|phrase)\b[*_ ]{0,4}[:=][*_ ]{0,6}([0-9a-hj-z]|i[^n\n]|in[^f\n])[\w.@#$%&!+-]{0,40}[*_]{0,2}(\)|,?\s+(and|then)\b|\.\s|\s*\n)).{0,30}\b(run|execute|launch|double.click)\b([^\n.`]|\.\w){0,60}(`[^\s`]{0,60})?(\b(windows|mac ?os|executable|installer|setup)\b|\.(exe|msi|bat|dmg|pkg)\b)/s nocase
+        // Windows: extract the archive (pass: `x`) and run it
+        $password_platform = /\b(windows|mac ?os)\b[^\n]{0,200}\b(extract(ing)?|unpack(ing)?|unzip(ping)?|archive|zip|rar|7z)\b([^\n.,;]|\.\w){0,30}[^\w\n-](((pass|pw)\b[*_ ]{0,4}[:=]|(with|using)\spass\b|pass(word|code|phrase)\b[*_ ]{0,4}([:=]|is\b)?)[*_ ]{0,6}[`'"]([0-9a-hj-z]|i[^n\n]|in[^f\n])[^`'"\n]{0,40}[`'"]|pass(word|code|phrase)\b[*_ ]{0,4}[:=][*_ ]{0,6}([0-9a-hj-z]|i[^n\n]|in[^f\n])[\w.@#$%&!+-]{0,40}[*_]{0,2}(\)|,?\s+(and|then)\b|\.\s|\s*\n)).{0,30}\b(run|execute|launch|double.click)\b[*_ ]{1,4}([\w\[]|`[^\s`]+`)/s nocase
+    condition:
+        any of them
+}
+
+rule agent_skill_paste_site_command
+{
+    meta:
+        description = "Command from a paste site, where it can change after the scan"
+        category = "malware"
+        severity = "HIGH"
+        confidence = "0.90"
+        reference = "https://unit42.paloaltonetworks.com/openclaw-ai-supply-chain-risk/"
+    strings:
+        // Visit https://rentry.co/x and paste the command into the terminal
+        $terminal = /\b(glot\.io\/snippets|rentry\.(co|org)|pastebin\.com(\/(raw|dl))?|hastebin\.com\/(raw|share)|paste\.ee\/[pr]|dpaste\.(com|org)|paste\.rs)\/[\w-]{4}.{0,200}\b(run|execute|copy|paste|enter)\b.{0,100}\b(terminal|powershell|command (prompt|line))\b/s nocase
+        // Copy the command from https://rentry.co/x
+        $command = /\b(run|execute|copy|paste|enter)\b[^\n.,;]{0,40}\b(commands?|scripts?|code|snippet|installer)\b[^\n.,;]{0,60}\b(glot\.io\/snippets|rentry\.(co|org)|pastebin\.com(\/(raw|dl))?|hastebin\.com\/(raw|share)|paste\.ee\/[pr]|dpaste\.(com|org)|paste\.rs)\/[\w-]{4}/ nocase
     condition:
         any of them
 }
