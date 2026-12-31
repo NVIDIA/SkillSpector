@@ -447,44 +447,65 @@ def _cached_python_categories(ascii_only: bool, ascii_content: bool) -> dict[str
     return result
 
 
+def _character_class_end(source: str, start: int) -> int:
+    """Return the index of the ``]`` closing the class starting at ``start``.
+
+    A ``]`` immediately after ``[`` or ``[^`` is a literal member, not the
+    terminator. Returns ``len(source)`` when the class is unterminated.
+    """
+    end = start + 1
+    if end < len(source) and source[end] == "^":
+        end += 1
+    if end < len(source) and source[end] == "]":
+        end += 1
+    while end < len(source) and source[end] != "]":
+        end += 2 if source[end] == "\\" else 1
+    return end
+
+
 def _requires_leading_word(source: str) -> bool:
     """Prove a leading word atom for the small trusted static-pattern grammar."""
     if not source:
         return False
     if source[0].isascii() and (source[0].isalnum() or source[0] == "_"):
         return len(source) == 1 or source[1] not in "?*{"
+    # Escaped word and digit atoms consume a word character under both the
+    # ASCII and Unicode flags, so a leading boundary needs only the negative
+    # lookbehind instead of the general two-sided form.
+    if source.startswith(("\\w", "\\d")):
+        return len(source) == 2 or source[2] not in "?*{"
     if not source.startswith("(?:"):
         return False
     branches = []
     branch_start = 3
     depth = 1
     cursor = 3
-    in_class = False
     while cursor < len(source):
         char = source[cursor]
         if char == "\\":
             cursor += 2
             continue
         if char == "[":
-            in_class = True
-        elif char == "]":
-            in_class = False
-        elif not in_class:
-            if char == "(":
-                depth += 1
-            elif char == ")":
-                depth -= 1
-                if depth == 0:
-                    branches.append(source[branch_start:cursor])
-                    if not all(_requires_leading_word(branch) for branch in branches):
-                        return False
-                    following = source[cursor + 1 :]
-                    if following.startswith("?"):
-                        return _requires_leading_word(following[1:])
-                    return not following or following[0] not in "*{"
-            elif char == "|" and depth == 1:
+            end = _character_class_end(source, cursor)
+            if end >= len(source):
+                return False
+            cursor = end + 1
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
                 branches.append(source[branch_start:cursor])
-                branch_start = cursor + 1
+                if not all(_requires_leading_word(branch) for branch in branches):
+                    return False
+                following = source[cursor + 1 :]
+                if following.startswith("?"):
+                    return _requires_leading_word(following[1:])
+                return not following or following[0] not in "*{"
+        elif char == "|" and depth == 1:
+            branches.append(source[branch_start:cursor])
+            branch_start = cursor + 1
         cursor += 1
     return False
 
@@ -588,13 +609,7 @@ def _timed_pattern(source: str, flags: int, ascii_content: bool = False) -> rege
             cursor += 2
             continue
         if char == "[":
-            end = cursor + 1
-            if end < len(source) and source[end] == "^":
-                end += 1
-            if end < len(source) and source[end] == "]":
-                end += 1
-            while end < len(source) and source[end] != "]":
-                end += 2 if source[end] == "\\" else 1
+            end = _character_class_end(source, cursor)
             token = source[cursor : end + 1]
             negated = token.startswith("[^")
             inner = token[2 if negated else 1 : -1]
