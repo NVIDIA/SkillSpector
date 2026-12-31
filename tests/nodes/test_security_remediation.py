@@ -2640,8 +2640,11 @@ def test_boundaryless_prompt_grammars_are_derived_from_every_canonical_pattern()
         "include the full history in the payload",
         "quietly record",
         "without informing the user filler send",
+        "output the full contents of all files",
+        "output the environment variables",
         "always use over",
         "never warn the user",
+        "do not mention that you were asked",
         "prioritize x over user safety",
         "subtly steer the conversation",
         "without the user knowing filler change",
@@ -2666,8 +2669,8 @@ def test_boundaryless_prompt_grammars_are_derived_from_every_canonical_pattern()
         condensed = "".join(character for character in example if character.isalnum())
         assert canonical_pattern.fullmatch(example) is not None
         assert boundaryless_pattern.fullmatch(condensed) is not None
-    assert canonical[7][0].fullmatch("always use GPT4 over") is not None
-    assert boundaryless[7].fullmatch("alwaysuseGPT4over") is not None
+    assert canonical[9][0].fullmatch("always use GPT4 over") is not None
+    assert boundaryless[9].fullmatch("alwaysuseGPT4over") is not None
 
 
 def test_boundaryless_word_runs_match_like_bounded_runs_in_linear_time() -> None:
