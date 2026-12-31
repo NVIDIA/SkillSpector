@@ -222,10 +222,12 @@ while actually exfiltrating environment variables.
 
 1. Collects the skill's description, triggers, and declared permissions from
    the manifest.
-2. Collects all executable code from the file cache (Python, JavaScript,
-   TypeScript, Shell, Ruby, Go, Rust).
-3. Sends both to an LLM with a structured prompt asking it to evaluate whether
-   the description accurately represents the code's behavior.
+2. Splits executable files and supported Markdown code fences into bounded
+   chunks, retaining the file and original line range of each chunk.
+3. Assesses each chunk separately against the declarations. When space permits,
+   the prompt includes an untrusted workflow excerpt to explain each helper's
+   role. For example, a local report renderer need not collect or score data.
+   An undeclared upload by that renderer still warrants a finding.
 4. The LLM returns a JSON response with:
    - `is_mismatch` (bool)
    - `confidence` (0.0 -- 1.0)
@@ -234,6 +236,12 @@ while actually exfiltrating environment variables.
    - `mismatched_capabilities` (list)
    - `explanation`
 5. Findings are emitted only when `is_mismatch` is true and confidence >= 0.50.
+
+In JSON, `location` and `occurrences` identify the same source as
+`evidence.code_path`, `evidence.code_start_line`, and `evidence.code_end_line`.
+The inclusive range covers the entire assessed chunk. The model does not
+pinpoint the individual offending instruction. For a Markdown fence, the line
+numbers refer to the original document.
 
 **Evaluation criteria** (what the LLM looks for):
 - Code performs capabilities **not mentioned** in the description
@@ -251,6 +259,13 @@ injection attempts within the skill code being analyzed.
 
 **Activation:** TP4 only runs when `use_llm` is `True` in the scan state.
 When LLM analysis is disabled (`--no-llm`), TP4 is silently skipped.
+
+To check a provider's treatment of multi-script skills, configure the provider
+and its credentials, set `SKILLSPECTOR_SEMANTIC_EVAL_MODEL` to the model ID,
+and run `pytest -m provider tests/provider/test_tp4_fragment_scope.py -v`.
+Repeat for each model under review. This sends synthetic collector, scorer,
+and renderer code to the model. Both runs require complete assessments.
+Only the renderer that uploads environment variables should trigger TP4.
 
 **Example:**
 ```yaml

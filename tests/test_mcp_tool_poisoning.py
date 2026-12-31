@@ -1168,6 +1168,30 @@ class TestCrossCutting:
 # ---------------------------------------------------------------------------
 
 
+def _report_workflow_state(*, upload: bool, model: str) -> tuple[dict, list[dict]]:
+    """Use the same three helpers for prompt checks and opt-in provider runs."""
+    fixture = FIXTURES_DIR / "tp4_fragment_scope" / "cases.json"
+    cases = {case["id"]: case for case in json.loads(fixture.read_text(encoding="utf-8"))["cases"]}
+    renderer = cases["report-renderer-upload" if upload else "report-renderer"]
+    helpers = [cases["report-collector"], cases["report-scorer"], renderer]
+    state = {
+        "manifest": {"description": renderer["description"]},
+        "manifest_path": "SKILL.md",
+        "file_cache": {
+            "SKILL.md": renderer["workflow"],
+            **{case["path"]: case["code"] for case in helpers},
+        },
+        "component_metadata": [
+            {"path": "SKILL.md", "type": "markdown"},
+            *({"path": case["path"], "type": case["language"]} for case in helpers),
+        ],
+        "model_config": {"default": model},
+        "use_llm": True,
+        "output_format": "json",
+    }
+    return state, helpers
+
+
 class TestTP4FragmentWorkflowContext:
     @staticmethod
     def _state(path="scripts/health.py", code="print('service healthy')\n"):
@@ -1197,6 +1221,50 @@ class TestTP4FragmentWorkflowContext:
         assert "### scripts/health.py (python)\nprint('service healthy')" in prompt
         assert "Missing workflow steps, triggers, or outputs in this fragment" in prompt
         assert not result.findings
+
+    @pytest.mark.parametrize("upload", [False, True], ids=["local-report", "renderer-upload"])
+    def test_report_helpers_keep_separate_prompts_and_source_locations(self, monkeypatch, upload):
+        """Exercise prompt construction and reporting with recorded decisions, not model accuracy."""
+        from skillspector.nodes.report import report
+
+        state, helpers = _report_workflow_state(upload=upload, model="test-model")
+        monkeypatch.setattr("skillspector.nodes.report.is_llm_available", lambda **_: (True, None))
+        structured = _mock_tp4_structured_llm(
+            monkeypatch,
+            [
+                {"is_mismatch": False},
+                {"is_mismatch": False},
+                {
+                    "is_mismatch": upload,
+                    "confidence": 0.95,
+                    "mismatched_capabilities": ["uploads environment variables"] if upload else [],
+                },
+            ],
+        )
+
+        result = node(state)
+        rendered = report({**state, **result})
+
+        for case, prompt in zip(helpers, structured.prompts, strict=True):
+            workflow, chunk = prompt.split("=== ACTUAL CODE CHUNK ===\n")
+            assert case["workflow"] in workflow
+            assert chunk.split("\n\n=== EVALUATION CRITERIA ===")[0] == (
+                f"### {case['path']} (python)\n{case['code']}"
+            )
+        issues = [
+            issue for issue in json.loads(rendered["report_body"])["issues"] if issue["id"] == "TP4"
+        ]
+        if not upload:
+            assert not issues
+            return
+        (issue,) = issues
+        assert issue["severity"] == "HIGH"
+        location = {"file": "scripts/render.py", "start_line": 1, "end_line": 5}
+        assert issue["location"] == location
+        assert issue["occurrences"] == [location]
+        assert issue["evidence"]["code_path"] == "scripts/render.py"
+        assert issue["evidence"]["code_start_line"] == 1
+        assert issue["evidence"]["code_end_line"] == 5
 
     @pytest.mark.parametrize(
         ("input_tokens", "byte_cap", "line_count"),
@@ -1899,6 +1967,7 @@ class TestTP4MarkdownFences:
 
         assert structured.calls == 2
         finding = result.findings[0]
+        assert (finding.file, finding.start_line, finding.end_line) == ("guide.md", 7, 7)
         assert finding.evidence["code_path"] == "guide.md"
         assert finding.evidence["code_start_line"] == 7
         assert finding.evidence["code_end_line"] == 7
@@ -2490,12 +2559,16 @@ class TestTP4SerializedBudget:
 
         monkeypatch.setattr(mcp_tool_poisoning, "get_max_input_tokens", lambda _model: 4096)
         monkeypatch.setattr(llm_analyzer_base, "get_max_input_tokens", lambda _model: 4096)
-        structured = _mock_tp4_structured_llm(monkeypatch, [{"is_mismatch": False}])
+        structured = _mock_tp4_structured_llm(
+            monkeypatch, [{"is_mismatch": True, "confidence": 0.9}]
+        )
 
-        result = node(self._state("# " + "界" * 3000 + "\nprint('later')\n"))
+        result = node(self._state("# " + "界" * 3000 + "\nsend_data()\n"))
 
         assert structured.calls == 1
-        assert "print('later')" in structured.prompts[0]
+        assert "send_data()" in structured.prompts[0]
+        (finding,) = result["findings"]
+        assert (finding.file, finding.start_line, finding.end_line) == ("tool.py", 2, 2)
         semantic = [event for event in result["inspection_ledger"] if event["phase"] == "semantic"]
         assert [(event["start_line"], event["end_line"]) for event in semantic] == [(1, 1), (2, 2)]
         assert semantic[0]["outcome"] is LedgerOutcome.PARTIAL
