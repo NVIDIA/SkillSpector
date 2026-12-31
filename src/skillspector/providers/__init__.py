@@ -84,9 +84,13 @@ class UnknownProviderError(ValueError):
     """The configured provider name does not identify a supported provider."""
 
 
+class NoLLMCredentialsError(ValueError):
+    """No credentials are configured for the active provider or the OpenAI fallback."""
+
+
 def raise_no_llm_api_key_configured() -> NoReturn:
     """Raise the shared no-LLM-credentials error."""
-    raise ValueError(NO_LLM_API_KEY_MESSAGE)
+    raise NoLLMCredentialsError(NO_LLM_API_KEY_MESSAGE)
 
 
 def use_provider(provider: LLMProvider) -> Token[LLMProvider | None]:
@@ -343,6 +347,7 @@ __all__ = [
     "LLMProvider",
     "ModelMetadataProvider",
     "NO_LLM_API_KEY_MESSAGE",
+    "NoLLMCredentialsError",
     "UnknownProviderError",
     "create_chat_model",
     "create_chat_model_with_provider",
