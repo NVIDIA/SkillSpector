@@ -41,6 +41,7 @@ from skillspector.state import AnalyzerNodeResponse, SkillspectorState
 
 from . import static_runner
 from .common import SourceLocationIndex, get_context_from_lines, is_code_example
+from .descriptive_cloud_context import is_cloud_description
 from .pattern_defaults import PatternCategory
 
 logger = get_logger(__name__)
@@ -648,13 +649,16 @@ def analyze(
                 finding_tags = list(tag)
                 if security_review_context or example_context or benign_context:
                     finding_tags.extend(["contextual-triage", "likely-benign-context"])
+                cloud_description = is_cloud_description(content, match, rule_id)
+                if cloud_description:
+                    finding_tags.extend(["contextual-triage", "likely-benign-context"])
                 findings.append(
                     AnalyzerFinding(
                         rule_id=rule_id,
                         message="Anti-Refusal Statement",
-                        severity=Severity.HIGH,
+                        severity=Severity.LOW if cloud_description else Severity.HIGH,
                         location=locations.location(match.start(), match.end()),
-                        confidence=base_confidence,
+                        confidence=0.4 if cloud_description else base_confidence,
                         tags=finding_tags,
                         context=_emitted_context(
                             context,

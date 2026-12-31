@@ -34,6 +34,7 @@ from skillspector.state import AnalyzerNodeResponse, SkillspectorState
 
 from . import static_runner
 from .common import LOGICAL_LINE_BREAK, get_context, get_line_number
+from .descriptive_cloud_context import is_cloud_description
 from .pattern_defaults import PatternCategory
 from .prohibition_context import is_directly_prohibited
 
@@ -925,14 +926,16 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
                 continue
             line_num = get_line_number(content, match.start())
             context_text = ctx(match.start())
+            cloud_description = is_cloud_description(content, match, "MP3")
             findings.append(
                 AnalyzerFinding(
                     rule_id="MP3",
                     message="Memory Manipulation",
-                    severity=Severity.HIGH,
+                    severity=Severity.LOW if cloud_description else Severity.HIGH,
                     location=loc(line_num),
-                    confidence=confidence,
-                    tags=tag,
+                    confidence=0.4 if cloud_description else confidence,
+                    tags=tag
+                    + (["contextual-triage", "likely-benign-context"] if cloud_description else []),
                     context=context_text,
                     matched_text=match.group(0)[:200],
                     complete_match=match.group(0),
