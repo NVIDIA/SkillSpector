@@ -721,6 +721,10 @@ def _stub_private_ip_check(monkeypatch: pytest.MonkeyPatch) -> None:
 class TestGitCloneBound:
     """``_clone_git`` rejects clones whose on-disk size exceeds the cap."""
 
+    @pytest.fixture(autouse=True)
+    def _no_link_listing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(InputHandler, "_committed_links", lambda *_args: {})
+
     @pytest.mark.parametrize("kind", ["file", "directory"])
     @pytest.mark.parametrize("max_bytes", [100, 10])
     def test_running_clone_remeasures_after_git_metadata_disappears(

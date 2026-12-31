@@ -262,6 +262,7 @@ class SkillspectorState(TypedDict, total=False):
     # Sanitized report-only acquisition identity; never used to resolve findings.
     input_origin: dict[str, str] | None
     skill_path: str | None
+    shipped_git_links: dict[str, str | None] | None
     # Relative identity of a wrapped/downloaded explicit file, distinct from passive assets.
     primary_file_path: str | None
     # Local parent used only for bounded path-metadata checks on single-file scans.

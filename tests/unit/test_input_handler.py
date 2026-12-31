@@ -487,6 +487,7 @@ def test_clone_git_disables_symlinks() -> None:
             return process
 
         with (
+            patch.object(InputHandler, "_committed_links", return_value={}),
             patch.object(handler, "_validate_url_host", return_value="github.com"),
             patch(
                 "skillspector.input_handler.subprocess.Popen",
@@ -727,6 +728,7 @@ def test_scp_valid_host_clones() -> None:
             return process
 
         with (
+            patch.object(InputHandler, "_committed_links", return_value={}),
             patch("skillspector.input_handler._is_private_ip", return_value=False),
             patch(
                 "skillspector.input_handler.subprocess.Popen", side_effect=fake_clone
@@ -829,6 +831,7 @@ def test_anonymous_git_drops_ambient_auth_and_config(
             patch.object(handler, "_validate_url_host", return_value="github.com"),
             patch("skillspector.input_handler.subprocess.Popen", side_effect=fake_git),
             patch("skillspector.input_handler.subprocess.run", side_effect=fake_git),
+            patch.object(handler, "_committed_links", return_value={}),
         ):
             getattr(handler, operation)("https://github.com/org/public.git")
         assert len(calls) == 1
@@ -904,6 +907,7 @@ def test_anonymous_git_normalizes_repository_urls_without_redirects(operation, t
             patch.object(handler, "_validate_url_host"),
             patch("skillspector.input_handler.subprocess.Popen", side_effect=fake_git),
             patch("skillspector.input_handler.subprocess.run", side_effect=fake_git),
+            patch.object(handler, "_committed_links", return_value={}),
         ):
             getattr(handler, operation)(target)
         assert expected in calls[0]

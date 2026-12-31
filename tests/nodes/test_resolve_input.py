@@ -170,6 +170,7 @@ def test_workflow_budget_starts_before_input_materialization(
     class CapturingHandler:
         primary_file_path = None
         primary_file_parent_path = None
+        git_links: dict[str, str | None] = {}
 
         def __init__(
             self, transitive_budget: object | None = None, *, allow_git_credentials: bool = True

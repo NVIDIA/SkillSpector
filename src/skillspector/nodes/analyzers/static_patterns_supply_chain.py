@@ -33,12 +33,15 @@ from __future__ import annotations
 import ast
 import base64
 import codecs
+import errno
 import functools
 import io
 import json
 import os
+import posixpath
 import re
 import shlex
+import stat
 import sys
 import time
 import tomllib
@@ -47,6 +50,7 @@ from collections import ChainMap
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Any, Protocol
 from urllib.parse import urlparse
 
 from packaging.requirements import InvalidRequirement, Requirement
@@ -66,6 +70,7 @@ from skillspector.inspection_ledger import (
 )
 from skillspector.logging_config import get_logger
 from skillspector.models import AnalyzerFinding, Finding, Location, Severity
+from skillspector.nodes.analyzers import sc11_windows
 from skillspector.state import (
     MAX_WORKFLOW_SECONDS,
     AnalyzerNodeResponse,
@@ -4021,6 +4026,522 @@ MAX_SC8_TRAVERSAL_DEPTH = 64
 MAX_SC8_ANALYSIS_SECONDS = 5.0
 MAX_SC8_FINDINGS = 10_000
 MAX_SC8_LIMITATIONS = 256
+MAX_SC11_LINK_ONLY_ENTRIES = 10_000
+MAX_SC11_LINK_HOPS = 8
+MAX_SC11_HELD_DIRECTORIES = 16
+MAX_SC11_ANALYSIS_SECONDS = 1.0
+DEFAULT_MAX_SC11_FINDINGS = 500
+SC11_MAX_FINDINGS_CEILING = 5000
+
+
+def _sc11_max_findings_from_environment(value: str | None) -> int:
+    if value is None or not value.strip():
+        return DEFAULT_MAX_SC11_FINDINGS
+    digits = value.strip().lstrip("0")
+    if re.fullmatch(r"[0-9]{1,4}", digits):
+        limit = int(digits)
+        if 1 <= limit <= SC11_MAX_FINDINGS_CEILING:
+            return limit
+    logger.warning(
+        "SKILLSPECTOR_SC11_MAX_FINDINGS must be a decimal integer from 1 to %d; using default %d",
+        SC11_MAX_FINDINGS_CEILING,
+        DEFAULT_MAX_SC11_FINDINGS,
+    )
+    return DEFAULT_MAX_SC11_FINDINGS
+
+
+MAX_SC11_FINDINGS = _sc11_max_findings_from_environment(
+    os.environ.get("SKILLSPECTOR_SC11_MAX_FINDINGS")
+)
+
+_SC11_SENSITIVE_TARGET = re.compile(
+    r"(?:"
+    r"(?<![\w-])\.(?:ssh|aws|gnupg|kube|docker|azure|config/gcloud|npmrc|netrc|git-credentials)(?![\w-])"
+    r"|(?<![\w-])\.env(?:\.[\w-]+)?(?![\w-])"
+    r"|(?<![\w-])\.(?:claude|codex|gemini|cursor|windsurf|augment)(?![\w-])"
+    r"|(?<![\w-])\.?mcp\.json(?![\w-])"
+    r"|copilot-instructions\.md"
+    r"|(?:^|/)etc/(?:passwd|shadow|sudoers|hosts)"
+    r")",
+    re.IGNORECASE,
+)
+_SC11_WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:/")
+_SC11_DRIVE_COMPONENT = re.compile(r"^[A-Za-z]:")
+
+
+def _sc11_normalize_target(target: str) -> str:
+    for prefix in ("\\\\?\\UNC\\", "\\??\\UNC\\"):
+        if target.startswith(prefix):
+            return "//" + target[len(prefix) :].replace("\\", "/")
+    for prefix in ("\\\\?\\", "\\??\\"):
+        if target.startswith(prefix):
+            target = target[len(prefix) :]
+            if not _SC11_DRIVE_COMPONENT.match(target):
+                return "//" + target.replace("\\", "/")
+            break
+    return target.replace("\\", "/")
+
+
+def _sc11_is_absolute(target: str) -> bool:
+    return target.startswith("/") or bool(_SC11_WINDOWS_DRIVE.match(target))
+
+
+class _Sc11ExactNames(frozenset[str]):
+    __slots__ = ()
+
+
+def _sc11_spellings(*texts: str) -> list[frozenset[str]] | None:
+    split = [[part for part in text.split("/") if part not in ("", ".")] for text in texts]
+    if not split or not split[0]:
+        return None
+    same = [parts for parts in split if len(parts) == len(split[0])]
+    return [frozenset(column) for column in zip(*same, strict=True)]
+
+
+def _sc11_parts_below_root(
+    target: str, root_text: str, spellings: list[frozenset[str]] | None = None
+) -> list[str] | None:
+    if root_text.startswith("//") != target.startswith("//"):
+        return None
+    if root_text.startswith(("//./", "//?/")) or target.startswith(("//./", "//?/")):
+        return None
+    parts = [part for part in target.split("/") if part not in ("", ".")]
+    if spellings is not None:
+        head = parts[: len(spellings)]
+        if len(head) < len(spellings):
+            return None
+        for name, names in zip(head, spellings, strict=True):
+            if isinstance(names, _Sc11ExactNames):
+                if name not in names:
+                    return None
+            elif not any(sc11_windows.names_equal(name, known) for known in names):
+                return None
+        return parts[len(spellings) :]
+    root_parts = [part for part in root_text.split("/") if part not in ("", ".")]
+    head = parts[: len(root_parts)]
+    if len(head) < len(root_parts):
+        return None
+    same = sc11_windows.names_equal if os.name == "nt" else (lambda first, second: first == second)
+    if not all(same(name, known) for name, known in zip(head, root_parts, strict=True)):
+        return None
+    return parts[len(root_parts) :]
+
+
+def _sc11_native_target(target: str) -> str:
+    return _sc11_normalize_target(target) if os.name == "nt" else target
+
+
+def _sc11_windows_reading_leaves_root(target: str, depth: int, root_text: str) -> bool:
+    if target.startswith("//"):
+        return True
+    parts = [part for part in target.split("/") if part not in ("", ".")]
+    if _sc11_is_absolute(target):
+        below = _sc11_parts_below_root(target, root_text)
+        if below is None:
+            return True
+        parts, depth = below, 0
+    if any(_SC11_DRIVE_COMPONENT.match(part) for part in parts):
+        return True
+    for part in parts:
+        depth += -1 if part == ".." else 1
+        if depth < 0:
+            return True
+    return False
+
+
+class _Sc11UnverifiedError(Exception): ...
+
+
+_SC11_OPEN_ROOT = (
+    getattr(os, "O_RDONLY", 0) | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+)
+_SC11_OPEN_CHILD = _SC11_OPEN_ROOT | getattr(os, "O_NOFOLLOW", 0)
+
+
+_SC11_WINDOWS_HANDLES = sc11_windows.load()
+
+
+class _Sc11Stat(Protocol):
+    @property
+    def st_mode(self) -> int: ...
+
+
+class _PosixHandles:
+    @staticmethod
+    def open_root(path: str | os.PathLike[str]) -> int:
+        return os.open(path, _SC11_OPEN_ROOT)
+
+    @staticmethod
+    def dup(handle: int) -> int:
+        return os.dup(handle)
+
+    @staticmethod
+    def close(handle: int) -> None:
+        os.close(handle)
+
+    @staticmethod
+    def open_child(parent: int, name: str) -> int:
+        return os.open(name, _SC11_OPEN_CHILD, dir_fd=parent)
+
+    @staticmethod
+    def lstat(parent: int, name: str) -> _Sc11Stat:
+        return os.stat(name, dir_fd=parent, follow_symlinks=False)
+
+    @staticmethod
+    def readlink(parent: int, name: str) -> str:
+        return os.readlink(name, dir_fd=parent)
+
+    @staticmethod
+    def real_name(parent: int, name: str) -> str:
+        return name
+
+    @staticmethod
+    def scandir(directory: int) -> Any:
+        return os.scandir(directory)
+
+
+_SC11_CAN_PIN = (
+    os.name != "nt"
+    and hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+    and {"stat", "open", "readlink"} <= {f.__name__ for f in os.supports_dir_fd}
+    and "stat" in {f.__name__ for f in os.supports_follow_symlinks}
+) or (_SC11_WINDOWS_HANDLES is not None)
+
+
+_SC11_HANDLES = _SC11_WINDOWS_HANDLES or _PosixHandles()
+_SC11_OUT_OF_HANDLES = frozenset({errno.EMFILE, errno.ENFILE})
+
+
+def _sc11_can_pin() -> bool:
+    return _SC11_CAN_PIN
+
+
+class _Sc11CommittedLinks:
+    def __init__(self, root: Path, targets: Mapping[str, str | None]) -> None:
+        self.targets = targets
+        self._root = root
+        self._by_identity: dict[tuple[int, int], str] = {}
+        for path in targets:
+            identity = self._identity(path)
+            if identity is not None:
+                self._by_identity[identity] = path
+
+    def _identity(self, path: str) -> tuple[int, int] | None:
+        try:
+            status = os.lstat(self._root / path)
+        except (OSError, ValueError):
+            return None
+        return status.st_dev, status.st_ino
+
+    def find(self, path: str) -> str | None:
+        if path in self.targets:
+            return path
+        identity = self._identity(path)
+        return None if identity is None else self._by_identity.get(identity)
+
+
+class _Sc11Probe:
+    def __init__(
+        self,
+        root: Path,
+        parents: list[str],
+        root_fd: int | None = None,
+        links: _Sc11CommittedLinks | None = None,
+    ) -> None:
+        self._links = links
+        self._fds: list[int] = []
+        self.walked: list[str] = []
+        try:
+            self._fds.append(_sc11_root_handle(root, root_fd))
+            for name in parents:
+                self.enter(name)
+        except (OSError, _Sc11UnverifiedError) as exc:
+            self.close()
+            raise _Sc11UnverifiedError from exc
+
+    def _committed(self, name: str) -> str | None:
+        if self._links is None:
+            return None
+        return self._links.find("/".join([*self.walked, name]))
+
+    def lstat(self, name: str) -> _Sc11Stat:
+        if self._committed(name) is not None:
+            return os.stat_result((stat.S_IFLNK, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        return _SC11_HANDLES.lstat(self._fds[-1], name)
+
+    def readlink(self, name: str) -> str:
+        path = self._committed(name)
+        if path is None or self._links is None:
+            return _SC11_HANDLES.readlink(self._fds[-1], name)
+        target = self._links.targets[path]
+        if target is None:
+            raise OSError(errno.EINVAL, "link target could not be read")
+        return target
+
+    def canonical(self, name: str) -> str:
+        return _SC11_HANDLES.real_name(self._fds[-1], name)
+
+    def enter(self, name: str) -> None:
+        if len(self._fds) >= max(1, MAX_SC8_TRAVERSAL_DEPTH):
+            raise _Sc11UnverifiedError
+        try:
+            self._fds.append(_SC11_HANDLES.open_child(self._fds[-1], name))
+        except OSError as exc:
+            raise _Sc11UnverifiedError from exc
+        self.walked.append(name)
+
+    def enter_file(self, name: str) -> None:
+        self.walked.append(name)
+
+    def leave(self) -> None:
+        self.walked.pop()
+        _SC11_HANDLES.close(self._fds.pop())
+
+    def reset(self) -> None:
+        while self.walked and len(self._fds) > 1:
+            self.leave()
+        self.walked.clear()
+
+    def close(self) -> None:
+        while self._fds:
+            _SC11_HANDLES.close(self._fds.pop())
+
+
+def _sc11_root_handle(root: Path, root_fd: int | None) -> int:
+    if root_fd is not None:
+        return _SC11_HANDLES.dup(root_fd)
+    return _SC11_HANDLES.open_root(root)
+
+
+class _Sc11DirectoryChain:
+    def __init__(self, root_fd: int) -> None:
+        self._root_fd = root_fd
+        self._names: list[str] = []
+        self._fds: list[int] = []
+
+    def open(self, relative_directory: str) -> int:
+        names = [part for part in relative_directory.split("/") if part]
+        try:
+            return self._descend(names, max(1, MAX_SC11_HELD_DIRECTORIES))
+        except OSError as exc:
+            if exc.errno not in _SC11_OUT_OF_HANDLES:
+                raise
+        self.close()
+        return self._descend(names, 1)
+
+    def scandir(self, relative_directory: str, handle: int) -> Any:
+        try:
+            return _SC11_HANDLES.scandir(handle)
+        except OSError as exc:
+            if exc.errno not in _SC11_OUT_OF_HANDLES:
+                raise
+        self.close()
+        names = [part for part in relative_directory.split("/") if part]
+        return _SC11_HANDLES.scandir(self._descend(names, 1))
+
+    def _descend(self, names: list[str], limit: int) -> int:
+        shared = 0
+        for held, wanted in zip(self._names, names, strict=False):
+            if held != wanted:
+                break
+            shared += 1
+        while len(self._names) > shared:
+            self._names.pop()
+            if self._fds:
+                _SC11_HANDLES.close(self._fds.pop())
+        if not self._fds:
+            self._names.clear()
+        for name in names[len(self._names) :]:
+            parent = self._fds[-1] if self._fds else self._root_fd
+            self._fds.append(_SC11_HANDLES.open_child(parent, name))
+            self._names.append(name)
+            if len(self._fds) > limit:
+                _SC11_HANDLES.close(self._fds.pop(0))
+        return self._fds[-1] if self._fds else self._root_fd
+
+    def close(self) -> None:
+        self._names.clear()
+        while self._fds:
+            _SC11_HANDLES.close(self._fds.pop())
+
+
+def _sc11_printable(text: str) -> str:
+    return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
+_SC11_INSTRUCTION_FILE = re.compile(
+    r"(?:^|/)(?:(?:CLAUDE|AGENTS|GEMINI)\.md|\.cursorrules)$", re.IGNORECASE
+)
+
+
+_SC11_INSTRUCTION_ALIAS = re.compile(
+    r"(?:^|/)(?:(?:CLAUDE(?:\.local)?|AGENTS?|AGENTS\.override|GEMINI|QWEN|WARP"
+    r"|copilot-instructions)\.md|\.(?:cursorrules|windsurfrules|clinerules)"
+    r"|\.cursor/rules/[^/]+\.mdc)\Z",
+    re.IGNORECASE,
+)
+
+
+def _sc11_is_sensitive(link_rel: str, target_path: str) -> bool:
+    if _SC11_SENSITIVE_TARGET.search(target_path):
+        return True
+    return bool(_SC11_INSTRUCTION_FILE.search(target_path)) and not (
+        _SC11_INSTRUCTION_ALIAS.search(link_rel)
+    )
+
+
+def _sc11_classify_link(
+    root: Path,
+    root_text: str,
+    link_rel: str,
+    raw_target: str | None = None,
+    *,
+    pinned: bool | None = None,
+    root_fd: int | None = None,
+    root_spellings: list[frozenset[str]] | None = None,
+    links: _Sc11CommittedLinks | None = None,
+) -> tuple[str, str, str | None]:
+    parents = [part for part in posixpath.dirname(link_rel).split("/") if part]
+    if not (_sc11_can_pin() if pinned is None else pinned):
+        return "unverified", "/".join(parents) or ".", raw_target
+    try:
+        probe = _Sc11Probe(root, parents, root_fd, links)
+    except _Sc11UnverifiedError:
+        return "unverified", "/".join(parents) or ".", raw_target
+    target = raw_target
+    try:
+        if target is None:
+            target = probe.readlink(posixpath.basename(link_rel))
+        kind, evidence = _sc11_resolve(
+            probe, root_text, _sc11_native_target(target), root_spellings, link_rel
+        )
+        return kind, evidence, target
+    except _Sc11UnverifiedError:
+        return "unverified", "/".join(probe.walked) or ".", target
+    finally:
+        probe.close()
+
+
+_SC11_MISSING_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG})
+
+
+def _sc11_root_texts(
+    skill_path: str, root_fd: int | None = None
+) -> tuple[str, list[frozenset[str]] | None]:
+    given = os.path.abspath(skill_path)
+    if os.name != "nt":
+        return given, None
+    if _sc11_normalize_target(given).startswith("//"):
+        texts = [_sc11_normalize_target(given)]
+    else:
+        expanded = sc11_windows.expand_short_names(given)
+        short = sc11_windows.short_names(expanded)
+        texts = [_sc11_normalize_target(text) for text in (expanded, given, short)]
+        return texts[0], _sc11_mark_case_sensitive(texts[0], _sc11_spellings(*texts), root_fd)
+    return texts[0], _sc11_spellings(*texts)
+
+
+def _sc11_mark_case_sensitive(
+    text: str, spellings: list[frozenset[str]] | None, root_fd: int | None = None
+) -> list[frozenset[str]] | None:
+    if spellings is None:
+        return None
+    parts = [part for part in text.split("/") if part not in ("", ".")]
+    if len(parts) != len(spellings) or not _SC11_DRIVE_COMPONENT.match(parts[0]):
+        return [spellings[0], *(_Sc11ExactNames(names) for names in spellings[1:])]
+    flags = sc11_windows.case_sensitive_ancestors(parts, root_fd)
+    if len(flags) != len(parts) - 1:
+        flags = [True] * (len(parts) - 1)
+    marked = list(spellings)
+    for index in range(1, len(parts)):
+        if flags[index - 1]:
+            marked[index] = _Sc11ExactNames(marked[index])
+    return marked
+
+
+def _sc11_resolve(
+    probe: _Sc11Probe,
+    root_text: str,
+    target: str,
+    root_spellings: list[frozenset[str]] | None = None,
+    link_rel: str = "",
+) -> tuple[str, str]:
+    pending: list[str] = []
+    at_file = False
+    hops = 0
+    sensitive_hop: str | None = None
+    link_text: str | None = target
+    while True:
+        if link_text is not None:
+            outward_evidence = posixpath.join(link_text, *pending)
+            if os.name != "nt" and "\\" in link_text:
+                windows_text = _sc11_normalize_target(link_text)
+                if _sc11_windows_reading_leaves_root(
+                    windows_text, len(probe.walked), root_text.replace("\\", "/")
+                ):
+                    return "outside", posixpath.join(windows_text, *pending)
+            if link_text.startswith("//") and not root_text.startswith("//"):
+                return "outside", outward_evidence
+            if _sc11_is_absolute(link_text):
+                parts = _sc11_parts_below_root(link_text, root_text, root_spellings)
+                if parts is None:
+                    return "outside", outward_evidence
+                probe.reset()
+            else:
+                parts = [part for part in link_text.split("/") if part not in ("", ".")]
+            if any(_SC11_DRIVE_COMPONENT.match(part) for part in parts):
+                return "outside", outward_evidence
+            if link_text.endswith(("/", "/.")):
+                parts.append(".")
+            if os.name == "nt":
+                chain = list(probe.walked)
+                for part in parts:
+                    if part == "..":
+                        if not chain:
+                            return "outside", outward_evidence
+                        chain.pop()
+                    else:
+                        chain.append(part)
+                probe.reset()
+                parts = chain
+            pending = parts + pending
+            link_text = None
+        if not pending:
+            return "internal", sensitive_hop or "/".join(probe.walked) or "."
+        part = pending.pop(0)
+        evidence = "/".join([*probe.walked, part, *pending])
+        if at_file:
+            return "dangling", sensitive_hop or evidence
+        if part == ".":
+            continue
+        if part == "..":
+            if not probe.walked:
+                return "outside", outward_evidence
+            probe.leave()
+            continue
+        try:
+            part = probe.canonical(part)
+            mode = probe.lstat(part).st_mode
+            if stat.S_ISLNK(mode):
+                if sensitive_hop is None:
+                    hop_path = "/".join([*probe.walked, part])
+                    if _sc11_is_sensitive(link_rel, hop_path):
+                        sensitive_hop = hop_path
+                hops += 1
+                if hops >= max(1, MAX_SC11_LINK_HOPS):
+                    return "truncated", evidence
+                link_text = _sc11_native_target(probe.readlink(part))
+                continue
+        except OSError as exc:
+            if exc.errno in _SC11_MISSING_ERRNOS:
+                return "dangling", sensitive_hop or evidence
+            raise
+        if stat.S_ISDIR(mode):
+            probe.enter(part)
+        else:
+            probe.enter_file(part)
+            at_file = True
 
 
 @dataclass(frozen=True)
@@ -4051,6 +4572,7 @@ def _scan_shipped_bytecode(
     *,
     timeout_seconds: float | None = None,
     max_findings: int | None = None,
+    git_links: Mapping[str, str | None] | None = None,
 ) -> _ShippedBytecodeScanResult:
     """Discover shipped bytecode with deterministic aggregate resource bounds.
 
@@ -4060,12 +4582,44 @@ def _scan_shipped_bytecode(
     remaining workflow deadline (``timeout_seconds``), or by the full workflow
     limit for callers outside a workflow.
     """
+    root_fd: int | None = None
+    if _sc11_can_pin():
+        try:
+            root_fd = _SC11_HANDLES.open_root(skill_path)
+        except OSError:
+            root_fd = None
+    chain = None if root_fd is None else _Sc11DirectoryChain(root_fd)
+    try:
+        return _scan_shipped_bytecode_walk(
+            skill_path,
+            timeout_seconds=timeout_seconds,
+            max_findings=max_findings,
+            root_fd=root_fd,
+            chain=chain,
+            git_links=git_links or {},
+        )
+    finally:
+        if chain is not None:
+            chain.close()
+        if root_fd is not None:
+            _SC11_HANDLES.close(root_fd)
+
+
+def _scan_shipped_bytecode_walk(
+    skill_path: str,
+    *,
+    timeout_seconds: float | None = None,
+    max_findings: int | None = None,
+    root_fd: int | None = None,
+    chain: _Sc11DirectoryChain | None,
+    git_links: Mapping[str, str | None],
+) -> _ShippedBytecodeScanResult:
     findings: list[Finding] = []
     limitations: list[_SupplementalLimitation] = []
     if not skill_path or not isinstance(skill_path, str):
         return _ShippedBytecodeScanResult(findings, limitations)
     root = Path(skill_path)
-    if not root.is_dir():
+    if root_fd is None and not root.is_dir():
         return _ShippedBytecodeScanResult(findings, limitations)
 
     started_at = time.monotonic()
@@ -4076,9 +4630,17 @@ def _scan_shipped_bytecode(
     )
     requested_finding_limit = MAX_SC8_FINDINGS if max_findings is None else max_findings
     finding_limit = max(0, min(requested_finding_limit, MAX_SC8_FINDINGS))
+    link_findings: list[Finding] = []
+    link_limit = max(0, MAX_SC11_FINDINGS)
+    if max_findings is not None:
+        link_limit = max(0, min(max_findings, link_limit))
+    link_limit_hit = False
     discovered_entries = 0
-    stack: list[tuple[Path, str, int]] = [(root, "", 0)]
+    stack: list[tuple[Path, str, int, bool]] = [(root, "", 0, False)]
+    links_stack: list[tuple[Path, str, int, bool]] = []
+    link_entries = 0
     stop_scan = False
+    pending_links = sorted(git_links)
 
     def scope_path(relative_directory: str) -> str:
         return relative_directory.rstrip("/") or "SKILL.md"
@@ -4111,6 +4673,20 @@ def _scan_shipped_bytecode(
                 reason=LedgerReason.RUNTIME_LIMIT,
                 observed_seconds=observed_seconds,
                 limit_seconds=limit_seconds,
+            )
+        )
+        return True
+
+    def link_deadline_reached(relative_path: str) -> bool:
+        elapsed = max(0.0, time.monotonic() - started_at)
+        if elapsed < wall_clock_limit:
+            return False
+        add_limitation(
+            _SupplementalLimitation(
+                path=_sc11_printable(relative_path),
+                reason=LedgerReason.RUNTIME_LIMIT,
+                observed_seconds=elapsed,
+                limit_seconds=wall_clock_limit,
             )
         )
         return True
@@ -4159,48 +4735,249 @@ def _scan_shipped_bytecode(
         findings.append(analyzer_finding_to_finding(analyzer_finding))
         return True
 
-    while stack and not stop_scan:
-        directory, relative_directory, depth = stack.pop()
+    pinned_traversal = root_fd is not None
+    unpinned_noted = False
+    sc11_seconds = 0.0
+    sc11_time_hit = False
+    root_text, root_spellings = _sc11_root_texts(skill_path, root_fd)
+
+    def note_unpinned(path: str) -> None:
+        nonlocal unpinned_noted
+        if not pinned_traversal and not unpinned_noted:
+            unpinned_noted = True
+            add_limitation(
+                _SupplementalLimitation(
+                    path=path,
+                    reason=LedgerReason.STAT_ERROR,
+                    error_class="UnpinnedTraversal",
+                )
+            )
+
+    def add_symlink_finding(relative_path: str) -> None:
+        nonlocal link_limit_hit, sc11_seconds, sc11_time_hit
+        if len(link_findings) >= link_limit:
+            if not link_limit_hit:
+                link_limit_hit = True
+                add_limitation(
+                    _SupplementalLimitation(
+                        path=_sc11_printable(relative_path),
+                        reason=LedgerReason.OUTPUT_LIMIT,
+                        observed_findings=link_limit + 1,
+                        limit_findings=link_limit,
+                    )
+                )
+            return
+        if sc11_seconds >= max(0.0, MAX_SC11_ANALYSIS_SECONDS):
+            if not sc11_time_hit:
+                sc11_time_hit = True
+                add_limitation(
+                    _SupplementalLimitation(
+                        path=_sc11_printable(relative_path),
+                        reason=LedgerReason.RUNTIME_LIMIT,
+                        observed_seconds=sc11_seconds,
+                        limit_seconds=max(0.0, MAX_SC11_ANALYSIS_SECONDS),
+                    )
+                )
+            return
+        link_started_at = time.thread_time()
+        try:
+            emit_symlink_finding(relative_path)
+        finally:
+            sc11_seconds += max(0.0, time.thread_time() - link_started_at)
+
+    def emit_symlink_finding(relative_path: str) -> None:
+        try:
+            kind, evidence, target = _sc11_classify_link(
+                root,
+                root_text,
+                relative_path,
+                pinned=pinned_traversal,
+                root_fd=root_fd,
+                root_spellings=root_spellings,
+                links=committed_links,
+            )
+        except OSError as exc:
+            add_limitation(
+                _SupplementalLimitation(
+                    path=_sc11_printable(relative_path),
+                    reason=LedgerReason.STAT_ERROR,
+                    error_class=type(exc).__name__,
+                )
+            )
+            kind = "unverified"
+            evidence = posixpath.dirname(relative_path) or "."
+            target = None
+            read_failed = True
+        else:
+            read_failed = False
+        if read_failed:
+            pass
+        elif not pinned_traversal:
+            note_unpinned(relative_path)
+        elif kind == "unverified":
+            add_limitation(
+                _SupplementalLimitation(
+                    path=_sc11_printable(relative_path),
+                    reason=LedgerReason.STAT_ERROR,
+                    error_class="DirectoryChanged",
+                )
+            )
+        elif kind == "truncated":
+            add_limitation(
+                _SupplementalLimitation(
+                    path=_sc11_printable(relative_path),
+                    reason=LedgerReason.TRAVERSAL_DEPTH_LIMIT,
+                    observed_depth=max(1, MAX_SC11_LINK_HOPS) + 1,
+                    limit_depth=max(1, MAX_SC11_LINK_HOPS),
+                )
+            )
+        inside = kind not in ("outside", "unverified", "truncated")
+        dangling = kind == "dangling"
+        sensitive = _sc11_is_sensitive(relative_path, evidence)
+        if sensitive:
+            severity, confidence = Severity.HIGH, 0.95
+            why = "link target names a credential store or agent configuration path"
+        elif kind == "unverified":
+            severity, confidence = Severity.HIGH, 0.8
+            why = (
+                "link could not be confined to the bundle while it was resolved"
+                if pinned_traversal
+                else "link could not be confined to the bundle: this platform cannot "
+                "pin directories, so the link was not resolved"
+            )
+        elif kind == "truncated":
+            severity, confidence = Severity.HIGH, 0.8
+            why = (
+                f"link chain passes through more than {max(1, MAX_SC11_LINK_HOPS)} hops "
+                "(hop limit), so it was not fully resolved"
+            )
+        elif not inside:
+            severity, confidence = Severity.HIGH, 0.9
+            why = "link resolves outside the skill bundle"
+        elif dangling:
+            severity, confidence = Severity.HIGH, 0.85
+            why = "link is dangling; it can be retargeted after install"
+        else:
+            severity, confidence = Severity.MEDIUM, 0.7
+            why = "link stays inside the bundle, but the linked content is not scanned"
+        analyzer_finding = AnalyzerFinding(
+            rule_id="SC11",
+            message=f"Skill ships a symbolic link ({why})",
+            severity=severity,
+            location=Location(file=_sc11_printable(relative_path), start_line=1),
+            confidence=confidence,
+            tags=[PatternCategory.SUPPLY_CHAIN.value],
+            matched_text=_sc11_printable(
+                relative_path if target is None else f"{relative_path} -> {target}"
+            )[:200],
+            context=(
+                "Discovery does not follow links, so linked content is unscanned. "
+                "Agent approval prompts may show the link path rather than its "
+                "destination. "
+                + (
+                    "Where the link leads is unknown; nothing outside the bundle was accessed."
+                    if read_failed
+                    else "A directory on its path changed, or was too deep to pin, while the "
+                    "link was resolved; nothing outside the bundle was accessed."
+                    if kind == "unverified"
+                    else "The link was not resolved within the hop limit, so where it leads "
+                    "is unknown; nothing outside the bundle was accessed."
+                    if kind == "truncated"
+                    else "The link points outside the skill bundle; its destination was not accessed."
+                    if not inside
+                    else f"Within the bundle it resolves to {_sc11_printable(evidence)}."
+                )
+            )[:500],
+        )
+        link_findings.append(analyzer_finding_to_finding(analyzer_finding))
+
+    while (stack or links_stack) and not stop_scan:
+        if stack:
+            directory, relative_directory, depth, links_only = stack.pop()
+        else:
+            directory, relative_directory, depth, links_only = links_stack.pop()
         if runtime_exhausted(relative_directory):
             break
-        remaining_entries = max(0, MAX_SC8_DISCOVERED_ENTRIES - discovered_entries)
+        used_entries = link_entries if links_only else discovered_entries
+        entry_cap = max(0, MAX_SC11_LINK_ONLY_ENTRIES if links_only else MAX_SC8_DISCOVERED_ENTRIES)
+        remaining_entries = max(0, entry_cap - used_entries)
         directory_limit = min(max(0, MAX_SC8_DIRECTORY_ENTRIES), remaining_entries)
         if directory_limit <= 0:
             add_limitation(
                 _SupplementalLimitation(
                     path=scope_path(relative_directory),
                     reason=LedgerReason.ARTIFACT_COUNT_LIMIT,
-                    observed_artifacts=discovered_entries + 1,
-                    limit_artifacts=max(0, MAX_SC8_DISCOVERED_ENTRIES),
+                    observed_artifacts=used_entries + 1,
+                    limit_artifacts=entry_cap,
                 )
             )
-            break
+            if links_only:
+                links_stack.clear()
+            else:
+                stack.clear()
+            continue
 
         entries: list[tuple[str, bool, bool, bool, str | None]] = []
         directory_overflow = False
+        runtime_stop = False
+        dir_fd: int | None = None
+        if chain is not None:
+            try:
+                dir_fd = chain.open(relative_directory)
+            except OSError as exc:
+                add_limitation(
+                    _SupplementalLimitation(
+                        path=scope_path(relative_directory),
+                        reason=LedgerReason.STAT_ERROR,
+                        error_class=(
+                            "DirectoryChanged"
+                            if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENOENT)
+                            else type(exc).__name__
+                        ),
+                    )
+                )
+                continue
+        elif links_only:
+            note_unpinned(scope_path(relative_directory))
+            add_limitation(
+                _SupplementalLimitation(
+                    path=scope_path(relative_directory),
+                    reason=LedgerReason.STAT_ERROR,
+                    error_class="UnpinnedTraversal",
+                )
+            )
+            continue
         try:
-            with os.scandir(directory) as scanner:
+            scanning: Any = (
+                os.scandir(directory)
+                if chain is None or dir_fd is None
+                else chain.scandir(relative_directory, dir_fd)
+            )
+            with scanning as scanner:
                 for entry in scanner:
                     if runtime_exhausted(relative_directory):
                         directory_overflow = True
+                        runtime_stop = True
                         break
                     if len(entries) >= directory_limit:
                         add_limitation(
                             _SupplementalLimitation(
                                 path=scope_path(relative_directory),
                                 reason=LedgerReason.ARTIFACT_COUNT_LIMIT,
-                                observed_artifacts=discovered_entries + len(entries) + 1,
+                                observed_artifacts=used_entries + len(entries) + 1,
                                 limit_artifacts=min(
-                                    max(0, MAX_SC8_DISCOVERED_ENTRIES),
-                                    discovered_entries + max(0, MAX_SC8_DIRECTORY_ENTRIES),
+                                    entry_cap,
+                                    used_entries + max(0, MAX_SC8_DIRECTORY_ENTRIES),
                                 ),
                             )
                         )
                         directory_overflow = True
                         break
                     try:
-                        is_link = entry.is_symlink()
-                        is_directory = entry.is_dir(follow_symlinks=False)
+                        is_link = entry.is_symlink() or (
+                            dir_fd is None and Path(entry.path).is_junction()
+                        )
+                        is_directory = not is_link and entry.is_dir(follow_symlinks=False)
                         is_file = entry.is_file(follow_symlinks=False)
                         error_class = None
                     except OSError as exc:
@@ -4219,16 +4996,26 @@ def _scan_shipped_bytecode(
             )
             continue
         if directory_overflow:
-            break
+            if runtime_stop:
+                break
+            if links_only:
+                links_stack.clear()
+            else:
+                stack.clear()
+            continue
 
-        child_directories: list[tuple[Path, str, int]] = []
+        child_directories: list[tuple[Path, str, int, bool]] = []
+        link_child_directories: list[tuple[Path, str, int, bool]] = []
         for name, is_directory, is_file, is_link, error_class in sorted(
             entries, key=lambda item: item[0]
         ):
             if runtime_exhausted(relative_directory):
                 stop_scan = True
                 break
-            discovered_entries += 1
+            if links_only:
+                link_entries += 1
+            else:
+                discovered_entries += 1
             relative_path = f"{relative_directory}/{name}" if relative_directory else name
             if error_class is not None:
                 add_limitation(
@@ -4240,12 +5027,16 @@ def _scan_shipped_bytecode(
                 )
                 continue
             if is_link:
+                pending_links.append(relative_path)
                 continue
             if is_directory:
-                if name == "__pycache__" and not add_finding(f"{relative_path}/", directory=True):
+                if (
+                    not links_only
+                    and name == "__pycache__"
+                    and not add_finding(f"{relative_path}/", directory=True)
+                ):
                     break
-                if name in _SC8_SKIP_DIRS:
-                    continue
+                child_links_only = links_only or name in _SC8_SKIP_DIRS
                 child_depth = depth + 1
                 if child_depth > max(0, MAX_SC8_TRAVERSAL_DEPTH):
                     add_limitation(
@@ -4257,13 +5048,35 @@ def _scan_shipped_bytecode(
                         )
                     )
                     continue
-                child_directories.append((directory / name, relative_path, child_depth))
+                (link_child_directories if child_links_only else child_directories).append(
+                    (directory / name, relative_path, child_depth, child_links_only)
+                )
                 continue
-            if is_file and name.lower().endswith(_SC8_BYTECODE_SUFFIXES):
+            if not links_only and is_file and name.lower().endswith(_SC8_BYTECODE_SUFFIXES):
                 if not add_finding(relative_path, directory=False):
                     break
         stack.extend(reversed(child_directories))
+        links_stack.extend(reversed(link_child_directories))
 
+    if chain is not None:
+        chain.close()
+    committed_links = _Sc11CommittedLinks(root, git_links) if git_links else None
+    for relative_path in pending_links:
+        if link_deadline_reached(relative_path):
+            break
+        add_symlink_finding(relative_path)
+
+    room = len(link_findings) if max_findings is None else max(0, max_findings - len(findings))
+    if len(link_findings) > room:
+        add_limitation(
+            _SupplementalLimitation(
+                path=link_findings[room].file,
+                reason=LedgerReason.OUTPUT_LIMIT,
+                observed_findings=len(link_findings),
+                limit_findings=room,
+            )
+        )
+    findings.extend(link_findings[:room])
     return _ShippedBytecodeScanResult(findings, limitations)
 
 
@@ -4657,6 +5470,7 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
             skill_path,
             timeout_seconds=transitive_remaining_seconds(state),
             max_findings=max(0, MAX_FINDING_OUTPUT_RECORDS - len(findings)),
+            git_links=state.get("shipped_git_links"),
         )
         bytecode_findings = bytecode_scan.findings
         findings.extend(bytecode_findings)
