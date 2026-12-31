@@ -56,8 +56,15 @@ The SC11 limit has its own budget, so links never displace SC8 bytecode findings
 limit are not read and the omission is recorded as a limitation; links are read in directory order,
 not by severity, so a lower limit weakens coverage. SC11 also has a fixed 1-second CPU budget
 (measured on a Mac: 5,000 links of 40-component targets took 2.9 s unbudgeted, so the link limit alone
-does not bound the time). Walking the tree also counts against SC8's 5 seconds. Links past the SC11
-time budget are not read, and the omission is recorded the same way.
+does not bound the time). Links are checked after the bytecode walk, so that second is not taken from
+SC8's 5 seconds; walking the tree, including directories searched only for links, still counts against
+them. The workflow deadline covers both, so a walk that reaches it leaves every link unread, committed
+Git links included. Links past the SC11 time budget or the workflow deadline are not read, and the
+omission is recorded.
+
+An absolute link target is compared with the scan root's path text and is not checked again against
+the opened root, so a root renamed and replaced during the scan can leave such a link rated inside
+the bundle.
 
 The 64 MiB ceiling accounts for the canonical raw bytes retained for analysis. Local decoded text
 and LLM-safe text are derived only from those bounded bytes; they do not authorize another source

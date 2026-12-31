@@ -4640,6 +4640,7 @@ def _scan_shipped_bytecode_walk(
     links_stack: list[tuple[Path, str, int, bool]] = []
     link_entries = 0
     stop_scan = False
+    pending_links = sorted(git_links)
 
     def scope_path(relative_directory: str) -> str:
         return relative_directory.rstrip("/") or "SKILL.md"
@@ -4672,6 +4673,20 @@ def _scan_shipped_bytecode_walk(
                 reason=LedgerReason.RUNTIME_LIMIT,
                 observed_seconds=observed_seconds,
                 limit_seconds=limit_seconds,
+            )
+        )
+        return True
+
+    def link_deadline_reached(relative_path: str) -> bool:
+        elapsed = max(0.0, time.monotonic() - started_at)
+        if elapsed < wall_clock_limit:
+            return False
+        add_limitation(
+            _SupplementalLimitation(
+                path=_sc11_printable(relative_path),
+                reason=LedgerReason.RUNTIME_LIMIT,
+                observed_seconds=elapsed,
+                limit_seconds=wall_clock_limit,
             )
         )
         return True
@@ -4738,7 +4753,7 @@ def _scan_shipped_bytecode_walk(
                 )
             )
 
-    def add_symlink_finding(relative_path: str, link_path: Path) -> None:
+    def add_symlink_finding(relative_path: str) -> None:
         nonlocal link_limit_hit, sc11_seconds, sc11_time_hit
         if len(link_findings) >= link_limit:
             if not link_limit_hit:
@@ -4764,8 +4779,6 @@ def _scan_shipped_bytecode_walk(
                     )
                 )
             return
-        if chain is not None:
-            chain.close()
         link_started_at = time.thread_time()
         try:
             emit_symlink_finding(relative_path)
@@ -4877,12 +4890,6 @@ def _scan_shipped_bytecode_walk(
             )[:500],
         )
         link_findings.append(analyzer_finding_to_finding(analyzer_finding))
-
-    committed_links = _Sc11CommittedLinks(root, git_links) if git_links else None
-    for relative_path in sorted(git_links):
-        if runtime_exhausted(""):
-            break
-        add_symlink_finding(relative_path, root / relative_path)
 
     while (stack or links_stack) and not stop_scan:
         if stack:
@@ -5020,7 +5027,7 @@ def _scan_shipped_bytecode_walk(
                 )
                 continue
             if is_link:
-                add_symlink_finding(relative_path, directory / name)
+                pending_links.append(relative_path)
                 continue
             if is_directory:
                 if (
@@ -5050,6 +5057,14 @@ def _scan_shipped_bytecode_walk(
                     break
         stack.extend(reversed(child_directories))
         links_stack.extend(reversed(link_child_directories))
+
+    if chain is not None:
+        chain.close()
+    committed_links = _Sc11CommittedLinks(root, git_links) if git_links else None
+    for relative_path in pending_links:
+        if link_deadline_reached(relative_path):
+            break
+        add_symlink_finding(relative_path)
 
     room = len(link_findings) if max_findings is None else max(0, max_findings - len(findings))
     if len(link_findings) > room:

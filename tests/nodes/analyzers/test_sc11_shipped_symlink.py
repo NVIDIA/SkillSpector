@@ -1088,7 +1088,7 @@ def test_sc11_links_past_the_limit_do_not_make_the_walk_reopen_ancestors(
     assert late in {f.file for f in result.findings if f.rule_id == "SC8"}
     assert len([f for f in result.findings if f.rule_id == "SC11"]) == links_read
     assert len(classified) == links_read
-    assert len(opened) == 20 + 10 + 20 * links_read
+    assert len(opened) == 20 + 10
 
 
 @needs_pinning
@@ -2816,3 +2816,62 @@ def test_sc11_git_links_below_matches_the_directory_not_its_spelling(tmp_path: P
     selected = InputHandler._links_below(tmp_path, tmp_path / "alias", {"sub/link": "a"})
 
     assert selected == {"link": "a"}
+
+
+def _slow_link_checks(monkeypatch: pytest.MonkeyPatch, clocks: tuple[str, ...]) -> None:
+    now = {"monotonic": 0.0, "thread_time": 0.0}
+    classify = supply_chain._sc11_classify_link
+
+    def slow_classify(*args: object, **kwargs: object):
+        for clock in clocks:
+            now[clock] += 10.0
+        return classify(*args, **kwargs)
+
+    monkeypatch.setattr(supply_chain, "_sc11_classify_link", slow_classify)
+    monkeypatch.setattr(supply_chain.time, "monotonic", lambda: now["monotonic"])
+    monkeypatch.setattr(supply_chain.time, "thread_time", lambda: now["thread_time"])
+
+
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("clocks", [("thread_time",), ("monotonic", "thread_time")])
+def test_sc11_slow_link_checks_cannot_suppress_sc8(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    committed: bool,
+    clocks: tuple[str, ...],
+) -> None:
+    skill = _skill(tmp_path)
+    (skill / "z").mkdir()
+    (skill / "z" / "payload.pyc").write_bytes(b"\x00")
+    git_links = None
+    if committed:
+        git_links = {"a": "missing.txt"}
+    else:
+        _link("missing.txt", skill / "a")
+    with monkeypatch.context() as patch:
+        _slow_link_checks(patch, clocks)
+        result = supply_chain._scan_shipped_bytecode(
+            str(skill), timeout_seconds=5.0, git_links=git_links
+        )
+
+    assert [f.file for f in result.findings if f.rule_id == "SC8"] == ["z/payload.pyc"]
+    assert [f.file for f in result.findings if f.rule_id == "SC11"] == ["a"]
+
+
+def test_sc11_link_checks_stop_at_the_workflow_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skill = _skill(tmp_path)
+    for name in ("a", "b", "c"):
+        _link("missing.txt", skill / name)
+    with monkeypatch.context() as patch:
+        _slow_link_checks(patch, ("monotonic",))
+        result = supply_chain._scan_shipped_bytecode(str(skill), timeout_seconds=5.0)
+
+    assert [f.file for f in result.findings if f.rule_id == "SC11"] == ["a"]
+    (limit,) = [
+        item
+        for item in result.limitations
+        if item.reason == supply_chain.LedgerReason.RUNTIME_LIMIT
+    ]
+    assert (limit.path, limit.limit_seconds, limit.observed_seconds) == ("b", 5.0, 10.0)
