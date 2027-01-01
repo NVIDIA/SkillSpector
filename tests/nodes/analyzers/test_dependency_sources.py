@@ -1872,3 +1872,42 @@ def test_extensionless_executable_shell_script_is_actionable() -> None:
 
     assert finding.start_line == 2
     assert finding.evidence["ecosystem"] == "npm"
+
+
+def test_ipv6_urls_preserve_brackets_in_redaction_and_normalization() -> None:
+    from skillspector.dependency_sources import (
+        _normalize_destination,
+        redact_text,
+        redact_url,
+    )
+    from skillspector.nodes.report import _sanitize_finding
+
+    assert redact_url("http://[::1]:8080/api") == "http://[::1]:8080/api"
+    assert (
+        redact_url("http://[fd00:ec2::254]/latest/meta-data/")
+        == "http://[fd00:ec2::254]/latest/meta-data/"
+    )
+    assert (
+        redact_url("https://user:pass@[2001:db8::1]:8443/pkg?token=secret#frag")
+        == "https://***@[2001:db8::1]:8443/pkg?token=%2A%2A%2A"
+    )
+    assert _normalize_destination("http://[::1]:8080/simple") == "http://[::1]:8080/simple/"
+    assert _normalize_destination("http://[::1]:80/simple") == "http://[::1]/simple/"
+    assert redact_text("curl http://[::1]") == "curl http://[::1]"
+    assert redact_text("see [http://[::1]] and [http://example.com].") == (
+        "see [http://[::1]] and [http://example.com]."
+    )
+
+    sanitized = _sanitize_finding(
+        Finding(
+            rule_id="SSRF2",
+            severity="HIGH",
+            message="Request to http://[::1]:8080/admin",
+            file="run.sh",
+            matched_text="http://[fd00:ec2::254]/latest/meta-data/",
+            context="curl http://[::1]",
+        )
+    )
+    assert sanitized.message == "Request to http://[::1]:8080/admin"
+    assert sanitized.matched_text == "http://[fd00:ec2::254]/latest/meta-data/"
+    assert sanitized.context == "curl http://[::1]"

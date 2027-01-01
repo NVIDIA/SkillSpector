@@ -1072,6 +1072,11 @@ def _resolve_value(value: str, assignments: Assignments, use_line: int) -> tuple
     return ("unresolved" if dynamic or not resolved else resolved, not dynamic and bool(resolved))
 
 
+def _format_netloc_host(hostname: str) -> str:
+    """Wrap IPv6 address literals in brackets per RFC 3986."""
+    return f"[{hostname}]" if ":" in hostname else hostname
+
+
 def _normalize_destination(destination: str) -> str:
     """Normalize a URL for comparison with built-in canonical endpoints."""
     if destination == "unresolved":
@@ -1083,7 +1088,7 @@ def _normalize_destination(destination: str) -> str:
     if not parsed.scheme or not parsed.hostname:
         return destination.rstrip("/") + "/"
     scheme = parsed.scheme.lower()
-    hostname = parsed.hostname.lower().rstrip(".")
+    hostname = _format_netloc_host(parsed.hostname.lower().rstrip("."))
     try:
         port = parsed.port
     except ValueError:
@@ -1111,7 +1116,7 @@ def redact_url(destination: str) -> str:
         if "@" in destination or _SENSITIVE_QUERY_KEY.search(destination.partition("?")[2]):
             return "<redacted-url>"
         return destination
-    hostname = parsed.hostname
+    hostname = _format_netloc_host(parsed.hostname)
     try:
         port = parsed.port
     except ValueError:
@@ -1136,6 +1141,8 @@ def redact_text(text: str) -> str:
         raw = match.group(0)
         suffix = ""
         while raw and raw[-1] in ".,;)]}":
+            if raw[-1] == "]" and raw.count("[") >= raw.count("]"):
+                break
             suffix = raw[-1] + suffix
             raw = raw[:-1]
         return redact_url(raw) + suffix
