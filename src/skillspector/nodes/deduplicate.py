@@ -14,6 +14,7 @@ from skillspector.models import (
     OCCURRENCE_CODE_SNIPPET_KEY,
     OCCURRENCE_FINDING_ID_KEY,
     OCCURRENCE_FINDING_TEXT_KEY,
+    OCCURRENCE_MATCHED_TEXT_KEY,
     Finding,
 )
 from skillspector.surface import SURFACES, infer_surface
@@ -33,6 +34,7 @@ def _occurrences(finding: Finding) -> list[dict[str, object]]:
                 finding.code_snippet or finding.context,
             )
             occurrence.setdefault(OCCURRENCE_FINDING_TEXT_KEY, finding.finding)
+            occurrence.setdefault(OCCURRENCE_MATCHED_TEXT_KEY, finding.matched_text)
         return occurrences
     return [
         {
@@ -48,6 +50,7 @@ def _occurrences(finding: Finding) -> list[dict[str, object]]:
             OCCURRENCE_FINDING_ID_KEY: finding.finding_id,
             OCCURRENCE_CODE_SNIPPET_KEY: finding.code_snippet or finding.context,
             OCCURRENCE_FINDING_TEXT_KEY: finding.finding,
+            OCCURRENCE_MATCHED_TEXT_KEY: finding.matched_text,
         }
     ]
 
@@ -167,6 +170,7 @@ def _output_key(finding: Finding) -> tuple[object, ...]:
                         OCCURRENCE_FINDING_ID_KEY,
                         OCCURRENCE_CODE_SNIPPET_KEY,
                         OCCURRENCE_FINDING_TEXT_KEY,
+                        OCCURRENCE_MATCHED_TEXT_KEY,
                     }
                 }
                 for occurrence in finding.occurrences
@@ -246,6 +250,7 @@ def deduplicate(findings: list[Finding]) -> list[Finding]:
                             finding.code_snippet or finding.context,
                         ),
                         occurrence.get(OCCURRENCE_FINDING_TEXT_KEY, finding.finding),
+                        occurrence.get(OCCURRENCE_MATCHED_TEXT_KEY, finding.matched_text),
                         _occurrence_surface(finding, occurrence),
                     ),
                 )
@@ -264,6 +269,7 @@ def deduplicate(findings: list[Finding]) -> list[Finding]:
                 OCCURRENCE_FINDING_ID_KEY: report_finding_id,
                 OCCURRENCE_CODE_SNIPPET_KEY: report_code_snippet,
                 OCCURRENCE_FINDING_TEXT_KEY: report_finding_text,
+                OCCURRENCE_MATCHED_TEXT_KEY: report_matched_text,
             }
             for (
                 (
@@ -277,7 +283,13 @@ def deduplicate(findings: list[Finding]) -> list[Finding]:
                     source_url,
                     transitive_depth,
                 ),
-                (report_finding_id, report_code_snippet, report_finding_text, surface),
+                (
+                    report_finding_id,
+                    report_code_snippet,
+                    report_finding_text,
+                    report_matched_text,
+                    surface,
+                ),
             ) in sorted(
                 occurrences.items(),
                 key=lambda item: (

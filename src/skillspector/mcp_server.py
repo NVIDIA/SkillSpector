@@ -113,6 +113,7 @@ async def run_scan(
     include_report: bool = True,
     allow_local_targets: bool = True,
     yara_rules_dir: str | None = None,
+    group_json: bool = False,
 ) -> dict[str, Any]:
     """Invoke the SkillSpector graph and return a structured verdict.
 
@@ -124,6 +125,9 @@ async def run_scan(
             what actually happened.
         output_format: Format of the embedded ``report`` string. One of
             :data:`VALID_FORMATS`.
+        group_json: Group repeated findings into one JSON issue per finding,
+            with every occurrence in its occurrences list (issue #1319).
+            Default False keeps one JSON issue per occurrence.
         include_report: Include the rendered ``report`` string (default).
             Set to ``False`` to return the structured verdict without that field.
             Analysis and output-format validation still run normally.
@@ -161,6 +165,7 @@ async def run_scan(
         "input_path": target,
         "allow_git_credentials": allow_local_targets,
         "output_format": output_format,
+        "group_json": group_json,
         "use_llm": llm_enabled,
         "llm_requested": use_llm,
     }
