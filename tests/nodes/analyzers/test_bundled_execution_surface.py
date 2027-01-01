@@ -3637,6 +3637,45 @@ def test_plugin_manifest_mixed_inline_arrays_merge_same_event() -> None:
     assert finding.evidence["declaration_count"] == 2
 
 
+@pytest.mark.parametrize("actual", ["cfg/extra.json", "Cfg/Extra.json"])
+def test_nested_manifest_reads_entry_seventeen_relative_to_its_plugin(actual: str) -> None:
+    path = "plugins/demo/.claude-plugin/plugin.json"
+    real = "plugins/demo/" + actual
+    result = _run(
+        {
+            path: {"hooks": ["./empty.json"] * 16 + ["./cfg/extra.json"]},
+            "plugins/demo/empty.json": {"hooks": {}},
+            real: _STOP_COMMAND,
+            "cfg/extra.json": _STOP_COMMAND,
+        }
+    )
+    assert _rules(result) == ["BH1"]
+    assert _bh1_files(result) == {real}
+    (row,) = [e for e in result["inspection_ledger"] if e["path"] == path]
+    assert row["outcome"] == LedgerOutcome.PARTIAL
+    assert row["reason_code"] == LedgerReason.OUTPUT_LIMIT
+    assert row["observed_records"] == 17
+    assert row["limit_records"] == 16
+
+
+def test_nested_manifest_repeated_key_keeps_its_own_partial_row() -> None:
+    path = "plugins/demo/.claude-plugin/plugin.json"
+    target = "plugins/demo/cfg/hooks.json"
+    result = _run(
+        {
+            path: '{"hooks": [], "hooks": "./cfg/hooks.json"}',
+            target: _STOP_COMMAND,
+            "cfg/hooks.json": _STOP_COMMAND,
+        }
+    )
+
+    assert _rules(result) == ["BH1"]
+    assert _bh1_files(result) == {target}
+    (row,) = [e for e in result["inspection_ledger"] if e["path"] == path]
+    assert row["outcome"] is LedgerOutcome.PARTIAL
+    assert row["reason_code"] is LedgerReason.OPAQUE_CONTENT
+
+
 def test_plugin_manifest_path_budget_is_partial() -> None:
     result = _run(
         {

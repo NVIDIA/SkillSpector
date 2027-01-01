@@ -2194,9 +2194,7 @@ def _read_plugin_manifest(
                 documents[found] = hook_content
     inline_content = None
     if inline:
-        inline_content = json.dumps(
-            {"hooks": inline}, ensure_ascii=False, separators=(",", ":")
-        )
+        inline_content = json.dumps({"hooks": inline}, ensure_ascii=False, separators=(",", ":"))
     if overflow:
         _append_overflow_hooks(inline, overflow)
         # Avoid charging compact JSON for whitespace added by the serializer.
