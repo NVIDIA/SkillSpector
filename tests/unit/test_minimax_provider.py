@@ -116,10 +116,13 @@ class TestMiniMaxProvider:
         assert provider.resolve_model() == "MiniMax-M3.1-Flash"
         assert list(yaml.safe_load(Path(REGISTRY_PATH).read_text())["models"]) == [
             "MiniMax-M3.1-Flash",
+            "MiniMax-M4",
             "MiniMax-M3",
         ]
         assert provider.get_context_length("MiniMax-M3.1-Flash") == 1_000_000
         assert provider.get_max_output_tokens("MiniMax-M3.1-Flash") == 524_288
+        assert provider.get_context_length("MiniMax-M4") == 1_000_000
+        assert provider.get_max_output_tokens("MiniMax-M4") == 262_144
         assert provider.get_context_length("MiniMax-M3") == 1_000_000
         assert provider.get_context_length("MiniMax-M2.7") == 204_800
         assert provider.get_max_output_tokens("MiniMax-M3") is None
@@ -208,7 +211,9 @@ def requests(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
         ("cn_zh", "https://proxy.example/v1", "https://proxy.example/v1"),
     ],
 )
-@pytest.mark.parametrize("model", [None, "MiniMax-M3", "MiniMax-M2.7", "custom-model"])
+@pytest.mark.parametrize(
+    "model", [None, "MiniMax-M4", "MiniMax-M3", "MiniMax-M2.7", "custom-model"]
+)
 def test_scanner_serializes_default_and_explicit_models(
     monkeypatch: pytest.MonkeyPatch,
     requests: list[httpx.Request],
@@ -251,21 +256,23 @@ def test_saved_registry_budget_and_schema_remain_effective(
 
 
 @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max"])
-def test_flash_serializes_supported_effort(
-    monkeypatch: pytest.MonkeyPatch, requests: list[httpx.Request], effort: str
+@pytest.mark.parametrize("model", ["MiniMax-M3.1-Flash", "MiniMax-M4"])
+def test_always_on_model_serializes_supported_effort(
+    monkeypatch: pytest.MonkeyPatch, requests: list[httpx.Request], effort: str, model: str
 ) -> None:
     monkeypatch.setenv("SKILLSPECTOR_REASONING_EFFORT", effort)
-    get_chat_model().invoke("Inspect this skill")
+    get_chat_model(model).invoke("Inspect this skill")
     assert json.loads(requests[0].content)["reasoning_effort"] == effort
 
 
 @pytest.mark.parametrize("effort", ["none", "minimal", "invalid"])
-def test_flash_rejects_invalid_effort_before_http(
-    monkeypatch: pytest.MonkeyPatch, requests: list[httpx.Request], effort: str
+@pytest.mark.parametrize("model", ["MiniMax-M3.1-Flash", "MiniMax-M4"])
+def test_always_on_model_rejects_invalid_effort_before_http(
+    monkeypatch: pytest.MonkeyPatch, requests: list[httpx.Request], effort: str, model: str
 ) -> None:
     monkeypatch.setenv("SKILLSPECTOR_REASONING_EFFORT", effort)
-    with pytest.raises(UnsupportedControlError, match="MiniMax-M3.1-Flash"):
-        get_chat_model()
+    with pytest.raises(UnsupportedControlError, match=model):
+        get_chat_model(model)
     assert requests == []
 
 
