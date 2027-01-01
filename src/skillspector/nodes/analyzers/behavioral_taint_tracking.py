@@ -134,6 +134,12 @@ _NETWORK_OUTPUT_SINKS = frozenset(
         "socket.socket.send",
         "socket.socket.sendall",
         "socket.socket.sendto",
+        # A DNS lookup of a secret-derived hostname hands the secret to a
+        # resolver the caller does not control, so it exfiltrates exactly
+        # like an HTTP POST of the same value.
+        "socket.gethostbyname",
+        "socket.gethostbyname_ex",
+        "socket.getaddrinfo",
     }
 )
 
