@@ -277,6 +277,18 @@ _PYTHON_FORMAT_NAME_RE = re.compile(r"\.format\([ \t]*([A-Za-z_][A-Za-z0-9_]*)[ 
 # Python operators that can still extend or rewrite a string value.
 _PYTHON_STRING_EXTENSION_OPERATORS = frozenset({"+", "%", ".", "*", "["})
 # One brace opens an f-string replacement field; a doubled brace is literal.
+# A long name like --project cannot contribute a short -r cluster.
+# Retain abbreviations of --recursive and --force as well as constructed words.
+_HELP_OPTION_RE = re.compile(r"(?<![^\s`\[])(--[a-z][a-z_-]{0,62})(?=[\s`\]]|$)")
+
+
+def _help_option_text(match: re.Match[str]) -> str:
+    word = match[0]
+    if "--recursive".startswith(word) or "--force".startswith(word):
+        return word
+    return "_" * len(word)
+
+
 # A literal prefix keeps its internal hyphens inside the same argument.
 # Exclude shell expansions and escapes, whose prefix can disappear.
 _PLAIN_HYPHENATED_WORD_RE = re.compile(
@@ -5114,6 +5126,15 @@ def _has_shell_command_word_exhaustion(
                     potential_options = _PLAIN_HYPHENATED_WORD_RE.sub(
                         lambda match: match[0].replace("-", "_"), value[0]
                     )
+                    if (
+                        "--" in potential_options
+                        and python_source is not None
+                        and content.startswith("`", start)
+                        and python_source.is_isolated_nonvalue_string(start, value_source_range)
+                    ):
+                        potential_options = _HELP_OPTION_RE.sub(
+                            _help_option_text, potential_options
+                        )
                     if not _may_have_destructive_outer_operands(potential_options):
                         continue
                 if value_diagnostic is not None:
@@ -7844,7 +7865,7 @@ class _PythonSourceOwnership:
     def is_isolated_nonvalue_string(
         self, position: int, source_range: Sequence[int] | None = None
     ) -> bool:
-        """Return whether a string token is a discarded or provably unread statement."""
+        """Check whether the token belongs to proven documentation or discarded text."""
         owner = self._owner(position)
         if owner is None or self._content[owner[0]] == "#":
             return False

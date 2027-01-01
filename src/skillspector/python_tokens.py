@@ -2396,6 +2396,126 @@ def _module_docstring_isolated(
     return True
 
 
+def _local_help_text(
+    index: _ModuleAstIndex,
+    check_runtime: Callable[[], None],
+    stdlib_check: Callable[[str, Callable[[], None]], bool] | None,
+) -> list[ast.Constant]:
+    """Identify literal help arguments on a local, non-escaping stdlib parser."""
+    if (
+        "argparse" not in index.all_import_bindings
+        or "argparse" in index.rebound_names
+        or index.has_dynamic_import_module
+        or (stdlib_check is not None and not stdlib_check("argparse", check_runtime))
+    ):
+        return []
+    imports = [
+        node
+        for node in index.nodes
+        if isinstance(node, ast.alias)
+        and (node.name.split(".", 1)[0] == "argparse" or node.asname == "argparse")
+    ]
+    if len(imports) != 1 or imports[0].name != "argparse" or imports[0].asname:
+        return []
+    statement = index.parents[imports[0]]
+    if not isinstance(statement, ast.Import) or not isinstance(
+        index.parents[statement], ast.Module
+    ):
+        return []
+    constructors = []
+    for ref in index.load_names.get("argparse", ()):
+        check_runtime()
+        attr = index.parents[ref]
+        if not isinstance(attr, ast.Attribute) or not isinstance(attr.ctx, ast.Load):
+            return []
+        if attr.attr == "ArgumentParser" and _is_direct_call(attr, index.parents):
+            constructors.append(index.parents[attr])
+        elif attr.attr != "Namespace":
+            return []
+    if len(constructors) != 1:
+        return []
+    call = constructors[0]
+    assignment = index.parents[call]
+    if not (
+        isinstance(call, ast.Call)
+        and not call.args
+        and all(
+            kw.arg in {"description", "prog"} and isinstance(kw.value, ast.Constant)
+            for kw in call.keywords
+        )
+        and isinstance(assignment, ast.Assign)
+        and len(assignment.targets) == 1
+        and isinstance(assignment.targets[0], ast.Name)
+        and isinstance(fn := index.parents[assignment], ast.FunctionDef)
+        and isinstance(index.parents[fn], ast.Module)
+        and not fn.decorator_list
+    ):
+        return []
+    target = assignment.targets[0]
+    if target.id in index.all_import_bindings:
+        return []
+    # Limit all uses to direct statements in this scope. Retaining the parser
+    # or even a returned Action could expose the text to a shell later.
+    statements = set(fn.body)
+    texts = []
+    for offset, node in enumerate(index.nodes):
+        if offset % 256 == 0:
+            check_runtime()
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and target.id in node.names:
+            return []
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr in {"ArgumentParser", "add_argument", "parse_args", "error"}
+            and not isinstance(node.ctx, ast.Load)
+        ):
+            return []
+        if not isinstance(node, ast.Name) or node.id != target.id or node is target:
+            continue
+        attr = index.parents[node]
+        if not isinstance(attr, ast.Attribute) or not _is_direct_call(attr, index.parents):
+            return []
+        use = index.parents[attr]
+        assert isinstance(use, ast.Call)
+        parent = index.parents[use]
+        if parent not in statements or node.lineno <= assignment.lineno:
+            return []
+        if (
+            attr.attr == "parse_args"
+            and not use.keywords
+            and isinstance(parent, (ast.Assign, ast.Expr))
+        ):
+            continue
+        if attr.attr != "add_argument" or not isinstance(parent, ast.Expr):
+            return []
+        if any(not isinstance(arg, ast.Constant) for arg in use.args):
+            return []
+        for option in use.keywords:
+            value = option.value
+            if (
+                option.arg == "type"
+                and isinstance(value, ast.Name)
+                and value.id in {"int", "str", "float"}
+                and value.id not in index.rebound_names | index.all_import_bindings
+            ):
+                continue
+            if option.arg == "default" and isinstance(value, ast.List) and not value.elts:
+                continue
+            if not isinstance(value, ast.Constant) or option.arg is None:
+                return []
+            if option.arg == "action" and value.value not in {
+                "store_true",
+                "store_false",
+                "store",
+                "append",
+                "count",
+                "store_const",
+            }:
+                return []
+            if option.arg == "help" and type(value.value) is str and "`" in value.value:
+                texts.append(value)
+    return texts
+
+
 def python_nonvalue_string_spans(
     content: str,
     check_runtime: Callable[[], None],
@@ -2403,7 +2523,7 @@ def python_nonvalue_string_spans(
     stdlib_check: Callable[[str, Callable[[], None]], bool] | None = None,
     docstring_import_check: Callable[[Callable[[], None]], bool] | None = None,
 ) -> PythonLiteralSpans | None:
-    """Return spans of bare string statements proven unread at runtime.
+    """Bound discarded strings, isolated docstrings and literal CLI help text.
 
     Genuinely discarded bare-string statements (not at ``body[0]`` of a module,
     function, or class) are dropped by the Python compiler and are never stored
@@ -2457,10 +2577,12 @@ def python_nonvalue_string_spans(
                 docstrings.append((owner, node.value))
 
     proven: list[ast.Constant] = list(discarded)
-    if docstrings and _module_has_no_docstring_readback(
+    help_text = _local_help_text(index, check_runtime, stdlib_check)
+    if (docstrings or help_text) and _module_has_no_docstring_readback(
         index, check_runtime, stdlib_check=stdlib_check
     ):
         if docstring_import_check is None or docstring_import_check(check_runtime):
+            proven.extend(help_text)
             object_unshadowed = (
                 "object" not in index.rebound_names and "object" not in index.all_import_bindings
             )
