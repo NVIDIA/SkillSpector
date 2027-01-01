@@ -152,7 +152,8 @@ E2_PYTHON_FALLBACK_PATTERNS = [
 ]
 # The prefix the argument scan may cross before the name it looks for, and that name. Both are
 # reused by the guards below, which have to decide whether an option's operand is itself the
-# search pattern. A quoted argument is scanned up to the next quote character. An unquoted one
+# search pattern. A quoted argument is scanned up to the next quote character that is not
+# escaped, so the name in `"prefix\"SECRET"` is reached. An unquoted one
 # ends at whitespace, a quote, a # or a shell operator, so a bare pipe stops it and a redacting
 # stage further down the pipeline stays a command of its own, while a redirect keeps the name of
 # the file out of it, as in `grep PATH<secret.txt`, but an escaped pipe is grep's own
@@ -161,7 +162,8 @@ E2_PYTHON_FALLBACK_PATTERNS = [
 # three unquoted alternatives cannot match the same character, so a long argument has nothing
 # to reparse.
 _GREP_ARGUMENT_PREFIX = (
-    r"(?:['\"`][^'\"`\n]{0,40}?"
+    r"(?:\"(?:\\.|[^'\"`\\\n]){0,40}?"
+    r"|['`][^'\"`\n]{0,40}?"
     r"|(?:\\[|\t ]|[^'\"`\s;<>&#|\\]|\\(?![|\t ])){0,40}?)"
 )
 # A secret name, optionally plural or numbered and optionally joined to a qualifier that names
@@ -191,14 +193,13 @@ _GREP_QUOTED_INVERTING_OPTION = rf"(?:'{_GREP_INVERTING_OPTION}'|\"{_GREP_INVERT
 _SHELL_WORD_PART = r"(?:'[^'\n]*'|\"(?:[^\"\\\n]|\\.)*+\"|\\.|[^\s;&|<>'\"\\])"
 # grep options that take a separate operand, so the operand is not mistaken for the search
 # pattern: `grep -m 1 SECRET` would otherwise stop at the 1. -e and --regexp are left out on
-# purpose, since their operand is the search pattern and is handled separately below; their
-# abbreviations, such as --reg, are not recognized. The short forms are case sensitive because
-# -A and -a mean different things, and the alternatives are atomic so a run of them cannot be
-# reparsed and blow up.
+# purpose, since their operand is the search pattern and is handled separately below. The
+# short forms are case sensitive because -A and -a mean different things, and the alternatives
+# are atomic so a run of them cannot be reparsed and blow up.
 # `--` ends grep's options, so no later word is one, and an inversion walk stops at one it
-# meets. The trailing walk starts at the search pattern, so a `--` in front of the pattern is
-# not carried into it and `grep -- SECRET -v` reads as redaction: grep takes that -v as a file
-# name and searches the file, not the pipe.
+# meets. After a `--` in front of the search pattern there is no trailing walk at all: the -v
+# in `grep -- SECRET - -v` is a file name. Which files grep then reads is not followed, so
+# `grep -- SECRET -v` is reported too, although grep searches the file there.
 _GREP_END_OF_OPTIONS = r"--(?![^\s;&|<>])"
 # grep expands an unambiguous prefix of a long option, so --lab is --label and the -v in
 # `grep SECRET --lab -v` is the label. Each name is paired with the length of its shortest
@@ -261,14 +262,16 @@ _GREP_OPTION_BEFORE_END_OF_WALK = (
 # swallowed the rest of the word, so `-drecurse` is -d with the operand recurse, not an -e.
 # Each letter before the e is checked one at a time, so the word has one way to split.
 _GREP_SHORT_PATTERN_FLAG = r"(?-i:-(?:[a-zA-Z](?<![ABCDdfme]))*e)"
-_GREP_ATTACHED_PATTERN_OPTION = rf"(?:--regexp=|{_GREP_SHORT_PATTERN_FLAG})"
+# grep expands --reg, --rege and --regex to --regexp; --re is ambiguous with --recursive.
+_GREP_LONG_PATTERN_FLAG = "--" + _long_option_prefixes("regexp", 3)
+_GREP_ATTACHED_PATTERN_OPTION = rf"(?:{_GREP_LONG_PATTERN_FLAG}=|{_GREP_SHORT_PATTERN_FLAG})"
 _GREP_ATTACHED_SECRET = (
     rf"(?!{_GREP_ATTACHED_PATTERN_OPTION}"
     rf"(?:{_GREP_ARGUMENT_PREFIX}{_NAME_START})?{_SECRET_NAME})"
 )
 _GREP_PATTERN_OPERAND = rf"{_SHELL_WORD_PART}++"
 _GREP_ORDINARY_PATTERN_OPERAND = (
-    rf"(?:{_GREP_SHORT_PATTERN_FLAG}[^\S\n]++|--regexp(?:=|[^\S\n]++))"
+    rf"(?:{_GREP_SHORT_PATTERN_FLAG}[^\S\n]++|{_GREP_LONG_PATTERN_FLAG}(?:=|[^\S\n]++))"
     rf"(?!{_GREP_ARGUMENT_PREFIX}{_NAME_START}{_SECRET_NAME})"
     rf"{_GREP_PATTERN_OPERAND}"
 )
@@ -276,7 +279,7 @@ _GREP_ORDINARY_PATTERN_OPERAND = (
 # `grep -e PATH -v -e SECRET` is still found and an operand spelled -v is not taken for one.
 # An attached one is part of its option word, quotes included, as in --regexp='PATH|HOME'.
 _GREP_ANY_PATTERN_OPERAND = (
-    rf"(?:{_GREP_SHORT_PATTERN_FLAG}[^\S\n]++|--regexp[^\S\n]++){_GREP_PATTERN_OPERAND}"
+    rf"(?:{_GREP_SHORT_PATTERN_FLAG}|{_GREP_LONG_PATTERN_FLAG})[^\S\n]++{_GREP_PATTERN_OPERAND}"
 )
 
 E2_OTHER_CODE_PATTERNS = [
@@ -314,16 +317,17 @@ E2_OTHER_CODE_PATTERNS = [
         rf"(?!(?:[^\S\n]++(?>{_GREP_OPTION_WITH_OPERAND}|{_GREP_ANY_PATTERN_OPERAND}"
         rf"|(?!{_GREP_END_OF_OPTIONS})-{_SHELL_WORD_PART}*+))*"
         rf"[^\S\n]++{_GREP_INVERTING_OPTION})"
-        rf"[^\S\n]++(?:{_GREP_ATTACHED_SECRET}"
+        rf"[^\S\n]++(?:{_GREP_ATTACHED_SECRET}(?!{_GREP_END_OF_OPTIONS})"
         rf"(?>{_GREP_ORDINARY_PATTERN_OPERAND}|{_GREP_OPTION_WITH_OPERAND}"
         rf"|--?[\w-]+(?:={_SHELL_WORD_PART}*+)?)[^\S\n]++)*+"
-        rf"(?!{_GREP_PATTERN_OPERAND}"
+        rf"(?P<dashes>{_GREP_END_OF_OPTIONS}[^\S\n]++)?+"
+        rf"(?(dashes)|(?!{_GREP_PATTERN_OPERAND}"
         rf"(?:[^\S\n]++{_GREP_QUOTED_INVERTING_OPTION}"
         rf"|(?:[^\S\n]++(?>{_GREP_ANY_PATTERN_OPERAND}"
         rf"|(?!{_GREP_SHORT_OPTION_OPERAND_ATTACHED})(?!{_GREP_OPTION_BEFORE_END_OF_WALK})"
         rf"{_GREP_OPTION_WITH_OPERAND}"
         rf"|(?!{_GREP_END_OF_OPTIONS})(?!\#){_SHELL_WORD_PART}++))*?"
-        rf"[^\S\n]++{_GREP_INVERTING_OPTION}))"
+        rf"[^\S\n]++{_GREP_INVERTING_OPTION})))"
         rf"(?:{_GREP_ATTACHED_PATTERN_OPTION}"
         rf"|{_GREP_ATTACHED_PATTERN_OPTION}?{_GREP_ARGUMENT_PREFIX}{_NAME_START})"
         rf"{_SECRET_NAME}",
