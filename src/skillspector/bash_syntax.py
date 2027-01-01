@@ -267,7 +267,7 @@ def _display_substitutions(
                 parent = parent.parent
             if parent and parent.type == "function_definition":
                 name = parent.child_by_field_name("name")
-                if not name or name.text not in calls:
+                if parent.named_child_count != 2 or not name or name.text not in calls:
                     return ()
                 if len(pending) + len(calls[name.text]) > 128:
                     return ()

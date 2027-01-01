@@ -57,6 +57,7 @@ def test_plain_display_is_fully_inspected(body):
         ("\nreport\n", "\nreport | sh\n"),
         ("\nreport\n", "\noutput=$(report)\n"),
         ("\nreport\n", "\nreport > out\n"),
+        ("}\nreport\n", "} > out\nreport\n"),
         ("report() {", "source settings\nreport() {"),
         ("report() {", 'note() { eval "$1"; }\nreport() {'),
         ("report() {", "START=$UNKNOWN\nreport() {"),
