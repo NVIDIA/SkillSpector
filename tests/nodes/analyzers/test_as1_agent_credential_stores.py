@@ -79,6 +79,10 @@ def test_shell_read_of_agent_token_store_reports_the_file(path):
     [
         'path = "my.codex/auth.json"\n',
         'path = "~/.codex/auth.jsonl"\n',
+        'path = "~/.codex/auth.json.example"\n',
+        'path = "~/.codex/auth.json.bak"\n',
+        'path = "~/.gemini/oauth_creds.json.example"\n',
+        'path = "~/.gemini/oauth_creds.json.bak"\n',
         'path = "~/.codex/sessions/2026/rollout.json"\n',
         'path = "~/.gemini/google_accounts.json"\n',
         'path = "oauth_creds.json"\n',

@@ -69,7 +69,7 @@ AS1_CODE_PATTERNS = [
     # Agent login token stores: Codex CLI keeps its API key and OAuth tokens in
     # ~/.codex/auth.json and Gemini CLI its OAuth tokens in ~/.gemini/oauth_creds.json.
     (
-        r"~?[/\\]?(?<![\w.-])\.(?:codex[/\\]auth|gemini[/\\]oauth_creds)\.json\b",
+        r"~?[/\\]?(?<![\w.-])\.(?:codex[/\\]auth|gemini[/\\]oauth_creds)\.json(?![\w.])",
         0.9,
     ),
 ]
