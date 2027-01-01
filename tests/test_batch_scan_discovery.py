@@ -42,7 +42,7 @@ def test_manifest_symlink_keeps_the_skill(tmp_path: Path, target: str) -> None:
     ("error", "keep"),
     [(FileNotFoundError, False), (NotADirectoryError, False), (PermissionError, True)],
 )
-def test_manifest_stat_error_keeps_other_skills_in_the_batch(
+def test_manifest_lstat_error_keeps_other_skills_in_the_batch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[OSError], keep: bool
 ) -> None:
     inaccessible = tmp_path / "inaccessible"
@@ -51,13 +51,17 @@ def test_manifest_stat_error_keeps_other_skills_in_the_batch(
         skill.mkdir()
         (skill / "SKILL.md").touch()
 
-    original_stat = Path.stat
+    original_lstat = Path.lstat
+    injected = False
 
-    def stat(path: Path, *, follow_symlinks: bool = True):
+    def lstat(path: Path):
+        nonlocal injected
         if path == inaccessible / "SKILL.md":
+            injected = True
             raise error("Cannot inspect manifest metadata")
-        return original_stat(path, follow_symlinks=follow_symlinks)
+        return original_lstat(path)
 
-    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(Path, "lstat", lstat)
 
     assert discover_skills(tmp_path) == ([accessible, inaccessible] if keep else [accessible])
+    assert injected
