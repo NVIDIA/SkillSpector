@@ -66,6 +66,24 @@ description = "A fast template engine."
     assert ("jinja2", "3.1.6") in seen["packages"]
 
 
+@pytest.mark.parametrize(
+    ("filename", "content", "expected_version"),
+    [
+        ("requirements.txt", "requests===2.19.0\n", "2.19.0"),
+        (
+            "pyproject.toml",
+            '[project]\ndependencies = ["requests===1.0+Vendor.1"]\n',
+            "1.0+Vendor.1",
+        ),
+        ("requirements.txt", "requests===legacy\n", None),
+    ],
+)
+def test_arbitrary_equality_version_for_osv(monkeypatch, filename, content, expected_version):
+    seen = _capture_osv_packages(monkeypatch)
+    supply_chain._analyze_dependencies(content, filename)
+    assert seen["packages"] == [("requests", expected_version)]
+
+
 def test_pyproject_unpinned_dependency_uses_locked_version_for_osv(monkeypatch):
     seen = _capture_osv_packages(monkeypatch)
     content = """
