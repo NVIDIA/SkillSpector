@@ -252,6 +252,16 @@ class TestOpencodeAuthCheck:
         assert kwargs["timeout"] <= 15
 
     @patch("skillspector.providers._agent_cli.subprocess.run")
+    def test_probe_does_not_inherit_stdin(self, mock_run: MagicMock) -> None:
+        # Neither probe reads stdin; inheriting a stdio MCP pipe can hang
+        # the child on Windows (#1529).
+        mock_run.side_effect = _probe_results()
+        _opencode_auth_check(OPENCODE_BINARY)
+        assert mock_run.call_count == 2
+        for call in mock_run.call_args_list:
+            assert call.kwargs.get("stdin") is subprocess.DEVNULL
+
+    @patch("skillspector.providers._agent_cli.subprocess.run")
     def test_probe_nonzero_exit_is_fail_closed(self, mock_run: MagicMock) -> None:
         mock_run.side_effect = [
             _ok_result(_VERSION_OK),

@@ -310,6 +310,9 @@ def _resolve_registry_addresses(deadline: float) -> list[str]:
     try:
         result = subprocess.run(
             [sys.executable, "-I", "-B", "-c", code],
+            # The resolver never reads stdin; do not let it inherit a
+            # stdio MCP pipe (#1529).
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             check=False,
             close_fds=True,

@@ -974,6 +974,19 @@ def test_environment_limits_are_resolved_per_scan(monkeypatch):
     assert inspection._configured_limits().packages == 12
 
 
+def test_dns_resolver_does_not_inherit_stdin(monkeypatch):
+    """The resolver child must not inherit a stdio MCP pipe as stdin (#1529)."""
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(kwargs)
+        return subprocess.CompletedProcess(command, 0, stdout=b'["104.16.1.35"]', stderr=b"")
+
+    monkeypatch.setattr(inspection.subprocess, "run", fake_run)
+    assert inspection._resolve_registry_addresses(monotonic() + 30) == ["104.16.1.35"]
+    assert calls[0].get("stdin") is subprocess.DEVNULL
+
+
 def test_dns_resolution_timeout_is_incomplete(monkeypatch):
     def timeout(*args, **kwargs):
         raise subprocess.TimeoutExpired("resolver", 1)

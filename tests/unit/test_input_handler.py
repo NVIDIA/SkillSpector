@@ -503,6 +503,41 @@ def test_clone_git_disables_symlinks() -> None:
         handler.cleanup()
 
 
+@pytest.mark.parametrize("operation", ["_clone_git", "_list_remote_refs"])
+def test_git_subprocesses_do_not_inherit_stdin(operation: str) -> None:
+    """Git must not inherit the stdio MCP pipe as its stdin (#1529).
+
+    Over stdio MCP the server's stdin is the client pipe it is blocked
+    reading. A git child inheriting that handle hangs on Windows, so both
+    the ls-remote and clone calls must pass stdin=DEVNULL.
+    """
+    handler = InputHandler()
+    calls: list[dict] = []
+
+    def fake_git(command: list[str], **kwargs: object) -> MagicMock:
+        calls.append(kwargs)
+        if "clone" in command:
+            Path(command[-1]).mkdir(parents=True)
+        process = MagicMock()
+        process.poll.return_value = 0
+        process.wait.return_value = 0
+        process.returncode = 0
+        process.stdout = b"abc\trefs/heads/main\n"
+        return process
+
+    try:
+        with (
+            patch.object(handler, "_validate_url_host", return_value="github.com"),
+            patch("skillspector.input_handler.subprocess.Popen", side_effect=fake_git),
+            patch("skillspector.input_handler.subprocess.run", side_effect=fake_git),
+        ):
+            getattr(handler, operation)("https://github.com/example/repo.git")
+        assert len(calls) == 1
+        assert calls[0].get("stdin") is subprocess.DEVNULL
+    finally:
+        handler.cleanup()
+
+
 def test_scp_url_is_git_url() -> None:
     """scp-style SSH URL is recognised as a Git URL."""
     assert InputHandler()._is_git_url("git@github.com:org/repo.git") is True
