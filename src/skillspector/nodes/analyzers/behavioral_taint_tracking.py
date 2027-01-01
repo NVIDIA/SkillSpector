@@ -76,6 +76,8 @@ _CREDENTIAL_SOURCES = frozenset(
     {
         "os.environ.get",
         "os.environ",
+        "os.environb.get",
+        "os.environb",
         "os.getenv",
     }
 )
@@ -134,6 +136,16 @@ _NETWORK_OUTPUT_SINKS = frozenset(
         "socket.socket.send",
         "socket.socket.sendall",
         "socket.socket.sendto",
+        # Mail submission carries the payload off the host exactly like an
+        # HTTP POST, so credentials or file contents reaching an SMTP send
+        # are exfiltration. Instance methods resolve through the type map
+        # (``s = smtplib.SMTP(...); s.sendmail(...)``).
+        "smtplib.SMTP.sendmail",
+        "smtplib.SMTP.send_message",
+        "smtplib.SMTP_SSL.sendmail",
+        "smtplib.SMTP_SSL.send_message",
+        "smtplib.LMTP.sendmail",
+        "smtplib.LMTP.send_message",
     }
 )
 
@@ -149,6 +161,28 @@ _EXEC_SINKS = frozenset(
         "subprocess.check_output",
         "subprocess.check_call",
         "subprocess.Popen",
+        "subprocess.getoutput",
+        "subprocess.getstatusoutput",
+        # The exec/spawn families replace or fork the process with an
+        # attacker-chosen program and argument vector, the same code
+        # execution outcome as os.system / subprocess.run.
+        "os.execl",
+        "os.execle",
+        "os.execlp",
+        "os.execlpe",
+        "os.execv",
+        "os.execve",
+        "os.execvp",
+        "os.execvpe",
+        "os.spawnl",
+        "os.spawnle",
+        "os.spawnlp",
+        "os.spawnlpe",
+        "os.spawnv",
+        "os.spawnve",
+        "os.spawnvp",
+        "os.spawnvpe",
+        "pty.spawn",
     }
 )
 
