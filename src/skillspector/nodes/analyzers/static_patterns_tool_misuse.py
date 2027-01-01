@@ -15292,6 +15292,59 @@ def _normalized_bash_comment_diagnostic(
     )
 
 
+def _fenced_binary_lookup(
+    content: str,
+    diagnostic: StaticParserDiagnostic,
+    fences: list[tuple[int, int, str]],
+    check_runtime: Callable[[], None],
+) -> str | None:
+    """Recognize a closed search for the same argv as a literal PATH fallback."""
+    if diagnostic.check is not ParserCheck.COMMAND_IDENTITY or len(content) > 1_000_000:
+        return None
+    shell = [(s, e) for s, e, lang in fences if lang in {"bash", "sh", "shell", "zsh", ""}]
+    if len(shell) != 1:
+        return None
+    start, end = shell[0]
+    if not any(s == start and lang in {"bash", "sh", "shell"} for s, _, lang in fences):
+        return None
+    if not start <= diagnostic.start < end < len(content) or end - start > 2048:
+        return None
+    body = content[start:end]
+    # No extra shell statements, assignments, options, redirects or intervening commands.
+    match = re.fullmatch(
+        r"for (?P<var>[a-z][a-z0-9_]{0,31}) in (?P<paths>[^;\n]+); do\n"
+        r'[ \t]+\[ -x "\$(?P=var)" \] && (?P<call>exec (?P<word>"\$(?P=var)") '
+        r"(?P<arg>[a-z][a-z0-9_-]{0,63}))\n"
+        r"done\nexec (?P<exe>[a-z][a-z0-9_-]{0,63}) (?P=arg)\n",
+        body,
+    )
+    if not match or (diagnostic.start, diagnostic.end) != (
+        start + match.start("word"),
+        start + match.end("word"),
+    ):
+        return None
+    check_runtime()
+    name = match["var"]
+    exe = match["exe"]
+    paths = match["paths"].split(" ")
+    if (
+        not 1 <= len(paths) <= 8
+        or is_managed_shell_variable(name)
+        or _policy_checks_command_arguments(exe, check_runtime)
+        or re.search(r"\b" + re.escape(name) + r"\b", content[:start] + "\n" + content[end:])
+    ):
+        return None
+    for path in paths:
+        if path.startswith('"$HOME/') and path.endswith('"'):
+            path = path[6:-1]
+        if not re.fullmatch(r"/(?:[.]?[A-Za-z0-9_-]+/)+" + re.escape(exe), path):
+            return None
+    # Only the duplicate call is accounted for here. The exact literal fallback
+    # remains in the same fence for normal inspection. Preserve source offsets.
+    left, right = match.span("call")
+    return content[: start + left] + ":".ljust(right - left) + content[start + right :]
+
+
 def bounded_parse_diagnostic(
     content: str,
     check_runtime: Callable[[], None],
@@ -15322,6 +15375,12 @@ def bounded_parse_diagnostic(
             source_view=source_view,
             fence_regions=fenced,
         )
+        if original is not None and complete_context:
+            lookup = _fenced_binary_lookup(content, original, fenced, check_runtime)
+            if lookup is not None:
+                original = _markdown_owned_commands_diagnostic(
+                    lookup, check_runtime, complete_context=True
+                )
         if original is not None and complete_context:
             projected = _audited_table_row(content, original, check_runtime)
             if projected is not None:
