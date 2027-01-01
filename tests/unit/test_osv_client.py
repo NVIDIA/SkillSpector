@@ -543,6 +543,73 @@ class TestQueryResourceBounds:
         assert client.post.call_count == 2
         assert second[0][0].vuln_id == "OSV-1"
 
+    def test_querybatch_next_page_token_is_followed_for_token_queries_only(self) -> None:
+        client = self._client_for_batches(
+            [
+                {"results": [{"next_page_token": "page-2"}, {"vulns": []}]},
+                {"results": [{"vulns": [{"id": "OSV-9"}]}]},
+            ]
+        )
+        detail = MagicMock()
+        detail.raise_for_status = MagicMock()
+        detail.json.return_value = {"id": "OSV-9", "summary": "second page advisory"}
+        client.get.return_value = detail
+
+        with patch("skillspector.nodes.analyzers.osv_client.httpx.Client", return_value=client):
+            results = query_batch(
+                [("demo", "1.0.0"), ("clean", "1.0.0")],
+                ECOSYSTEM_PYPI,
+            )
+
+        assert [item.vuln_id for item in results[0]] == ["OSV-9"]
+        assert results[1] == []
+        assert results.limitations == ()
+        assert client.post.call_count == 2
+        second_payload = client.post.call_args_list[1].kwargs["json"]
+        assert second_payload == {
+            "queries": [
+                {
+                    "package": {"name": "demo", "ecosystem": ECOSYSTEM_PYPI},
+                    "version": "1.0.0",
+                    "page_token": "page-2",
+                }
+            ]
+        }
+
+    def test_unfollowed_next_page_token_is_a_limitation_and_not_cached(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import skillspector.nodes.analyzers.osv_client as osv
+
+        monkeypatch.setattr(osv, "MAX_OSV_QUERY_BATCHES", 1)
+        page = {"results": [{"next_page_token": "page-2"}]}
+        client = self._client_for_batches([page, page])
+
+        with patch("skillspector.nodes.analyzers.osv_client.httpx.Client", return_value=client):
+            first = query_batch([("demo", "1.0.0")], ECOSYSTEM_PYPI)
+            second = query_batch([("demo", "1.0.0")], ECOSYSTEM_PYPI)
+
+        assert first == [[]]
+        assert second == [[]]
+        assert any(item.reason is LedgerReason.OUTPUT_LIMIT for item in first.limitations)
+        assert client.post.call_count == 2
+
+    def test_invalid_next_page_token_is_a_limitation_and_not_cached(self) -> None:
+        page = {"results": [{"next_page_token": 123}]}
+        client = self._client_for_batches([page, page])
+
+        with patch("skillspector.nodes.analyzers.osv_client.httpx.Client", return_value=client):
+            first = query_batch([("demo", "1.0.0")], ECOSYSTEM_PYPI)
+            query_batch([("demo", "1.0.0")], ECOSYSTEM_PYPI)
+
+        assert first == [[]]
+        assert any(
+            item.reason is LedgerReason.ANALYZER_RUNTIME_ERROR
+            and item.error_class == "InvalidPageToken"
+            for item in first.limitations
+        )
+        assert client.post.call_count == 2
+
     def test_package_with_more_than_16_advisories_retains_all_within_limit(self) -> None:
         import skillspector.nodes.analyzers.osv_client as osv
 
