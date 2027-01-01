@@ -28,6 +28,8 @@ _CANDIDATES = re.compile(r"""[rRdDeE$'"`\\]""")
 class BashSyntax:
     comments: tuple[tuple[int, int], ...]
     quote_limits: dict[int, int]
+    delimiter_closers: frozenset[int] = frozenset()
+    display_substitutions: tuple[tuple[int, int], ...] = ()
 
 
 def _tree(raw: bytes, deadline: float) -> Tree | None:
@@ -122,6 +124,162 @@ def _arithmetic_base_markers(
     return markers
 
 
+_LOGGER = re.compile(
+    rb'(?P<name>[a-zA-Z_][a-zA-Z0-9_]*)\(\)[ \t]*\{[ \t]*printf[ \t]+"'
+    rb"(?P<label>(?:[A-Za-z0-9 \[\]:_-]|\$\{[A-Za-z_][A-Za-z0-9_]*\}){0,80})"
+    rb'%s\\n"[ \t]+"\$\*";[ \t]*\}'
+)
+_LOGGED_WIDTH = re.compile(
+    rb'(?P<name>[a-zA-Z_][a-zA-Z0-9_]*)[ \t]+"[A-Za-z0-9 _:=-]*'
+    rb"""(?P<value>\$\(printf[ \t]+'%-?[1-9][0-9]{0,2}s'[ \t]+"\$[A-Za-z_][A-Za-z0-9_]*"\))"""
+    rb'(?:[A-Za-z0-9 _:=-]|\$[A-Za-z_]){0,100}"'
+)
+
+
+def _display_substitutions(
+    root: Node, check_runtime: Callable[[], None]
+) -> tuple[tuple[int, int], ...]:
+    """Prove a width-formatted scalar is used only for a plain output message."""
+    if root.descendant_count > 20000:
+        return ()
+    # A logger must be installed unconditionally. In the format prefix admit
+    # only literal labels and constant terminal colour sequences.
+    colours = set()
+    logger = None
+    for statement in root.named_children:
+        check_runtime()
+        if statement.type == "comment":
+            continue
+        if _child_shell_statement(statement):
+            return ()
+        if statement.type == "command" and re.fullmatch(
+            rb"set -[eu]+(?:o pipefail)?", statement.text
+        ):
+            continue
+        if statement.type == "variable_assignment":
+            colour = re.fullmatch(
+                rb"([A-Za-z_][A-Za-z0-9_]*)='\\033\[[0-9;]{1,12}m'", statement.text
+            )
+            if not colour or colour[1] in colours:
+                return ()
+            colours.add(colour[1])
+            continue
+        if statement.type == "function_definition":
+            logger = _LOGGER.fullmatch(statement.text)
+        break
+    if not logger or logger["name"] in {b"printf", b"eval", b"exec", b"command", b"builtin"}:
+        return ()
+    used = set(re.findall(rb"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", logger["label"]))
+    if not used <= colours:
+        return ()
+    definition = statement
+    pending = [root]
+    candidates = []
+    calls = {}
+    helpers = set()
+    while pending:
+        node = pending.pop()
+        check_runtime()
+        pending.extend(node.named_children)
+        if node.type == "unset_command":
+            return ()
+        if node.type == "declaration_command" and not re.match(
+            rb"(?:local|declare|export)[ \t]+(?:-a[ \t]+)?[a-zA-Z_]", node.text
+        ):
+            return ()
+        if node.type == "variable_name" and node.text in used:
+            parent = node.parent
+            if not parent or not (
+                parent.type == "expansion"
+                and parent.text == b"${" + node.text + b"}"
+                or parent.type == "variable_assignment"
+                and parent.end_byte <= definition.start_byte
+            ):
+                return ()
+        if node.type == "function_definition":
+            name = node.child_by_field_name("name")
+            if not name or name.text == b"printf" or name.text in helpers:
+                return ()
+            helpers.add(name.text)
+        if node.type != "command":
+            continue
+        head = node.child_by_field_name("name")
+        if not head or not re.fullmatch(rb"[a-zA-Z0-9_./-]+", head.text):
+            return ()
+        if head.text in {
+            b".",
+            b"eval",
+            b"source",
+            b"alias",
+            b"enable",
+            b"unset",
+            b"builtin",
+            b"readarray",
+            b"mapfile",
+            b"getopts",
+            b"let",
+        }:
+            return ()
+        if head.text == b"read" and (
+            not re.fullmatch(rb"(?:IFS=\$'\\t' )?read -r(?: [A-Za-z_][A-Za-z0-9_]*)+", node.text)
+            or used.intersection(node.text.split())
+        ):
+            return ()
+        if head.text == b"exec" and (node.parent != root or node != root.named_children[-1]):
+            return ()
+        if head.text == b"command" and not re.fullmatch(rb"command -v [A-Za-z0-9_.-]+", node.text):
+            return ()
+        if head.text == b"trap" and not re.fullmatch(
+            rb"trap [a-zA-Z_][a-zA-Z0-9_]* EXIT", node.text
+        ):
+            return ()
+        calls.setdefault(head.text, []).append(node)
+        if head.text == logger["name"] and node.end_byte - node.start_byte <= 512:
+            message = _LOGGED_WIDTH.fullmatch(node.text)
+            if message and message["name"] == logger["name"]:
+                candidates.append((node, message))
+    if len(candidates) > 16:
+        return ()
+    # Check callers too. A function can be redirected or piped even when
+    # its body contains an ordinary print statement.
+    result = []
+    for node, match in candidates:
+        pending = [node]
+        seen = set()
+        while pending:
+            call = pending.pop()
+            check_runtime()
+            if call.start_byte in seen or len(seen) >= 128:
+                return ()
+            seen.add(call.start_byte)
+            if call.start_byte < definition.end_byte:
+                return ()
+            parent = call.parent
+            while parent and parent.type in {
+                "compound_statement",
+                "do_group",
+                "for_statement",
+                "while_statement",
+                "if_statement",
+                "elif_clause",
+                "else_clause",
+            }:
+                parent = parent.parent
+            if parent and parent.type == "function_definition":
+                name = parent.child_by_field_name("name")
+                if not name or name.text not in calls:
+                    return ()
+                if len(pending) + len(calls[name.text]) > 128:
+                    return ()
+                pending.extend(calls[name.text])
+            elif not parent or parent.type != "program":
+                return ()
+        result.append(
+            (node.start_byte + match.start("value"), node.start_byte + match.end("value"))
+        )
+    return tuple(result)
+
+
 def bash_syntax(content: str, check_runtime: Callable[[], None]) -> BashSyntax | None:
     """Prove source locations, without deciding what a command does at runtime."""
     check_runtime()
@@ -169,6 +327,7 @@ def bash_syntax(content: str, check_runtime: Callable[[], None]) -> BashSyntax |
     def offset(pos: int) -> int:
         return bisect_left(boundaries, pos) if boundaries else pos
 
+    closers = set()
     comments: list[tuple[int, int]] = []
     limits: dict[int, int] = {}
     pending = [(root, 0)]
@@ -184,6 +343,20 @@ def bash_syntax(content: str, check_runtime: Callable[[], None]) -> BashSyntax |
             return None
         if node.type == "comment":
             comments.append((offset(node.start_byte), offset(node.end_byte)))
+        elif node.type == "raw_string" and node.text == b"' '" and node.parent is not None:
+            # In "-d' '" the second tick is a closing delimiter, never the
+            # beginning of a word reaching into an unrelated later command.
+            operand = node.parent
+            command = operand.parent
+            if (
+                operand.type == "concatenation"
+                and operand.text == b"-d' '"
+                and command
+                and command.type == "command"
+                and command.text.startswith(b"cut ")
+                and operand in command.children_by_field_name("argument")
+            ):
+                closers.add(offset(node.end_byte) - 1)
         elif node.type == "string" and node.parent is not None:
             # Only direct, final argv values can end at this quote. In particular
             # this is never a command name, adjacent shell word or joined value.
@@ -207,7 +380,12 @@ def bash_syntax(content: str, check_runtime: Callable[[], None]) -> BashSyntax |
                                     if time.monotonic() >= deadline:
                                         return None
         pending.extend((child, depth + 1) for child in reversed(node.named_children))
-    return BashSyntax(tuple(comments), limits)
+    substitutions = ()
+    if b"$(printf" in raw and tree.root_node.text == raw:
+        substitutions = tuple(
+            (offset(a), offset(b)) for a, b in _display_substitutions(root, check_runtime)
+        )
+    return BashSyntax(tuple(comments), limits, frozenset(closers), substitutions)
 
 
 _PATH_OPERAND = re.compile(rb"/[a-zA-Z0-9_./-]+")
