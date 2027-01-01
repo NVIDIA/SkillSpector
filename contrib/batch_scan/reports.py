@@ -288,13 +288,7 @@ def _print_language_breakdown(c, results: list[dict[str, object]]) -> None:
         c.print("[bold]Language Breakdown:[/bold]")
         for lang in sorted(lang_stats):
             count = lang_stats[lang]
-            if lang == "en":
-                c.print(f"  {lang:<6s} {count:>4d} skills  (static + LLM coverage: full)")
-            else:
-                c.print(
-                    Text(f"  {_terminal_text(lang):<6s} {count:>4d} skills  ")
-                    + Text("(static: partial, LLM: full)", style="yellow")
-                )
+            c.print(Text(f"  {_terminal_text(lang):<6s} {count:>4d} skill(s)"))
         c.print()
 
 
