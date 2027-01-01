@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Fresh-process coverage for static scans' deferred provider imports.
+"""Fresh-process coverage for static scans' deferred inference imports.
 
-These tests deliberately reject the optional chat-client modules in the child
-process.  A static ``--no-llm`` scan must still produce its ordinary report and
-retain the disabled-LLM analysis ledger when those clients are unavailable.
+These tests reject chat clients and inference-only support modules in the child
+process. A static ``--no-llm`` scan must still produce its ordinary report and
+retain the disabled-LLM analysis ledger.
 """
 
 from __future__ import annotations
@@ -18,11 +18,13 @@ from pathlib import Path
 
 import pytest
 
-_BLOCKED_CLIENTS = (
+_BLOCKED_LLM_IMPORTS = (
     "langchain_openai",
     "langchain_anthropic",
     "openai",
     "anthropic",
+    "google.auth.exceptions",
+    "langchain_core.language_models.chat_models",
 )
 
 
@@ -32,22 +34,22 @@ def _run_static_scan(
     temperature: str | None = None,
     reasoning_effort: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run the real console app in a fresh process with chat clients blocked."""
+    """Run the real console app in a fresh process with inference modules blocked."""
     source_root = Path(__file__).resolve().parents[2]
     code = """
 import importlib.abc
 import sys
 
-class RejectChatClients(importlib.abc.MetaPathFinder):
+class RejectInferenceImports(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        blocked = __BLOCKED_CLIENTS__
+        blocked = __BLOCKED_LLM_IMPORTS__
         if any(fullname == name or fullname.startswith(name + ".") for name in blocked):
-            raise AssertionError("static scan imported chat client: " + fullname)
+            raise AssertionError("static scan imported inference module: " + fullname)
 
-sys.meta_path.insert(0, RejectChatClients())
+sys.meta_path.insert(0, RejectInferenceImports())
 from skillspector.cli_entry import app
 app(prog_name="skillspector")
-""".replace("__BLOCKED_CLIENTS__", repr(_BLOCKED_CLIENTS))
+""".replace("__BLOCKED_LLM_IMPORTS__", repr(_BLOCKED_LLM_IMPORTS))
     env = {
         key: os.environ[key]
         for key in ("PATH", "SYSTEMROOT", "WINDIR", "TMPDIR", "TEMP", "TMP")

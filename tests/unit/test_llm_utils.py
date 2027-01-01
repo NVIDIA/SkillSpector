@@ -27,6 +27,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from typing import get_type_hints
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -814,6 +815,11 @@ class TestExtractJsonObject:
 
 
 class TestGetChatModel:
+    def test_return_annotation_resolves_at_runtime(self) -> None:
+        from langchain_core.language_models.chat_models import BaseChatModel
+
+        assert get_type_hints(get_chat_model)["return"] == BaseChatModel | AgentCLIChatModel
+
     def test_bedrock_dispatch_remains_telemetry_provider_with_openai_key(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
