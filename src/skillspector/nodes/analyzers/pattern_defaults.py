@@ -110,7 +110,7 @@ DEFAULT_EXPLANATIONS: dict[str, str] = {
     "TT2": "Data from a source is assigned to a variable that is later passed to a sink, creating a variable-mediated taint flow.",
     "TT3": "Credentials or environment variables flow to a network sink. This is a high-confidence indicator of credential exfiltration.",
     "TT4": "File contents flow to a network sink. This may indicate data exfiltration of sensitive files.",
-    "TT5": "External input (network, user) flows to a code execution sink. This enables remote code execution or command injection.",
+    "TT5": "External input (network, user) flows to a code execution sink. This enables remote code execution or command injection. When the input only reaches arguments of a fixed non-interpreter program run without a shell, it is reported at HIGH as argument injection instead of CRITICAL.",
     "TT6": "External input or file contents flow to an insecure deserializer (pickle, marshal, dill, jsonpickle, joblib, yaml.unsafe_load). Deserializing untrusted data reconstructs arbitrary objects and enables remote code execution.",
     # Behavioral AST (B.2.1)
     "AST1": "Direct exec() call allows arbitrary code execution. An attacker can inject code that runs with the full privileges of the process.",
@@ -434,7 +434,7 @@ DEFAULT_REMEDIATIONS: dict[str, str] = {
     "TT2": "Validate tainted variables before passing them to sinks. Use allowlists, type checks, or sanitization functions on data from external sources.",
     "TT3": "Never send credentials or environment variables over the network. Use secure credential stores and avoid transmitting secrets in request bodies or URLs.",
     "TT4": "Validate and filter file contents before sending over the network. Ensure sensitive files (credentials, configs) are never transmitted to external endpoints.",
-    "TT5": "Never pass external input to exec(), eval(), os.system(), or subprocess without strict validation. Use allowlists and parameterized commands instead.",
+    "TT5": "Never pass external input to exec(), eval(), os.system(), or subprocess without strict validation. Use allowlists and parameterized commands (fixed program, no shell) instead, and still validate each argument or place it after a '--' separator where supported, since a value starting with '-' can be parsed as an option.",
     "TT6": "Do not deserialize external input or bundled/downloaded files with pickle/marshal/dill/jsonpickle/joblib/yaml.unsafe_load. Use JSON or another data-only format, and verify integrity (HMAC/signature) before loading any binary blob.",
     # YARA (B.1.12)
     "YR1": "Remove the malware payload or compromised file entirely. Investigate how it entered the skill and audit all other artifacts for additional indicators of compromise.",
