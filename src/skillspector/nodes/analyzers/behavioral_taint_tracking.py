@@ -18,8 +18,9 @@
 Parses Python AST to identify data sources (env vars, file reads, network input)
 and sinks (network output, exec, file writes), then tracks flows between them
 to flag potential credential/data exfiltration chains. Taint follows Python's
-lexical scopes and crosses direct calls to functions and methods defined in the
-same file (arguments into parameters, return values back to callers).
+lexical scopes and crosses direct calls to functions, methods, and imported
+bindings within the same file and across bundled Python modules (arguments into
+parameters, return values back to callers).
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 from typing import NamedTuple
 
 from skillspector.inspection_ledger import (
@@ -511,6 +513,7 @@ class _Scope:
     __slots__ = (
         "kind",
         "parent",
+        "module_scope",
         "id",
         "name",
         "in_function",
@@ -527,6 +530,7 @@ class _Scope:
     def __init__(self, kind: int, parent: _Scope | None, scope_id: int, name: str) -> None:
         self.kind = kind
         self.parent = parent
+        self.module_scope: _Scope = self if parent is None else parent.module_scope
         self.id = scope_id
         self.name = name
         # Whether facts bound from a call site stay bound in this scope's keys.
@@ -784,8 +788,30 @@ def _c3(cls: _Class, bases: list[_Class]) -> list[_Class]:
     return result
 
 
+class _ModuleBinding:
+    """A bundled module or package namespace bound by an import statement."""
+
+    __slots__ = ("module_scope", "children")
+
+    def __init__(self, module_scope: _Scope | None = None) -> None:
+        self.module_scope: _Scope | None = module_scope
+        self.children: dict[str, _ModuleBinding] = {}
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedModule:
+    """One parseable Python artifact staged for single- or multi-module analysis."""
+
+    path: str
+    python_ast: ParsedPythonFile
+    type_map: dict[str, str]
+    aliases: dict[str, str]
+    source_classification: PythonSourceClassification
+    ledger_slot: int
+
+
 class _ScopeIndex:
-    """Lexical scopes of one module plus the in-file callees calls can bind to."""
+    """Lexical scopes of one or more modules plus the callees calls can bind to."""
 
     def __init__(self) -> None:
         self.scopes: list[_Scope] = []
@@ -826,6 +852,12 @@ class _ScopeIndex:
         # Attribute read keys (``self.x`` / ``cls.x``) by node and by (class, attr).
         self.views: dict[ast.Attribute, int] = {}
         self.view_list: list[tuple[_Class, str, int]] = []
+        self.module_scopes: list[_Scope] = []
+        self.imports: list[tuple[ast.Import | ast.ImportFrom, _Scope]] = []
+        self.module_bindings: dict[int, _ModuleBinding] = {}
+        self.imported_groups: dict[int, tuple[_Group, ...]] = {}
+        self.imported_classes: dict[int, _Class] = {}
+        self.imported_value_flows: list[tuple[int, int]] = []
         self._calls: dict[ast.Call, _CallTargets] = {}
         self._lookups: dict[tuple[int, str, int], tuple[_Group, ...]] = {}
         self._lambda_groups: dict[ast.Lambda, _Group] = {}
@@ -1014,14 +1046,67 @@ class _ScopeIndex:
         return parent.class_def.cls
 
     def constructed_class(self, key: int) -> _Class | None:
-        """The class ``Name(...)`` constructs: an in-file class name, or ``cls``."""
+        """The class ``Name(...)`` constructs: a local/imported class name, or ``cls``."""
         receiver = self.receivers.get(key)
         if receiver is not None:
             return receiver[0] if receiver[1] else None  # cls(...) in a classmethod
-        return self.class_of_key.get(key)
+        cls = self.class_of_key.get(key)
+        return cls if cls is not None else self.imported_classes.get(key)
+
+    def resolve_module_binding(self, expr: ast.expr) -> _ModuleBinding | None:
+        """Resolve an imported module or package attribute chain (e.g. ``pkg.sub``)."""
+        if isinstance(expr, ast.Name):
+            return self.module_bindings.get(self.name_key.get(expr, -1))
+        if isinstance(expr, ast.Attribute):
+            parent = self.resolve_module_binding(expr.value)
+            if parent is None:
+                return None
+            child = parent.children.get(expr.attr)
+            if child is not None:
+                return child
+            if parent.module_scope is not None:
+                attr_key = self._ids.get((parent.module_scope.id, expr.attr))
+                if attr_key is not None:
+                    return self.module_bindings.get(attr_key)
+        return None
+
+    def module_attribute_key(self, node: ast.Attribute) -> int | None:
+        """Key of a symbol accessed on an imported bundled module (e.g. ``mod.SECRET``)."""
+        if not self.module_bindings:
+            return None
+        binding = self.resolve_module_binding(node.value)
+        if binding is None or binding.module_scope is None:
+            return None
+        return self._ids.get((binding.module_scope.id, node.attr))
+
+    def _add_callable_key(
+        self,
+        key: int,
+        members: list[tuple[_Group, int]],
+        results: list[_Group],
+        tick: Callable[[], None],
+    ) -> None:
+        seen_ids: set[int] = set()
+        group = self.function_groups.get(key)
+        if group is not None:
+            seen_ids.add(group.id)
+            members.append((group, 0))
+            results.append(group)
+        for imported in self.imported_groups.get(key, ()):
+            if imported.id not in seen_ids:
+                seen_ids.add(imported.id)
+                members.append((imported, 0))
+                results.append(imported)
+        constructed = self.constructed_class(key)
+        if constructed is not None:
+            for ctor in self.lookup(constructed, "__init__", 0, tick):
+                members.append((ctor, 0 if ctor.kind == "static" else 1))
+            # ``C(x)`` also calls ``C.__new__(C, x)``: ``cls`` is implicit.
+            for ctor in self.lookup(constructed, "__new__", 0, tick):
+                members.append((ctor, 1))
 
     def call_targets(self, call: ast.Call, tick: Callable[[], None]) -> _CallTargets:
-        """The in-file callees a call reaches, resolved from syntax alone."""
+        """The local or bundled cross-module callees a call reaches, resolved from syntax."""
         cached = self._calls.get(call)
         if cached is not None:
             return cached
@@ -1029,46 +1114,49 @@ class _ScopeIndex:
         results: list[_Group] = []
         func = call.func
         if isinstance(func, ast.Name):
-            key = self.name_key.get(func, -1)
-            group = self.function_groups.get(key)
-            if group is not None:
-                members.append((group, 0))
-                results.append(group)
-            constructed = self.constructed_class(key)
-            if constructed is not None:
-                for group in self.lookup(constructed, "__init__", 0, tick):
-                    members.append((group, 0 if group.kind == "static" else 1))
-                # ``C(x)`` also calls ``C.__new__(C, x)``: ``cls`` is implicit.
-                for group in self.lookup(constructed, "__new__", 0, tick):
-                    members.append((group, 1))
+            self._add_callable_key(self.name_key.get(func, -1), members, results, tick)
         elif isinstance(func, ast.Lambda):
             function = self.lambdas.get(func)
             if function is not None:
                 members.append((self.lambda_group(func, function), 0))
         elif isinstance(func, ast.Attribute):
-            value = func.value
-            cls: _Class | None = None
-            class_object = False
-            skip = 0
-            if isinstance(value, ast.Name):
-                key = self.name_key.get(value, -1)
-                receiver = self.receivers.get(key)
-                if receiver is not None:
-                    cls, class_object = receiver
-                else:
-                    cls = self.class_of_key.get(key)
-                    class_object = True
-            elif isinstance(value, ast.Call):
-                cls = self.super_class(value)
+            mod_attr_key = self.module_attribute_key(func)
+            if mod_attr_key is not None:
+                self._add_callable_key(mod_attr_key, members, results, tick)
+            else:
+                value = func.value
+                cls: _Class | None = None
+                class_object = False
+                skip = 0
+                if isinstance(value, ast.Name):
+                    key = self.name_key.get(value, -1)
+                    receiver = self.receivers.get(key)
+                    if receiver is not None:
+                        cls, class_object = receiver
+                    else:
+                        cls = self.class_of_key.get(key) or self.imported_classes.get(key)
+                        class_object = True
+                elif isinstance(value, ast.Attribute):
+                    attr_key = self.module_attribute_key(value)
+                    if attr_key is not None:
+                        cls = self.class_of_key.get(attr_key) or self.imported_classes.get(attr_key)
+                        class_object = True
+                elif isinstance(value, ast.Call):
+                    cls = self.super_class(value)
+                    if cls is not None:
+                        skip = 1
+                    elif isinstance(value.func, ast.Name):
+                        # ``C().m(...)`` / ``cls().m(...)``: an instance of a class.
+                        cls = self.constructed_class(self.name_key.get(value.func, -1))
+                    elif isinstance(value.func, ast.Attribute):
+                        # ``mod.C().m(...)``: an instance of an imported module's class.
+                        attr_key = self.module_attribute_key(value.func)
+                        if attr_key is not None:
+                            cls = self.constructed_class(attr_key)
                 if cls is not None:
-                    skip = 1
-                elif isinstance(value.func, ast.Name):
-                    # ``C().m(...)`` / ``cls().m(...)``: an instance of an in-file class.
-                    cls = self.constructed_class(self.name_key.get(value.func, -1))
-            if cls is not None:
-                for group in self.lookup(cls, func.attr, skip, tick):
-                    members.append((group, _receiver_offset(group.kind, class_object)))
-                    results.append(group)
+                    for group in self.lookup(cls, func.attr, skip, tick):
+                        members.append((group, _receiver_offset(group.kind, class_object)))
+                        results.append(group)
         found = _CallTargets(tuple(members), tuple(results)) if members else _NO_TARGETS
         self._calls[call] = found
         return found
@@ -1129,21 +1217,14 @@ class _ScopeIndex:
         return ".".join(reversed(parts))
 
 
-def _build_scope_index(
+def _scan_module_into_index(
+    index: _ScopeIndex,
     tree: ast.AST,
-    check_runtime: Callable[[], None] | None = None,
-) -> _ScopeIndex:
-    """Assign every name to its lexical scope and index in-file callees.
-
-    Three linear passes: a breadth-first visit (the same order as
-    ``ast.walk``) that records scopes, bindings and flow statements; a
-    depth-first pass over the scope tree that resolves every name with one
-    stack per identifier, O(1) per name however deep the nesting; and an
-    indexing pass over class and function definitions.
-    """
-    tick = check_runtime or _noop
-    index = _ScopeIndex()
+    tick: Callable[[], None],
+) -> _Scope:
+    """Walk one module AST into *index* and return its module scope."""
     module = index.new_scope(_MODULE, None, "")
+    index.module_scopes.append(module)
     # Nodes evaluated in a different scope than their parent (bodies of
     # functions, classes and lambdas; comprehension elements).
     switch: dict[ast.AST, _Scope] = {}
@@ -1224,6 +1305,7 @@ def _build_scope_index(
                 scope.declared_nonlocal = set()
             scope.declared_nonlocal.update(node.names)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            index.imports.append((node, scope))
             for alias in node.names:
                 if alias.name != "*":
                     scope.bind(alias.asname or alias.name.split(".")[0])
@@ -1259,12 +1341,309 @@ def _build_scope_index(
             if not isinstance(child, ast.expr_context):
                 queue.append((child, switch.pop(child, scope)))
 
-    _resolve_names(index, tick)
+    return module
+
+
+def _build_scope_index(
+    tree: ast.AST,
+    check_runtime: Callable[[], None] | None = None,
+) -> _ScopeIndex:
+    """Assign every name to its lexical scope and index in-file callees.
+
+    Three linear passes: a breadth-first visit (the same order as
+    ``ast.walk``) that records scopes, bindings and flow statements; a
+    depth-first pass over the scope tree that resolves every name with one
+    stack per identifier, O(1) per name however deep the nesting; and an
+    indexing pass over class and function definitions.
+    """
+    tick = check_runtime or _noop
+    index = _ScopeIndex()
+    module = _scan_module_into_index(index, tree, tick)
+    _resolve_names(index, tick, module)
     _index_definitions(index, tick)
     return index
 
 
-def _resolve_names(index: _ScopeIndex, tick: Callable[[], None]) -> None:
+def _normalize_module_path(path: str) -> str:
+    """Normalize a relative skill path to POSIX form for import matching."""
+    normalized = path.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
+
+
+def _resolve_import_module(
+    importer_path: str,
+    module_name: str | None,
+    level: int,
+    by_norm_path: dict[str, str],
+) -> str | None:
+    """Resolve an intra-skill Python import to a bundled module path, if present."""
+    norm_importer = _normalize_module_path(importer_path)
+    parent = PurePosixPath(norm_importer).parent
+    dir_parts = () if parent.parts == (".",) else parent.parts
+    mod_parts = tuple(part for part in (module_name or "").split(".") if part)
+
+    def _lookup(parts: tuple[str, ...]) -> str | None:
+        if parts:
+            py_candidate = "/".join(parts) + ".py"
+            if py_candidate in by_norm_path:
+                return by_norm_path[py_candidate]
+            init_candidate = "/".join((*parts, "__init__.py"))
+            if init_candidate in by_norm_path:
+                return by_norm_path[init_candidate]
+        elif "__init__.py" in by_norm_path:
+            return by_norm_path["__init__.py"]
+        return None
+
+    if level > 0:
+        up = level - 1
+        if up > len(dir_parts):
+            return None
+        base_parts = dir_parts[: len(dir_parts) - up]
+        return _lookup((*base_parts, *mod_parts))
+
+    if not mod_parts:
+        return None
+
+    checked_roots: set[tuple[str, ...]] = set()
+    for depth in range(len(dir_parts), -1, -1):
+        root = dir_parts[:depth]
+        checked_roots.add(root)
+        hit = _lookup((*root, *mod_parts))
+        if hit is not None:
+            return hit
+    if ("src",) not in checked_roots:
+        hit = _lookup(("src", *mod_parts))
+        if hit is not None:
+            return hit
+    return None
+
+
+def _module_exports(tree: ast.AST, module_scope: _Scope) -> list[str]:
+    """Return statically determinable export names for ``from mod import *``."""
+    if isinstance(tree, ast.Module):
+        for stmt in tree.body:
+            if not isinstance(stmt, ast.Assign):
+                continue
+            if any(isinstance(t, ast.Name) and t.id == "__all__" for t in stmt.targets):
+                if isinstance(stmt.value, (ast.List, ast.Tuple)):
+                    names = [
+                        elt.value
+                        for elt in stmt.value.elts
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    ]
+                    if names:
+                        return names
+    return sorted(name for name in (module_scope.bound or ()) if not name.startswith("_"))
+
+
+def _has_resolvable_local_imports(
+    modules: Sequence[_ParsedModule],
+    check_runtime: Callable[[], None] | None = None,
+) -> bool:
+    """Return True if at least one bundled module imports another bundled module."""
+    if len(modules) < 2:
+        return False
+    tick = check_runtime or _noop
+    by_norm_path = {_normalize_module_path(m.path): m.path for m in modules}
+    for mod in modules:
+        tree = mod.python_ast.tree
+        if tree is None:
+            continue
+        for node in ast.walk(tree):
+            tick()
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if _resolve_import_module(mod.path, alias.name, 0, by_norm_path) is not None:
+                        return True
+            elif isinstance(node, ast.ImportFrom):
+                if (
+                    _resolve_import_module(mod.path, node.module, node.level, by_norm_path)
+                    is not None
+                ):
+                    return True
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    sub_name = f"{node.module}.{alias.name}" if node.module else alias.name
+                    if (
+                        _resolve_import_module(mod.path, sub_name, node.level, by_norm_path)
+                        is not None
+                    ):
+                        return True
+    return False
+
+
+def _link_cross_module_imports(
+    index: _ScopeIndex,
+    modules: Sequence[_ParsedModule],
+    module_scope_by_path: dict[str, _Scope],
+    path_by_module_scope_id: dict[int, str],
+    tick: Callable[[], None],
+) -> None:
+    """Link resolved intra-skill imports across bundled modules (cycle-safe)."""
+    by_norm_path = {_normalize_module_path(m.path): m.path for m in modules}
+    tree_by_path = {m.path: m.python_ast.tree for m in modules}
+    direct_imports: dict[int, list[tuple[_Scope, str]]] = {}
+
+    for stmt, scope in index.imports:
+        tick()
+        importer_path = path_by_module_scope_id[scope.module_scope.id]
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                tick()
+                target_path = _resolve_import_module(importer_path, alias.name, 0, by_norm_path)
+                if target_path is None:
+                    continue
+                if alias.asname:
+                    local_key = index.key(scope, alias.asname)
+                    index.module_bindings[local_key] = _ModuleBinding(
+                        module_scope_by_path[target_path]
+                    )
+                else:
+                    parts = alias.name.split(".")
+                    root_key = index.key(scope, parts[0])
+                    root_path = _resolve_import_module(importer_path, parts[0], 0, by_norm_path)
+                    binding = index.module_bindings.get(root_key)
+                    if binding is None:
+                        binding = _ModuleBinding(
+                            module_scope_by_path[root_path] if root_path is not None else None
+                        )
+                        index.module_bindings[root_key] = binding
+                    elif binding.module_scope is None and root_path is not None:
+                        binding.module_scope = module_scope_by_path[root_path]
+                    current = binding
+                    for depth in range(1, len(parts)):
+                        prefix = ".".join(parts[: depth + 1])
+                        prefix_path = _resolve_import_module(importer_path, prefix, 0, by_norm_path)
+                        child = current.children.get(parts[depth])
+                        if child is None:
+                            child = _ModuleBinding(
+                                module_scope_by_path[prefix_path]
+                                if prefix_path is not None
+                                else None
+                            )
+                            current.children[parts[depth]] = child
+                        elif child.module_scope is None and prefix_path is not None:
+                            child.module_scope = module_scope_by_path[prefix_path]
+                        current = child
+        else:
+            base_target = _resolve_import_module(
+                importer_path, stmt.module, stmt.level, by_norm_path
+            )
+            for alias in stmt.names:
+                tick()
+                if alias.name == "*":
+                    if base_target is None:
+                        continue
+                    target_scope = module_scope_by_path[base_target]
+                    target_tree = tree_by_path.get(base_target)
+                    if target_tree is None:
+                        continue
+                    for sym in _module_exports(target_tree, target_scope):
+                        local_key = index.key(scope, sym)
+                        direct_imports.setdefault(local_key, []).append((target_scope, sym))
+                    continue
+
+                local_name = alias.asname or alias.name
+                local_key = index.key(scope, local_name)
+                sub_name = f"{stmt.module}.{alias.name}" if stmt.module else alias.name
+                sub_target = _resolve_import_module(
+                    importer_path, sub_name, stmt.level, by_norm_path
+                )
+                if sub_target is not None:
+                    index.module_bindings[local_key] = _ModuleBinding(
+                        module_scope_by_path[sub_target]
+                    )
+                if base_target is not None:
+                    target_scope = module_scope_by_path[base_target]
+                    direct_imports.setdefault(local_key, []).append((target_scope, alias.name))
+
+    # Transitively resolve imported symbols (handling re-exports and import cycles).
+    for local_key, initial_targets in direct_imports.items():
+        visited: set[int] = {local_key}
+        queue: deque[tuple[_Scope, str]] = deque(initial_targets)
+        resolved_groups: list[_Group] = []
+        resolved_class: _Class | None = None
+        while queue:
+            tick()
+            target_scope, sym = queue.popleft()
+            target_key = index._ids.get((target_scope.id, sym))
+            if target_key is None or target_key in visited:
+                continue
+            visited.add(target_key)
+            group = index.function_groups.get(target_key)
+            if group is not None:
+                resolved_groups.append(group)
+            if resolved_class is None:
+                cls = index.class_of_key.get(target_key)
+                if cls is not None:
+                    resolved_class = cls
+            if local_key not in index.module_bindings and target_key in index.module_bindings:
+                index.module_bindings[local_key] = index.module_bindings[target_key]
+            index.imported_value_flows.append((target_key, local_key))
+            if target_key in direct_imports:
+                queue.extend(direct_imports[target_key])
+        if resolved_groups:
+            index.imported_groups[local_key] = tuple(dict.fromkeys(resolved_groups))
+        if resolved_class is not None:
+            index.imported_classes[local_key] = resolved_class
+
+    # Link cross-module base classes (e.g. ``class Sub(ImportedBase):``).
+    for cls in index.classes:
+        linked = {cls.id, *(base.id for base in cls.bases)}
+        for class_def in cls.defs:
+            for base in class_def.node.bases:
+                tick()
+                if isinstance(base, ast.Subscript):
+                    base = base.value
+                parent: _Class | None = None
+                if isinstance(base, ast.Name):
+                    parent = index.imported_classes.get(index.name_key.get(base, -1))
+                elif isinstance(base, ast.Attribute):
+                    attr_key = index.module_attribute_key(base)
+                    if attr_key is not None:
+                        parent = index.class_of_key.get(attr_key) or index.imported_classes.get(
+                            attr_key
+                        )
+                if parent is not None and parent.id not in linked:
+                    linked.add(parent.id)
+                    cls.bases.append(parent)
+
+
+def _build_multi_module_scope_index(
+    modules: Sequence[_ParsedModule],
+    check_runtime: Callable[[], None] | None = None,
+) -> tuple[_ScopeIndex, dict[int, tuple[dict[str, str], dict[str, str]]]]:
+    """Build one shared ``_ScopeIndex`` spanning all bundled Python modules."""
+    tick = check_runtime or _noop
+    index = _ScopeIndex()
+    module_scope_by_path: dict[str, _Scope] = {}
+    path_by_module_scope_id: dict[int, str] = {}
+    module_envs: dict[int, tuple[dict[str, str], dict[str, str]]] = {}
+
+    for mod in modules:
+        tree = mod.python_ast.tree
+        if tree is None:
+            continue
+        module_scope = _scan_module_into_index(index, tree, tick)
+        module_scope_by_path[mod.path] = module_scope
+        path_by_module_scope_id[module_scope.id] = mod.path
+        module_envs[module_scope.id] = (mod.type_map, mod.aliases)
+
+    for module_scope in index.module_scopes:
+        _resolve_names(index, tick, module_scope)
+    _index_definitions(index, tick)
+    _link_cross_module_imports(index, modules, module_scope_by_path, path_by_module_scope_id, tick)
+    return index, module_envs
+
+
+def _resolve_names(
+    index: _ScopeIndex,
+    tick: Callable[[], None],
+    module: _Scope | None = None,
+) -> None:
     """Resolve every recorded name by Python's rules, O(1) per name.
 
     A depth-first walk of the scope tree keeps, per identifier, a stack of
@@ -1277,7 +1656,8 @@ def _resolve_names(index: _ScopeIndex, tick: Callable[[], None]) -> None:
     before the class binds it, the module global (CPython's LOAD_NAME; an
     enclosing function's local is not consulted), so it reads both.
     """
-    module = index.module
+    if module is None:
+        module = index.module
     stacks: dict[str, list[_Scope]] = {}
 
     def binding_scope(scope: _Scope, name: str) -> _Scope:
@@ -1484,10 +1864,13 @@ class _TaintGraph:
         type_map: dict[str, str],
         aliases: dict[str, str],
         check_runtime: Callable[[], None] | None = None,
+        *,
+        module_envs: dict[int, tuple[dict[str, str], dict[str, str]]] | None = None,
     ) -> None:
         self.index = index
         self.type_map = type_map
         self.aliases = aliases
+        self.module_envs = module_envs
         self.tick = check_runtime or _noop
         # facts[slot][lane]: key -> fact; slot 1 holds facts bound from a call site.
         self.facts: tuple[tuple[dict[int, _Fact], ...], ...] = (
@@ -1577,6 +1960,11 @@ class _TaintGraph:
         name_key = index.name_key
         class_reads = index.class_read_views
         tick = self.tick
+        if self.module_envs is not None:
+            env = self.module_envs.get(root.module_scope.id)
+            type_map, aliases = env if env is not None else (self.type_map, self.aliases)
+        else:
+            type_map, aliases = self.type_map, self.aliases
         names: dict[int, None] = {}
         others: dict[int, None] = {}
         best: list[str | None] = [None, None, None]
@@ -1598,7 +1986,7 @@ class _TaintGraph:
                     if value is not None:
                         others[value] = None
                         continue
-                source = _call_source(child, self.type_map, self.aliases)
+                source = _call_source(child, type_map, aliases)
                 if source is not None:
                     ranks = _LANE_RANKS[_SOURCE_INDEX[source]]
                     for lane in _LANES:
@@ -1613,7 +2001,7 @@ class _TaintGraph:
                     # An immediately called lambda yields its body's value.
                     queue.append(child.func.body)
             elif isinstance(child, ast.Subscript):
-                source = _credential_subscript(child, self.aliases)
+                source = _credential_subscript(child, aliases)
                 if source is not None:
                     ranks = _LANE_RANKS[_SOURCE_INDEX[source]]
                     for lane in _LANES:
@@ -1624,13 +2012,18 @@ class _TaintGraph:
                 view = index.attribute_view(child)
                 if view is not None:
                     others[view] = None
+                else:
+                    mod_attr = index.module_attribute_key(child)
+                    if mod_attr is not None:
+                        others[mod_attr] = None
+                        continue
             elif opaque_lambdas and isinstance(child, ast.Lambda):
                 continue
             for grandchild in ast.iter_child_nodes(child):
                 if not isinstance(grandchild, ast.expr_context):
                     queue.append(grandchild)
         if best[0] is None:
-            best = [_credential_subscript(node, self.aliases)] * len(_LANES)
+            best = [_credential_subscript(node, aliases)] * len(_LANES)
         lanes_of: dict[str, int] = {}
         for lane, source in enumerate(best):
             if source is not None:
@@ -1781,7 +2174,7 @@ class _TaintGraph:
 
     def defaults(self, function: _Function) -> None:
         args = function.node.args
-        defining = function.scope.parent or self.index.module
+        defining = function.scope.parent or function.scope.module_scope
         positional = [*args.posonlyargs, *args.args]
         defaulted = positional[len(positional) - len(args.defaults) :]
         pairs: list[tuple[ast.arg, ast.expr]] = list(zip(defaulted, args.defaults, strict=True))
@@ -1893,6 +2286,9 @@ class _TaintGraph:
         for function in index.functions:
             self.tick()
             self.defaults(function)
+        for source_key, target_key in index.imported_value_flows:
+            self.tick()
+            self.add_flow((source_key,), (target_key,), _PASS, 0, False)
         self.link_attributes()
         self.link_callees()
 
@@ -2109,7 +2505,7 @@ def _find_tainted_names_in_args(
                 key = index.name_key.get(read)
             reads = [(key, read, names if key in phase_a else new_names)]
         elif isinstance(child, ast.Attribute):
-            reads = [(index.views.get(child), child, others)]
+            reads = [(index.views.get(child) or index.module_attribute_key(child), child, others)]
         elif isinstance(child, ast.Call):
             reads = [
                 (graph.returns.get(group.id), child, others)
@@ -2139,12 +2535,28 @@ def _analyze_python(
 
     aliases = python_ast.import_aliases
     type_map = build_type_map(tree, aliases)
-    lines = python_ast.lines
-    findings: list[AnalyzerFinding] = []
     check_runtime = budget.check_runtime if budget is not None else None
     index = _build_scope_index(tree, check_runtime)
     graph = _TaintGraph(index, type_map, aliases, check_runtime)
     graph.run()
+    return _collect_module_findings(python_ast, file_path, type_map, aliases, graph, budget)
+
+
+def _collect_module_findings(
+    python_ast: ParsedPythonFile,
+    file_path: str,
+    type_map: dict[str, str],
+    aliases: dict[str, str],
+    graph: _TaintGraph,
+    budget: _BehavioralBudget | None = None,
+) -> list[AnalyzerFinding]:
+    tree = python_ast.tree
+    if tree is None:
+        return []
+
+    lines = python_ast.lines
+    findings: list[AnalyzerFinding] = []
+    check_runtime = budget.check_runtime if budget is not None else None
     seen: set[tuple[str, ast.Call]] = set()
     contexts: dict[int, str] = {}
 
@@ -2309,7 +2721,8 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
     source_decode_failures = state.get("python_source_decode_failures") or {}
     python_ast_cache_key = state.get("python_ast_cache_key")
     all_findings: list[Finding] = []
-    ledger_events: list[InspectionLedgerEvent] = []
+    ledger_slots: list[InspectionLedgerEvent | None] = []
+    parsed_modules: list[_ParsedModule] = []
     budget = _BehavioralBudget(state)
     terminal_limit: _BehavioralResourceLimitError | None = None
 
@@ -2326,7 +2739,7 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
             if source_classification is PythonSourceClassification.NON_PYTHON:
                 continue
         if path in source_classification_limitations:
-            ledger_events.append(
+            ledger_slots.append(
                 ledger_event(
                     outcome=LedgerOutcome.PARTIAL,
                     phase="behavioral",
@@ -2336,25 +2749,16 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
                 )
             )
             continue
-        if terminal_limit is None and budget.analyzer_exhausted():
-            terminal_limit = _BehavioralResourceLimitError(
-                LedgerReason.OUTPUT_LIMIT,
-                {
-                    "observed_findings": budget.total_findings + 1,
-                    "limit_findings": MAX_FINDINGS_PER_ANALYZER,
-                },
-            )
         if terminal_limit is None:
             try:
                 budget.check_runtime()
             except _BehavioralResourceLimitError as exc:
                 terminal_limit = exc
         if terminal_limit is not None:
-            event = _partial_limit_event(path, terminal_limit)
-            ledger_events.append(event)
+            ledger_slots.append(_partial_limit_event(path, terminal_limit))
             continue
         if path in source_decode_failures:
-            ledger_events.append(
+            ledger_slots.append(
                 ledger_event(
                     outcome=LedgerOutcome.PARTIAL,
                     phase="behavioral",
@@ -2375,81 +2779,157 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
                 budget.check_runtime()
             except _BehavioralResourceLimitError as exc:
                 terminal_limit = exc
-                ledger_events.append(_partial_limit_event(path, exc))
+                ledger_slots.append(_partial_limit_event(path, exc))
                 continue
         if source_classification is PythonSourceClassification.NON_PYTHON:
             continue
         if content is None:
-            event = ledger_event(
-                outcome=LedgerOutcome.FAILED,
-                phase="behavioral",
-                analyzer_id=ANALYZER_ID,
-                path=path,
-                reason=LedgerReason.MISSING_FILE_CACHE,
+            ledger_slots.append(
+                ledger_event(
+                    outcome=LedgerOutcome.FAILED,
+                    phase="behavioral",
+                    analyzer_id=ANALYZER_ID,
+                    path=path,
+                    reason=LedgerReason.MISSING_FILE_CACHE,
+                )
             )
         elif len(content) > MAX_FILE_CHARS:
-            event = ledger_event(
-                outcome=LedgerOutcome.PARTIAL,
-                phase="behavioral",
-                analyzer_id=ANALYZER_ID,
-                path=path,
-                reason=LedgerReason.SIZE_LIMIT,
-                observed_characters=len(content),
-                limit_characters=MAX_FILE_CHARS,
-                observed_bytes=len(content.encode("utf-8")),
+            ledger_slots.append(
+                ledger_event(
+                    outcome=LedgerOutcome.PARTIAL,
+                    phase="behavioral",
+                    analyzer_id=ANALYZER_ID,
+                    path=path,
+                    reason=LedgerReason.SIZE_LIMIT,
+                    observed_characters=len(content),
+                    limit_characters=MAX_FILE_CHARS,
+                    observed_bytes=len(content.encode("utf-8")),
+                )
             )
         else:
-            budget.current_findings = []
             resource_limit: _BehavioralResourceLimitError | None = None
             python_ast: ParsedPythonFile | None = None
             try:
-                budget.begin_artifact()
                 python_ast = get_python_ast(python_ast_cache_key, content, path)
                 budget.check_runtime()
-                if python_ast.is_parseable:
-                    _analyze_python(python_ast, path, budget)
             except _BehavioralResourceLimitError as exc:
                 resource_limit = exc
 
-            path_findings = [analyzer_finding_to_finding(af) for af in budget.current_findings]
-            all_findings.extend(path_findings)
             if resource_limit is not None:
-                event = _partial_limit_event(
-                    path,
-                    resource_limit,
-                    emitted_finding_ids=[finding.finding_id for finding in path_findings],
-                )
-                if (
-                    resource_limit.reason is LedgerReason.RUNTIME_LIMIT
-                    or budget.analyzer_exhausted()
-                ):
+                ledger_slots.append(_partial_limit_event(path, resource_limit))
+                if resource_limit.reason is LedgerReason.RUNTIME_LIMIT:
                     terminal_limit = resource_limit
-            elif python_ast is None or not python_ast.is_parseable:
-                event = ledger_event(
-                    outcome=LedgerOutcome.SKIPPED,
-                    phase="behavioral",
-                    analyzer_id=ANALYZER_ID,
-                    path=path,
-                    reason=LedgerReason.SYNTAX_ERROR,
+            elif python_ast is None or not python_ast.is_parseable or python_ast.tree is None:
+                ledger_slots.append(
+                    ledger_event(
+                        outcome=LedgerOutcome.SKIPPED,
+                        phase="behavioral",
+                        analyzer_id=ANALYZER_ID,
+                        path=path,
+                        reason=LedgerReason.SYNTAX_ERROR,
+                    )
                 )
             else:
-                event = ledger_event(
-                    outcome=(
-                        LedgerOutcome.PARTIAL
-                        if source_classification is PythonSourceClassification.AMBIGUOUS
-                        else LedgerOutcome.COMPLETED
-                    ),
-                    phase="behavioral",
-                    analyzer_id=ANALYZER_ID,
-                    path=path,
-                    reason=(
-                        LedgerReason.PYTHON_SOURCE_AMBIGUOUS
-                        if source_classification is PythonSourceClassification.AMBIGUOUS
-                        else None
-                    ),
-                    emitted_finding_ids=[finding.finding_id for finding in path_findings],
+                aliases = python_ast.import_aliases
+                type_map = build_type_map(python_ast.tree, aliases)
+                slot_idx = len(ledger_slots)
+                ledger_slots.append(None)
+                parsed_modules.append(
+                    _ParsedModule(
+                        path=path,
+                        python_ast=python_ast,
+                        type_map=type_map,
+                        aliases=aliases,
+                        source_classification=source_classification,
+                        ledger_slot=slot_idx,
+                    )
                 )
-        ledger_events.append(event)
+
+    shared_graph: _TaintGraph | None = None
+    if parsed_modules and terminal_limit is None:
+        try:
+            if _has_resolvable_local_imports(parsed_modules, budget.check_runtime):
+                index, module_envs = _build_multi_module_scope_index(
+                    parsed_modules, budget.check_runtime
+                )
+                shared_graph = _TaintGraph(
+                    index,
+                    {},
+                    {},
+                    budget.check_runtime,
+                    module_envs=module_envs,
+                )
+                shared_graph.run()
+        except _BehavioralResourceLimitError as exc:
+            terminal_limit = exc
+
+    for mod in parsed_modules:
+        if terminal_limit is None and budget.analyzer_exhausted():
+            terminal_limit = _BehavioralResourceLimitError(
+                LedgerReason.OUTPUT_LIMIT,
+                {
+                    "observed_findings": budget.total_findings + 1,
+                    "limit_findings": MAX_FINDINGS_PER_ANALYZER,
+                },
+            )
+        if terminal_limit is None:
+            try:
+                budget.check_runtime()
+            except _BehavioralResourceLimitError as exc:
+                terminal_limit = exc
+        if terminal_limit is not None:
+            ledger_slots[mod.ledger_slot] = _partial_limit_event(mod.path, terminal_limit)
+            continue
+
+        budget.current_findings = []
+        resource_limit = None
+        try:
+            budget.begin_artifact()
+            if shared_graph is not None:
+                _collect_module_findings(
+                    mod.python_ast,
+                    mod.path,
+                    mod.type_map,
+                    mod.aliases,
+                    shared_graph,
+                    budget,
+                )
+            else:
+                _analyze_python(mod.python_ast, mod.path, budget)
+        except _BehavioralResourceLimitError as exc:
+            resource_limit = exc
+
+        path_findings = [analyzer_finding_to_finding(af) for af in budget.current_findings]
+        all_findings.extend(path_findings)
+        if resource_limit is not None:
+            ledger_slots[mod.ledger_slot] = _partial_limit_event(
+                mod.path,
+                resource_limit,
+                emitted_finding_ids=[finding.finding_id for finding in path_findings],
+            )
+            if resource_limit.reason is LedgerReason.RUNTIME_LIMIT or budget.analyzer_exhausted():
+                terminal_limit = resource_limit
+        else:
+            ledger_slots[mod.ledger_slot] = ledger_event(
+                outcome=(
+                    LedgerOutcome.PARTIAL
+                    if mod.source_classification is PythonSourceClassification.AMBIGUOUS
+                    else LedgerOutcome.COMPLETED
+                ),
+                phase="behavioral",
+                analyzer_id=ANALYZER_ID,
+                path=mod.path,
+                reason=(
+                    LedgerReason.PYTHON_SOURCE_AMBIGUOUS
+                    if mod.source_classification is PythonSourceClassification.AMBIGUOUS
+                    else None
+                ),
+                emitted_finding_ids=[finding.finding_id for finding in path_findings],
+            )
+
+    ledger_events: list[InspectionLedgerEvent] = [
+        event for event in ledger_slots if event is not None
+    ]
 
     logger.info("%s: %d findings", ANALYZER_ID, len(all_findings))
     if not ledger_events:
