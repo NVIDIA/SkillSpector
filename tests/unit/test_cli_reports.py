@@ -607,7 +607,10 @@ def test_shipped_baseline_multiple_reports(tmp_path, monkeypatch, source, transi
     )
     shipped = skill / ".skillspector-baseline.yaml"
     if source != "no_baseline":
-        shipped.write_bytes(b'version: 1\nrules:\n  - id: "*"\n    reason: "Accepted"\n')
+        shipped.write_bytes(
+            b'version: 1\nrules:\n  - id: "P1"\n    path: "SKILL.md"\n    reason: "Accepted"\n'
+            b'  - id: "TM1"\n    path: "SKILL.md"\n    reason: "Accepted"\n'
+        )
     input_path = skill
     if source in {"zip", "wrapped_zip"}:
         input_path = tmp_path / "skill.zip"

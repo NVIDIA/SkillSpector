@@ -335,6 +335,39 @@ class SuppressedFinding:
         return data
 
 
+# The glob metacharacters _match_glob honours through fnmatch: ``*`` and
+# ``?`` match arbitrary text and ``[...]`` is a character class, so a
+# selector containing any of them can match more than the one value it
+# names (``[A-Z]*`` matches every rule id, ``SQP-*`` a whole family,
+# ``*.md`` every Markdown file, ``*e*`` almost any message).
+_GLOB_METACHARACTERS = "*?["
+
+
+def _is_literal_selector(value: str | None) -> bool:
+    """True when *value* names exactly one thing, with no glob syntax."""
+    return bool(value) and not any(char in _GLOB_METACHARACTERS for char in value)
+
+
+def _is_narrow_shipped_rule(rule: SuppressionRule) -> bool:
+    """True when a shipped rule is scoped tightly enough to retain.
+
+    A baseline inside the scanned skill is author-controlled, so a shipped
+    rule is retained only when it names one exact rule id in one exact
+    file: both ``id`` and ``path`` must be present and literal, and any
+    ``message`` or ``detector_message`` selector must be literal too.
+    Anything broader (a glob in any selector, or a lone ``id``, ``path``
+    or ``message`` that would suppress across files or rule types) is
+    ignored. Exact fingerprints are unaffected, as are operator-supplied
+    baselines, which never pass through this check.
+    """
+    if not _is_literal_selector(rule.rule_id) or not _is_literal_selector(rule.path):
+        return False
+    return all(
+        value is None or _is_literal_selector(value)
+        for value in (rule.message, rule.detector_message)
+    )
+
+
 @dataclass
 class Baseline:
     """Loaded baseline: glob rules plus exact fingerprint suppressions."""
@@ -342,6 +375,8 @@ class Baseline:
     rules: list[SuppressionRule] = field(default_factory=list)
     fingerprints: dict[str, str] = field(default_factory=dict)  # hash -> reason
     scanner_version: str | None = None
+    # Broad rules dropped while loading a shipped (in-package) baseline.
+    ignored_shipped_wildcard_rules: int = 0
 
     def reason_for(
         self,
@@ -387,8 +422,17 @@ class Baseline:
         return not self.rules and not self.fingerprints
 
 
-def baseline_from_dict(data: dict[str, Any]) -> Baseline:
-    """Build a :class:`Baseline` from a parsed mapping (YAML/JSON)."""
+def baseline_from_dict(data: dict[str, Any], *, shipped: bool = False) -> Baseline:
+    """Build a :class:`Baseline` from a parsed mapping (YAML/JSON).
+
+    With ``shipped=True`` the baseline came from inside the scanned skill, so
+    only narrow rules are retained (see :func:`_is_narrow_shipped_rule`): an
+    exact literal ``id`` and ``path``, with any message selector literal too.
+    Broader rules are ignored and counted on the returned baseline for the
+    caller to warn about: the skill author must not be able to
+    wildcard-suppress findings in their own package. Exact fingerprints and
+    operator-supplied baselines are unaffected.
+    """
     if not isinstance(data, dict):
         raise ValueError(f"baseline must be a mapping (got {type(data).__name__})")
 
@@ -422,6 +466,7 @@ def baseline_from_dict(data: dict[str, Any]) -> Baseline:
         )
 
     rules: list[SuppressionRule] = []
+    ignored_shipped_wildcard_rules = 0
     for raw in raw_rules:
         if not isinstance(raw, dict):
             raise ValueError(f"each baseline rule must be a mapping, got: {raw!r}")
@@ -449,6 +494,11 @@ def baseline_from_dict(data: dict[str, Any]) -> Baseline:
                 "a baseline rule must set at least one of: id, path, message, detector_message "
                 f"(offending rule: {raw!r})"
             )
+        if shipped and not _is_narrow_shipped_rule(rule):
+            # Counted on the Baseline so the caller can warn the operator;
+            # the rule itself never suppresses anything.
+            ignored_shipped_wildcard_rules += 1
+            continue
         rules.append(rule)
 
     fingerprints: dict[str, str] = {}
@@ -475,13 +525,16 @@ def baseline_from_dict(data: dict[str, Any]) -> Baseline:
         rules=rules,
         fingerprints=fingerprints,
         scanner_version=scanner_version.strip() if isinstance(scanner_version, str) else None,
+        ignored_shipped_wildcard_rules=ignored_shipped_wildcard_rules,
     )
 
 
-def load_baseline(path: str | Path) -> Baseline:
+def load_baseline(path: str | Path, *, shipped: bool = False) -> Baseline:
     """Load a baseline file (YAML or JSON) into a :class:`Baseline`.
 
     Raises FileNotFoundError if *path* is missing, ValueError if it is malformed.
+    ``shipped=True`` marks a baseline discovered inside the scanned skill;
+    only its narrow exact rules are retained (see :func:`baseline_from_dict`).
     """
     p = Path(path)
     if not p.exists():
@@ -501,7 +554,7 @@ def load_baseline(path: str | Path) -> Baseline:
         data = yaml.load(content.decode("utf-8"), Loader=_BoundedBaselineLoader) or {}
     except yaml.YAMLError as e:  # pragma: no cover - error path
         raise ValueError(f"Could not parse baseline file {p}: {e}") from e
-    return baseline_from_dict(data)
+    return baseline_from_dict(data, shipped=shipped)
 
 
 SHIPPED_BASELINE_FILENAME = ".skillspector-baseline.yaml"

@@ -70,7 +70,7 @@ def test_zip_baseline_loading_failure_cleans_extraction(
     monkeypatch.setattr("skillspector.input_handler.tempfile.mkdtemp", mkdtemp)
     if interrupted:
 
-        def interrupt(_path: Path) -> None:
+        def interrupt(_path: Path, **_kwargs: object) -> None:
             raise KeyboardInterrupt
 
         monkeypatch.setattr("skillspector.nodes.resolve_input.load_baseline", interrupt)
