@@ -100,6 +100,7 @@
 * docs(providers): align setup guidance (#434)
 * docs(readme): add HVTrust badge (#428)
 * docs(readme): clarify research background counts (#543)
+* fix(pe2): report sudoedit and setcap grants of root-equivalent file capabilities (cap_setuid, cap_setgid, cap_dac_override, cap_sys_admin and similar) as privilege escalation; reading the sudoers policy, removing capabilities with setcap -r, and capabilities such as cap_net_bind_service are not reported
 ---
 ### 2.11.2 (Thursday, September 10, 2026)
 ### Features/Bug Fixes
