@@ -11359,6 +11359,43 @@ _MARKDOWN_WIKI_CODE_EQUIVALENT = re.compile(
 )
 
 
+_MARKDOWN_CODE_ROW = re.compile(
+    r" {0,3}\|[ \t]*(?:Inline code[ \t]*\|[ \t]*`` `code` ``"
+    r"|Code block[ \t]*\|[ \t]*` ```(?:code|block)``` `)"
+    r"[ \t]*\|[ \t]*\(same\)[ \t]*\|[ \t]*\r?",
+    re.I,
+)
+_MARKDOWN_FENCE_DESCRIPTION = re.compile(
+    r"(?: {0,3}[-+*] +Code blocks? +\(inside (?P<list>```) fences?\)"
+    r"| {0,3}[_*]?[A-Z][\w :,.\-]* fenced (?P<prose>```) blocks?, inline `code`[\w ,.-]*[_*]?)",
+)
+
+
+def _markdown_code_row(content: str, start: int, end: int) -> bool:
+    """A whole comparison row must name the markup and show its literal placeholder."""
+    if end - start > 16 or content[start:end] not in (" `code` ", " ```code``` ", " ```block``` "):
+        return False
+    left = content.rfind("\n", max(0, start - 80), start) + 1
+    right = content.find("\n", end, end + 80)
+    if right == -1:
+        right = len(content)
+    return right - left <= 160 and _MARKDOWN_CODE_ROW.fullmatch(content, left, right) is not None
+
+
+def _described_fence(content: str, position: int) -> bool:
+    """Recognize a literal triple tick in a line explaining Markdown syntax."""
+    start = content.rfind("\n", max(0, position - 512), position) + 1
+    if position - start > 512:
+        return False
+    end = content.find("\n", position, start + 513)
+    if end == -1:
+        end = len(content)
+    if end - start > 512:
+        return False
+    match = _MARKDOWN_FENCE_DESCRIPTION.fullmatch(content[start:end].rstrip("\r"))
+    return bool(match and position - start in (match.start("list"), match.start("prose")))
+
+
 def _markdown_syntax_example(content: str, start: int, end: int) -> bool:
     """Identify Markdown syntax demonstrated inside a paired code span."""
     if end - start > 80:
@@ -11569,7 +11606,7 @@ def _markdown_shell_text(
             runs.clear()
             return
         pairs = complete_inline_code_pairs(content, runs)
-        if only_complete:
+        if only_complete or (runs and content.find("```", runs[0][0], runs[-1][1]) >= 0):
             pair_index = 0
             for start, end in runs:
                 check_runtime()
@@ -11583,7 +11620,12 @@ def _markdown_shell_text(
                 while escape_start > 0 and content[escape_start - 1] == "\\":
                     escape_start -= 1
                 if (start - escape_start) % 2 == 0:
-                    return
+                    if only_complete:
+                        return
+                    if end - start == 3 and _described_fence(content, start):
+                        # Only after paragraph pairing, and only if the outer
+                        # shell scan can reach the marker outside earlier words.
+                        prose_apostrophes.update(range(start, end))
         for (start, end), (close_start, close_end) in pairs:
             if (
                 close_start - end <= 1024
@@ -11613,7 +11655,10 @@ def _markdown_shell_text(
                 for mark in range(end, close_start):
                     if content[mark] in '"{}<>':
                         output[mark] = " "
-            if _markdown_syntax_example(content, end, close_start):
+            if _markdown_code_row(content, end, close_start):
+                # Leave these nested marks alone inside an earlier shell word.
+                prose_apostrophes.update(i for i in range(end, close_start) if content[i] == "`")
+            elif _markdown_syntax_example(content, end, close_start):
                 for mark in range(end, close_start):
                     if content[mark] == "`":
                         output[mark] = " "
@@ -14997,6 +15042,7 @@ def _markdown_owned_commands_diagnostic(
         check_runtime()
         if (
             _documented_clause_start(content, start, end)
+            or (_markdown_code_row(content, start, end) and "`" not in projected[start:end])
             or _markdown_syntax_example(content, start, end)
             or _documented_expansion_placeholder(content, start, end)
             or _markdown_backtick_label(content, start, end)
