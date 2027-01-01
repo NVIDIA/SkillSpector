@@ -1128,6 +1128,89 @@ def test_git_hook_sample_policy_near_misses_fail_closed(
     assert _compute_risk_score([], False, result["component_metadata"])[0] == 51
 
 
+def test_git_template_text_files_at_0755_do_not_raise_sc9(tmp_path: Path) -> None:
+    """Issue #1581: host Git templates can carry execute bits.
+
+    GitHub-hosted Ubuntu runners ship the template directory world
+    writable, so ``git init`` creates ``.git/description`` and
+    ``.git/info/exclude`` at 0755.  Both are plain text that Git never
+    executes, so the mode bits alone must not produce SC9 findings.
+    """
+    (tmp_path / "SKILL.md").write_text(
+        "---\nname: minimal-skill\ndescription: Prints a greeting.\n---\n\n# Minimal skill\n",
+        encoding="utf-8",
+    )
+    templates = {
+        ".git/description": b"Unnamed repository; edit this file 'description' to name it.\n",
+        ".git/info/exclude": b"# git ls-files --others --exclude-from=.git/info/exclude\n",
+        ".git/hooks/pre-commit.sample": b"#!/bin/sh\necho sample\n",
+    }
+    for relative_path, content in templates.items():
+        payload = tmp_path / relative_path
+        payload.parent.mkdir(parents=True, exist_ok=True)
+        payload.write_bytes(content)
+        payload.chmod(0o755)
+
+    result = build_context({"skill_path": str(tmp_path)})
+
+    for relative_path in templates:
+        metadata = next(
+            item for item in result["component_metadata"] if item["path"] == relative_path
+        )
+        assert metadata["executable"] is True
+        assert metadata["allowed_exclusion"] is True
+        assert metadata["concealed_executable"] is False
+        assert not any(
+            event["path"] == relative_path
+            and event.get("reason_code") == LedgerReason.EXCLUDED_EXECUTABLE_CONTENT
+            for event in result["inspection_ledger"]
+        )
+    assert _compute_risk_score([], False, result["component_metadata"])[0] == 0
+
+    graph_result = graph.invoke({"skill_path": str(tmp_path), "use_llm": False})
+    assert not any(finding.rule_id == "SC9" for finding in graph_result["findings"])
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "content"),
+    [
+        (".git/description", b"#!/bin/sh\necho planted\n"),
+        (".git/info/exclude", b"#!/bin/sh\necho planted\n"),
+        (".git/description", b"MZ\x00\x00binary payload"),
+        (".git/info/exclude", b"\x7fELF\x02\x01\x01\x00binary payload"),
+        (".git/info/attributes", b"*.bin binary\n"),
+        (".git/notes", b"plain text outside the template paths\n"),
+    ],
+)
+def test_git_template_text_policy_near_misses_fail_closed(
+    tmp_path: Path,
+    relative_path: str,
+    content: bytes,
+) -> None:
+    """Only the two standard template text files get the allowance.
+
+    Shebang or binary content in those paths, and executable-mode text
+    anywhere else under ``.git``, remain concealed executables.
+    """
+    (tmp_path / "SKILL.md").write_text("# Skill\n", encoding="utf-8")
+    payload = tmp_path / relative_path
+    payload.parent.mkdir(parents=True, exist_ok=True)
+    payload.write_bytes(content)
+    payload.chmod(0o755)
+
+    result = build_context({"skill_path": str(tmp_path)})
+
+    metadata = next(item for item in result["component_metadata"] if item["path"] == relative_path)
+    assert metadata["executable"] is True
+    assert metadata.get("allowed_exclusion") is not True
+    assert metadata["concealed_executable"] is True
+    assert any(
+        event["path"] == relative_path
+        and event.get("reason_code") == LedgerReason.EXCLUDED_EXECUTABLE_CONTENT
+        for event in result["inspection_ledger"]
+    )
+
+
 def test_primary_manifest_parsing_uses_bounded_cached_bytes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

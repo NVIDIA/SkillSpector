@@ -132,19 +132,33 @@ MAX_MANIFEST_OUTPUT_CHARACTERS = 256 * 1024
 _EXECUTABLE_PROBE_BYTES = 1024
 
 
-def _is_allowed_inactive_git_hook_template(path: str, probe: bytes) -> bool:
-    """Return whether *path* is a direct inactive Git hook template.
+_INACTIVE_GIT_TEMPLATE_TEXT_PATHS = frozenset({".git/description", ".git/info/exclude"})
 
-    Git does not invoke ``*.sample`` files.  The direct-child requirement keeps
-    the established PR #412 exception from spreading to arbitrary excluded VCS
-    subtrees; active hooks and every other VCS executable remain fail-closed.
+
+def _is_allowed_inactive_git_template(path: str, probe: bytes) -> bool:
+    """Return whether *path* is an inactive Git template file.
+
+    Git does not invoke ``*.sample`` hooks, and it never executes the
+    ``description`` or ``info/exclude`` template text files.  Some host
+    images ship those templates with execute bits (see issue #1581), so a
+    mode bit alone must not turn their plain text into an SC9 finding.
+    The exact-path requirement keeps the established PR #412 exception
+    from spreading to arbitrary excluded VCS subtrees.  A shebang or
+    binary content in a text template path is not template text and
+    stays fail-closed, as do active hooks (which enter normal analysis)
+    and every other VCS executable.  Only the bounded probe is checked:
+    executable magic and shebangs sit at the start of the file, so bytes
+    past the probe cannot change that classification.
     """
+    if has_binary_executable_magic(probe):
+        return False
     parts = PurePosixPath(path).parts
+    if len(parts) == 3 and parts[:2] == (".git", "hooks") and parts[-1].endswith(".sample"):
+        return True
     return (
-        len(parts) == 3
-        and parts[:2] == (".git", "hooks")
-        and parts[-1].endswith(".sample")
-        and not has_binary_executable_magic(probe)
+        path in _INACTIVE_GIT_TEMPLATE_TEXT_PATHS
+        and not probe.startswith(b"#!")
+        and b"\x00" not in probe
     )
 
 
@@ -326,8 +340,9 @@ def _walk_skill_files(
     Generated-tree descendants are still inventoried under bounded discovery;
     hidden artifacts are analyzed normally. Within ``.git`` only configuration
     and active hooks enter normal analysis; all other files enter the bounded
-    exclusion audit. Successfully probed direct ``hooks/*.sample`` text templates
-    retain PR #412's explicit inactive-template policy.
+    exclusion audit. Successfully probed inactive Git template files (direct
+    ``hooks/*.sample`` templates and the ``description`` / ``info/exclude``
+    text files) retain PR #412's explicit inactive-template policy.
     """
     paths: list[str] = []
     exclusions: list[InspectionLedgerEvent] = []
@@ -1637,7 +1652,7 @@ def _inspect_excluded_artifacts(
 
         allowed_exclusion = (
             exclusion_reason is LedgerReason.VCS_METADATA
-            and _is_allowed_inactive_git_hook_template(path, probe)
+            and _is_allowed_inactive_git_template(path, probe)
         )
         record_policy_metadata(
             path,
@@ -1747,7 +1762,7 @@ def _mark_referenced_excluded_artifacts(
                 ),
             }
         )
-        # Inactive hook templates are allowed only while they remain inert
+        # Inactive Git templates are allowed only while they remain inert
         # examples.  An explicit reference makes the template runtime-relevant.
         metadata.pop("allowed_exclusion", None)
         if metadata.get("executable") is True:
