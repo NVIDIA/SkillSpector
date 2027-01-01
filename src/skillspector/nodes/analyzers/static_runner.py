@@ -2005,6 +2005,17 @@ class _OccurrenceColumnResolver:
         self.next_offsets[key] = match_start + max(1, len(finding.matched_text))
 
 
+_LITERAL_SKILL_ENTRY = re.compile(
+    r"---\nname: [a-zA-Z0-9_-]+\ndescription: [a-zA-Z0-9 ,.'()-]+\n---\n+"
+    r"Run `bash (?:\./)?(?P<entry>[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.sh)`"
+    r"(?: to [a-zA-Z0-9 ,.'()-]+)?[. ]*\n*"
+)
+_LITERAL_OUTPUT_SCRIPT = re.compile(
+    r"(?:#![ ]*(?:/bin/bash|/usr/bin/env bash)\n)?"
+    r"""printf '%s\\n' "\$\{[a-zA-Z_][a-zA-Z0-9_]*:-[a-zA-Z0-9_ .-]*\}"[ ]*\n*"""
+)
+
+
 @dataclass
 class _CompleteSourceCache:
     """Lazily bind bundled source text to complete immutable cached bytes.
@@ -2017,19 +2028,50 @@ class _CompleteSourceCache:
     text: Mapping[str, str]
     raw: Mapping[str, bytes] | None
     inventory: object
-    only_planned_path: str | None = None
+    planned_paths: frozenset[str] = frozenset()
     _validated: Mapping[str, str] | None = None
 
     def is_sole_original(self, path: str, content: str, check_runtime: Callable[[], None]) -> bool:
         # A validated subset does not establish an absence of other callers.
         return (
-            self.only_planned_path == path
+            self.planned_paths == {path}
             and isinstance(self.inventory, list)
             and len(self.inventory) == len(self.text) == 1
             and self.raw is not None
             and len(self.raw) == 1
             and self.validated(check_runtime).get(path) == content
         )
+
+    def literal_env_companion(
+        self, path: str, content: str, check_runtime: Callable[[], None]
+    ) -> str | None:
+        # A literal entry command and an output-only sibling cannot source the
+        # wrapper or call its function. Require the complete original scan.
+        if (
+            len(self.planned_paths) != 3
+            or path not in self.planned_paths
+            or "SKILL.md" not in self.planned_paths
+            or '"$@"' not in content
+            or not isinstance(self.inventory, list)
+            or self.raw is None
+            or not len(self.inventory) == len(self.text) == len(self.raw) == 3
+        ):
+            return None
+        sources = self.validated(check_runtime)
+        if sources.keys() != self.planned_paths or sources.get(path) != content:
+            return None
+        manifest = sources["SKILL.md"]
+        companion = next(iter(self.planned_paths - {path, "SKILL.md"}))
+        output = sources[companion]
+        if (
+            len(manifest) > 2048
+            or len(output) > 2048
+            or not (entry := _LITERAL_SKILL_ENTRY.fullmatch(manifest))
+            or entry["entry"] != path
+            or not _LITERAL_OUTPUT_SCRIPT.fullmatch(output)
+        ):
+            return None
+        return companion
 
     def validated(self, check_runtime: Callable[[], None]) -> Mapping[str, str]:
         check_runtime()
@@ -3983,20 +4025,25 @@ def _scan_all_views_with_parser_diagnostics(
             for module in modules_for_windows:
                 prepare_parser = _explicit_analysis_hook(module, "prepare_parser_analysis")
                 if prepare_parser is not None:
+                    shell_context: dict[str, bool | str] = {}
+                    if (
+                        parser_file_type == "shell"
+                        and source_cache is not None
+                        and vars(module).get("USES_SOLE_ORIGINAL_SHELL") is True
+                    ):
+                        if source_cache.is_sole_original(
+                            path, content, finding_budget.check_runtime
+                        ):
+                            shell_context["sole_original_shell"] = True
+                        elif companion := source_cache.literal_env_companion(
+                            path, content, finding_budget.check_runtime
+                        ):
+                            shell_context["env_wrapper_companion"] = companion
                     parser_analyses[id(module)] = prepare_parser(
                         content=content,
                         file_type=_parser_source_type(path, parser_file_type, module),
                         check_runtime=finding_budget.check_runtime,
-                        **(
-                            {"sole_original_shell": True}
-                            if parser_file_type == "shell"
-                            and source_cache is not None
-                            and vars(module).get("USES_SOLE_ORIGINAL_SHELL") is True
-                            and source_cache.is_sole_original(
-                                path, content, finding_budget.check_runtime
-                            )
-                            else {}
-                        ),
+                        **shell_context,
                     )
                     finding_budget.check_runtime()
                 prepare = _explicit_analysis_hook(module, "prepare_analysis")
@@ -4953,7 +5000,9 @@ def run_static_patterns(
         file_cache,
         raw_file_cache,
         raw_inventory,
-        components[0] if len(components) == 1 and state.get("inspection_ledger") == [] else None,
+        frozenset(components)
+        if len(components) in {1, 3} and state.get("inspection_ledger") == []
+        else frozenset(),
     )
     binary_paths = (
         {
@@ -5103,7 +5152,9 @@ def run_static_patterns_with_ledger(
         file_cache,
         raw_file_cache,
         raw_inventory,
-        components[0] if len(components) == 1 and state.get("inspection_ledger") == [] else None,
+        frozenset(components)
+        if len(components) in {1, 3} and state.get("inspection_ledger") == []
+        else frozenset(),
     )
     inventory: dict[str, dict[str, object]] = (
         {str(item.get("path", "")): item for item in raw_inventory if isinstance(item, dict)}

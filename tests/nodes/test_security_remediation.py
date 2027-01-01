@@ -4283,6 +4283,11 @@ def test_real_binary_structure_is_not_instruction_noise(
             )
         assert result["risk_recommendation"] == "CAUTION"
         assert result["analysis_completeness"]["is_complete"] is False
+        inventory = {row["path"]: row for row in result["artifact_inventory"]}
+        assert inventory[target]["disposition"] == "partial"
+        assert inventory[target]["reason"] == LedgerReason.BINARY_TEXT_PROJECTION_LIMIT
+        if container:
+            assert inventory["assets.zip"]["disposition"] == "partial"
         assert any(
             event.get("path") == target
             and event.get("reason_code") == LedgerReason.BINARY_TEXT_PROJECTION_LIMIT

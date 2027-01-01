@@ -3159,43 +3159,61 @@ def test_report_active_runtime_error_takes_priority_over_stale_preflight_reason(
 
 @pytest.mark.parametrize("output_format", ["terminal", "json", "markdown", "sarif"])
 @pytest.mark.parametrize(
-    ("cause", "fully_checked", "description"),
+    ("cause", "check", "fully_checked", "description"),
     [
-        ("resource_limit", False, "SkillSpector reached a configured inspection limit."),
+        (
+            "resource_limit",
+            "command_word_unquoted_characters",
+            False,
+            "SkillSpector reached a configured inspection limit.",
+        ),
         (
             "boundary_unresolved",
+            "command_word_unquoted_characters",
             False,
             "SkillSpector could not determine this command or code fragment's boundaries.",
         ),
         (
             "malformed_input",
+            "command_word_unquoted_characters",
             True,
             "This code fragment has invalid syntax (its structure is not valid for this language).",
         ),
         (
             "unsupported_syntax",
+            "command_word_unquoted_characters",
             False,
             "SkillSpector cannot fully inspect this code pattern yet.",
         ),
         (
             "runtime_dependent",
+            "command_word_unquoted_characters",
             False,
             "Full inspection depends on information available only when this code runs.",
         ),
         (
+            "runtime_dependent",
+            "runtime_command_identity",
+            False,
+            "Check the reported line. If you can write out the command and its arguments, "
+            "make that change and scan again. If they must depend on input, "
+            "review the possible commands by hand.",
+        ),
+        (
             "malformed_input",
+            "command_word_unquoted_characters",
             False,
             "SkillSpector could not determine this command or code fragment's boundaries.",
         ),
     ],
 )
 def test_parser_cause_scope_and_prefix_measurements_reach_public_reports(
-    output_format: str, cause: str, fully_checked: bool, description: str
+    output_format: str, cause: str, check: str, fully_checked: bool, description: str
 ) -> None:
     finding = _finding("TM1", "HIGH", "retained finding", file="script.sh")
     diagnostic = {
         "cause": cause,
-        "check": "command_word_unquoted_characters",
+        "check": check,
         "source_start_offset": 9,
         "source_end_offset": 4106,
         "start_line": 2,
@@ -3249,7 +3267,7 @@ def test_parser_cause_scope_and_prefix_measurements_reach_public_reports(
         "boundary_unresolved" if cause == "malformed_input" and not fully_checked else cause
     )
     assert projected["cause"] == expected_cause
-    assert projected["check"] == "command_word_unquoted_characters"
+    assert projected["check"] == check
     assert projected["unchecked_scope"] == "command_word"
     assert projected["source_start_offset"] == 9
     assert projected["source_end_offset"] == 4106
@@ -3274,7 +3292,7 @@ def test_parser_cause_scope_and_prefix_measurements_reach_public_reports(
     assert "Resource measurements not recorded" not in notification["message"]["text"]
     assert "unchecked scope: command word" in notification["message"]["text"]
     assert "location: reported source range" in notification["message"]["text"]
-    for identifier in (cause, "command_word_unquoted_characters", "source_span", "command_word"):
+    for identifier in (cause, check, "source_span", "command_word"):
         assert identifier not in notification["message"]["text"]
     if output_format == "json":
         body = json.loads(result["report_body"])

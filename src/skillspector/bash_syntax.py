@@ -21,6 +21,9 @@ from skillspector.shell_sources import bundled_script_sibling
 
 _LANGUAGE = Language(tree_sitter_bash.language())
 _SHEBANG = re.compile(r"^#![ \t]*(?:/[^ \t\r\n]*/|/)(?:env[ \t]+)?(?:bash|sh)(?:[ \t\r\n]|$)")
+_PLAIN_SHELL_SHEBANG = re.compile(
+    r"#![ \t]*(?:/bin/(?:ba)?sh|/usr/bin/(?:ba)?sh|/usr/bin/env[ \t]+(?:ba)?sh)[ \t]*"
+)
 _CANDIDATES = re.compile(r"""[rRdDeE$'"`\\]""")
 
 
@@ -1040,6 +1043,99 @@ def literal_forwarded_commands(
     return results
 
 
+_LITERAL_ENV_WRAPPER = re.compile(
+    rb'env[ \t]+-i[ \t]+(?:PATH="\$PATH"[ \t]+)?(?P<argv>"\$@")[ \t]+'
+    rb"(?:bash|sh)[ \t]+\./(?P<companion>[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.sh)"
+)
+_LITERAL_ENV_ASSIGNMENT = re.compile(rb"([a-zA-Z_][a-zA-Z0-9_]{0,63})=[a-zA-Z0-9_./:+-]{0,128}")
+
+
+def literal_env_wrapper_calls(
+    content: str,
+    start: int,
+    end: int,
+    check_runtime: Callable[[], None],
+    *,
+    companion: str | None = None,
+) -> tuple[str, ...] | None:
+    """Recover calls to one straight-line local env wrapper after source closure is proved."""
+    if (
+        len(content) > 8192
+        or not content.isascii()
+        or content[start:end] != '"$@"'
+        or (
+            content.startswith("#!")
+            and not _PLAIN_SHELL_SHEBANG.fullmatch(content.partition("\n")[0])
+        )
+    ):
+        return None
+    check_runtime()
+    raw = content.encode("ascii")
+    try:
+        tree = _tree(raw, time.monotonic() + 0.25)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if (
+        tree is None
+        or tree.root_node.has_error
+        or tree.root_node.end_byte != len(raw)
+        or any(not node.is_named and node.type != ";" for node in tree.root_node.children)
+    ):
+        return None
+    statements = [node for node in tree.root_node.named_children if node.type != "comment"]
+    if not 2 <= len(statements) <= 17:
+        return None
+    owner, *calls = statements
+    if owner.type != "function_definition" or owner.child_by_field_name("redirect") is not None:
+        return None
+    name = owner.child_by_field_name("name")
+    body = owner.child_by_field_name("body")
+    if (
+        name is None
+        or not re.fullmatch(rb"[a-zA-Z_][a-zA-Z0-9_]{0,63}", name.text)
+        or name.text.decode()
+        in _BINDING_BUILTINS | {"env", "bash", "sh", "command_not_found_handle"}
+        or body is None
+        or body.type != "compound_statement"
+        or body.named_child_count != 1
+        or any(not node.is_named and node.type not in {"{", "}", ";"} for node in body.children)
+    ):
+        return None
+    command = body.named_children[0]
+    if command.type != "command" or not (wrapper := _LITERAL_ENV_WRAPPER.fullmatch(command.text)):
+        return None
+    if companion is not None and wrapper["companion"].decode() != companion:
+        return None
+    left, right = wrapper.span("argv")
+    if (command.start_byte + left, command.start_byte + right) != (start, end):
+        return None
+
+    expansions: dict[str, None] = {}
+    for call in calls:
+        check_runtime()
+        target = call.child_by_field_name("name")
+        args = call.children_by_field_name("argument")
+        if (
+            call.type != "command"
+            or target is None
+            or target.text != name.text
+            or len(args) > 8
+            or call.named_child_count != 1 + len(args)
+        ):
+            return None
+        operands = []
+        for arg in args:
+            if not (assignment := _LITERAL_ENV_ASSIGNMENT.fullmatch(arg.text)):
+                return None
+            variable = assignment[1].decode()
+            if is_managed_shell_variable(variable) or variable.startswith(("LD_", "DYLD_", "LC_")):
+                return None
+            operands.append(arg.text)
+        expanded = command.text[:left] + b" ".join(operands) + command.text[right:]
+        expansions[expanded.decode()] = None
+    return tuple(expansions)
+
+
 def empty_positional_forwarding(
     content: str, body_start: int, body_end: int, check_runtime: Callable[[], None]
 ) -> str | None:
@@ -1254,10 +1350,7 @@ def positional_shell_callers(
         or "\0" in content
         or (
             content.startswith("#!")
-            and not re.fullmatch(
-                r"#![ \t]*(?:/bin/(?:ba)?sh|/usr/bin/(?:ba)?sh|/usr/bin/env[ \t]+(?:ba)?sh)[ \t]*",
-                content.partition("\n")[0],
-            )
+            and not _PLAIN_SHELL_SHEBANG.fullmatch(content.partition("\n")[0])
         )
     ):
         return None
