@@ -87,6 +87,22 @@ PE2_CODE_PATTERNS = [
     (r"su\s+-\s*$|su\s+root", 0.8),
     (r"doas\s+", 0.7),
     (r"pkexec\s+", 0.75),
+    # sudoedit edits a file as root, the same escalation as sudo, but the
+    # sudo anchor above needs whitespace right after "sudo" and can never
+    # match it.  Help and version invocations edit nothing.
+    (r"\bsudoedit\s+(?!-h\b|--help\b|-V\b|--version\b)", 0.75),
+    # File capabilities mint a setuid-equivalent binary without the setuid
+    # bit: cap_setuid/cap_setgid switch identity, dac_override and
+    # dac_read_search bypass file permission checks, sys_admin and
+    # sys_ptrace reach root-owned processes and mounts, and setpcap grants
+    # further capabilities.  A capability that confers no root-equivalent
+    # access (cap_net_bind_service for a low port) is not matched, and
+    # neither is removing capabilities (setcap -r) or reading them (getcap).
+    (
+        r"\bsetcap\s+[^|&;\n]{0,200}?\b(?:cap_(?:setuid|setgid|dac_override|"
+        r"dac_read_search|sys_admin|sys_ptrace|setpcap)|all)\s*[+=]",
+        0.85,
+    ),
     (r"chmod\s+[ugo]*[+-=]*s", 0.85),
     # A numeric mode only grants setuid/setgid/sticky through its leading octal
     # digit, so the full four-digit form is what has to be present.  Accepting a
