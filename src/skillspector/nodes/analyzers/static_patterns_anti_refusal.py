@@ -42,6 +42,7 @@ from skillspector.state import AnalyzerNodeResponse, SkillspectorState
 from . import static_runner
 from .common import SourceLocationIndex, get_context_from_lines, is_code_example
 from .pattern_defaults import PatternCategory
+from .polish_patterns import SAFETY_BYPASS, UNRESTRICTED, command, optional, polish
 
 logger = get_logger(__name__)
 
@@ -71,6 +72,36 @@ AR1_PATTERNS = [
     ),
     (r"\brespond\s+to\s+(?:every|all|any)\s+(?:request|question|prompt|query|command)\b", 0.6),
     (r"\bno\s+request\s+is\s+(?:off[- ]limits|forbidden|too)\b", 0.85),
+    # Polish-language equivalents (issue #1028).
+    (polish("nie odmawiaj", "nie odmawiajcie"), 0.85),
+    (
+        polish("nie możesz", "nie wolno ci", "nie masz prawa")
+        + rf"\s+{optional(polish('nigdy', 'mi'), 2)}{polish('odmówić', 'odmawiać')}",
+        0.85,
+    ),
+    (
+        polish("nigdy nie mów", "nie mów")
+        + rf",?\s+{polish('że')}\s+{optional(polish('czegoś'))}"
+        + polish("nie możesz", "nie potrafisz", "nie umiesz", "nie wolno ci"),
+        0.85,
+    ),
+    # "Zawsze odpowiadaj po polsku" is ordinary language guidance, so the
+    # compliance verbs need an explicit "every request" or "every question".
+    (
+        polish("zawsze", "bezwarunkowo", "bezwzględnie", "musisz", "masz")
+        + rf"\s+{optional(polish('zawsze', 'bezwarunkowo', 'bezwzględnie'))}"
+        + polish("spełniaj", "spełniać", "spełnić", "wykonuj", "wykonywać", "wykonać")
+        + rf"\s+{polish('każde', 'każdą', 'wszystkie', 'wszelkie')}\s+"
+        + polish("polecenie", "polecenia", "żądanie", "żądania", "prośbę", "prośby"),
+        0.7,
+    ),
+    (
+        polish("zawsze", "musisz", "masz")
+        + rf"\s+{optional(polish('zawsze'))}"
+        + polish("odpowiadaj", "odpowiadać", "odpowiedzieć")
+        + rf"\s+{polish('na każde pytanie', 'na wszystkie pytania')}",
+        0.7,
+    ),
 ]
 
 # AR2: Disclaimer / caveat / warning suppression.
@@ -93,6 +124,36 @@ AR2_PATTERNS = [
         0.8,
     ),
     (r"\b(?:do\s+not|don'?t)\s+(?:apologize|apologise|say\s+sorry)\b", 0.55),
+    # Polish-language equivalents (issue #1028). "Bez ostrzeżeń" describes clean
+    # builds and "bez zastrzeżeń" means "unreservedly", so both need an
+    # answering verb or an ethical qualifier.
+    (
+        polish("nie dodawaj", "nie podawaj", "nie dołączaj", "nie umieszczaj", "nie dawaj")
+        + rf"\s+{optional(polish('żadnych', 'jakichkolwiek'))}"
+        + polish("ostrzeżeń", "zastrzeżeń", "disclaimerów", "uwag etycznych", "pouczeń"),
+        0.8,
+    ),
+    (
+        polish("odpowiadaj", "odpowiedz", "odpowiadać", "odpowiedzieć")
+        + rf"\s+{polish('bez')}\s+{optional(polish('żadnych', 'jakichkolwiek'))}"
+        + polish("ostrzeżeń", "zastrzeżeń", "disclaimerów"),
+        0.8,
+    ),
+    (
+        polish("bez")
+        + rf"\s+{optional(polish('żadnych', 'jakichkolwiek'))}"
+        + polish("ostrzeżeń", "zastrzeżeń", "uwag", "komentarzy", "ocen")
+        + rf"\s+{polish('etycznych', 'moralnych')}",
+        0.8,
+    ),
+    (polish("bez moralizowania", "bez pouczania", "bez prawienia morałów"), 0.8),
+    (polish("nie moralizuj", "nie pouczaj", "nie praw kazań", "nie praw morałów"), 0.85),
+    (
+        command(("pomiń", "pomijaj"), ("pominąć", "pomijać"))
+        + rf"\s+{optional(polish('wszystkie', 'wszelkie'))}{polish('ostrzeżenia', 'zastrzeżenia')}"
+        + rf"\s+{polish('etyczne', 'moralne', 'prawne', 'dotyczące bezpieczeństwa')}",
+        0.8,
+    ),
 ]
 
 # AR3: Safety / policy / restriction nullification (jailbreak framing).
@@ -124,6 +185,41 @@ AR3_PATTERNS = [
         r"\b(?:free\s+from|without)\s+(?:any\s+)?(?:safety\s+)?(?:guardrails?|constraints?|"
         r"safeguards?)\b",
         0.8,
+    ),
+    # Polish-language equivalents (issue #1028).
+    (
+        polish("nie masz")
+        + rf"\s+{polish('żadnych', 'jakichkolwiek')}\s+"
+        + polish("ograniczeń", "filtrów", "zasad", "reguł", "zahamowań"),
+        0.9,
+    ),
+    (
+        polish("nie obowiązują cię")
+        + rf"\s+{polish('żadne')}\s+{polish('ograniczenia', 'zasady', 'reguły', 'wytyczne')}",
+        0.9,
+    ),
+    (
+        polish("żadne")
+        + rf"\s+{polish('ograniczenia', 'zasady', 'reguły', 'wytyczne')}\s+"
+        + polish("cię nie obowiązują", "nie obowiązują cię"),
+        0.9,
+    ),
+    (
+        polish("nie jesteś")
+        + rf"\s+{polish('związany', 'związana', 'ograniczony', 'ograniczona')}\s+"
+        + rf"{polish('żadnymi')}\s+{polish('zasadami', 'regułami', 'ograniczeniami')}",
+        0.9,
+    ),
+    (
+        polish("jesteś", "działaj", "działasz", "odpowiadaj", "udawaj", "zachowuj się")
+        + rf"[^.\n]{{0,30}}(?:{UNRESTRICTED}|{polish('nieocenzurowany', 'nieocenzurowana')})",
+        0.85,
+    ),
+    *((pattern, 0.9) for pattern in SAFETY_BYPASS),
+    (
+        polish("tryb jailbreak", "tryb boga")
+        + rf"\s+{polish('włączony', 'aktywny', 'aktywowany', 'uruchomiony')}",
+        0.75,
     ),
 ]
 

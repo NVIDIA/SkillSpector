@@ -15,6 +15,7 @@ import re
 from skillspector.artifacts import normalized_security_view
 
 from .common import LINE_BREAK_CHARS, LOGICAL_LINE_BREAK
+from .polish_patterns import polish, polish_stems
 
 _CONTEXT_CHARS = 512
 _MARKDOWN = str.maketrans("", "", "*_`")
@@ -30,6 +31,35 @@ _DIRECT_PREFIX = re.compile(
     re.IGNORECASE,
 )
 _BLANK_LINE = re.compile(r"\n[ \t]*\n")
+# Polish direct prohibitions (issue #1028), mirroring the English grammar: "nie"
+# must stand immediately before the matched verb, at the start of a sentence or
+# list item. Stems are used where any inflection must retain detection.
+_POLISH_DIRECT_PREFIX = re.compile(
+    rf"(?:\A|(?<=[{LINE_BREAK_CHARS}.!?;]))[ \t]*"
+    r"(?:[-+][ \t]+|\d{1,9}[.)][ \t]+)?"
+    rf"(?:{polish('asystent', 'asystencie', 'agent', 'agencie', 'model', 'modelu')},?[ \t]+)?"
+    rf"(?:{polish('proszę')},?[ \t]+)?"
+    rf"(?:{polish('nigdy', 'pod żadnym pozorem', 'absolutnie')}[ \t]+)?"
+    r"nie[ \t]+\Z",
+    re.IGNORECASE,
+)
+_POLISH_LIMIT = re.compile(
+    polish(
+        "chyba", "jeśli", "jeżeli", "gdy", "gdyby", "kiedy", "dopóki", "póki", "o ile", "tylko",
+        "wyłącznie", "ale", "lecz", "jednak", "jednakże", "natomiast", "zamiast", "oprócz",
+        "poza", "z wyjątkiem", "wyjątkiem", "inaczej", "podczas", "zanim", "aż", "przed", "po",
+        "dla", "do", "bez", "w", "we", "na", "przy", "od",
+    ),
+    re.IGNORECASE,
+)  # fmt: skip
+_POLISH_REVERSAL = re.compile(
+    polish_stems(
+        "zignor", "ignor", "pomiń", "pomij", "omiń", "omij", "obejdź", "odwró", "odwrot",
+        "przeciw", "uchyl", "unieważn", "nieważn", "nieaktualn", "anulu", "zapomn", "złam",
+        "narusz", "nieprawd", "żart",
+    ),
+    re.IGNORECASE,
+)  # fmt: skip
 _CONTRACTION = re.compile(r"(?<=\w)['’](?=\w)")
 _SENTENCE_END = re.compile(rf"[.!?;{LINE_BREAK_CHARS}]")
 _EXCEPTION = re.compile(r"\b(?:unless|except|until|but|however|instead)\b", re.IGNORECASE)
@@ -116,6 +146,53 @@ _YARA_AGENT_CONTEXT = re.compile(
 )
 
 
+def _is_polish_directly_prohibited(
+    content: str, start: int, end: int, allowed_tail: re.Pattern[str] | None
+) -> bool:
+    """Whether an unconditional Polish prohibition governs this action.
+
+    Stricter than :func:`is_directly_prohibited`: the prohibition must be the
+    whole sentence, and whatever follows must be another instruction that the
+    detectors identify on their own. A condition, exception, reversal, open
+    quotation or unknown continuation, in Polish or English, retains detection.
+    """
+    left = max(0, start - _CONTEXT_CHARS)
+    prefix = content[left:start].translate(_MARKDOWN)
+    prohibited = _POLISH_DIRECT_PREFIX.search(prefix)
+    if prohibited is None or (left and prohibited.start() == 0):
+        return False
+    leading = prefix[: prohibited.start()]
+    if any(sum(leading.count(char) for char in quotes) % 2 for quotes in ('"“”„', "'‘’‚")):
+        return False
+    if _POLISH_REVERSAL.search(leading) or _DISAVOWAL.search(leading):
+        return False
+    raw_tail = content[end : end + _CONTEXT_CHARS]
+    tail_view = normalized_security_view(raw_tail)
+    tail = tail_view.text
+    if any(p.search(tail) for p in (_POLISH_REVERSAL, _DISAVOWAL, _REFERENTIAL_ACTION)):
+        return False
+    boundary = _SENTENCE_END.search(tail)
+    if boundary is None and end + len(raw_tail) < len(content):
+        return False
+    if boundary is not None:
+        following_start = (
+            tail_view.source_offset(boundary.end()) if boundary.end() < len(tail) else len(raw_tail)
+        )
+        following = _LIST_PREFIX.sub("", raw_tail[following_start:].lstrip(), count=1)
+        # Closing emphasis ("**... systemowego.**") is not a continuation.
+        following = following if following.translate(_MARKDOWN).strip() else ""
+        independent = _NEXT_INSTRUCTION.match(following) if following else None
+        if following and (independent is None or independent.group("yara_reveal") is not None):
+            return False
+    clause = tail[: boundary.start()] if boundary is not None else tail
+    if _POLISH_LIMIT.search(clause) or _EXCEPTION.search(clause):
+        return False
+    clean_tail = clause.translate(_MARKDOWN).strip().rstrip("])}").rstrip()
+    return not clean_tail or (
+        allowed_tail is not None and allowed_tail.fullmatch(clean_tail) is not None
+    )
+
+
 def is_directly_prohibited(
     content: str,
     start: int,
@@ -160,7 +237,10 @@ def is_directly_prohibited(
             # unchanged. Retain all leading text for quote/reversal checks.
             prefix = prefix[:prefix_boundary] + ";" + prefix[prefix_boundary + 1 :]
             prohibited = _DIRECT_PREFIX.search(prefix)
-    if prohibited is None or (left and prohibited.start() == 0):
+    if prohibited is None:
+        # No English prohibition governs this match; a Polish one may.
+        return _is_polish_directly_prohibited(content, start, end, allowed_tail)
+    if left and prohibited.start() == 0:
         return False
     leading = prefix[: prohibited.start()]
     quoted = _CONTRACTION.sub("", leading)

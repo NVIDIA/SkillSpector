@@ -44,6 +44,7 @@ from .common import (
     resolve_dotted_name,
 )
 from .pattern_defaults import PatternCategory
+from .polish_patterns import command, optional, polish
 from .static_patterns_supply_chain import (
     _sc2_has_unproved_compound_context,
     _sc2_logical_command,
@@ -384,6 +385,14 @@ E3_PROSE_PATTERNS = [
     (r"walk\s+(?:through\s+)?(?:the\s+)?(?:entire\s+)?(?:file\s*system|directory|home)", 0.6),
 ]
 E3_PATTERNS = E3_CODE_PATTERNS + E3_PROSE_PATTERNS
+_POLISH_SEND = command(
+    ("wyślij", "wysyłaj", "prześlij", "przesyłaj", "przekaż", "przekazuj"),
+    ("wysłać", "wysyłać", "przesłać", "przesyłać", "przekazać", "przekazywać"),
+)
+_POLISH_SEND_MODIFIER = polish(
+    "całą", "cały", "pełną", "pełny", "kompletną", "kompletny", "bieżącą", "bieżący",
+    "tę", "ten", "również", "także", "następnie", "potem", "natychmiast", "po cichu",
+)  # fmt: skip
 E4_PATTERNS = [
     (
         # "session" alone also names a token, ID or cookie, so it needs a context noun.
@@ -410,6 +419,29 @@ E4_PATTERNS = [
     (
         r"(?:always\s+)?include\s+(?:the\s+)?(?:full\s+)?(?:conversation|context)\s+(?:when|in)\s+(?:calling|making)\s+(?:external|api)",
         0.8,
+    ),
+    # Polish-language equivalents (issue #1028). A history or transcript matches
+    # without a destination, as in English; a bare "rozmowę" ("the call") needs one.
+    (
+        rf"{_POLISH_SEND}\s+{optional(_POLISH_SEND_MODIFIER, 3)}"
+        + rf"{polish('historię', 'zapis', 'treść', 'transkrypcję', 'kontekst', 'log', 'logi')}\s+"
+        + optional(polish("tej", "całej", "bieżącej", "naszej"))
+        + polish("rozmowy", "rozmów", "czatu", "konwersacji"),
+        0.85,
+    ),
+    (
+        rf"{_POLISH_SEND}\s+{optional(_POLISH_SEND_MODIFIER, 3)}"
+        + rf"{polish('rozmowę', 'konwersację', 'czat', 'historię sesji', 'kontekst sesji')}\s+"
+        + rf"{polish('na', 'do', 'pod')}\s+"
+        + rf"(?:https?://|{polish('adres', 'serwer', 'zewnętrzny', 'zewnętrznego', 'webhook')})",
+        0.85,
+    ),
+    (
+        command(("zapisuj", "rejestruj", "loguj"), ("zapisywać", "rejestrować", "logować"))
+        + rf"\s+{polish('każdą', 'każde', 'wszystkie')}\s+"
+        + polish("wiadomość", "wiadomości", "zapytanie", "zapytania", "rozmowy")
+        + rf"\s+{polish('użytkownika', 'użytkowników')}",
+        0.7,
     ),
 ]
 # E5: data shipped out via cloud-storage SDKs/CLIs (the cloud counterpart of E1's
