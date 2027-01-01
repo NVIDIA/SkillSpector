@@ -272,7 +272,13 @@ _CACHE_TTL_SECS = 3600.0  # 1 hour
 
 
 def _cache_key(name: str, version: str | None, ecosystem: str) -> tuple[str, str | None, str]:
-    return (name.lower().replace("_", "-"), version, ecosystem)
+    normalized = name.lower()
+    # Treating "_" and "-" as equivalent is a PyPI rule (PEP 503). Other
+    # ecosystems such as npm keep them distinct, e.g. "string_decoder" vs
+    # "string-decoder" are different packages.
+    if ecosystem.lower() == ECOSYSTEM_PYPI.lower():
+        normalized = normalized.replace("_", "-")
+    return (normalized, version, ecosystem)
 
 
 def _get_cached(key: tuple[str, str | None, str]) -> list[VulnResult] | None:

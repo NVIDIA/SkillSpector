@@ -30,6 +30,7 @@ from skillspector.nodes.analyzers.osv_client import (
     OsvQueryBudget,
     VulnResult,
     _cache,
+    _cache_key,
     _estimate_cvss_severity,
     _severity_from_vuln,
     clear_cache,
@@ -750,3 +751,35 @@ class TestCallScopedReachability:
         assert set(budgets) == {f"scan-{i}" for i in range(count)}
         for name, budget in budgets.items():
             assert was_osv_reachable(budget) is (name not in failing), name
+
+
+class TestCacheKeyEcosystemNormalization:
+    """Regression tests for #1484: "_" and "-" only match on PyPI."""
+
+    @staticmethod
+    def _query_and_count_posts(packages: list[tuple[str, str | None]], ecosystem: str) -> int:
+        client = _client_returning(results=[{} for _ in packages])
+        with patch("skillspector.nodes.analyzers.osv_client.httpx.Client", return_value=client):
+            query_batch(packages, ecosystem)
+        return int(client.post.call_count)
+
+    def test_npm_underscore_and_hyphen_names_do_not_collide(self) -> None:
+        assert self._query_and_count_posts([("demo_pkg", "1.0.0")], ECOSYSTEM_NPM) == 1
+        # "demo-pkg" is a different npm package, so it must be queried, not served
+        # from the "demo_pkg" cache entry.
+        assert self._query_and_count_posts([("demo-pkg", "1.0.0")], ECOSYSTEM_NPM) == 1
+        assert _cache_key("demo_pkg", "1.0.0", ECOSYSTEM_NPM) != _cache_key(
+            "demo-pkg", "1.0.0", ECOSYSTEM_NPM
+        )
+
+    def test_npm_identical_name_still_hits_cache(self) -> None:
+        assert self._query_and_count_posts([("demo_pkg", "1.0.0")], ECOSYSTEM_NPM) == 1
+        assert self._query_and_count_posts([("demo_pkg", "1.0.0")], ECOSYSTEM_NPM) == 0
+
+    @pytest.mark.parametrize("ecosystem", [ECOSYSTEM_PYPI, "pypi"])
+    def test_pypi_underscore_and_hyphen_names_share_cache_key(self, ecosystem: str) -> None:
+        assert _cache_key("Demo_Pkg", "1.0.0", ecosystem) == _cache_key(
+            "demo-pkg", "1.0.0", ecosystem
+        )
+        assert self._query_and_count_posts([("demo_pkg", "1.0.0")], ecosystem) == 1
+        assert self._query_and_count_posts([("demo-pkg", "1.0.0")], ecosystem) == 0
