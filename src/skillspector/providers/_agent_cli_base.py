@@ -51,6 +51,17 @@ def _warn_session_cost_once(binary_name: str) -> None:
     )
 
 
+# Disabled CLIs already reported in this process, for the same reason.
+_disabled_warned: set[str] = set()
+
+
+def _warn_disabled_once(binary_name: str, reason: str) -> None:
+    if binary_name in _disabled_warned:
+        return
+    _disabled_warned.add(binary_name)
+    logger.warning("LLM analysis cannot run with this provider: %s", reason)
+
+
 class AgentCLIProviderBase:
     """Base for providers that drive a local agent CLI (no API key needed)."""
 
@@ -89,7 +100,14 @@ class AgentCLIProviderBase:
         ``get_chat_model()`` calls this before the analyzers fan out, because
         ``skillspector scan`` only probes :meth:`is_available` from the report
         node, after every LLM call has run.
+
+        A disabled CLI starts no session, so it gets its disabled reason here
+        instead: the scan would otherwise show only that every call failed.
         """
+        reason = _agent_cli.disabled_reason(self.BINARY_NAME)
+        if reason is not None:
+            _warn_disabled_once(self.BINARY_NAME, reason)
+            return
         _warn_session_cost_once(self.BINARY_NAME)
 
     # -- Transport -----------------------------------------------------------
