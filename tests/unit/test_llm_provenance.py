@@ -682,6 +682,43 @@ def test_nv_inference_preserves_all_observed_controls(
     assert result["sampling"]["reasoning_effort"]["forwarded_to_client"] == "high"
 
 
+def test_gemini_preserves_all_observed_controls(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import patch
+
+    from skillspector.inference_usage import chat_model_controls
+    from skillspector.providers.gemini import GeminiProvider
+
+    provider = GeminiProvider()
+    monkeypatch.setattr("skillspector.llm_provenance.get_active_provider", lambda: provider)
+    monkeypatch.setattr("skillspector.llm_provenance.get_model_config_provider", lambda: provider)
+    monkeypatch.setenv("SKILLSPECTOR_TEMPERATURE", "0.2")
+    monkeypatch.setenv("SKILLSPECTOR_SEED", "42")
+    monkeypatch.setenv("SKILLSPECTOR_REASONING_EFFORT", "low")
+
+    with patch.object(
+        provider,
+        "_resolve_credentials",
+        return_value=("fake-token", "https://example.invalid/v1"),
+    ):
+        chat_model = provider.create_chat_model("gemini-3.8-flash", max_tokens=4096)
+
+    controls = chat_model_controls(chat_model)
+    result = sanitize_llm_provenance(
+        capture_llm_provenance(_models("gemini-3.8-flash")),
+        use_llm=True,
+        inference_usage=_usage("gemini", controls),
+    )
+
+    assert result["provider"]["effective_adapter"] == "gemini"
+    assert result["sampling"]["temperature"]["adapter_support"] is True
+    assert result["sampling"]["temperature"]["forwarded_to_client"] == 0.2
+    assert result["sampling"]["seed"]["adapter_support"] is True
+    assert result["sampling"]["seed"]["forwarded_to_client"] == 42
+    assert result["sampling"]["reasoning_effort"]["adapter_support"] is True
+    assert result["sampling"]["reasoning_effort"]["forwarded_to_client"] == "low"
+    assert result["determinism"]["control_status"] == "best_effort_controls_forwarded"
+
+
 def test_azure_routing_records_deployment_and_api_version(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

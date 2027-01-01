@@ -37,6 +37,7 @@ _TEMPERATURE_ADAPTERS = frozenset(
         "anthropic_proxy",
         "azure_openai",
         "bedrock",
+        "gemini",
         "minimax",
         "nv_build",
         "nv_inference",
@@ -46,12 +47,22 @@ _TEMPERATURE_ADAPTERS = frozenset(
     }
 )
 _SEED_ADAPTERS = frozenset(
-    {"azure_openai", "minimax", "nv_build", "nv_inference", "ollama", "openai", "openai_compatible"}
+    {
+        "azure_openai",
+        "gemini",
+        "minimax",
+        "nv_build",
+        "nv_inference",
+        "ollama",
+        "openai",
+        "openai_compatible",
+    }
 )
 _REASONING_EFFORT_ADAPTERS = frozenset(
     {
         "anthropic",
         "anthropic_proxy",
+        "gemini",
         "minimax",
         "nv_build",
         "nv_inference",
