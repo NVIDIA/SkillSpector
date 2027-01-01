@@ -3728,6 +3728,38 @@ def test_mod_hooks_module_in_a_hooks_file_the_manifest_names() -> None:
     assert _ledger(result, "config/mod-hooks.json")["outcome"] is LedgerOutcome.PARTIAL
 
 
+@pytest.mark.parametrize(
+    ("declaration", "document", "path"),
+    [
+        (
+            "plugins/demo/.claude-plugin/plugin.json",
+            {"name": "demo"},
+            "plugins/demo/Hooks/hooks.json",
+        ),
+        (
+            _MARKETPLACE,
+            _marketplace({"name": "demo", "source": "./plugins/demo"}),
+            "plugins/demo/hooks/hooks.json",
+        ),
+        (
+            _MARKETPLACE,
+            _marketplace({"name": "demo", "source": "./plugins/demo"}),
+            "plugins/demo/Hooks/hooks.json",
+        ),
+    ],
+    ids=["nested-manifest", "marketplace", "marketplace-case-variant"],
+)
+def test_nested_hooks_module_without_a_root_hooks_reference(
+    declaration: str, document: dict, path: str
+) -> None:
+    result = _run({declaration: document, path: {"modules": ["./register.js"]}})
+
+    assert _rules(result) == ["BH1"]
+    assert _bh1_files(result) == {path}
+    assert _bh1(result)["handler_types"] == ["module"]
+    assert _ledger(result, path)["outcome"] is LedgerOutcome.PARTIAL
+
+
 def test_manifest_named_nested_hooks_module_keeps_its_original_path() -> None:
     path = "plugins/demo/Hooks/hooks.json"
     result = _run(
