@@ -325,6 +325,16 @@ _MARKDOWN_PROSE_SHELL_SYNTAX_RE = re.compile(r"[$`\\\"]")
 # Candidate punctuation may surround quoted prose; the final shell walk below
 # still refuses apostrophes owned by an earlier quote or unresolved word.
 _MARKDOWN_PROSE_EXPANSION_RE = re.compile(r"[$`\\]")
+# A complete example ending a sentence. Only static subcommands and
+# double-quoted scalar option values are accepted. No pipelines, substitutions,
+# interpolated program names, command strings, or shell control operators.
+_MARKDOWN_OPTION_EXAMPLE = re.compile(
+    r"[A-Z][A-Za-z ,]{2,160} (?:using|with|via) `"
+    r"(?P<words>[a-z][a-z0-9_-]*(?: [a-z][a-z0-9_-]*){0,4})"
+    r'(?: --[a-z][a-z0-9-]* "\$[A-Za-z_][A-Za-z0-9_]*"){1,8}`\. '
+    r"[A-Z][A-Za-z ,]{1,100} [A-Za-z]+(?P<apostrophe>')s [A-Za-z][A-Za-z ,]{1,100}[.;]"
+    r"(?= |$)"
+)
 _ROOT_GLOB_DOCUMENTATION_LINE_RE = re.compile(
     r"[ \t]*(?:(?:[-*+]|#{1,6})[ \t]+)?"
     r"(?:(?:(?:documentation|note|example)[ \t]*:[ \t]*)"
@@ -11461,6 +11471,7 @@ def _markdown_shell_text(
     once, replacing their container region with the child's exact native roles.
     """
     output = list(content)
+    last_apostrophe = content.rfind("'") if complete_context and word_apostrophes else -1
     prose_apostrophes: set[int] = set()
     inline_possessives: set[int] = set()
     runs: list[tuple[int, int]] = []
@@ -12394,6 +12405,26 @@ def _markdown_shell_text(
                         # shell syntax. Fences, indented code, HTML, tables, and
                         # pending multiline inline spans never reach this rule.
                         prose_apostrophes.add(offset + prefix + prose.start("apostrophe"))
+                    elif (
+                        complete_context
+                        and not runs
+                        and not heading
+                        and not has_list_marker
+                        and offset <= last_apostrophe < offset + len(stripped)
+                        and (line_index == 0 or lines[line_index - 1].strip() == "")
+                        and (example := _MARKDOWN_OPTION_EXAMPLE.match(leading))
+                        and offset + prefix + example.start("apostrophe") == last_apostrophe
+                        and _SHELL_COMMAND_STRING_SHELLS.isdisjoint(example["words"].split())
+                        and {"eval", "exec", "env", "command", "sudo", "xargs"}.isdisjoint(
+                            example["words"].split()
+                        )
+                        and next(_destructive_command_words(leading[: example.end()]), None) is None
+                    ):
+                        # A later closing quote could join operands to the
+                        # inline command. Only the final apostrophe of the
+                        # document can use this proof. Keep the command and
+                        # every option intact for the shell and inline scans.
+                        prose_apostrophes.add(last_apostrophe)
                     elif (
                         word_apostrophes
                         and complete_context
