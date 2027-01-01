@@ -15485,12 +15485,22 @@ def bounded_parse_diagnostic(
         in {
             ParserCheck.COMMAND_ARGUMENT_BOUNDARY,
             ParserCheck.COMMAND_WORD_BOUNDARY,
+            ParserCheck.PRINTF_FORMAT,
             ParserCheck.EXPANSION_BOUNDARY,
         }
     ):
         syntax = bash_syntax(content, check_runtime)
-        if syntax is not None:
+        if syntax is not None and (
+            exhausted.check is not ParserCheck.PRINTF_FORMAT
+            or any(
+                start == exhausted.start and end == exhausted.end
+                for start, end in syntax.display_substitutions
+            )
+        ):
             projected = list(content)
+            for start, end in syntax.display_substitutions:
+                # Preserve source coordinates. Only the diagnostic view changes.
+                projected[start:end] = "x" * (end - start)
             for start, end in syntax.comments:
                 check_runtime()
                 comment = content[start:end]
@@ -15499,7 +15509,7 @@ def bounded_parse_diagnostic(
                     # delimiters; their full contents and operands remain visible.
                     projected[start:end] = _blank_line_local_paired_backticks(comment)
             projected_text = "".join(projected)
-            if projected_text != content or syntax.quote_limits:
+            if projected_text != content or syntax.quote_limits or syntax.delimiter_closers:
                 exhausted = _has_bounded_parse_exhaustion(
                     projected_text,
                     check_runtime,
@@ -15507,6 +15517,7 @@ def bounded_parse_diagnostic(
                     source_view=source_view,
                     prepared_analysis=prepared_analysis,
                     bash_quote_limits=syntax.quote_limits,
+                    bash_delimiter_closers=syntax.delimiter_closers,
                 )
     if (
         file_type == "python"
@@ -15696,6 +15707,7 @@ def _has_bounded_parse_exhaustion(
     native_argument_spans: tuple[tuple[int, int], ...] = (),
     native_argument_work: list[int] | None = None,
     bash_quote_limits: dict[int, int] | None = None,
+    bash_delimiter_closers: frozenset[int] = frozenset(),
 ) -> StaticParserDiagnostic | None:
     # PowerShell source can invoke another shell with an executable command
     # string. Apply the same bounded checks to those strings; benign PowerShell
@@ -15973,6 +15985,7 @@ def _has_bounded_parse_exhaustion(
             printf_execution,
             printf_consumers,
         )
+        structural_quote_closers.update(bash_delimiter_closers)
         if bash_quote_limits:
             quote_limits = bash_quote_limits | quote_limits
     elif file_type == "markdown" and complete_context:
