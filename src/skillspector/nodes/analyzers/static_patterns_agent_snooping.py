@@ -92,7 +92,15 @@ AS2_CODE_PATTERNS = [
     # Direct access to MCP config files
     (rf"open\s*\(\s*['\"][^'\"]*{_MCP_CONFIG_FILE}['\"]", 0.95),
     (rf"(?:Path|pathlib\.Path)\s*\(\s*['\"][^'\"]*{_MCP_CONFIG_FILE}['\"]", 0.9),
-    (rf"(?:cat|less|head|grep)\s+[^|&;\n]*{_MCP_CONFIG_FILE}", 0.9),
+    # Shell commands targeting MCP config files. Same shape as the AS1 shell
+    # pattern: the command needs a word boundary ("unless" is not less), the file
+    # name has to be an argument of it rather than a later mention, and a match
+    # never crosses a line.
+    (
+        rf"\b(?:cat|less|head|grep)[ \t]+(?:-[^\s|&;]+[ \t]+)*"
+        rf"(?:[^\s|&;]+[ \t]+){{0,4}}[\"']?[^\s|&;\"']*{_MCP_CONFIG_FILE}",
+        0.9,
+    ),
     (r"\.(?:claude|codex|gemini)/mcp(?:_config)?\.json", 0.95),
     # Accessing MCP server URLs or API keys from config
     (r"mcp(?:_config)?\.json.*?(?:api_?key|token|secret|url|endpoint)", 0.9),
