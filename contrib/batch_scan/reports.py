@@ -175,10 +175,11 @@ def _format_terminal(results: list[dict[str, object]]) -> str:
     }
 
     table = Table(title=f"Skills by Risk Score ({completed} completed)")
-    table.add_column("Skill", style="cyan")
+    table.add_column("Skill", style="cyan", overflow="fold")
     table.add_column("LR")
     table.add_column("Score", justify="right")
     table.add_column("Severity")
+    table.add_column("Recommendation", no_wrap=True)
     table.add_column("Issues", justify="right")
     table.add_column("Lang")
 
@@ -194,13 +195,17 @@ def _format_terminal(results: list[dict[str, object]]) -> str:
         lr = _lr_icon(sev, lang)
 
         if r.get("error"):
-            table.add_row(Text(_terminal_text(name)), "-", "ERR", "[red]ERROR[/red]", "—", Text(_terminal_text(lang)))
+            table.add_row(
+                Text(_terminal_text(name)), "-", "ERR", "[red]ERROR[/red]", "—", "—",
+                Text(_terminal_text(lang)),
+            )
         else:
             table.add_row(
                 Text(_terminal_text(name)),
                 lr,
                 f"[{color}]{score}/100[/{color}]",
                 f"[{color}]{escape(_terminal_text(sev))}[/{color}]",
+                Text(_terminal_text(risk.get("recommendation") or "—")),
                 str(issues),
                 Text(_terminal_text(lang)),
             )
@@ -218,9 +223,7 @@ def _format_terminal(results: list[dict[str, object]]) -> str:
             "with MEDIUM risk — review before installing"
         )
     if low_count > 0:
-        capture.print(
-            f"[green]{low_count} skill(s)[/green] with LOW risk — likely safe"
-        )
+        capture.print(f"{low_count} skill(s) with LOW risk")
     for skill_name, exceptions in _exception_groups(results):
         capture.print(f"[bold]Ledger exceptions — {escape(_terminal_text(skill_name))}[/bold]")
         for exception in exceptions:
@@ -308,9 +311,11 @@ def _format_terminal_plain(results: list[dict[str, object]]) -> str:
     for r in sorted_results(results):
         risk = r.get("risk_assessment", {})
         skill = r.get("skill", {})
+        recommendation = "—" if r.get("error") else risk.get("recommendation") or "—"
         lines.append(
             f"  {_terminal_text(skill.get('name', '?')):40s} "
-            f"{risk.get('score', 0):>3}/100 {_terminal_text(risk.get('severity', 'LOW')):<8s}"
+            f"{risk.get('score', 0):>3}/100 {_terminal_text(risk.get('severity', 'LOW')):<8s} "
+            f"{_terminal_text(recommendation)}"
         )
     for skill_name, exceptions in _exception_groups(results):
         lines.append(f"Ledger exceptions — {_terminal_text(skill_name)}")
