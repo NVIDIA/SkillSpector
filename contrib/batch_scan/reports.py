@@ -327,7 +327,7 @@ def _format_terminal_plain(results: list[dict[str, object]]) -> str:
 # ═══════════════════════════════════════════════════════════════════
 
 
-def _format_json(results: list[dict[str, object]]) -> str:
+def _format_json(results: list[dict[str, object]], *, language_mode: str = "auto") -> str:
     entries: list[dict[str, object]] = []
     for r in sorted_results(results):
         skill = r.get("skill", {})
@@ -367,7 +367,9 @@ def _format_json(results: list[dict[str, object]]) -> str:
             "total_skills": len(results),
             "scan_mode": "multilingual-enhanced",
             "enhancements": {
-                "language_detection": "unicode-script-ratio",
+                "language_detection": (
+                    "unicode-script-ratio" if language_mode == "auto" else "manual-override"
+                ),
                 "languages_detected": {
                     lang: languages[lang] for lang in sorted(languages) if lang != "en"
                 },
