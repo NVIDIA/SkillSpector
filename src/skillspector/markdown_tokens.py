@@ -25,6 +25,9 @@ _MAX_SOURCE_CHARS = 131_072
 _MAX_TOKENS = 16_384
 _LITERAL_CODE = re.compile(r"[A-Za-z0-9_./:<>=@%+,?*~ \t-]+\Z")
 _NAMED_PATH = re.compile(r"\$[A-Z_][A-Z0-9_]*/[A-Za-z0-9_./-]+\Z")
+_WINDOWS_DIRECTORY = re.compile(
+    r"(?:\\\\[A-Za-z0-9][A-Za-z0-9_.-]*\\|[A-Za-z]:\\)?(?:[A-Za-z0-9_][A-Za-z0-9_.-]*\\)+"
+)
 _TEMPLATE_WORD = re.compile(r"\{[A-Z_][A-Z0-9_]*\}")
 _CONTAINER_MARKER = re.compile(
     r"(?m)(?:^|(?<=\r)) {0,3}(?:>|(?:[-+*]|[0-9]{1,9}[.)])(?=[ \t\r\n]|$))"
@@ -39,6 +42,32 @@ class QuotedListSpans:
     code: tuple[tuple[int, int, int, int], ...]
     lines: tuple[tuple[int, int], ...]
     fence_markers: tuple[tuple[int, int], ...] = ()
+
+
+def _quoted_directory_example(source: str, begin: int, finish: int, width: int) -> bool:
+    """A final backslash is literal inside a CommonMark code span, even before its closer."""
+    if finish - begin > 512 or width != 1 or source[finish - 2] != "\\":
+        return False
+    if not _WINDOWS_DIRECTORY.fullmatch(source, begin + width, finish - width):
+        return False
+    # Require a labelled value or an explicit directory noun. An arbitrary
+    # backslash-terminated word may instead escape a shell delimiter.
+    start = source.rfind("\n", max(0, begin - 256), begin) + 1
+    if begin - start > 256:
+        return False
+    prefix = source[start:begin]
+    end = source.find("\n", finish, finish + 129)
+    if end < 0:
+        if len(source) - finish > 128:
+            return False
+        end = len(source)
+    suffix = source[finish:end]
+    return bool(
+        re.fullmatch(r"\*\*[A-Za-z][A-Za-z0-9 _-]*:\*\* +", prefix)
+        and re.fullmatch(r"(?: +\([A-Za-z0-9 _-]+\))? *", suffix)
+        or re.fullmatch(r"[A-Z][\w ,.\-—]* the +", prefix)
+        and re.fullmatch(r" +(?:directory|folder|listing)\b[\w ,.\-—]*", suffix)
+    )
 
 
 @lru_cache(maxsize=8)
@@ -160,6 +189,10 @@ def _quoted_list_spans(content: str) -> QuotedListSpans | None:
                         with_names = _TEMPLATE_WORD.sub("NAME", body) if "{" in body else body
                         if (
                             _LITERAL_CODE.fullmatch(with_names) is None
+                            and not (
+                                "blockquote_open" in ancestors
+                                and _quoted_directory_example(block.content, begin, finish, width)
+                            )
                             and not re.fullmatch(
                                 r"#pragma +[a-zA-Z_][a-zA-Z0-9_]*(?: +[a-zA-Z0-9_]+){0,8}", body
                             )
