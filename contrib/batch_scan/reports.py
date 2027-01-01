@@ -179,8 +179,16 @@ def _format_terminal(results: list[dict[str, object]]) -> str:
     table.add_column("LR")
     table.add_column("Score", justify="right")
     table.add_column("Severity")
+    table.add_column("Rec")
     table.add_column("Issues", justify="right")
     table.add_column("Lang")
+
+    recommendation_colors: dict[str, str] = {
+        "SAFE": "green",
+        "CAUTION": "yellow",
+        "DO NOT INSTALL": "bold red",
+        "ERROR": "red",
+    }
 
     for r in sorted_results(results):
         skill = r.get("skill", {})
@@ -189,18 +197,31 @@ def _format_terminal(results: list[dict[str, object]]) -> str:
         score = risk.get("score", 0)
         sev = risk.get("severity", "LOW")
         color = severity_colors.get(sev, "")
+        recommendation = risk.get("recommendation")
         issues = len(r.get("issues", []))
         lang = skill.get("language", "en")
         lr = _lr_icon(sev, lang)
 
         if r.get("error"):
-            table.add_row(Text(_terminal_text(name)), "-", "ERR", "[red]ERROR[/red]", "—", Text(_terminal_text(lang)))
+            table.add_row(
+                Text(_terminal_text(name)),
+                "-",
+                "ERR",
+                "[red]ERROR[/red]",
+                "-",
+                "—",
+                Text(_terminal_text(lang)),
+            )
         else:
+            rec_color = recommendation_colors.get(str(recommendation), "")
             table.add_row(
                 Text(_terminal_text(name)),
                 lr,
                 f"[{color}]{score}/100[/{color}]",
                 f"[{color}]{escape(_terminal_text(sev))}[/{color}]",
+                f"[{rec_color}]{escape(_terminal_text(str(recommendation)))}[/{rec_color}]"
+                if recommendation
+                else "-",
                 str(issues),
                 Text(_terminal_text(lang)),
             )
@@ -218,9 +239,14 @@ def _format_terminal(results: list[dict[str, object]]) -> str:
             "with MEDIUM risk — review before installing"
         )
     if low_count > 0:
-        capture.print(
-            f"[green]{low_count} skill(s)[/green] with LOW risk — likely safe"
-        )
+        low_not_safe = _count_low_not_safe(results)
+        if low_not_safe:
+            capture.print(
+                f"[green]{low_count} skill(s)[/green] with LOW risk — "
+                f"[yellow]{low_not_safe} not rated safe[/yellow], check the recommendation column"
+            )
+        else:
+            capture.print(f"[green]{low_count} skill(s)[/green] with LOW risk — likely safe")
     for skill_name, exceptions in _exception_groups(results):
         capture.print(f"[bold]Ledger exceptions — {escape(_terminal_text(skill_name))}[/bold]")
         for exception in exceptions:
@@ -240,6 +266,17 @@ def _count_sev(results: list[dict[str, object]], severity: str) -> int:
         1
         for r in results
         if r.get("risk_assessment", {}).get("severity") == severity
+    )
+
+
+def _count_low_not_safe(results: list[dict[str, object]]) -> int:
+    """Count LOW-risk skills whose recorded recommendation is not SAFE."""
+    return sum(
+        1
+        for r in results
+        if not r.get("error")
+        and r.get("risk_assessment", {}).get("severity") == "LOW"
+        and r.get("risk_assessment", {}).get("recommendation") not in (None, "SAFE")
     )
 
 
@@ -308,9 +345,11 @@ def _format_terminal_plain(results: list[dict[str, object]]) -> str:
     for r in sorted_results(results):
         risk = r.get("risk_assessment", {})
         skill = r.get("skill", {})
+        recommendation = risk.get("recommendation")
         lines.append(
             f"  {_terminal_text(skill.get('name', '?')):40s} "
-            f"{risk.get('score', 0):>3}/100 {_terminal_text(risk.get('severity', 'LOW')):<8s}"
+            f"{risk.get('score', 0):>3}/100 {_terminal_text(risk.get('severity', 'LOW')):<8s} "
+            + (f"{_terminal_text(str(recommendation))}" if recommendation else "")
         )
     for skill_name, exceptions in _exception_groups(results):
         lines.append(f"Ledger exceptions — {_terminal_text(skill_name)}")
