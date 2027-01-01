@@ -887,6 +887,181 @@ def _may_append(
     return appends
 
 
+def _selection_bindings(root: Node, check_runtime: Callable[[], None]) -> bool:
+    """Only admit ordinary variable bindings and side-effect-free command lookups."""
+    todo = [root]
+    while todo:
+        check_runtime()
+        node = todo.pop()
+        if node.type == "command":
+            name = node.child_by_field_name("name")
+            if not name:
+                return False
+            if name.text == b"command":
+                if not re.fullmatch(rb"command[ \t]+-v[ \t]+[a-zA-Z0-9_.-]+", node.text):
+                    return False
+            elif name.text == b"set":
+                if not re.fullmatch(rb"set[ \t]+-[eu]+(?:o[ \t]+pipefail)?", node.text):
+                    return False
+            elif name.text not in {b"echo", b"exit", b"dirname", b"pwd", b"cd", b"true", b"false"}:
+                return False
+        elif node.type == "variable_assignment":
+            name = node.child_by_field_name("name")
+            if (
+                not name
+                or name.type != "variable_name"
+                or is_managed_shell_variable(name.text.decode())
+            ):
+                return False
+        elif node.type == "declaration_command":
+            if not node.text.startswith(b"export ") or any(
+                c.type != "variable_assignment" for c in node.named_children
+            ):
+                return False
+        elif node.type == "expansion":
+            if not re.fullmatch(
+                rb"\$\{(?:[a-zA-Z_][a-zA-Z0-9_]*(?::-)?|BASH_SOURCE\[0\])\}", node.text
+            ):
+                return False
+            continue
+        elif node.type == "test_operator":
+            if node.text not in {b"-n", b"-z", b"-d", b"-f", b"-x"}:
+                return False
+        elif node.type == "file_redirect":
+            if not re.fullmatch(rb"(?:[12])?>[ \t]*(?:/dev/null|&[12])", node.text):
+                return False
+        elif node.type not in {
+            "program",
+            "list",
+            "if_statement",
+            "else_clause",
+            "elif_clause",
+            "file_descriptor",
+            "variable_name",
+            "array",
+            "command_name",
+            "word",
+            "number",
+            "string",
+            "string_content",
+            "simple_expansion",
+            "raw_string",
+            "command_substitution",
+            "test_command",
+            "unary_expression",
+            "comment",
+            "redirected_statement",
+        }:
+            return False
+        todo.extend(node.named_children)
+    return True
+
+
+def branch_exec_variants(
+    content: str,
+    position: int,
+    check_runtime: Callable[[], None],
+    *,
+    argument_policy: Callable[[str, Callable[[], None]], bool],
+) -> list[ForwardedCommand]:
+    """Enumerate literal command heads for a final exec after an exhaustive if/elif."""
+    if (
+        len(content) > 32768
+        or not re.match(r"^#![ \t]*/(?:usr/bin/env[ \t]+|bin/)bash[ \t]*\n", content)
+        or not content.startswith('"${', position)
+        or any(ch in content for ch in ("\\\n", "\0", "\r"))
+    ):
+        return []
+    check_runtime()
+    try:
+        raw = content.encode()
+        tree = _tree(raw, time.monotonic() + 0.25)
+    except (UnicodeError, ValueError, TypeError, OverflowError):
+        return []
+    if tree is None or tree.root_node.has_error or tree.root_node.descendant_count > 4096:
+        return []
+    nodes = tree.root_node.named_children
+    if len(nodes) < 2:
+        return []
+    selection, cmd = nodes[-2:]
+    if (
+        selection.type != "if_statement"
+        or cmd.type != "command"
+        or raw[selection.end_byte : cmd.start_byte].strip()
+        or raw[cmd.end_byte :].strip()
+    ):
+        return []
+    invocation = re.fullmatch(
+        rb'exec[ \t]+(?P<array>"\$\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)\[@\]\}")'
+        rb'(?:[ \t]+[a-zA-Z0-9_./-]+)*(?:[ \t]+"\$@")?',
+        cmd.text,
+    )
+    if not invocation or cmd.start_byte + invocation.start("array") != len(
+        content[:position].encode()
+    ):
+        return []
+    if not all(_selection_bindings(s, check_runtime) for s in nodes[:-1]):
+        return []
+    # Each arm must end in a direct assignment or terminate the process.
+    # Lists, background jobs and conditional writes cannot establish a value.
+    arms = [[]]
+    for child in selection.named_children:
+        if child.type in {"elif_clause", "else_clause"}:
+            arms.append(child.named_children)
+        else:
+            arms[0].append(child)
+    if len(arms) > 6 or selection.named_children[-1].type != "else_clause":
+        return []
+    variants = []
+    for arm in arms:
+        check_runtime()
+        if not arm or _child_shell_statement(arm[-1]):
+            return []
+        last = arm[-1]
+        if last.type == "command" and re.fullmatch(rb"exit[ \t]+[0-9]{1,2}", last.text):
+            continue
+        value = last.child_by_field_name("value")
+        if (
+            last.type != "variable_assignment"
+            or value is None
+            or value.type != "array"
+            or last.text != invocation["name"] + b"=" + value.text
+            or not value.named_child_count
+            or value.named_child_count > 32
+            or len(value.text) > 2048
+        ):
+            return []
+        head, *args = value.named_children
+        if not re.fullmatch(rb"[A-Za-z][A-Za-z0-9_.-]*", head.text):
+            return []
+        executable = head.text.decode()
+        if (
+            executable in _ARGV_CONSUMERS
+            or executable in _BINDING_BUILTINS
+            or re.fullmatch(r"(?:python|perl|ruby)[0-9.]+", executable)
+            or argument_policy(executable, check_runtime)
+        ):
+            return []
+        for a in args:
+            if a.type == "word" and re.fullmatch(rb"[a-zA-Z0-9_./=-]+", a.text):
+                continue
+            if a.type != "string" or any(
+                x.type not in {"string_content", "simple_expansion", "expansion"}
+                for x in a.named_children
+            ):
+                return []
+        argv = " ".join(x.text.decode() for x in value.named_children)
+        variants.append(
+            ForwardedCommand(
+                position,
+                position + len(invocation["array"]),
+                len(raw[: cmd.end_byte].decode()),
+                argv,
+            )
+        )
+    return variants
+
+
 def literal_forwarded_commands(
     content: str,
     check_runtime: Callable[[], None],

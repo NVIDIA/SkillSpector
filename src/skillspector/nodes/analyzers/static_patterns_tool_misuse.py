@@ -49,6 +49,7 @@ from skillspector.artifacts import (
 from skillspector.baseline_tokens import baseline_rule_scalar_roles
 from skillspector.bash_syntax import (
     bash_syntax,
+    branch_exec_variants,
     complete_shell_fences,
     empty_positional_forwarding,
     finite_numeric_operands,
@@ -15381,6 +15382,32 @@ def bounded_parse_diagnostic(
             )
         )
     ):
+        choices = branch_exec_variants(
+            content,
+            exhausted.start,
+            check_runtime,
+            argument_policy=_policy_checks_command_arguments,
+        )
+        if choices:
+            # Do not turn uncertainty into a clean result if any expansion
+            # still needs inspection or has a finding without raw provenance.
+            for choice in choices:
+                check_runtime()
+                invocation = choice.value + content[choice.end : choice.command_end]
+                if analyze(
+                    invocation,
+                    "<selected argv>",
+                    "shell",
+                    check_runtime=check_runtime,
+                    _direct_shell_only=True,
+                ):
+                    return exhausted
+                expanded = content[: choice.start] + choice.value + content[choice.end :]
+                if bounded_parse_diagnostic(
+                    expanded, check_runtime, file_type="shell", _resolve_forwarded=False
+                ):
+                    return exhausted
+            return None
         resolved = literal_forwarded_commands(
             content, check_runtime, argument_policy=_policy_checks_command_arguments
         )
