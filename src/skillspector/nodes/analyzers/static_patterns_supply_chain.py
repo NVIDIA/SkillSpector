@@ -2964,47 +2964,102 @@ def _is_warned_internal_installer(
     )
 
 
+# Pinned vendor installer endpoints only. Hosts where any user can publish
+# arbitrary content (raw.githubusercontent.com, github.com, pypi.org,
+# npmjs.com) must never appear here: a pipe-to-shell script fetched from
+# user-controlled hosting is remote code execution regardless of the host
+# name, so it stays HIGH.
 _TRUSTED_DOMAINS: tuple[str, ...] = (
     "deb.nodesource.com",
     "rpm.nodesource.com",
     "get.docker.com",
     "install.python-poetry.org",
-    "raw.githubusercontent.com",
     "brew.sh",
     "rustup.rs",
     "pypa.io",
     "pip.pypa.io",
     "astral.sh",
-    "pypi.org",
-    "npmjs.com",
-    "github.com",
 )
 
-_SAFE_INSTALL_PATTERN = re.compile(r"(?:pip|npm)\s+install", re.IGNORECASE)
 # A bare host starts only where a run of host characters starts. Starting
 # inside a dotted run would retry the run from every position, which is
-# quadratic in its length; a match text can be as long as the file.
+# quadratic in its length; a match text can be as long as the file. The
+# same start-of-run rule applies to the scheme: any scheme counts, not
+# just http/https, so an ftp:// or sftp:// payload host is seen instead
+# of only a trusted referer elsewhere in the command. A host named after
+# --url= is a fetch source even though the bare-host branch cannot start
+# after "=", so it gets its own branch.
 _URL_TOKEN_PATTERN = re.compile(
-    r"https?://[^\s|;&)]+|(?<![?=&/a-z0-9.-])(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s|;&)]*)?",
+    r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://[^\s|;&)]+"
+    r"|(?<=--url=)(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s|;&)]*)?"
+    r"|(?<![?=&/a-z0-9.-])(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s|;&)]*)?",
     re.IGNORECASE,
 )
+# A bare domain-shaped token in one of these positions is a local file
+# operand (the download target or the script being run), not a fetch
+# source: "curl -o install.sh https://get.docker.com && sh install.sh".
+_LOCAL_FILE_OPERAND_PREFIX = re.compile(
+    r"(?:^|[\s;&|])(?:-[oO]|(?:sudo\s+)?(?:ba)?sh|python3?|node|ruby|perl)\s+$",
+    re.IGNORECASE,
+)
+# Only the text immediately before a bare host can be its operand prefix,
+# so the search is bounded to a fixed look-back window. Searching all the
+# prior text for every host is quadratic in the number of hosts in the
+# match (8,000 bare trusted hosts took about 21 seconds). The longest
+# prefix form, a separator plus "sudo" plus a space plus "bash" plus a
+# space, is 11 characters, so 64 leaves room for padded whitespace. A
+# longer gap misses the prefix and the file name counts as a host, which
+# keeps SC2 HIGH: the window can only withhold a downgrade, never grant
+# one the unbounded search would not.
+_LOCAL_FILE_OPERAND_LOOKBACK = 64
+
+
+def _is_trusted_hostname(hostname: str) -> bool:
+    return any(hostname == domain or hostname.endswith(f".{domain}") for domain in _TRUSTED_DOMAINS)
 
 
 def _is_trusted_source(text: str) -> bool:
+    """Return True only when every host in the match is a trusted installer.
+
+    A single trusted host is not enough: the matched text is attacker
+    controlled, so a trusted URL in a header, a query value, or a second
+    fetch target must not downgrade a download-and-execute command whose
+    actual payload comes from an untrusted host. At least one trusted
+    host must be present and no untrusted host may appear.
+    """
+    saw_trusted = False
     for match in _URL_TOKEN_PATTERN.finditer(text):
         token = match.group(0).strip("\"'`<>()[]{}")
-        parsed = urlparse(token if "://" in token else f"//{token}")
+        has_scheme = "://" in token
+        if not has_scheme:
+            # Code references such as requests.get( are not fetch sources.
+            if text[match.end() : match.end() + 1] == "(":
+                continue
+            if _LOCAL_FILE_OPERAND_PREFIX.search(
+                text,
+                max(0, match.start() - _LOCAL_FILE_OPERAND_LOOKBACK),
+                match.start(),
+            ):
+                continue
+        parsed = urlparse(token if has_scheme else f"//{token}")
         hostname = (parsed.hostname or "").rstrip(".").lower()
-        if any(
-            hostname == domain or hostname.endswith(f".{domain}") for domain in _TRUSTED_DOMAINS
-        ):
-            return True
-    return False
+        if not hostname:
+            continue
+        if not _is_trusted_hostname(hostname):
+            return False
+        saw_trusted = True
+    return saw_trusted
 
 
 def _is_safe_supply_chain_pattern(text: str) -> bool:
-    """Return True when the matched text is a known-safe install or fetch pattern."""
-    return _is_trusted_source(text) or bool(_SAFE_INSTALL_PATTERN.search(text))
+    """Return True when the matched text fetches only from trusted installers.
+
+    Every SC2 pattern is a download-and-execute shape, so phrases such as
+    "pip install" inside the matched text (a header, a query value, or any
+    other attacker-controlled argument) are not evidence that the pattern
+    is safe and must not downgrade it.
+    """
+    return _is_trusted_source(text)
 
 
 # A fetched program supplied on the interpreter command line leaves the
