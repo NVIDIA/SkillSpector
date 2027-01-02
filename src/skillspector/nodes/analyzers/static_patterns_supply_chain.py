@@ -3002,6 +3002,16 @@ _LOCAL_FILE_OPERAND_PREFIX = re.compile(
     r"(?:^|[\s;&|])(?:-[oO]|(?:sudo\s+)?(?:ba)?sh|python3?|node|ruby|perl)\s+$",
     re.IGNORECASE,
 )
+# Only the text immediately before a bare host can be its operand prefix,
+# so the search is bounded to a fixed look-back window. Searching all the
+# prior text for every host is quadratic in the number of hosts in the
+# match (8,000 bare trusted hosts took about 21 seconds). The longest
+# prefix form, a separator plus "sudo" plus a space plus "bash" plus a
+# space, is 11 characters, so 64 leaves room for padded whitespace. A
+# longer gap misses the prefix and the file name counts as a host, which
+# keeps SC2 HIGH: the window can only withhold a downgrade, never grant
+# one the unbounded search would not.
+_LOCAL_FILE_OPERAND_LOOKBACK = 64
 
 
 def _is_trusted_hostname(hostname: str) -> bool:
@@ -3025,7 +3035,11 @@ def _is_trusted_source(text: str) -> bool:
             # Code references such as requests.get( are not fetch sources.
             if text[match.end() : match.end() + 1] == "(":
                 continue
-            if _LOCAL_FILE_OPERAND_PREFIX.search(text[: match.start()]):
+            if _LOCAL_FILE_OPERAND_PREFIX.search(
+                text,
+                max(0, match.start() - _LOCAL_FILE_OPERAND_LOOKBACK),
+                match.start(),
+            ):
                 continue
         parsed = urlparse(token if has_scheme else f"//{token}")
         hostname = (parsed.hostname or "").rstrip(".").lower()
