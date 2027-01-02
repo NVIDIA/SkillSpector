@@ -15,10 +15,22 @@
 
 """Pytest fixtures for skillspector tests (safe/malicious skill dirs)."""
 
+import gc
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def collect_garbage_between_tests():
+    """Keep automatic garbage collections off the CPU time of a static rule.
+
+    A rule may use 0.25 s. With the whole suite loaded, one full collection takes longer.
+    """
+    gc.disable()
+    yield
+    gc.enable()
 
 
 @pytest.fixture(autouse=True)
