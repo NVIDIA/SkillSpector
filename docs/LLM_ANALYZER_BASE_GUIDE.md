@@ -547,19 +547,15 @@ through a **layered fallback chain**:
 flowchart TD
     caller["get_max_input_tokens / get_max_output_tokens"]
     resolve["_resolve_context_length(model)"]
-    cache{"Result cached for model?"}
-    cached_result["Return cached context_length"]
-    layer1{"Active NVIDIA provider supplies metadata?"}
-    api["Layer 1: active NVIDIA provider"]
+    layer1{"NVIDIA Inference Hub metadata API configured?"}
+    api["Layer 1: NVIDIA Inference Hub metadata API"]
     layer2["Layer 2: YAML registry lookup"]
     registry{"Model in registry (local yaml)?"}
     fallback["Fallback: 128k default + warning"]
-    result["Return & cache context_length"]
+    result["Return context_length"]
 
     caller --> resolve
-    resolve --> cache
-    cache -->|yes| cached_result
-    cache -->|no| layer1
+    resolve --> layer1
     layer1 -->|yes| api
     api -->|success| result
     api -->|"failure (network, not found)"| layer2
@@ -573,35 +569,46 @@ flowchart TD
 
 | Layer | Activation | Description |
 |-------|-----------|-------------|
-| Layer 1 | The active NVIDIA provider in `src/skillspector/providers/` returns a non-`None` answer | Optional source of dynamic token limits; falls through silently when unavailable. |
-| Layer 2 | `SKILLSPECTOR_MODEL_REGISTRY` env var is set | Looks up the model in the YAML file pointed to by the env var. A reference `model_registry.yaml` is included in the repo root. |
+| Layer 1 | The optional `nv_inference` provider is installed and active, and `NVIDIA_INFERENCE_METADATA_KEY` is set | Optional source of dynamic token limits; falls through silently when unavailable. |
+| Layer 2 | Layer 1 did not resolve | Looks up the model in the YAML file pointed to by the `SKILLSPECTOR_MODEL_REGISTRY` env var, or in the active provider's bundled registry when it is unset. A reference `model_registry.yaml` is included in the repo root. |
 | Fallback | Neither layer resolved | Returns a conservative 128 000-token default and logs a warning prompting the user to add the model to the registry. |
 
-Results are cached per model label for the lifetime of the process
-(`@functools.cache`), so the resolution cost is paid at most once per model.
+The contents of each registry file are cached per path for the lifetime of the
+process (`@functools.cache` in `providers/registry.py`).
 
 ### 2. Open-Sourcing Plan
 
 #### 2.1 Swappable Inference Endpoint
 
-Skillspector's LLM inference is built on LangChain's `ChatOpenAI`, which
-speaks the **OpenAI Chat Completions API**.  The base URL is configured via
-`INFERENCE_API_BASE_URL` in `constants.py` and can be overridden per call
-through `get_chat_model(base_url=...)` in `llm_utils.py`.
+The providers below use LangChain's `ChatOpenAI` (`AzureChatOpenAI` for
+Azure), which speaks the **OpenAI Chat Completions API**.  Select the provider
+with `SKILLSPECTOR_PROVIDER` and set its base URL with the environment
+variable listed below.
 
 Any provider that implements the OpenAI completions schema works as a
 drop-in replacement:
 
 | Provider | Configuration |
 |----------|---------------|
-| OpenAI | `INFERENCE_API_BASE_URL=https://api.openai.com/v1` |
-| Azure OpenAI | Set the Azure endpoint as `INFERENCE_API_BASE_URL` |
-| vLLM | `INFERENCE_API_BASE_URL=http://localhost:8000/v1` |
-| Ollama | `INFERENCE_API_BASE_URL=http://localhost:11434/v1` |
-| LiteLLM proxy | `INFERENCE_API_BASE_URL=http://localhost:4000/v1` |
+| OpenAI | `SKILLSPECTOR_PROVIDER=openai`, `OPENAI_BASE_URL=https://api.openai.com/v1` (default) |
+| Azure OpenAI | `SKILLSPECTOR_PROVIDER=azure_openai`, `AZURE_OPENAI_ENDPOINT=https://example.openai.azure.com/` |
+| vLLM | `SKILLSPECTOR_PROVIDER=openai_compatible`, `SKILLSPECTOR_COMPAT_BASE_URL=http://localhost:8000/v1` |
+| Ollama | `SKILLSPECTOR_PROVIDER=ollama`, `OLLAMA_BASE_URL=http://localhost:11434/v1` (default) |
+| LiteLLM proxy | `SKILLSPECTOR_PROVIDER=openai_compatible`, `SKILLSPECTOR_COMPAT_BASE_URL=http://localhost:4000/v1` |
 
-No code changes are required — only the environment variable (or a one-line
-constant update) needs to change.
+All of these except `ollama` also need their own API key: `OPENAI_API_KEY`,
+`AZURE_OPENAI_API_KEY` or `SKILLSPECTOR_COMPAT_API_KEY`.  If the Azure or
+compatible provider has no key or no base URL and `OPENAI_API_KEY` is set, the
+`openai` settings are used instead.  For example, for a local vLLM server:
+
+```bash
+export SKILLSPECTOR_PROVIDER=openai_compatible
+export SKILLSPECTOR_COMPAT_BASE_URL=http://localhost:8000/v1
+export SKILLSPECTOR_COMPAT_API_KEY=dummy   # any non-empty value if the server has no key
+export SKILLSPECTOR_MODEL=my-provider/model-name
+```
+
+No code changes are required — only the environment variables need to change.
 
 #### 2.2 Manual Specification of model_registry.yaml
 
@@ -609,9 +616,10 @@ For environments **without** access to the NVIDIA Inference Hub metadata
 API (i.e. most open-source deployments), model token limits are provided
 through a YAML registry file.
 
-The registry is **not** bundled inside the pip package — since the tool is
-designed to work with any OpenAI-compatible provider, the specific models
-and their limits depend entirely on the user's environment.
+Each HTTP provider bundles a registry for its own models in
+`src/skillspector/providers/<provider>/model_registry.yaml`.  Since the tool is
+designed to work with any OpenAI-compatible provider, you can set the limits of
+a model that is not listed there in a registry file of your own.
 
 **Reference file** — A pre-populated `model_registry.yaml` is included at
 the repository root as a starting point.  Copy it, edit the models to match
@@ -638,5 +646,6 @@ variable to point at your registry file:
 export SKILLSPECTOR_MODEL_REGISTRY=./model_registry.yaml
 ```
 
-When this env var is unset, Layer 2 is inactive and resolution falls
-through to the 128k default for any model not found via the metadata API.
+This file replaces the bundled registry, so list every model you use in it.
+When the env var is unset, the bundled registry of the active provider is
+used.  If the provider has no limit for a model, the 128k default applies.
