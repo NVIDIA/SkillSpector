@@ -547,8 +547,8 @@ through a **layered fallback chain**:
 flowchart TD
     caller["get_max_input_tokens / get_max_output_tokens"]
     resolve["_resolve_context_length(model)"]
-    layer1{"Active NVIDIA provider supplies metadata?"}
-    api["Layer 1: active NVIDIA provider"]
+    layer1{"NVIDIA Inference Hub metadata API configured?"}
+    api["Layer 1: NVIDIA Inference Hub metadata API"]
     layer2["Layer 2: YAML registry lookup"]
     registry{"Model in registry (local yaml)?"}
     fallback["Fallback: 128k default + warning"]
@@ -569,7 +569,7 @@ flowchart TD
 
 | Layer | Activation | Description |
 |-------|-----------|-------------|
-| Layer 1 | The active NVIDIA provider in `src/skillspector/providers/` returns a non-`None` answer | Optional source of dynamic token limits; falls through silently when unavailable. |
+| Layer 1 | The optional `nv_inference` provider is installed and active, and `NVIDIA_INFERENCE_METADATA_KEY` is set | Optional source of dynamic token limits; falls through silently when unavailable. |
 | Layer 2 | Layer 1 did not resolve | Looks up the model in the YAML file pointed to by the `SKILLSPECTOR_MODEL_REGISTRY` env var, or in the active provider's bundled registry when it is unset. A reference `model_registry.yaml` is included in the repo root. |
 | Fallback | Neither layer resolved | Returns a conservative 128 000-token default and logs a warning prompting the user to add the model to the registry. |
 
